@@ -183,7 +183,7 @@ Inheritance also follows from [`task_policy_create`](https://github.com/apple-os
 
 ## Setting this from Rust
 
-All four routes below were built and run in a small prototype.
+Routes 2 to 4 were built and run in a small Rust prototype. Route 1 was run only from the shell and a C test harness, not from Rust.
 
 1. **Wrap the command:** `Command::new("/usr/sbin/taskpolicy").args(["-c", "utility", "ffmpeg", …])`. No unsafe code. `taskpolicy` replaces itself with the program, so the child's pid, exit status, and signals are the encoder's own.
 2. **Call `posix_spawnattr_set_qos_class_np` directly.** This is the public API for the clamp, in the SDK's `pthread/spawn.h` since macOS 10.10, accepting only utility and background. `std::process::Command` has no hook for spawn attributes and the `libc` crate doesn't declare the function, so it means a private `extern "C"` declaration and rebuilding pipes, arguments, and environment around `posix_spawnp`.
