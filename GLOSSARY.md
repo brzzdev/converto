@@ -17,7 +17,7 @@ How a **Run** shares the computer with other work, either **Fast** or **Gentle**
 _Avoid_: Speed, profile, priority
 
 **Fast**:
-The **Mode** that finishes a **Run** as soon as possible, even if other heavy work slows down.
+The **Mode** that favours finishing a **Run** quickly, even if other heavy work slows down.
 _Avoid_: Normal, full speed
 
 **Gentle**:
