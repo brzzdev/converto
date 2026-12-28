@@ -13,7 +13,7 @@ One invocation of converto on a **Target**, holding at most one image **Batch** 
 _Avoid_: Session
 
 **Dry run**:
-A preview of what a **Run** would do with each file in its **Target**, which changes nothing there.
+A preview of what a **Run** would do with each file it considers, without changing anything.
 _Avoid_: Simulation, test run
 
 **Mode**:
