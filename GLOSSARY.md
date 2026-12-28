@@ -12,6 +12,18 @@ _Avoid_: Path, directory
 One invocation of converto on a **Target**, holding at most one image **Batch** and one video **Batch**.
 _Avoid_: Session
 
+**Mode**:
+How a **Run** shares the computer with other work, either **Fast** or **Gentle**. It affects how long the **Run** takes, never which **Results** are kept or how good they look.
+_Avoid_: Speed, profile, priority
+
+**Fast**:
+The **Mode** that favours finishing a **Run** quickly, even if other heavy work slows down.
+_Avoid_: Normal, full speed
+
+**Gentle**:
+The **Mode** that gives way to other work, so a **Run** takes longer.
+_Avoid_: Background, slow, low priority
+
 **Batch**:
 The **Originals** of one kind, images or videos, that a **Run** sets out to convert under the same choices. One that is **Skipped** later, such as for lack of disk space, stays in it.
 _Avoid_: Job, queue, group
