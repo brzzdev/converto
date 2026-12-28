@@ -25,7 +25,7 @@ To put a **Result** in its **Original**'s place and move the **Original** to the
 _Avoid_: Overwrite, swap
 
 **Interruption**:
-The early end of a **Run**, caused by the user, the system, or the loss of its target. A file that fails to convert doesn't interrupt a **Run**.
+The early end of a **Run**, caused by the user, the system, a crash, or the loss of its target. An **Original** that fails to convert doesn't interrupt a **Run**.
 _Avoid_: Abort, cancellation
 
 **Work folder**:
