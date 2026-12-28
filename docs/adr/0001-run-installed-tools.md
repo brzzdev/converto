@@ -1,14 +1,14 @@
 # Run installed tools instead of building encoders in
 
-converto encodes by running the `ffmpeg`, `cjxl`, and `cwebp` the user has installed, and decodes HEIC with `heif-dec` on both macOS and Linux. It links no encoder. Nothing outside FFmpeg that we found reads, decodes, encodes, and writes whole video files, and running the user's copy is the simplest way to depend on it. Building in only the image encoders would save image-only users an install, but add a second way of running encoders.
+converto encodes by running the `ffmpeg`, `cjxl`, and `cwebp` the user has installed, and decodes HEIC with `heif-dec` on macOS and Linux. It links no encoder. We found nothing outside FFmpeg that reads, decodes, encodes, and writes whole video files, and running the user's copy is the simplest way to depend on it. Building in only the image encoders would save image-only users an install, but add a second way of running encoders.
 
 ## Considered Options
 
-- **Build in the image encoders.** `libwebp-sys` matched `cwebp`'s sizes exactly. For JPEG XL, linking libjxl needs CMake and a C++ compiler, and its `jpegxl-rs` wrapper is also GPL-3. The pure-Rust `jixel` did well but was seven months old with one maintainer.
-- **Link FFmpeg.** Linked dynamically, it must still be installed, and the binary is tied to its major version. Linked statically, every target needs its own build of FFmpeg and its encoders. Either way, a build that includes x265 falls under the GPL.
+- **Build in the image encoders.** `libwebp-sys` matched `cwebp`'s sizes exactly. For JPEG XL, building libjxl in needs CMake and a C++ compiler, and the `jpegxl-rs` wrapper is GPL-3. The pure-Rust `jixel` did well but was seven months old with one maintainer.
+- **Link FFmpeg.** Linked dynamically, it must still be installed, and the binary is tied to its major version. Linked statically, every target needs its own build of FFmpeg and its encoders. Either way, distributing converto linked to an FFmpeg that includes x265 brings converto under the GPL.
 - **Decode HEIC with `ffmpeg` or `sips`.** `ffmpeg` merges HEIC tiles only from 8.1, and cut a row off images with an odd height. `sips` exists only on macOS.
 
 ## Consequences
 
-- Exit code 0 doesn't prove a complete result: `ffmpeg` and `cjxl` both returned it for files that were cut short. converto has to check for damage itself.
+- Exit code 0 doesn't prove a complete result: `ffmpeg` and `cjxl` returned it for files that were cut short. converto has to check for damage itself.
 - What converto can offer depends on the user's `ffmpeg`: Fedora's own build has no x265.
