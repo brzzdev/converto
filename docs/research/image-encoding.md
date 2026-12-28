@@ -130,6 +130,19 @@ To measure the cost of a second lossy pass, 14 photos were saved as JPEG at thre
 
 A second pass at distance 1 costs 0.4 to 4 points. It pays only where the JPEG was high quality. A JPEG at quality 75 grows, so transcoding is the right answer there. A JPEG's quantisation tables hint at its quality before any encoding, but trying both is simple and always right.
 
+## Whole folders
+
+The three choices, applied to whole files and counting skipped files at their original size. The files were copies, and each set was drawn at random.
+
+| Set | Files | Original | Lossy JXL saves | WebP saves | Lossless JXL saves |
+| --- | --- | --- | --- | --- | --- |
+| Mixed JPEG, PNG, WebP, and HEIC | 240 | 1259 MB | 81% | 76% | 25% |
+| Its JPEGs | 173 | 432 MB | 61% | 52% | 26% |
+| One folder of photos (JPEG) | 80 | 26 MB | 66% | 65% | 25% |
+| Screenshots (PNG) | 100 | 79 MB | 88% | 91% | 43% |
+
+Skipped files in the mixed set: 11 for WebP, 1 for lossless JPEG XL, and none for lossy. The screenshots had been stored losslessly before, so their lossless saving may be flattering.
+
 ## What each encoder can read
 
 | Input | `cjxl` | `cwebp` |
