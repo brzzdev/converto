@@ -65,9 +65,7 @@ The hidden folder where a **Run** builds each **Result** before it goes into pla
 _Avoid_: Temporary folder, cache
 
 **Motion photo**:
-A single photo file with a short video hidden after the picture, as some Android phones save.
-_Avoid_: Live Photo
+A single photo file with a short video hidden after the picture, as some Android phones save. A **Live Photo** is two files instead.
 
 **Live Photo**:
 Apple's pairing of a photo file with a separate short video file, joined by an identifier in both.
-_Avoid_: Motion photo
