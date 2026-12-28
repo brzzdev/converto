@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>converto screens</title>
+<meta name="claude:search" content="Clickable prototype of a command-line tool's screens, drawn as a terminal. Switch between three looks, five made-up folders, and three terminal widths, and step through the questions, progress, and summary.">
+<style>
+:root { color-scheme: light dark; --background: light-dark(#fff, #15181d); --foreground: light-dark(#1f2328, #e6edf3); --muted-foreground: light-dark(#59636e, #9198a1); --secondary: light-dark(#f0f2f4, #22272e); --border: light-dark(#d0d7de, #3a424c); --primary: light-dark(#0860c4, #2b6fd6); --primary-foreground: #fff; --ring: #58a6ff; }
+:root[data-theme=light] { color-scheme: light } :root[data-theme=dark] { color-scheme: dark }
+body { font-family: var(--font-sans, system-ui); font-size: 13px; color: var(--foreground); background: var(--background); margin: 0 auto; padding: 16px; max-width: 900px; box-sizing: border-box; }
+.row { display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center; margin-bottom: 8px; }
+.set { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+.set > span { color: var(--muted-foreground, #777); margin-right: 2px; }
+button, select { font: inherit; color: inherit; background: var(--secondary, #eee); border: 1px solid var(--border, #ccc); border-radius: 6px; padding: 5px 10px; min-height: 30px; cursor: pointer; }
+button[aria-pressed=true] { background: var(--primary, #2563eb); color: var(--primary-foreground, #fff); border-color: transparent; }
+button:focus-visible, select:focus-visible, #term:focus-visible { outline: 2px solid var(--ring, #2563eb); outline-offset: 2px; }
+#look button { font-weight: 600; padding: 7px 14px; }
+#frame { overflow: hidden; border-radius: 8px; border: 1px solid var(--border, #ccc); padding: 10px; background: var(--bg); width: max-content; max-width: 100%; box-sizing: border-box; }
+#term { margin: 0; font-family: "SF Mono", Menlo, ui-monospace, "DejaVu Sans Mono", monospace; line-height: 1.19; color: var(--fg); white-space: pre; font-variant-ligatures: none; }
+#progress { flex: 1; min-width: 120px; }
+#hint { color: var(--muted-foreground, #777); margin: 8px 0 0; }
+</style></head><body>
+<p style="margin:0 0 10px">Three looks for converto, on made-up files. Nothing here converts anything.</p>
+<div class="row"><div class="set" id="look"></div></div>
+<div class="row"><div class="set" id="screen"></div><div class="set"><select id="scenario" aria-label="Folder"></select></div></div>
+<div class="row"><div class="set" id="width"><span>Terminal width</span></div><div class="set" id="theme"></div></div>
+<div id="frame"><pre id="term" tabindex="0" role="img" aria-label="Terminal prototype"></pre></div>
+<div class="row" style="margin-top:8px"><div class="set" id="keys"></div><input type="range" id="progress" min="0" max="1000" aria-label="How far through the run"></div>
+<p id="hint"></p>
+<script>
+/*CODE*/
+</script></body></html>
