@@ -21,7 +21,7 @@ The converted file made from an **Original**, kept only if it passes every check
 _Avoid_: Output, replacement
 
 **Required saving**:
-How much smaller than its **Original** a **Result** must be. It's higher for formats where re-encoding rarely pays off.
+How much smaller than its **Original** a **Result** must be. It depends on the **Original**'s format, and is higher for some that are already efficient.
 _Avoid_: Threshold, minimum
 
 **Replace**:
@@ -29,7 +29,7 @@ To put a **Result** in its **Original**'s place and move the **Original** to the
 _Avoid_: Overwrite, swap
 
 **Outcome**:
-How a file that a **Run** considers ends up: **Converted**, **Skipped**, **Dropped**, **Failed**, or **Not reached**. Each has exactly one.
+The one way each file that a **Run** considers ends up: **Converted**, **Skipped**, **Dropped**, **Failed**, or **Not reached**.
 _Avoid_: Status, state
 
 **Converted**:
@@ -49,7 +49,7 @@ The **Outcome** of an **Original** that hit an error, or whose **Result** reache
 _Avoid_: Broken
 
 **Not reached**:
-The **Outcome** of an **Original** left unfinished by an **Interruption**.
+The **Outcome** of a file that a **Run** considered but left unfinished because of an **Interruption**, whatever error that caused.
 _Avoid_: Cancelled
 
 **Interruption**:
