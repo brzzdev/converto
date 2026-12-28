@@ -4,8 +4,12 @@ A command-line tool that shrinks the images and videos in a folder by re-encodin
 
 ## Language
 
+**Target**:
+The one folder or file that a **Run** is pointed at. A folder includes its subfolders.
+_Avoid_: Path, directory
+
 **Run**:
-One invocation of converto on a target, holding at most one image **Batch** and one video **Batch**.
+One invocation of converto on a **Target**, holding at most one image **Batch** and one video **Batch**.
 _Avoid_: Session
 
 **Batch**:
@@ -53,9 +57,17 @@ The **Outcome** of a file that a **Run** considered but an **Interruption** left
 _Avoid_: Cancelled
 
 **Interruption**:
-The early end of a **Run**, caused by the user, the system, a crash, or the loss of its target. A **Failed** **Original** doesn't interrupt a **Run**.
+The early end of a **Run**, caused by the user, the system, a crash, or the loss of its **Target**. A **Failed** **Original** doesn't interrupt a **Run**.
 _Avoid_: Abort, cancellation
 
 **Work folder**:
 The hidden folder where a **Run** builds each **Result** before it goes into place.
 _Avoid_: Temporary folder, cache
+
+**Motion photo**:
+A single photo file with a short video hidden after the picture, as some Android phones save.
+_Avoid_: Live Photo
+
+**Live Photo**:
+Apple's pairing of a photo file with a separate short video file, joined by an identifier in both.
+_Avoid_: Motion photo
