@@ -12,6 +12,10 @@ _Avoid_: Path, directory
 One invocation of converto on a **Target**, holding at most one image **Batch** and one video **Batch**.
 _Avoid_: Session
 
+**Dry run**:
+A preview of what a **Run** would do with each file it considers, without changing anything.
+_Avoid_: Simulation, test run
+
 **Mode**:
 How a **Run** shares the computer with other work, either **Fast** or **Gentle**. It affects how long the **Run** takes, never which **Results** are kept or how good they look.
 _Avoid_: Speed, profile, priority
