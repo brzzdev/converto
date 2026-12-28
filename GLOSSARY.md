@@ -23,3 +23,11 @@ _Avoid_: Output, replacement
 **Replace**:
 To put a **Result** in its **Original**'s place and move the **Original** to the Trash, or delete it where there is no Trash. When originals are kept, nothing is replaced.
 _Avoid_: Overwrite, swap
+
+**Interruption**:
+The early end of a **Run**, caused by the user, the system, a crash, or the loss of its target. An **Original** that fails to convert doesn't interrupt a **Run**.
+_Avoid_: Abort, cancellation
+
+**Work folder**:
+The hidden folder where a **Run** builds each **Result** before it goes into place.
+_Avoid_: Temporary folder, cache
