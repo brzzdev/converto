@@ -7,7 +7,7 @@ use crate::cli::{Choices, quoted};
 use crate::convert::{Failure, Outcome};
 use crate::exec::Interruption;
 use crate::offer::{Found, LowSpace, Tally};
-use crate::replace::{InTrash, LeftBehind, Repair, WaitingRepair};
+use crate::replace::{BlockedRepair, InTrash, LeftBehind, Repair, WaitingRepair};
 use crate::run::{Event, FoundFolder};
 use crate::scan::Kind;
 use crate::terminal::Clock;
@@ -157,6 +157,7 @@ const fn before_emptying_trash(in_trash: InTrash) -> &'static str {
 #[must_use]
 pub fn describe_left_behind(left: &LeftBehind) -> String {
     printable(&match left {
+        LeftBehind::Blocked(blocked) => describe_blocked(blocked),
         LeftBehind::Original {
             can_be_repaired: true,
             path,
@@ -188,6 +189,7 @@ pub fn describe_left_behind(left: &LeftBehind) -> String {
 
 pub fn describe_repair(repair: &Repair) -> String {
     match repair {
+        Repair::Blocked(blocked) => describe_blocked(blocked),
         Repair::Cleared { work_folder } => format!(
             "Cleared unfinished results that an earlier run left in {}.",
             work_folder.display()
@@ -277,6 +279,17 @@ fn on_one_line(text: String, waiting: Option<&WaitingRepair>) -> String {
         Some(waiting) => format!("{text} {}", download_command(waiting)),
         None => text,
     }
+}
+
+fn describe_blocked(blocked: &BlockedRepair) -> String {
+    format!(
+        "An earlier run ended while replacing {}, which can't be repaired yet, because another \
+         file is now at {}. Move or rename that file, then run converto again. Until then, leave \
+         the work folder as it is.{}",
+        blocked.original.display(),
+        blocked.in_the_way.display(),
+        before_emptying_trash(blocked.in_trash)
+    )
 }
 
 fn describe_waiting(waiting: &WaitingRepair) -> String {

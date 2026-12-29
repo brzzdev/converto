@@ -537,36 +537,83 @@ fn a_repair_that_cannot_be_made_leaves_every_copy_where_it_is_and_says_where() {
     use Place::{Final, Nowhere, WorkFolder};
 
     const OTHER: &str = "someone else's";
-    for (name, at, taken, contents_there) in [
+    // Which copy takes its place once the file in its way has moved, if that's all it needs.
+    for (name, at, taken, contents_there, then_repaired) in [
         // Someone else's file has the result's place, the original's place, or both.
-        ("photo.jpg", [Nowhere, WorkFolder], "photo.jxl", OTHER),
-        ("photo.jpg", [Nowhere, WorkFolder], "photo.jpg", OTHER),
-        ("photo.jxl", [WorkFolder, WorkFolder], "photo.jxl", OTHER),
-        ("photo.jxl", [WorkFolder, Nowhere], "photo.jxl", OTHER),
-        ("photo.jxl", [WorkFolder, WorkFolder], "photo.jxl", ""),
+        (
+            "photo.jpg",
+            [Nowhere, WorkFolder],
+            "photo.jxl",
+            OTHER,
+            Some(RESULT),
+        ),
+        ("photo.jpg", [Nowhere, WorkFolder], "photo.jpg", OTHER, None),
+        (
+            "photo.jxl",
+            [WorkFolder, WorkFolder],
+            "photo.jxl",
+            OTHER,
+            Some(RESULT),
+        ),
+        (
+            "photo.jxl",
+            [WorkFolder, Nowhere],
+            "photo.jxl",
+            OTHER,
+            Some(ORIGINAL),
+        ),
+        (
+            "photo.jxl",
+            [WorkFolder, WorkFolder],
+            "photo.jxl",
+            "",
+            Some(RESULT),
+        ),
         // The original or the result was edited after the crash.
-        ("photo.jpg", [Final, WorkFolder], "photo.jpg", OTHER),
-        ("photo.jxl", [WorkFolder, Final], "photo.jxl", OTHER),
+        ("photo.jpg", [Final, WorkFolder], "photo.jpg", OTHER, None),
+        (
+            "photo.jxl",
+            [WorkFolder, Final],
+            "photo.jxl",
+            OTHER,
+            Some(ORIGINAL),
+        ),
     ] {
         let crashed = Crashed::leaving(Folder::new(), name, at);
         let holiday = crashed.folder.path("Holiday");
-        fs::write(holiday.join(taken), contents_there).unwrap();
+        let taken = holiday.join(taken);
+        fs::write(&taken, contents_there).unwrap();
         let before = contents(&holiday);
+        let move_it = format!(
+            "another file is now at {}. Move or rename that file, then run converto again.",
+            fs::canonicalize(&taken).unwrap().display()
+        );
 
         for target in [&holiday.join("notes.txt"), &crashed.places[ORIGINAL]] {
             let unchanged = contents(&holiday);
             let previewed = output(converto(target, &format!("{KEEP} --dry-run")));
             assert_eq!(previewed.status.code(), Some(0), "{previewed:?}");
             let said = text(&previewed.stderr);
-            assert!(said.contains("may not be able"), "{name} {at:?}: {said}");
+            let expected = match then_repaired {
+                // An empty file may only claim the name, which shows only by changing something.
+                Some(_) if !contents_there.is_empty() => &move_it,
+                _ => "may not be able",
+            };
+            assert!(said.contains(expected), "{name} {at:?}: {said}");
             assert_eq!(contents(&holiday), unchanged);
 
             let ended = output(converto(target, KEEP));
 
-            let case = format!("{name} {at:?} {taken}: {ended:?}");
+            let case = format!("{name} {at:?} {}: {ended:?}", taken.display());
             assert_eq!(ended.status.code(), Some(3), "{case}");
-            for path in crashed.waiting.iter().filter(|path| path.exists()) {
-                assert!(text(&ended.stderr).contains(path.to_str().unwrap()));
+            let said = text(&ended.stderr);
+            if then_repaired.is_some() {
+                assert!(said.contains(&move_it), "{case}");
+                assert!(!said.contains("delete"), "{case}");
+            } else {
+                for path in crashed.waiting.iter().filter(|path| path.exists()) {
+                    assert!(said.contains(path.to_str().unwrap()), "{case}");
+                }
             }
             // Whatever has its place now, the original itself went to the Trash or was edited.
             assert_eq!(
@@ -582,6 +629,15 @@ fn a_repair_that_cannot_be_made_leaves_every_copy_where_it_is_and_says_where() {
             let before: Vec<_> = before.iter().filter(|(path, _)| *path != lock).collect();
             assert!(after.iter().eq(before), "{case}");
         }
+
+        let Some(survivor) = then_repaired else {
+            continue;
+        };
+        fs::rename(&taken, crashed.folder.path("moved")).unwrap();
+        let ended = crashed.next_run();
+        let case = format!("{name} {at:?}, once it moved: {ended:?}");
+        assert_eq!(ended.status.code(), Some(0), "{case}");
+        crashed.assert_only_survivor(survivor, &case);
     }
 }
 
