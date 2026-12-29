@@ -301,9 +301,9 @@ impl<E: Exec> Subject<'_, E> {
         };
         let new_converter = || match self.candidate.image {
             Image::Png {
-                jxl_reading: JxlReading::Misread { gamma, .. },
+                jxl_reading: JxlReading::Misread { curve, .. },
                 ..
-            } if !is_webp => Some(Converter::new(Some(gamma), Vec::new())),
+            } if !is_webp => Some(Converter::new(Some(curve), Vec::new())),
             image if !is_webp && image.is_unseen_in_jxl() => Some(Converter::new(None, Vec::new())),
             _ => None,
         };
@@ -347,11 +347,11 @@ impl<E: Exec> Subject<'_, E> {
         } else {
             let metadata_size = File::open(path)
                 .and_then(|file| scan::metadata_size(&mut BufReader::new(file), image));
-            let with_every_bit = match image {
-                Image::Png { .. } => scan::png_with_every_bit(path),
+            let copy = match image {
+                Image::Png { .. } => scan::png_for_jxl(path, *image),
                 _ => Ok(None),
             };
-            let pixels = match with_every_bit {
+            let pixels = match copy {
                 Ok(Some(png)) => {
                     decoded = png;
                     Sample::InMemory(&decoded)

@@ -12,8 +12,8 @@ use crate::exec::Exec;
 use crate::plan::{Conversion, SkipReason};
 use crate::replace::{self, Opened, Removal, ReplaceError, Trash, Unfinished, WorkFolder};
 use crate::scan::{
-    self, Compression, Contents, Dimensions, Image, JpegXmp, JxlReading, MetadataKind, ScannedFile,
-    Unread,
+    self, Compression, Contents, Dimensions, Image, JpegXmp, JxlReading, MetadataKind,
+    MisreadCurve, ProfileReading, ScannedFile, Unread,
 };
 use crate::tools::download::NotDownloaded;
 use crate::tools::{self, ToolError, ToolFailure, gif, jxl, pam, webp};
@@ -166,6 +166,15 @@ fn encode_and_check(
     else {
         return Ok(Outcome::dropped(original.stamp.size, Some(encoded.size)));
     };
+
+    let is_jxl = format != ImageFormat::Webp;
+    if is_jxl && !source::can_be_opened(exec, result, work_folder)? {
+        return Ok(Outcome::Skipped(SkipReason::ProfileForJxl));
+    }
+    // A lossless result is compared with the original itself.
+    if !encoded.is_lossless_jxl && source.has_wrong_copy(exec, image)? {
+        return Err(FailedCheck::Colours.into());
+    }
 
     let result_checksum = replace::checksum(result)?;
     let expected_pixels = if encoded.is_lossless_jxl {
@@ -504,28 +513,36 @@ fn encode_as_jxl(
         }));
     }
 
-    let (coordinates, gamma) = match source.reading_of(file.path())? {
+    let (coordinates, curve) = match source.reading_of(file.path())? {
         Some(JxlReading::DependsOnProfile) => {
             let profile = source::read_profile(exec, file.path(), work_folder)?;
             let is_black = scan::has_flat_start(&profile);
             return Ok((!is_black).then(|| Attempt::from_source(file)));
         }
-        Some(JxlReading::Misread { coordinates, gamma }) => (coordinates, gamma),
+        Some(JxlReading::Misread { coordinates, curve }) => (coordinates, curve),
         Some(JxlReading::ReadProperly) => return Ok(Some(Attempt::from_source(file))),
         _ => return Ok(None),
     };
     let decodable = source.encode_for_djxl(exec, work_folder)?;
     let profile = source::read_profile(exec, decodable.path(), work_folder)?;
-    if scan::has_lightened_curve(&profile) {
-        let is_lightened = scan::jxl_colours(file.path())?.is_some_and(|it| it.are_lightened());
-        return Ok(is_lightened.then(|| Attempt::from_source(file)));
+    let reading = scan::reading_of_profile(&profile, curve);
+    if scan::jxl_colours(file.path())?.is_some_and(|colours| colours.are_drawn_as(reading)) {
+        return Ok(Some(Attempt::from_source(file)));
     }
-    let converted = source.convert_from_gamma(
+    let (curve, misread) = match reading {
+        ProfileReading::AsWritten => (curve, file),
+        ProfileReading::ByName => (
+            MisreadCurve::BT_709_AS_DRAWN,
+            source::describe_as_drawn(exec, file.path(), &coordinates, work_folder)?,
+        ),
+        ProfileReading::Lightened | ProfileReading::Unknown => return Ok(None),
+    };
+    let converted = source.convert_to_srgb_curve(
         exec,
-        gamma,
+        curve,
         coordinates,
         decodable.path(),
-        file,
+        misread,
         work_folder,
     )?;
     let file = work_folder.create_unfinished()?;

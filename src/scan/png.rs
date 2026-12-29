@@ -5,8 +5,8 @@ use std::ops::RangeInclusive;
 use flate2::read::ZlibDecoder;
 
 use super::{
-    Coordinates, D65, Dimensions, Features, Image, ImageColours, JxlCurve, JxlReading, Motion,
-    Orientation, Range, are_near, exif, read_array,
+    Coordinates, D65, Dimensions, Features, Image, ImageColours, JxlCurve, JxlReading,
+    MisreadCurve, Motion, Orientation, Range, are_near, exif, read_array,
 };
 
 pub const SIGNATURE: [u8; 8] = *b"\x89PNG\r\n\x1A\n";
@@ -31,6 +31,17 @@ const LONGEST_TEXT_CHUNK: u32 = 8_000_000;
 
 const SRGB_GAMMA: u32 = 45_455;
 
+/// Numbers that H.273 gives to primary colours or to a brightness curve.
+const BT_709: u8 = 1;
+const GAMMA_OF_2_2: u8 = 4;
+const NTSC: u8 = 4;
+
+#[derive(Clone, Copy, Default)]
+struct Channels {
+    are_grey: bool,
+    have_transparency: bool,
+}
+
 /// Every value that a PNG gives, even where a decoder would ignore a repeated or misplaced one. The
 /// coordinates and gammas are in hundred-thousandths.
 #[derive(Default)]
@@ -46,7 +57,7 @@ struct Colours {
 
 impl Colours {
     fn change_in_webp(&self, is_grey: bool) -> bool {
-        const SRGB_NUMBERS: [u8; 2] = [1, 13];
+        const SRGB_NUMBERS: [u8; 2] = [BT_709, 13];
         // `cwebp` applies a gamma even if a profile or numbers replace it.
         let applies_gamma =
             !self.is_srgb && !self.gammas.iter().all(|&gamma| is_gamma_of_srgb(gamma));
@@ -61,7 +72,109 @@ impl Colours {
     }
 
     /// Goes by where macOS draws a JPEG XL more than one step out of 255 away from its PNG.
-    fn gamma_in_jxl(&self, is_grey: bool) -> JxlReading {
+    fn reading_in_jxl(&self, channels: Channels) -> JxlReading {
+        const BT_2020: u8 = 9;
+        const DISPLAY_P3: u8 = 12;
+        const LINEAR: u8 = 8;
+        const SRGB: u8 = 13;
+
+        let without_numbers = self.reading_without_numbers(channels.are_grey);
+        let Some(numbers) = self.useful_numbers(channels) else {
+            return without_numbers;
+        };
+        let [primaries, curve] = numbers;
+        if Range::of_curve(curve.into()) == Range::High || self.are_repeated(numbers) {
+            return JxlReading::ReadProperly;
+        }
+
+        let is_followed = match primaries {
+            BT_709 => matches!(curve, BT_709 | LINEAR | SRGB),
+            BT_2020 => matches!(curve, LINEAR | SRGB | 14 | 15),
+            DISPLAY_P3 => matches!(curve, LINEAR | SRGB),
+            _ => false,
+        };
+        let has_bt_709_curve = matches!(curve, BT_709 | 6 | 14 | 15);
+        if !channels.are_grey && is_followed && has_bt_709_curve {
+            return JxlReading::Misread {
+                coordinates: if primaries == BT_2020 {
+                    Coordinates::BT_2020
+                } else {
+                    Coordinates::SRGB
+                },
+                curve: MisreadCurve::BT_709_AS_DRAWN,
+            };
+        }
+
+        // macOS draws a grey PNG as sRGB if it follows the numbers, whatever they are.
+        let is_drawn_as_known = is_followed || self.is_standard_without_numbers(without_numbers);
+        // It draws BT.709's curve like sRGB's in a JPEG XL, but not in a grey one.
+        let is_read_as_drawn = if channels.are_grey {
+            let becomes_rgb =
+                channels.have_transparency && matches!(primaries, BT_709 | DISPLAY_P3);
+            curve == SRGB || (becomes_rgb && has_bt_709_curve)
+        } else {
+            is_followed || (primaries == BT_709 && has_bt_709_curve)
+        };
+        if is_drawn_as_known && is_read_as_drawn {
+            JxlReading::ReadProperly
+        } else {
+            JxlReading::MisreadOriginal
+        }
+    }
+
+    /// Gives the numbers that describe the colours, unless [`Self::has_needless_numbers`].
+    fn useful_numbers(&self, channels: Channels) -> Option<[u8; 2]> {
+        let numbers = self.numbers.first().copied();
+        numbers.filter(|_| !self.has_needless_numbers(channels))
+    }
+
+    /// Whether `cjxl` does better without the numbers that describe the colours, and nothing is lost
+    /// either. They can say nothing, or repeat the rest.
+    fn has_needless_numbers(&self, channels: Channels) -> bool {
+        let Some(&numbers) = self.numbers.first() else {
+            return false;
+        };
+        let [primaries, curve] = numbers;
+        if Range::of_curve(curve.into()) == Range::High {
+            return false;
+        }
+        let have_meanings = matches!(primaries, 1 | 4..=12 | 22) && matches!(curve, 1 | 4..=18);
+        // macOS reads a gamma of 2.2 properly beside primary colours that a JPEG XL has no name for.
+        let are_read_properly = curve == GAMMA_OF_2_2
+            && match primaries {
+                NTSC => !channels.are_grey || !channels.have_transparency,
+                5..=7 => !channels.are_grey,
+                _ => false,
+            };
+        !have_meanings || (self.are_repeated(numbers) && !are_read_properly)
+    }
+
+    /// Whether a gamma and coordinates say the same as the numbers. `ffmpeg` writes both.
+    fn are_repeated(&self, [primaries, curve]: [u8; 2]) -> bool {
+        let gamma = match curve {
+            GAMMA_OF_2_2 => SRGB_GAMMA,
+            5 => 35_714,
+            _ => return false,
+        };
+        let (primaries, white) = match primaries {
+            BT_709 => (Coordinates::SRGB.primaries, D65),
+            NTSC => (
+                [67_000, 33_000, 21_000, 71_000, 14_000, 8_000],
+                [31_000, 31_600],
+            ),
+            5 => ([64_000, 33_000, 29_000, 60_000, 15_000, 6_000], D65),
+            6 | 7 => ([63_000, 34_000, 31_000, 59_500, 15_500, 7_000], D65),
+            9 => (Coordinates::BT_2020.primaries, D65),
+            12 => ([68_000, 32_000, 26_500, 69_000, 15_000, 6_000], D65),
+            _ => return false,
+        };
+        !self.has_profile
+            && !self.is_srgb
+            && self.gammas == [gamma]
+            && self.coordinates.first().map(split_points) == Some(Coordinates { primaries, white })
+    }
+
+    fn reading_without_numbers(&self, is_grey: bool) -> JxlReading {
         /// How far from sRGB's a coordinate is before macOS tells them apart.
         const FROM_SRGB_POINT: u32 = 49;
         /// `cjxl` refuses any less, and calls those just above linear.
@@ -69,11 +182,10 @@ impl Colours {
         const NAMED_AS_DIGITAL_CINEMA: RangeInclusive<u32> = 38_362..=38_561;
         const READ_AS_SRGB: RangeInclusive<u32> = 45_445..=45_464;
 
-        if self.has_profile && self.numbers.is_empty() {
+        if self.has_profile {
             return JxlReading::DependsOnProfile;
         }
-        let is_described_otherwise = self.is_srgb || !self.numbers.is_empty();
-        if is_described_otherwise || self.gammas.is_empty() {
+        if self.is_srgb || self.gammas.is_empty() {
             return JxlReading::ReadProperly;
         }
         let coordinates = self.coordinates.first();
@@ -104,16 +216,21 @@ impl Colours {
     }
 
     /// What `cjxl` goes by. It can describe a gamma as a profile.
-    fn described(&self, reading: JxlReading) -> ImageColours {
-        if let Some(&[primaries, curve]) = self.numbers.first() {
+    fn described(&self, channels: Channels, reading: JxlReading) -> ImageColours {
+        if let Some([primaries, curve]) = self.useful_numbers(channels) {
             return ImageColours::numbered(primaries.into(), curve.into());
         }
-        let is_standard = self.is_srgb || self.gammas.is_empty() || reading == JxlReading::OfSrgb;
-        if is_standard && !self.has_profile {
+        if self.is_standard_without_numbers(reading) {
             ImageColours::Standard
         } else {
             ImageColours::Profile
         }
+    }
+
+    fn is_standard_without_numbers(&self, reading: JxlReading) -> bool {
+        let has_standard_curve =
+            self.is_srgb || self.gammas.is_empty() || reading == JxlReading::OfSrgb;
+        has_standard_curve && !self.has_profile
     }
 
     fn has_unusual_coordinates(&self) -> bool {
@@ -150,7 +267,7 @@ pub fn mark_as_srgb(png: &mut Vec<u8>) {
     png.splice(end..end, CHUNK);
 }
 
-pub fn without_chunks(png: &[u8], unwanted: [u8; 4]) -> Vec<u8> {
+pub fn without_chunks(png: &[u8], unwanted: &[[u8; 4]]) -> Vec<u8> {
     const LENGTH_KIND_AND_CHECKSUM: usize = 12;
     let (signature, mut chunks) = png.split_at(SIGNATURE.len().min(png.len()));
     let mut kept = signature.to_vec();
@@ -158,7 +275,7 @@ pub fn without_chunks(png: &[u8], unwanted: [u8; 4]) -> Vec<u8> {
         let length = u32::from_be_bytes([l1, l2, l3, l4]) as usize;
         let end = (length + LENGTH_KIND_AND_CHECKSUM).min(chunks.len());
         let (chunk, rest) = chunks.split_at(end);
-        if *kind != unwanted {
+        if !unwanted.contains(kind) {
             kept.extend_from_slice(chunk);
         }
         chunks = rest;
@@ -294,9 +411,9 @@ pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>>
     let mut colours = Colours::default();
     let mut stored = None;
     let mut features = Features::PLAIN;
+    let mut channels = Channels::default();
+    let mut has_needless_numbers = false;
     let mut has_text = false;
-    let mut has_transparency = false;
-    let mut is_grey = false;
     let mut jxl_reading = JxlReading::ReadProperly;
     let mut motion = Motion::Still;
     let mut orientation = Orientation::UPRIGHT;
@@ -311,10 +428,11 @@ pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>>
             b"IDAT" if !reached_pixels => {
                 reached_pixels = true;
                 // `cjxl` ignores one that comes later.
-                jxl_reading = match colours.gamma_in_jxl(is_grey) {
-                    reading if !(is_grey && has_transparency) => reading,
-                    reading @ JxlReading::Misread { .. } => reading,
-                    reading => JxlReading::Unseen(colours.described(reading)),
+                has_needless_numbers = colours.has_needless_numbers(channels);
+                jxl_reading = match colours.reading_in_jxl(channels) {
+                    reading if !(channels.are_grey && channels.have_transparency) => reading,
+                    reading @ (JxlReading::Misread { .. } | JxlReading::MisreadOriginal) => reading,
+                    reading => JxlReading::Unseen(colours.described(channels, reading)),
                 };
             }
             b"IHDR" => {
@@ -322,8 +440,10 @@ pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>>
                     break;
                 };
                 read = 10;
-                has_transparency = kind & HAS_ALPHA != 0;
-                is_grey = kind & HAS_COLOURS == 0;
+                channels = Channels {
+                    are_grey: kind & HAS_COLOURS == 0,
+                    have_transparency: kind & HAS_ALPHA != 0,
+                };
                 features.bits_per_channel = bits.into();
                 stored = Some(Dimensions {
                     height: u32::from_be_bytes([h1, h2, h3, h4]),
@@ -360,7 +480,7 @@ pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>>
             }
             b"iCCP" => colours.has_profile = true,
             b"sRGB" if !reached_pixels => colours.is_srgb = true,
-            b"tRNS" if !reached_pixels => has_transparency = true,
+            b"tRNS" if !reached_pixels => channels.have_transparency = true,
             b"eXIf" => {
                 let mut tiff = Vec::new();
                 read = reader
@@ -380,10 +500,11 @@ pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>>
     if has_text && let Some(tiff) = read_exif_as_text(reader)? {
         orientation = exif::orientation(&tiff);
     }
-    features.loses_colours_as_webp = colours.change_in_webp(is_grey);
+    features.loses_colours_as_webp = colours.change_in_webp(channels.are_grey);
     Ok(stored.map(|stored| Image::Png {
         dimensions: stored.displayed(orientation),
         features,
+        has_needless_numbers,
         jxl_reading,
         motion,
         orientation,

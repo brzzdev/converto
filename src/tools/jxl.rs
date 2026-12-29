@@ -7,7 +7,7 @@ use super::sample::{Sample, Sampler};
 use super::{Tool, ToolFailure, run};
 use crate::cli::ImageFormat;
 use crate::exec::Exec;
-use crate::scan::{Coordinates, Dimensions, Image, MetadataKind};
+use crate::scan::{Coordinates, Dimensions, Image, MetadataKind, MisreadCurve};
 
 pub const TOOLS: [Tool; 2] = [Tool::Cjxl, Tool::Djxl];
 
@@ -70,15 +70,20 @@ pub enum MetadataStorage {
 /// Names colours as `cjxl` does. Gives nothing for those that it can't store.
 #[must_use]
 pub fn colour_space(primaries: u16, curve: u16) -> Option<String> {
+    /// What macOS makes of BT.709's curve in a HEIC with the primary colours of analogue television: a
+    /// gamma of 1.961.
+    const BT_709_IN_HEIC: &str = "g0.50994";
+    let is_analogue = matches!(primaries, 5 | 6);
     let primaries = match primaries {
         1 => "SRG",
         5 => "0.64;0.33;0.29;0.6;0.15;0.06",
-        6 | 7 => "0.63;0.34;0.31;0.595;0.155;0.07",
+        6 => "0.63;0.34;0.31;0.595;0.155;0.07",
         9 => "202",
         12 => "DCI",
         _ => return None,
     };
     let curve = match curve {
+        1 | 6 | 14 | 15 if is_analogue => BT_709_IN_HEIC,
         1 | 6 | 14 | 15 => "709",
         8 => "Lin",
         13 => "SRG",
@@ -89,19 +94,33 @@ pub fn colour_space(primaries: u16, curve: u16) -> Option<String> {
     Some(format!("RGB_D65_{primaries}_Rel_{curve}"))
 }
 
-/// Names colours as `cjxl` does, but with sRGB's curve instead of the gamma.
+/// Names colours as `cjxl` does, but with sRGB's curve instead of one that's misread.
 #[must_use]
 pub fn colour_space_with_srgb_curve(coordinates: &Coordinates) -> String {
+    colour_space_of(coordinates, "SRG")
+}
+
+#[must_use]
+pub fn colour_space_with_misread_curve(coordinates: &Coordinates, curve: MisreadCurve) -> String {
+    match curve {
+        MisreadCurve::Bt709 => colour_space_of(coordinates, "709"),
+        MisreadCurve::Gamma(gamma) => colour_space_of(coordinates, &format!("g{}", decimal(gamma))),
+    }
+}
+
+fn colour_space_of(coordinates: &Coordinates, curve: &str) -> String {
     let points = |points: &[u32]| {
-        let points = points.iter().map(|&hundred_thousandths| {
-            let (whole, part) = (hundred_thousandths / 100_000, hundred_thousandths % 100_000);
-            format!("{whole}.{part:05}")
-        });
+        let points = points.iter().copied().map(decimal);
         points.collect::<Vec<_>>().join(";")
     };
     let white = points(&coordinates.white);
     let primaries = points(&coordinates.primaries);
-    format!("RGB_{white}_{primaries}_Rel_SRG")
+    format!("RGB_{white}_{primaries}_Rel_{curve}")
+}
+
+fn decimal(hundred_thousandths: u32) -> String {
+    let (whole, part) = (hundred_thousandths / 100_000, hundred_thousandths % 100_000);
+    format!("{whole}.{part:05}")
 }
 
 /// Encodes a GIF, JPEG, PAM, or PNG file, adding the colours and metadata that `cjxl` wouldn't find in

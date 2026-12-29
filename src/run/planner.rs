@@ -281,6 +281,7 @@ mod tests {
                 width: 1,
             },
             features: Features::PLAIN,
+            has_needless_numbers: false,
             jxl_reading: JxlReading::ReadProperly,
             motion: Motion::Still,
             orientation: Orientation::UPRIGHT,

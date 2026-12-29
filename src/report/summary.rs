@@ -552,6 +552,7 @@ const fn describe_skipped(reason: SkipReason) -> &'static str {
         SkipReason::ClosedCaptions => "with closed captions in the picture, which would be lost",
         SkipReason::Cmyk => "in CMYK, which neither image encoder can read",
         SkipReason::ColoursDiffer => "with colours or HDR details that change partway, or disagree",
+        SkipReason::ColoursIgnored => "with colours described in a way that macOS ignores",
         SkipReason::ColoursUnknown => "with no mention of what the colours are",
         SkipReason::ColoursUnsupported => {
             "with colours described in a way that the chosen format can't store"
@@ -560,6 +561,7 @@ const fn describe_skipped(reason: SkipReason) -> &'static str {
             "with compressed track details, which can't be checked for edits"
         }
         SkipReason::CoverArtFormat => "with cover art in a format that can't be copied",
+        SkipReason::CurveForLosslessJxl => "with brightness macOS misreads in lossless JPEG XL",
         SkipReason::Damaged => "damaged",
         SkipReason::DolbyVision => "in a kind of Dolby Vision that would be lost",
         SkipReason::DolbyVisionForH265 => {
@@ -573,7 +575,6 @@ const fn describe_skipped(reason: SkipReason) -> &'static str {
             "with an extra picture, such as an HDR gain map, that would be lost"
         }
         SkipReason::GammaAndCoordinates => "with a gamma and colours macOS misreads in JPEG XL",
-        SkipReason::GammaForLosslessJxl => "with a gamma macOS misreads in lossless JPEG XL",
         SkipReason::HdrForWebP => "in HDR, which a WebP can't store",
         SkipReason::HiddenByEdit => {
             "with sound, subtitles, or chapters cut in a way that can't be copied"
@@ -610,6 +611,7 @@ const fn describe_skipped(reason: SkipReason) -> &'static str {
             "that may be in a Live Photo, which only `ffprobe` can tell"
         }
         SkipReason::PremultipliedOpacity => "with colours already multiplied by their opacity",
+        SkipReason::ProfileForJxl => "with a colour profile that macOS can't open in JPEG XL",
         SkipReason::ResultDiffers => {
             "with a result already there that has a different modification date"
         }
@@ -626,9 +628,7 @@ const fn describe_skipped(reason: SkipReason) -> &'static str {
             "with subtitles that count their times from before the video starts"
         }
         SkipReason::TooDeepForWebP => "with more than the 8 bits a channel that a WebP can store",
-        SkipReason::TooLargeForWebP => {
-            "over 16,383 pixels a side, which is the most a WebP can store"
-        }
+        SkipReason::TooLargeForWebP => "over 16,383 pixels a side, the most a WebP can store",
         SkipReason::TooPrecise => "with colours more precise than converto can keep",
         SkipReason::UndecodableVideo => "that the installed ffmpeg can't decode",
         SkipReason::UnfamiliarExtension => "with an unfamiliar extension",

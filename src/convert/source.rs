@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use super::{Decoded, Failure};
@@ -10,7 +10,7 @@ use crate::plan::Conversion;
 use crate::replace::{Unfinished, WorkFolder};
 use crate::scan::{
     self, Coordinates, Image, ImageColours, JpegXmp, JxlColours, JxlCurve, JxlReading,
-    MetadataKind, Orientation,
+    MetadataKind, MisreadCurve, Orientation,
 };
 use crate::tools::pam::{self, Comparison, Converter, ExactComparison, Measure};
 use crate::tools::{Tool, ToolFailure, heif, jxl, webp};
@@ -37,7 +37,7 @@ struct Converted {
 }
 
 impl Converted {
-    /// Only a gamma that a PNG gives by itself is known to be misread before there's any result.
+    /// Only a PNG that says so without a profile is known to be misread before there's any result.
     const fn before(jxl_reading: JxlReading) -> Option<Self> {
         match jxl_reading {
             JxlReading::Misread { coordinates, .. } => Some(Self {
@@ -192,7 +192,7 @@ impl Source {
             (ImageFormat::Jxl | ImageFormat::JxlLossless, Image::Png { jxl_reading, .. }) => {
                 converted = Converted::before(jxl_reading);
                 colour_space = colour_space_of_png(jxl_reading);
-                prepare_png(exec, original, jxl_reading, work_folder)?
+                prepare_png(exec, conversion, jxl_reading, work_folder)?
             }
             // An exact repack keeps a JPEG's metadata by itself.
             (ImageFormat::JxlLossless, Image::Jpeg { .. }) => (None, Vec::new()),
@@ -268,18 +268,17 @@ impl Source {
         )
     }
 
-    /// Copies the pixels to sRGB's curve. They have the gamma, in hundred-thousandths, that a result
-    /// made from them does.
-    pub fn convert_from_gamma(
+    /// Copies the pixels to sRGB's curve.
+    pub fn convert_to_srgb_curve(
         &self,
         exec: &impl Exec,
-        gamma: u32,
+        curve: MisreadCurve,
         coordinates: Coordinates,
         decodable: &Path,
         misread: Unfinished,
         work_folder: &WorkFolder,
     ) -> Result<Self, Failure> {
-        let copying = Copying::FromGamma(gamma);
+        let copying = Copying::FromCurve(curve);
         let (copy, metadata) = copy_as_rgb(exec, decodable, copying, work_folder)?;
         Ok(Self {
             added_xmp: None,
@@ -293,6 +292,26 @@ impl Source {
             metadata: write_each(metadata, work_folder)?,
             original: self.original.clone(),
         })
+    }
+
+    /// Whether something went wrong when the original's pixels were converted to sRGB's curve.
+    pub fn has_wrong_copy(&self, exec: &impl Exec, image: Image) -> Result<bool, Failure> {
+        if self.converted.is_none() {
+            return Ok(false);
+        }
+        let Some(mut expected) = expected_pixels(exec, image, &self.original)? else {
+            return Ok(false);
+        };
+        let mut copy = BufReader::new(File::open(self.path())?);
+        loop {
+            let bytes = copy.fill_buf()?;
+            if bytes.is_empty() {
+                return Ok(!expected.is_same());
+            }
+            expected.add(bytes);
+            let length = bytes.len();
+            copy.consume(length);
+        }
     }
 
     /// Decodes a whole result, and compares it with any pixels given and any that were converted to
@@ -378,24 +397,24 @@ pub fn expected_pixels(
     image: Image,
     original: &Path,
 ) -> Result<Option<ExactComparison>, Failure> {
-    let (picture, orientation, gamma) = match image {
+    let (picture, orientation, curve) = match image {
         Image::Png {
             jxl_reading,
             orientation,
             ..
         } => {
-            let gamma = match jxl_reading {
-                JxlReading::Misread { gamma, .. } => Some(gamma),
+            let curve = match jxl_reading {
+                JxlReading::Misread { curve, .. } => Some(curve),
                 _ => None,
             };
-            (pam::read_png(original)?, orientation, gamma)
+            (pam::read_png(original)?, orientation, curve)
         }
         Image::WebP { orientation, .. } => {
             (webp::decode_picture(exec, original)?, orientation, None)
         }
         _ => return Ok(None),
     };
-    Ok(Some(ExactComparison::new(picture, orientation, gamma)))
+    Ok(Some(ExactComparison::new(picture, orientation, curve)))
 }
 
 fn write_each(
@@ -455,23 +474,25 @@ fn colour_space_of_png(reading: JxlReading) -> Option<String> {
 
 fn prepare_png(
     exec: &impl Exec,
-    original: &Path,
+    conversion: &Conversion,
     reading: JxlReading,
     work_folder: &WorkFolder,
 ) -> Result<Prepared, Failure> {
-    let with_every_bit = scan::png_with_every_bit(original)?
+    let original = &conversion.original.path;
+    let copy = scan::png_for_jxl(original, conversion.image)?
         .map(|png| write(&png, work_folder))
         .transpose()?;
-    let original = with_every_bit.as_ref().map_or(original, Unfinished::path);
+    let original = copy.as_ref().map_or(&**original, Unfinished::path);
     // `cjxl` can follow another of the chunks that have it as text.
     let exif = scan::png_exif_as_text(original)?;
     let metadata = Vec::from_iter(exif.map(|exif| (MetadataKind::Exif, exif)));
     let copying = match reading {
-        JxlReading::Misread { gamma, .. } => Copying::FromGamma(gamma),
+        JxlReading::Misread { curve, .. } => Copying::FromCurve(curve),
         JxlReading::DependsOnProfile
+        | JxlReading::MisreadOriginal
         | JxlReading::MisreadWithCoordinates
         | JxlReading::ReadProperly => {
-            return Ok((with_every_bit, metadata));
+            return Ok((copy, metadata));
         }
         JxlReading::OfSrgb => {
             // macOS shows a JPEG XL too bright if it holds sRGB's gamma instead of its name.
@@ -491,8 +512,8 @@ fn prepare_png(
 
 #[derive(Clone, Copy)]
 enum Copying {
-    /// To sRGB's curve, from a gamma in hundred-thousandths.
-    FromGamma(u32),
+    /// To sRGB's curve.
+    FromCurve(MisreadCurve),
     Unchanged,
     /// Without changing the levels, but with a profile that describes them.
     WithProfile,
@@ -520,6 +541,44 @@ fn encode_for_djxl<'a>(
     Ok(decodable)
 }
 
+/// Describes the pixels of a lossy JPEG XL with the gamma that macOS draws them with, instead of BT.709's
+/// curve.
+pub fn describe_as_drawn(
+    exec: &impl Exec,
+    jxl: &Path,
+    coordinates: &Coordinates,
+    work_folder: &WorkFolder,
+) -> Result<Unfinished, Failure> {
+    let [stored, drawn] = [MisreadCurve::Bt709, MisreadCurve::BT_709_AS_DRAWN]
+        .map(|curve| jxl::colour_space_with_misread_curve(coordinates, curve));
+    let pam = work_folder.create_unfinished()?;
+    jxl::decode_to_pam_with_colours(exec, jxl, &stored, pam.path())?;
+    let described = work_folder.create_unfinished()?;
+    jxl::encode(
+        exec,
+        jxl::Encoding::Lossy,
+        pam.path(),
+        Some(&drawn),
+        [],
+        jxl::MetadataStorage::Plain,
+        described.path(),
+    )?;
+    Ok(described)
+}
+
+/// Whether macOS can open a JPEG XL, going by any profile that it keeps.
+pub fn can_be_opened(
+    exec: &impl Exec,
+    jxl: &Path,
+    work_folder: &WorkFolder,
+) -> Result<bool, Failure> {
+    if scan::jxl_colours(jxl)? != Some(JxlColours::Profile) {
+        return Ok(true);
+    }
+    let profile = read_profile(exec, jxl, work_folder)?;
+    Ok(scan::profile_can_be_kept_in_jxl(&profile))
+}
+
 /// Reads the profile that a JPEG XL keeps.
 pub fn read_profile(
     exec: &impl Exec,
@@ -540,11 +599,11 @@ fn copy_as_rgb(
 ) -> Result<Prepared, Failure> {
     let pam = work_folder.create_unfinished()?;
     let output = BufWriter::new(File::create(pam.path())?);
-    let gamma = match copying {
-        Copying::FromGamma(gamma) => Some(gamma),
+    let curve = match copying {
+        Copying::FromCurve(curve) => Some(curve),
         Copying::Unchanged | Copying::WithProfile => None,
     };
-    let mut converter = Converter::new(gamma, output);
+    let mut converter = Converter::new(curve, output);
     let mut written = Ok(());
     let mut on_pam = |bytes: &[u8]| {
         if written.is_ok() {

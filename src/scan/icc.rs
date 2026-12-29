@@ -1,4 +1,10 @@
+use std::ops::RangeInclusive;
+
+use super::{MisreadCurve, ProfileReading};
+
 const HEADER_LENGTH: usize = 128;
+/// What comes before the five numbers of a power curve with a straight part at the start.
+const SHORT_CURVE: &[u8] = b"para\0\0\0\0\0\x03\0\0";
 const OPTIONAL_TAGS: [[u8; 4]; 2] = [*b"chad", *b"cprt"];
 /// Without them, macOS ignores the profile in a PNG.
 const REQUIRED_TAGS: [[u8; 4]; 2] = [*b"desc", *b"wtpt"];
@@ -52,14 +58,79 @@ pub fn has_flat_start(profile: &[u8]) -> bool {
     })
 }
 
-/// Whether macOS draws dark levels lighter than the profile says. It makes the curve at least as steep as
-/// a sixteenth if that's written as an exponent alone, unless it's exactly 2.2.
-pub fn has_lightened_curve(profile: &[u8]) -> bool {
+/// Tells how macOS draws a picture with the profile, which `cjxl` describes with this curve.
+pub fn reading(profile: &[u8], described: MisreadCurve) -> ProfileReading {
+    /// macOS follows them instead of the curve, and draws only some of the rest as they say.
+    const NUMBERS_OF_BT_709: &[u8] = &[1, 1];
+    if let Some(numbers) = numbers(profile) {
+        let are_of_bt_709 = numbers.starts_with(NUMBERS_OF_BT_709);
+        return if are_of_bt_709 && described == MisreadCurve::Bt709 {
+            ProfileReading::ByName
+        } else {
+            ProfileReading::Unknown
+        };
+    }
+    let mut readings = curves(profile).map(|curve| reading_of_curve(curve, described));
+    match readings.next() {
+        Some(first) if readings.all(|reading| reading == first) => first,
+        _ => ProfileReading::Unknown,
+    }
+}
+
+fn reading_of_curve(curve: &[u8], described: MisreadCurve) -> ProfileReading {
+    if is_lightened(curve) {
+        return ProfileReading::Lightened;
+    }
+    match curve.strip_prefix(SHORT_CURVE) {
+        Some(numbers) if described == MisreadCurve::Bt709 => {
+            if is_known_as_bt_709(numbers) {
+                ProfileReading::ByName
+            } else {
+                ProfileReading::Unknown
+            }
+        }
+        _ => ProfileReading::AsWritten,
+    }
+}
+
+/// Whether macOS opens a JPEG XL that keeps the profile. It opens a PNG with any of them.
+pub fn can_be_kept_in_jxl(profile: &[u8]) -> bool {
+    numbers(profile).is_none_or(|numbers| {
+        matches!(numbers, [1 | 5 | 9 | 11 | 12, 1 | 6 | 8 | 13..=16 | 18, ..])
+    })
+}
+
+/// Those that H.273 gives to primary colours and brightness curves, if the profile has them.
+fn numbers(profile: &[u8]) -> Option<&[u8]> {
+    tag(profile, *b"cicp").map(|tag| &tag[8..])
+}
+
+/// macOS makes a curve at least as steep as a sixteenth if it's written as an exponent alone, unless
+/// that's exactly 2.2.
+fn is_lightened(curve: &[u8]) -> bool {
     const EXEMPT: [u8; 4] = [0, 2, 0x33, 0x33];
     const EXPONENT_ALONE: &[u8] = b"para\0\0\0\0\0\0\0\0";
-    curves(profile)
-        .filter_map(|curve| curve.strip_prefix(EXPONENT_ALONE))
-        .any(|exponent| !exponent.starts_with(&EXEMPT))
+    curve
+        .strip_prefix(EXPONENT_ALONE)
+        .is_some_and(|exponent| !exponent.starts_with(&EXEMPT))
+}
+
+/// Whether macOS takes the numbers for BT.709's, which it does for few others.
+fn is_known_as_bt_709(numbers: &[u8]) -> bool {
+    /// In 65,536ths.
+    const KNOWN: [RangeInclusive<i32>; 5] = [
+        0x2_38E3..=0x2_38E5,
+        0xE8E0..=0xE8F0,
+        0x1710..=0x1720,
+        0x38E3..=0x38E5,
+        0x14BC..=0x14CC,
+    ];
+    let (numbers, _) = numbers.as_chunks();
+    let numbers = numbers.iter().map(|number| i32::from_be_bytes(*number));
+    KNOWN
+        .iter()
+        .zip(numbers)
+        .all(|(known, number)| known.contains(&number))
 }
 
 fn curves(profile: &[u8]) -> impl Iterator<Item = &[u8]> {
@@ -100,7 +171,7 @@ fn whole_curve(tag: &[u8]) -> Option<&[u8]> {
 /// macOS draws greys too dark with BT.709's curve in an RGB profile, but not if the curve is written with
 /// the two offsets that ICC allows, here of zero.
 fn with_offsets(curve: &[u8]) -> Vec<u8> {
-    match curve.strip_prefix(b"para\0\0\0\0\0\x03\0\0") {
+    match curve.strip_prefix(SHORT_CURVE) {
         Some(numbers) => [b"para\0\0\0\0\0\x04\0\0", numbers, &[0; 8]].concat(),
         None => curve.to_vec(),
     }

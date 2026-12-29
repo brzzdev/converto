@@ -5,7 +5,7 @@ use std::path::Path;
 use png::{DecodeOptions, Decoder, DecodingError, Limits, Reader, Transformations};
 
 use super::{ALPHA, Header, Picture, Pixels, levels_on_srgb_curve};
-use crate::scan::{Dimensions, Orientation};
+use crate::scan::{Dimensions, MisreadCurve, Orientation};
 
 /// Fails if any part of a PNG is damaged or missing. Takes hardly any memory.
 pub fn check_png(path: &Path) -> Result<(), DecodingError> {
@@ -79,10 +79,10 @@ pub struct ExactComparison {
 }
 
 impl ExactComparison {
-    /// Takes a gamma in hundred-thousandths, if it was to be converted to sRGB's curve.
-    pub fn new(original: Picture, orientation: Orientation, gamma: Option<u32>) -> Self {
+    /// Takes a curve if it was to be converted to sRGB's.
+    pub fn new(original: Picture, orientation: Orientation, curve: Option<MisreadCurve>) -> Self {
         Self {
-            curve: gamma.map(|gamma| levels_on_srgb_curve(u16::MAX, gamma)),
+            curve: curve.map(|curve| levels_on_srgb_curve(u16::MAX, curve)),
             is_same: true,
             orientation,
             original,
