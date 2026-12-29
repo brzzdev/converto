@@ -754,6 +754,47 @@ fn photos_with_only_thumbnails_or_details_convert() {
 }
 
 #[test]
+fn a_jpeg_with_more_xmp_than_one_segment_holds_converts_only_if_all_of_it_is_kept() {
+    const LENGTH: usize = 100_000;
+
+    let folder = Folder::new();
+    let original = folder.jpeg("2", "described.jpg");
+    let description = vec![b'x'; LENGTH];
+    let length = u32::try_from(LENGTH).unwrap().to_be_bytes();
+    for (part, offset) in description.chunks(60_000).zip([0_u32, 60_000]).rev() {
+        let extension = [
+            b"http://ns.adobe.com/xmp/extension/\0",
+            &b"0123456789ABCDEF0123456789ABCDEF"[..],
+            &length,
+            &offset.to_be_bytes(),
+            part,
+        ];
+        insert_after_start(&original, &jpeg_segment(0xE1, &extension));
+    }
+    insert_after_start(&original, &xmp_segment("dc:title=\"Kite\"/>"));
+
+    for format in ["jxl", "webp"] {
+        assert_skipped(&folder, "described.jpg", format, "more XMP metadata");
+    }
+
+    let output = converto_to("jxl-lossless", &original);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let repacked = folder.path("described (converted).jxl");
+    let restored = folder.path("restored.jpg");
+    tool("djxl", &["--quiet", repacked.to_str().unwrap()], &restored);
+    assert_eq!(fs::read(restored).unwrap(), fs::read(original).unwrap());
+
+    for format in ["jxl", "webp"] {
+        assert_skipped(
+            &folder,
+            "described (converted).jxl",
+            format,
+            "more XMP metadata",
+        );
+    }
+}
+
+#[test]
 fn a_jpeg_xl_that_would_lose_another_picture_or_a_video_is_skipped() {
     let folder = Folder::new();
     let clip = "testsrc2=duration=1:rate=5:size=64x64";

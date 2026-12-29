@@ -8,6 +8,7 @@ const APP1: u8 = 0xE1;
 const APP2: u8 = 0xE2;
 const APP3: u8 = 0xE3;
 const END_OF_IMAGE: u8 = 0xD9;
+const EXTENDED_XMP_PREFIX: &[u8] = b"http://ns.adobe.com/xmp/extension/\0";
 const GAIN_MAP_PREFIX: &[u8] = b"urn:iso:std:iso:ts:21496:-1\0";
 const INDEX_PREFIX: &[u8] = b"MPF\0";
 const START_OF_SCAN: u8 = 0xDA;
@@ -94,6 +95,7 @@ fn extra_in_segment(marker: u8, segment: &[u8]) -> Option<Extra> {
         |prefixes: &[&[u8]]| prefixes.iter().any(|prefix| segment.starts_with(prefix));
     match marker {
         APP1 if starts_with_any(&THERMAL_PREFIXES) => Some(Extra::Picture),
+        APP1 if segment.starts_with(EXTENDED_XMP_PREFIX) => Some(Extra::ExtendedXmp),
         APP1 => extra::in_xmp(segment.strip_prefix(XMP_PREFIX)?),
         APP2 if segment.starts_with(GAIN_MAP_PREFIX) => Some(Extra::Picture),
         APP2 => {

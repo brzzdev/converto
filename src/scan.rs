@@ -169,6 +169,8 @@ impl Features {
 /// more last.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Extra {
+    /// The XMP that doesn't fit in a JPEG's main packet.
+    ExtendedXmp,
     Picture,
     Video,
 }
