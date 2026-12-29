@@ -617,7 +617,7 @@ fn hdr_and_special_pictures_that_would_lose_something_are_skipped_with_the_reaso
         &[
             "1 in HDR10+",
             "3 in a kind of Dolby Vision that would be lost",
-            "1 in Dolby Vision with no details of its screen, which H.265 needs but AV1 doesn't",
+            "1 in Dolby Vision without the screen it was made on, which H.265 needs but AV1 doesn't",
             "3 with colours or HDR details that change partway, or disagree",
             "6 with a transparent, stereo",
         ],
@@ -859,7 +859,7 @@ fn a_video_that_already_compresses_well_has_to_halve() {
     let folder = Folder::new();
     for (args, name, summary) in [
         (H264, "ordinary", "became"),
-        (X265, "efficient", "wouldn't have been enough smaller"),
+        (X265, "efficient", "wasn't shrinking enough"),
     ] {
         let original = folder.clip(args, &format!("{name}.mp4"));
         let unpadded = fs::copy(&original, folder.path("trial.mp4")).unwrap();

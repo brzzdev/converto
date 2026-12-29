@@ -202,7 +202,7 @@ fn running_again_skips_what_has_a_result_in_any_format_and_leaves_both_files_alo
     let summary = text(&output.stdout);
     assert!(summary.contains("1 already converted\n"), "{summary}");
     assert!(
-        summary.contains("1 with a result already there that has another date\n"),
+        summary.contains("1 with a result already there that has a different modification date\n"),
         "{summary}"
     );
     assert_eq!(tree(&results), ["2024/sunset.webp", "beach.jxl"]);

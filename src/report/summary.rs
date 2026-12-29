@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use super::page::{Look, Mark, NARROWEST_FOR_TWO_SIDES, Page};
 use super::{bytes, file_name, grouped, kinds, length_of_time, name_in};
-use crate::convert::{Failure, OriginalPlace, Outcome, SideEffects};
+use crate::convert::{Failure, OriginalPlace, Outcome};
 use crate::exec::Interruption;
 use crate::plan::SkipReason;
 use crate::replace::{Displaced, ReplaceError};
@@ -20,6 +20,7 @@ const BESIDE_COUNT: usize = 1 + 1 + COUNT_COLUMNS + 2;
 const HIDDEN_DATA: &str = "a hidden data track, such as motion data";
 const MKV: &str = "MKV, which QuickTime can't open";
 const NOTHING_SAVED: &str = "Nothing saved";
+const RECONNECT: &str = "If its disk was disconnected, connect it.";
 
 const LIST: Mark = (Style::Grey, "◇");
 const NOTHING: Mark = (Style::Yellow, "◆");
@@ -59,10 +60,6 @@ impl FinishedRun {
             outcome,
             Outcome::NotReached | Outcome::Failed(Failure::NotReplaced(ReplaceError::Displaced(_)))
         );
-        let cut_short = cut_short(self.interruption, is_unfinished);
-        if let Some(cause) = cut_short {
-            write_stopped(page, cause, path);
-        }
         let reason = match outcome {
             Outcome::Converted {
                 original_place,
@@ -71,14 +68,8 @@ impl FinishedRun {
                 result_size,
                 side_effects,
             } => {
-                let SideEffects {
-                    became_mkv,
-                    lost_hidden_data,
-                } = *side_effects;
                 let converted = Converted {
-                    became_mkv: became_mkv.into(),
                     files: 1,
-                    lost_hidden_data: lost_hidden_data.into(),
                     original_place: *original_place,
                     original_size: *original_size,
                     result_size: *result_size,
@@ -88,26 +79,32 @@ impl FinishedRun {
                     OriginalPlace::Deleted | OriginalPlace::Trash => "",
                     OriginalPlace::Kept => " beside it",
                 };
-                let changes = match (became_mkv, lost_hidden_data) {
-                    (false, false) => String::new(),
-                    (false, true) => format!(" It lost {HIDDEN_DATA}."),
-                    (true, false) => format!(" It's now {MKV}."),
-                    (true, true) => format!(" It lost {HIDDEN_DATA}. It's now {MKV}."),
-                };
-                let became = format!(
-                    "{name} became “{}”{place}, which takes up {}.{changes} {}",
+                let mut sentences = vec![format!(
+                    "{name} became “{}”{place}, which takes up {}.",
                     file_name(result),
                     bytes(*result_size),
-                    converted.describe_space(self.is_trash_needed)
-                );
-                page.say_wrapped(0, None, &became);
+                )];
+                if side_effects.lost_hidden_data {
+                    sentences.push(format!("It lost {HIDDEN_DATA}."));
+                }
+                if side_effects.became_mkv {
+                    sentences.push(format!("It's now {MKV}."));
+                }
+                if self.interruption == Some(Interruption::TargetLost) {
+                    sentences.push(format!(
+                        "Its folder has disappeared since then. {RECONNECT}"
+                    ));
+                }
+                sentences.push(converted.describe_space(self.is_trash_needed));
+                page.say_wrapped(0, None, &sentences.join(" "));
                 return;
             }
             Outcome::NotReached => format!("{name} wasn't converted."),
             Outcome::Dropped {
                 result_size: None, ..
             } => format!(
-                "{name} was left as it was, because its result wouldn't have been enough smaller."
+                "{name} was left as it was. It was given up on early, because it wasn't shrinking \
+                 enough."
             ),
             Outcome::Dropped {
                 original_size,
@@ -124,7 +121,8 @@ impl FinishedRun {
             }
             Outcome::Skipped(reason) => format!("{name} was skipped, because {reason}."),
         };
-        if let Some(cause) = cut_short {
+        if let Some(cause) = cut_short(self.interruption, is_unfinished) {
+            write_stopped(page, cause, path);
             let again = running_again(cause, "this file again");
             page.say_wrapped(0, None, &format!("{NOTHING_SAVED}. {reason} {again}"));
             return;
@@ -135,6 +133,7 @@ impl FinishedRun {
 }
 
 struct FolderSummary<'a> {
+    became_mkv: usize,
     /// Nothing if no file was.
     converted: Option<Converted>,
     displaced: Vec<(PathBuf, Displaced)>,
@@ -143,6 +142,7 @@ struct FolderSummary<'a> {
     folder: &'a FoundFolder,
     /// Whether the Trash may have the only good copy of an original.
     is_trash_needed: bool,
+    lost_hidden_data: usize,
     no_room: Vec<PathBuf>,
     not_reached: usize,
     /// Includes those there was no room for.
@@ -150,9 +150,7 @@ struct FolderSummary<'a> {
 }
 
 struct Converted {
-    became_mkv: usize,
     files: usize,
-    lost_hidden_data: usize,
     original_place: OriginalPlace,
     original_size: u64,
     result_size: u64,
@@ -172,12 +170,14 @@ impl<'a> FolderSummary<'a> {
     ) -> Self {
         ended.sort_by(|(one, _), (other, _)| one.cmp(other));
         let mut summary = Self {
+            became_mkv: 0,
             converted: None,
             displaced: Vec::new(),
             dropped: Vec::new(),
             failed: Vec::new(),
             folder,
             is_trash_needed,
+            lost_hidden_data: 0,
             no_room: Vec::new(),
             not_reached: 0,
             skipped: BTreeMap::new(),
@@ -191,17 +191,15 @@ impl<'a> FolderSummary<'a> {
                     side_effects,
                     ..
                 } => {
+                    summary.became_mkv += usize::from(side_effects.became_mkv);
+                    summary.lost_hidden_data += usize::from(side_effects.lost_hidden_data);
                     let converted = summary.converted.get_or_insert(Converted {
-                        became_mkv: 0,
                         files: 0,
-                        lost_hidden_data: 0,
                         original_place,
                         original_size: 0,
                         result_size: 0,
                     });
-                    converted.became_mkv += usize::from(side_effects.became_mkv);
                     converted.files += 1;
-                    converted.lost_hidden_data += usize::from(side_effects.lost_hidden_data);
                     converted.original_size += original_size;
                     converted.result_size += result_size;
                 }
@@ -248,7 +246,11 @@ impl<'a> FolderSummary<'a> {
         self.write_counts(page);
         if let Some(cause) = cut_short {
             page.leave_a_line();
-            let again = running_again(cause, "this folder again to do the rest");
+            let again = if is_unfinished {
+                running_again(cause, "this folder again to do the rest")
+            } else {
+                RECONNECT.to_owned()
+            };
             page.say_wrapped(0, Some(Style::Yellow), &again);
         }
     }
@@ -327,14 +329,12 @@ impl<'a> FolderSummary<'a> {
         }
         page.leave_a_line();
         write_count(page, (Style::Green, "✓"), self.converted(), "converted");
-        if let Some(converted) = &self.converted {
-            let lost = converted.lost_hidden_data;
-            let videos = one_or_many(lost, "video", "videos");
-            write_detail(page, lost, &format!("{videos} lost {HIDDEN_DATA}"));
-            let videos = one_or_many(converted.became_mkv, "video", "videos");
-            let became = format!("{videos} became {MKV}");
-            write_detail(page, converted.became_mkv, &became);
-        }
+        let videos = one_or_many(self.lost_hidden_data, "video", "videos");
+        let lost = format!("{videos} lost {HIDDEN_DATA}");
+        write_detail(page, self.lost_hidden_data, &lost);
+        let videos = one_or_many(self.became_mkv, "video", "videos");
+        let became = format!("{videos} became {MKV}");
+        write_detail(page, self.became_mkv, &became);
         let left = one_or_many(
             self.dropped.len(),
             "left as it was, listed above",
@@ -479,7 +479,7 @@ fn write_stopped(page: &mut Page, cause: Interruption, target: &Path) {
 
 fn running_again(cause: Interruption, on: &str) -> String {
     if cause == Interruption::TargetLost {
-        return format!("If its disk was disconnected, connect it. Then run converto on {on}.");
+        return format!("{RECONNECT} Then run converto on {on}.");
     }
     format!("Run converto on {on}.")
 }
@@ -512,7 +512,9 @@ const fn describe_skipped(reason: SkipReason) -> &'static str {
         SkipReason::Cmyk => "in CMYK, which neither image encoder can read",
         SkipReason::ColoursDiffer => "with colours or HDR details that change partway, or disagree",
         SkipReason::ColoursUnknown => "with no mention of what the colours are",
-        SkipReason::ColoursUnsupported => "with colours that the chosen format can't store",
+        SkipReason::ColoursUnsupported => {
+            "with colours described in a way that the chosen format can't store"
+        }
         SkipReason::CompressedDescription => {
             "with compressed track details, which can't be checked for edits"
         }
@@ -520,7 +522,7 @@ const fn describe_skipped(reason: SkipReason) -> &'static str {
         SkipReason::Damaged => "damaged",
         SkipReason::DolbyVision => "in a kind of Dolby Vision that would be lost",
         SkipReason::DolbyVisionForH265 => {
-            "in Dolby Vision with no details of its screen, which H.265 needs but AV1 doesn't"
+            "in Dolby Vision without the screen it was made on, which H.265 needs but AV1 doesn't"
         }
         SkipReason::DynamicHdr => "in HDR10+ or a similar kind of HDR that would be lost",
         SkipReason::Edited => "with edits to speed, length, or sound that would be lost",
@@ -556,7 +558,9 @@ const fn describe_skipped(reason: SkipReason) -> &'static str {
         SkipReason::PossibleLivePhotoWithoutFfprobe => {
             "that may be in a Live Photo, which only `ffprobe` can tell"
         }
-        SkipReason::ResultDiffers => "with a result already there that has another date",
+        SkipReason::ResultDiffers => {
+            "with a result already there that has a different modification date"
+        }
         SkipReason::SeveralHardLinks => "with several hard links, so no space would be freed",
         SkipReason::SeveralVideoTracks => "with several video tracks",
         SkipReason::SpecialPicture => {
@@ -653,6 +657,7 @@ mod tests {
 
     use super::*;
     use crate::cli::{Choices, ImageFormat, Originals};
+    use crate::convert::SideEffects;
     use crate::scan::Subfolders;
     use crate::terminal::text::Paint;
 
@@ -911,6 +916,14 @@ Saved 2.0 kB (66%) in 12 s
                 "\
 Saved 2.0 kB (66%) in 12 s
   beach.png became “beach.jxl”, which takes up 1.0 kB. Before you empty the Trash to free 3.0 kB, take out any originals of the files that failed or couldn't be repaired.",
+            ),
+            (
+                converted(OriginalPlace::Kept, 3000, 1000),
+                false,
+                Some(Interruption::TargetLost),
+                "\
+The result is 2.0 kB smaller (66%) in 12 s
+  beach.png became “beach.jxl” beside it, which takes up 1.0 kB. Its folder has disappeared since then. If its disk was disconnected, connect it. The original was kept, so nothing is freed yet.",
             ),
             (
                 dropped(1000, 1030),
