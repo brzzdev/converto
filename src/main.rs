@@ -7,6 +7,7 @@ use std::thread;
 use clap::Parser;
 use converto::cli::Cli;
 use converto::exec::Installed;
+use converto::replace::SystemTrash;
 use converto::report::summarise;
 use converto::run::{RunError, run};
 use converto::scan::ScanError;
@@ -21,10 +22,18 @@ fn main() -> ExitCode {
     let choices = cli.choices().unwrap_or_else(|error| error.exit());
 
     let home = env::home_dir();
+    let trash = SystemTrash::new(home.as_deref(), env::var_os("XDG_DATA_HOME"));
     let (events, received) = mpsc::channel();
     let (ended, summarised) = thread::scope(|scope| {
         let summary = scope.spawn(|| summarise(received, &mut io::stdout()));
-        let ended = run(&Installed, &cli.target, home.as_deref(), choices, &events);
+        let ended = run(
+            &Installed,
+            &trash,
+            &cli.target,
+            home.as_deref(),
+            choices,
+            &events,
+        );
         drop(events);
         (ended, summary.join().expect("reporting doesn't panic"))
     });
@@ -37,7 +46,9 @@ fn main() -> ExitCode {
                 ToolError::Missing { .. } | ToolError::TooOld { .. } | ToolError::Unusable { .. },
             )
             | RunError::WorkFolder(_) => NEEDS_FIXING,
-            RunError::Scan(_) | RunError::Tool(ToolError::NoEncoder { .. }) => WRONG_COMMAND,
+            RunError::NoTrash(_)
+            | RunError::Scan(_)
+            | RunError::Tool(ToolError::NoEncoder { .. }) => WRONG_COMMAND,
         });
     }
     match summarised {

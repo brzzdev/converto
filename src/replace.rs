@@ -1,7 +1,7 @@
 #[cfg(target_os = "macos")]
 mod acl;
 
-use std::fs::{self, DirBuilder, File, FileTimes, Permissions, TryLockError};
+use std::fs::{self, DirBuilder, File, FileTimes, Metadata, Permissions, TryLockError};
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, fchown};
 use std::path::{Path, PathBuf};
@@ -13,22 +13,70 @@ use rustix::io::Errno;
 use thiserror::Error;
 
 use crate::check::Checked;
+use crate::scan::{ScannedFile, Stamp};
 #[cfg(target_os = "macos")]
 use acl::Acl;
+
+mod trash;
+
+pub use trash::{SystemTrash, Trash};
 
 const WORK_FOLDER_NAME: &str = ".converto";
 const LOCK_NAME: &str = "lock";
 const PRIVATE_FILE: u32 = 0o600;
+/// What macOS adds beside the lock on disks that can't store extended attributes.
+const LOCK_ATTRIBUTES_NAME: &str = "._lock";
 const PRIVATE_FOLDER: u32 = 0o700;
 
 #[derive(Debug, Error)]
 pub enum WorkFolderError {
     #[error("another run is using {}, so wait for it to end", .0.display())]
     InUse(PathBuf),
+    #[error(
+        "no run is using {}, but it still holds files from one that ended early. \
+         Move out any you need, then delete it",
+        .0.display()
+    )]
+    LeftOver(PathBuf),
+    #[error("{} can't be written to, so its originals can't be replaced: {source}", path.display())]
+    NotWritable { path: PathBuf, source: io::Error },
     #[error("{} couldn't be created: {source}", path.display())]
     ParentNotCreated { path: PathBuf, source: io::Error },
     #[error("{} couldn't be used as a work folder: {source}", path.display())]
     Unusable { path: PathBuf, source: io::Error },
+}
+
+/// Keeps a second run off a target until it's dropped, wherever each would put its work folder.
+#[derive(Debug)]
+pub struct Claim {
+    /// Locked for as long as it's open. Nothing on a disk that can't lock folders, where only the
+    /// work folder's own lock is left.
+    folder: Option<File>,
+}
+
+impl Claim {
+    /// Claims the folder that a target is, or is in.
+    pub fn take(folder: &Path) -> Result<Self, WorkFolderError> {
+        let Ok(claimed) = File::open(folder) else {
+            return Ok(Self { folder: None });
+        };
+        match claimed.try_lock() {
+            Ok(()) => Ok(Self {
+                folder: Some(claimed),
+            }),
+            Err(TryLockError::Error(_)) => Ok(Self { folder: None }),
+            Err(TryLockError::WouldBlock) => Err(WorkFolderError::InUse(folder.to_owned())),
+        }
+    }
+}
+
+impl Drop for Claim {
+    /// A command that's just starting shares the lock, so closing the folder may not release it.
+    fn drop(&mut self) {
+        if let Some(folder) = &self.folder {
+            let _ = folder.unlock();
+        }
+    }
 }
 
 /// The hidden folder where results are built, which only one run can use at a time. Dropping it
@@ -43,6 +91,18 @@ pub struct WorkFolder {
 }
 
 impl WorkFolder {
+    /// Refuses a work folder that another run is using or has left files in, without changing it.
+    pub fn check_unused(parent: &Path) -> Result<(), WorkFolderError> {
+        let path = parent.join(WORK_FOLDER_NAME);
+        if let Ok(lock) = File::options().write(true).open(path.join(LOCK_NAME)) {
+            if matches!(lock.try_lock(), Err(TryLockError::WouldBlock)) {
+                return Err(WorkFolderError::InUse(path));
+            }
+            let _ = lock.unlock();
+        }
+        refuse_leftovers(&path)
+    }
+
     /// Creates a work folder, and the folder it goes in if that isn't there, with the permissions
     /// of the folder the originals are in.
     pub fn open(parent: &Path, originals: &Path) -> Result<Self, WorkFolderError> {
@@ -88,10 +148,14 @@ impl WorkFolder {
             match create_private_file(&path) {
                 Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(error),
-                Ok(()) => {
-                    let unfinished = Unfinished { path };
+                Ok(created) => {
+                    let unfinished = Unfinished {
+                        is_needed: false,
+                        path,
+                    };
                     #[cfg(target_os = "macos")]
-                    Acl::clear(unfinished.path())?;
+                    Acl::clear(&created)?;
+                    drop(created);
                     return Ok(unfinished);
                 }
             }
@@ -110,9 +174,11 @@ impl Drop for WorkFolder {
 }
 
 /// A file in the work folder, whose name is never used again. Dropping it deletes it, unless it
-/// has been put in place.
+/// has been put in place or is still needed.
 #[derive(Debug)]
 pub struct Unfinished {
+    /// Whether its original may be out of place.
+    is_needed: bool,
     path: PathBuf,
 }
 
@@ -125,41 +191,356 @@ impl Unfinished {
 
 impl Drop for Unfinished {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        if !self.is_needed {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 
-/// Moves a result to its destination, creating the folders above it. Fails if anything is already
-/// there.
-#[cfg(not(target_os = "macos"))]
-pub fn put_in_place(checked: &Checked, original: &Path, destination: &Path) -> io::Result<()> {
-    create_folders_above(original, destination)?;
-    rename_without_overwriting(checked.result(), destination)
+#[derive(Debug, Error)]
+pub enum ReplaceError {
+    /// Neither copy is in its place.
+    #[error(transparent)]
+    Displaced(Displaced),
+    #[error("it couldn't be moved to the Trash: {0}")]
+    NotTrashed(io::Error),
+    /// The original is back in its place.
+    #[error("the result couldn't be put in place: {0}")]
+    ResultNotMoved(io::Error),
 }
 
-/// Moves a result to its destination, creating the folders above it. Fails if anything is already
-/// there.
+#[derive(Debug, Error)]
+pub enum Displaced {
+    #[error(
+        "the result couldn't be put in place ({result_error}), and then the original couldn't be \
+         put back ({original_error}). The original is now {}, and the result is {}",
+        original.display(), result.display()
+    )]
+    InTrash {
+        original: PathBuf,
+        original_error: io::Error,
+        result: PathBuf,
+        result_error: io::Error,
+    },
+    #[error(
+        "it couldn't be moved to the Trash ({source}), and converto can't tell whether it's still in \
+         its place. A file there may be a newer version of it. Its result is {}",
+        result.display()
+    )]
+    Missing { result: PathBuf, source: io::Error },
+    #[error(
+        "it couldn't be found again after it was moved to the Trash. A file at {} may be a newer \
+         version of it, or another with the same name. Its result is {}",
+        trashed.display(), result.display()
+    )]
+    NotFound { result: PathBuf, trashed: PathBuf },
+}
+
+/// Moves an original to the Trash, then its result into place. If the second step fails, the
+/// original is put back.
 ///
-/// The original's ACL is copied only after the move, because it can forbid moving or deleting.
-#[cfg(target_os = "macos")]
-pub fn put_in_place(checked: &Checked, original: &Path, destination: &Path) -> io::Result<()> {
-    let acl = Acl::read(&File::open(original)?)?;
-    create_folders_above(original, destination)?;
-    rename_without_overwriting(checked.result(), destination)?;
-    let Some(acl) = acl else {
+/// Nothing deletes the result until it or the very file it was made from is known to be in place.
+pub fn replace(
+    trash: &impl Trash,
+    checked: &Checked,
+    mut file: Unfinished,
+    original: &ScannedFile,
+    destination: &Path,
+) -> Result<(), ReplaceError> {
+    let ScannedFile {
+        path: original,
+        stamp,
+        ..
+    } = original;
+    let placement =
+        Placement::prepare(checked, original, destination).map_err(ReplaceError::ResultNotMoved)?;
+    let opened = Opened::new(original).map_err(ReplaceError::NotTrashed)?;
+
+    file.is_needed = true;
+    let trashed = match trash.put(&opened) {
+        Ok(trashed) => trashed,
+        Err(error) if matches!(opened.is_at(original), Ok(true)) => {
+            file.is_needed = false;
+            return Err(ReplaceError::NotTrashed(error));
+        }
+        Err(source) => {
+            return Err(ReplaceError::Displaced(Displaced::Missing {
+                result: file.path.clone(),
+                source,
+            }));
+        }
+    };
+    let not_found = |result| {
+        Err(ReplaceError::Displaced(Displaced::NotFound {
+            result,
+            trashed: trashed.clone(),
+        }))
+    };
+    // Another program can save a new version just before the move, or overwrite it in the Trash.
+    if !matches!(opened.is_at(&trashed), Ok(true)) {
+        return not_found(file.path.clone());
+    }
+
+    let placed = if opened.stamp().is_ok_and(|found| found == *stamp) {
+        placement.put()
+    } else {
+        Err(NotPlaced {
+            result: file.path.clone(),
+            result_error: io::Error::other("the original changed at the last moment"),
+        })
+    };
+    let Err(NotPlaced {
+        result,
+        result_error,
+    }) = placed
+    else {
         return Ok(());
     };
-    acl.write(destination).inspect_err(|_| {
-        let _ = fs::remove_file(destination);
-    })
+    if !matches!(opened.is_at(&trashed), Ok(true)) {
+        return not_found(result);
+    }
+    if let Err(original_error) = trash.put_back(&trashed, original) {
+        return Err(ReplaceError::Displaced(Displaced::InTrash {
+            original: trashed,
+            original_error,
+            result,
+            result_error,
+        }));
+    }
+    if !matches!(opened.is_at(original), Ok(true)) {
+        return not_found(result);
+    }
+    file.is_needed = false;
+    Err(ReplaceError::ResultNotMoved(result_error))
 }
 
-fn rename_without_overwriting(result: &Path, destination: &Path) -> io::Result<()> {
-    match renameat_with(CWD, result, CWD, destination, RenameFlags::NOREPLACE) {
-        Ok(()) => Ok(()),
-        Err(error) if is_unsupported(error) => rename_over_placeholder(result, destination),
-        Err(error) => Err(error.into()),
+/// A file that's followed wherever it moves, because it's kept open.
+#[derive(Debug)]
+pub struct Opened {
+    file: File,
+    path: PathBuf,
+}
+
+impl Opened {
+    pub fn new(path: &Path) -> io::Result<Self> {
+        Ok(Self {
+            file: File::open(path)?,
+            path: path.to_owned(),
+        })
     }
+
+    /// Where it was when it was opened.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Fails if another program has moved, replaced, or deleted it.
+    pub fn check_in_place(&self) -> io::Result<()> {
+        if self.is_at(&self.path)? {
+            return Ok(());
+        }
+        let message = "another program moved or replaced it just before";
+        Err(io::Error::new(ErrorKind::NotFound, message))
+    }
+
+    /// Where a path can't be looked up, being in the same folder is enough.
+    fn is_at(&self, path: &Path) -> io::Result<bool> {
+        let metadata = self.file.metadata()?;
+        if metadata.nlink() == 0 {
+            return Ok(false);
+        }
+        // Read again each time, because an empty file on exFAT is given another inode as it moves.
+        let identity = Identity::of(&metadata);
+        identity.is_at(path).or_else(
+            |error| match (self.current_path()?.parent(), path.parent()) {
+                (Some(current), Some(folder)) => {
+                    Identity::of(&fs::metadata(current)?).is_at(&fs::canonicalize(folder)?)
+                }
+                _ => Err(error),
+            },
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn current_path(&self) -> io::Result<PathBuf> {
+        use std::os::fd::AsRawFd;
+
+        fs::read_link(format!("/proc/self/fd/{}", self.file.as_raw_fd()))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn current_path(&self) -> io::Result<PathBuf> {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let path = rustix::fs::getpath(&self.file)?;
+        Ok(OsString::from_vec(path.into_bytes()).into())
+    }
+
+    fn stamp(&self) -> io::Result<Stamp> {
+        Stamp::of(&self.file.metadata()?)
+    }
+}
+
+/// What stays the same when a file is moved within its disk.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Identity {
+    device: u64,
+    inode: u64,
+}
+
+impl Identity {
+    fn of(metadata: &Metadata) -> Self {
+        Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        }
+    }
+
+    fn is_at(self, path: &Path) -> io::Result<bool> {
+        match fs::symlink_metadata(path) {
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+            found => Ok(Self::of(&found?) == self),
+        }
+    }
+}
+
+/// Finds a taken name before the original is moved out. The original's own name is free by the time
+/// its result needs it.
+fn refuse_taken(destination: &Path, original: &Path) -> io::Result<()> {
+    let taken = match fs::symlink_metadata(destination) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        other => other?,
+    };
+    let original = fs::symlink_metadata(original)?;
+    if Identity::of(&taken) == Identity::of(&original) {
+        return Ok(());
+    }
+    Err(ErrorKind::AlreadyExists.into())
+}
+
+/// Waits until a result would survive a power cut.
+pub fn write_to_disk(result: &Path) -> io::Result<()> {
+    let result = File::open(result)?;
+    match result.sync_all() {
+        // Not every disk supports the fuller flush that macOS uses here.
+        Err(error) if is_unsupported(&error) => Ok(rustix::fs::fsync(&result)?),
+        other => other,
+    }
+}
+
+/// Moves a result to its destination, creating the folders above it. Fails if anything is already
+/// there.
+pub fn put_in_place(checked: &Checked, original: &Path, destination: &Path) -> io::Result<()> {
+    let placement = Placement::prepare(checked, original, destination)?;
+    create_folders_above(original, destination)?;
+    placement.put().map_err(|failed| failed.result_error)
+}
+
+/// A result about to be moved, with all it still needs from its original, which may move first.
+struct Placement<'a> {
+    /// Written only after the move, because it can forbid moving or deleting.
+    #[cfg(target_os = "macos")]
+    acl: Option<Acl>,
+    destination: &'a Path,
+    #[cfg(target_os = "macos")]
+    opened: Opened,
+    result: &'a Path,
+}
+
+struct NotPlaced {
+    /// Where the result is now, or was last.
+    result: PathBuf,
+    result_error: io::Error,
+}
+
+impl<'a> Placement<'a> {
+    /// Fails if the destination is taken, unless that's by the original.
+    fn prepare(checked: &'a Checked, original: &Path, destination: &'a Path) -> io::Result<Self> {
+        refuse_taken(destination, original)?;
+        Ok(Self {
+            #[cfg(target_os = "macos")]
+            acl: Acl::read(&File::open(original)?)?,
+            destination,
+            #[cfg(target_os = "macos")]
+            opened: Opened::new(checked.result())?,
+            result: checked.result(),
+        })
+    }
+
+    /// Moves the result. If a later step fails, the result is moved back.
+    fn put(&self) -> Result<(), NotPlaced> {
+        rename_without_overwriting(self.result, self.destination).map_err(|result_error| {
+            NotPlaced {
+                result: self.result.to_owned(),
+                result_error,
+            }
+        })?;
+        #[cfg(target_os = "macos")]
+        if let Some(acl) = &self.acl {
+            acl.write(&self.opened.file)
+                .map_err(|error| self.take_back(error, rename_without_overwriting))?;
+        }
+        Ok(())
+    }
+
+    /// Moves the result back out, but never a file that another program has put in its place.
+    #[cfg(target_os = "macos")]
+    fn take_back(
+        &self,
+        result_error: io::Error,
+        rename: impl Fn(&Path, &Path) -> io::Result<()>,
+    ) -> NotPlaced {
+        let is_at = |path| matches!(self.opened.is_at(path), Ok(true));
+        let not_placed = |result: &Path, result_error| NotPlaced {
+            result: result.to_owned(),
+            result_error,
+        };
+
+        // Nothing deletes a file with this name, so one moved by mistake is safe there.
+        let aside = self.result.with_extension("aside");
+        if !is_at(self.destination) || rename(self.destination, &aside).is_err() {
+            return not_placed(self.destination, result_error);
+        }
+        if is_at(&aside) {
+            let result = rename(&aside, self.result).map_or(&*aside, |()| self.result);
+            return not_placed(result, result_error);
+        }
+        if rename(&aside, self.destination).is_ok() {
+            return not_placed(self.destination, result_error);
+        }
+        let message = format!(
+            "{result_error}, and a file that another program saved there is now {}",
+            aside.display()
+        );
+        not_placed(self.destination, io::Error::other(message))
+    }
+}
+
+fn rename_without_overwriting(from: &Path, to: &Path) -> io::Result<()> {
+    let exclusively =
+        |from: &Path, to: &Path| Ok(renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE)?);
+    match rename_and_check(from, to, exclusively) {
+        Err(error) if is_unsupported(&error) => {
+            rename_over_placeholder(from, to, |from, to| fs::rename(from, to))
+        }
+        other => other,
+    }
+}
+
+/// Finds a file that was moved after all, because a network disk can report a failure when only its
+/// answer was lost.
+fn rename_and_check(
+    from: &Path,
+    to: &Path,
+    rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let identity = Identity::of(&fs::symlink_metadata(from)?);
+    rename(from, to).or_else(|error| match (identity.is_at(from), identity.is_at(to)) {
+        (Ok(false), Ok(true)) => Ok(()),
+        _ => Err(error),
+    })
 }
 
 /// Copies the group, permissions, dates, and extended attributes, with the creation date on macOS.
@@ -174,6 +555,14 @@ pub fn copy_attributes(original: &Path, result: &Path) -> io::Result<()> {
     #[cfg(target_os = "macos")]
     let times = std::os::macos::fs::FileTimesExt::set_created(times, metadata.created()?);
     result.set_times(times)
+}
+
+/// Refuses a target whose originals couldn't be moved out of it.
+pub fn check_replaceable(folder: &Path) -> Result<(), WorkFolderError> {
+    check_writable(folder).map_err(|source| WorkFolderError::NotWritable {
+        path: folder.to_owned(),
+        source,
+    })
 }
 
 fn check_writable(folder: &Path) -> io::Result<()> {
@@ -243,16 +632,17 @@ fn lock(parent: &Path, work_folder: &Path) -> Result<File, WorkFolderError> {
         .and_then(|()| create_folder(work_folder))
         .map_err(unusable)?;
     let path = work_folder.join(LOCK_NAME);
-    let lock = File::options()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&path)
-        .map_err(|error| match error.kind() {
-            // The run that was using the folder removed it as it ended.
-            ErrorKind::NotFound => in_use(),
-            _ => unusable(error),
-        })?;
+    let (lock, lock_is_new) = match File::create_new(&path) {
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            (File::options().write(true).open(&path), false)
+        }
+        created => (created, true),
+    };
+    let lock = lock.map_err(|error| match error.kind() {
+        // The run that was using the folder removed it as it ended.
+        ErrorKind::NotFound => in_use(),
+        _ => unusable(error),
+    })?;
     let locked = lock.metadata().map_err(unusable)?;
     if locked.len() > 0 {
         let source = io::Error::other(format!("its file “{LOCK_NAME}” isn't converto's"));
@@ -270,9 +660,35 @@ fn lock(parent: &Path, work_folder: &Path) -> Result<File, WorkFolderError> {
 
     // A run deletes the lock as it ends, and holding a deleted one keeps nobody out.
     match fs::metadata(&path) {
-        Ok(current) if (current.dev(), current.ino()) == (locked.dev(), locked.ino()) => Ok(lock),
-        _ => Err(in_use()),
+        Ok(current) if Identity::of(&current) == Identity::of(&locked) => {}
+        _ => return Err(in_use()),
     }
+    refuse_leftovers(work_folder).inspect_err(|_| {
+        if lock_is_new {
+            let _ = fs::remove_file(&path);
+        }
+    })?;
+    Ok(lock)
+}
+
+fn refuse_leftovers(work_folder: &Path) -> Result<(), WorkFolderError> {
+    let unusable = |source| WorkFolderError::Unusable {
+        path: work_folder.to_owned(),
+        source,
+    };
+    let entries = match fs::read_dir(work_folder) {
+        Err(error) if matches!(error.kind(), ErrorKind::NotADirectory | ErrorKind::NotFound) => {
+            return Ok(());
+        }
+        other => other.map_err(unusable)?,
+    };
+    for entry in entries {
+        let name = entry.map_err(unusable)?.file_name();
+        if name != LOCK_NAME && name != LOCK_ATTRIBUTES_NAME {
+            return Err(WorkFolderError::LeftOver(work_folder.to_owned()));
+        }
+    }
+    Ok(())
 }
 
 fn remove_if_empty(folder: &Path) {
@@ -290,27 +706,46 @@ fn create_folder(path: &Path) -> io::Result<()> {
     }
 }
 
-fn create_private_file(path: &Path) -> io::Result<()> {
+fn create_private_file(path: &Path) -> io::Result<File> {
     File::options()
         .create_new(true)
         .mode(PRIVATE_FILE)
         .write(true)
         .open(path)
-        .map(drop)
 }
 
-fn is_unsupported(error: Errno) -> bool {
-    [Errno::INVAL, Errno::NOSYS, Errno::NOTSUP, Errno::OPNOTSUPP].contains(&error)
+fn is_unsupported(error: &io::Error) -> bool {
+    [
+        Errno::INVAL,
+        Errno::NOSYS,
+        Errno::NOTSUP,
+        Errno::NOTTY,
+        Errno::OPNOTSUPP,
+    ]
+    .map(Some)
+    .contains(&Errno::from_io_error(error))
 }
 
 /// For disks that can't refuse to overwrite, such as exFAT: creating a file can, and claims the
 /// name. Another program can still replace the empty file just before the move, and lose its own.
 /// Copying into it instead would avoid that, but a crash would leave a partial result in place.
-fn rename_over_placeholder(result: &Path, destination: &Path) -> io::Result<()> {
-    File::create_new(destination)?;
-    fs::rename(result, destination).inspect_err(|_| {
-        if fs::metadata(destination).is_ok_and(|placeholder| placeholder.len() == 0) {
-            let _ = fs::remove_file(destination);
+fn rename_over_placeholder(
+    from: &Path,
+    to: &Path,
+    rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    File::create_new(to)?;
+    rename_and_check(from, to, rename).inspect_err(|error| {
+        // After any other error, the file that was moved could be the one that's there.
+        let was_refused = matches!(
+            error.kind(),
+            ErrorKind::CrossesDevices
+                | ErrorKind::PermissionDenied
+                | ErrorKind::ReadOnlyFilesystem
+                | ErrorKind::StorageFull
+        );
+        if was_refused && fs::metadata(to).is_ok_and(|placeholder| placeholder.len() == 0) {
+            let _ = fs::remove_file(to);
         }
     })
 }
@@ -365,6 +800,75 @@ fn copy_extended_attributes(original: &File, result: &File) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_is_kept_if_the_disk_reports_a_failure_after_moving_it() {
+        let folder = tempfile::tempdir().unwrap();
+        let from = folder.path().join("from");
+        let to = folder.path().join("to");
+        fs::write(&from, "the only copy").unwrap();
+
+        // What a network disk gives if its first answer was lost, as the BUGS in rename(2) say.
+        let moved = rename_over_placeholder(&from, &to, |from, to| {
+            fs::rename(from, to)?;
+            fs::rename(from, to)
+        });
+
+        assert!(moved.is_ok(), "{moved:?}");
+        assert_eq!(fs::read(to).unwrap(), b"the only copy");
+    }
+
+    #[test]
+    fn a_refused_move_leaves_nothing_at_its_destination() {
+        let folder = tempfile::tempdir().unwrap();
+        let from = folder.path().join("from");
+        let to = folder.path().join("to");
+        fs::write(&from, "the only copy").unwrap();
+
+        let refused = rename_over_placeholder(&from, &to, |_, _| Err(Errno::XDEV.into()));
+
+        assert!(refused.is_err());
+        assert!(from.exists());
+        assert!(!to.exists());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_file_saved_over_a_result_is_never_taken_back_in_its_place() {
+        let folder = tempfile::tempdir().unwrap();
+        let result = folder.path().join("1-0");
+        let destination = folder.path().join("photo.jxl");
+        let saved = folder.path().join("saved");
+
+        for is_just_before_the_move in [false, true] {
+            fs::write(&result, "a result").unwrap();
+            fs::write(&saved, "someone else's").unwrap();
+            let placement = Placement {
+                acl: None,
+                destination: &destination,
+                opened: Opened::new(&result).unwrap(),
+                result: &result,
+            };
+            fs::rename(&result, &destination).unwrap();
+            let save = || {
+                if saved.exists() {
+                    fs::rename(&saved, &destination).unwrap();
+                }
+            };
+            if !is_just_before_the_move {
+                save();
+            }
+
+            placement.take_back(ErrorKind::PermissionDenied.into(), |from, to| {
+                save();
+                rename_without_overwriting(from, to)
+            });
+
+            assert_eq!(fs::read(&destination).unwrap(), b"someone else's");
+            assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 1);
+            fs::remove_file(&destination).unwrap();
+        }
+    }
 
     #[test]
     fn another_group_can_do_no_more_than_everyone() {

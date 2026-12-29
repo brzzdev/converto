@@ -115,6 +115,7 @@ name = "converto"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "libc",
  "objc2",
  "objc2-foundation",
  "rustix",

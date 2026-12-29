@@ -86,6 +86,7 @@ pub enum VideoFormat {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Choices {
     pub images: Option<ImageFormat>,
+    pub originals: Originals,
     pub subfolders: Subfolders,
     pub videos: Option<VideoFormat>,
 }
@@ -107,12 +108,12 @@ impl Cli {
             return Err(usage_error(ErrorKind::ArgumentConflict, conflict));
         }
         let missing = self.missing_flags();
-        if !missing.is_empty() {
+        let (Some(originals), []) = (self.originals, missing.as_slice()) else {
             return Err(usage_error(
                 ErrorKind::MissingRequiredArgument,
                 format!("these flags are needed too: {}", missing.join(", ")),
             ));
-        }
+        };
         if let Some(choice) = self.choice_not_built() {
             return Err(usage_error(
                 ErrorKind::InvalidValue,
@@ -121,6 +122,7 @@ impl Cli {
         }
         Ok(Choices {
             images: self.images,
+            originals,
             subfolders: if self.no_subfolders {
                 Subfolders::LeftOut
             } else {
@@ -167,10 +169,6 @@ impl Cli {
                 self.originals == Some(Originals::Delete),
                 "--originals delete",
             ),
-            (
-                self.originals == Some(Originals::Trash),
-                "--originals trash",
-            ),
         ]
         .into_iter()
         .find_map(|(is_chosen, choice)| is_chosen.then_some(choice))
@@ -197,12 +195,13 @@ mod tests {
     #[test]
     fn only_leaves_out_the_other_kind_and_its_flag() {
         let images = choices("--only images --images jxl --originals keep --mode fast");
-        let videos = choices("--only videos --videos av1 --originals keep --mode fast");
+        let videos = choices("--only videos --videos av1 --originals trash --mode fast");
 
         assert_eq!(
             images,
             Ok(Choices {
                 images: Some(ImageFormat::Jxl),
+                originals: Originals::Keep,
                 subfolders: Subfolders::Included,
                 videos: None,
             })
@@ -211,6 +210,7 @@ mod tests {
             videos,
             Ok(Choices {
                 images: None,
+                originals: Originals::Trash,
                 subfolders: Subfolders::Included,
                 videos: Some(VideoFormat::Av1),
             })
@@ -246,10 +246,6 @@ mod tests {
             (&format!("{complete} --cloud leave"), InvalidValue),
             (
                 "--images jxl --videos h265 --originals keep --dry-run",
-                InvalidValue,
-            ),
-            (
-                "--images jxl --videos h265 --originals trash --mode fast",
                 InvalidValue,
             ),
             (

@@ -11,6 +11,7 @@ use clap::Parser;
 use converto::cli::Cli;
 use converto::convert::Outcome;
 use converto::exec::{Ending, Exec, Installed};
+use converto::replace::SystemTrash;
 use converto::run::Event;
 
 use files::{Folder, cut_short, text, tool};
@@ -943,7 +944,15 @@ fn a_video_that_would_not_shrink_enough_is_given_up_on_early() {
         let exec = Watched::default();
         let (events, received) = mpsc::channel();
 
-        converto::run::run(&exec, &cli.target, None, cli.choices().unwrap(), &events).unwrap();
+        converto::run::run(
+            &exec,
+            &SystemTrash::new(None, None),
+            &cli.target,
+            None,
+            cli.choices().unwrap(),
+            &events,
+        )
+        .unwrap();
 
         let Event::Ended { outcome, .. } = received.recv().unwrap() else {
             panic!("the target is a file");
