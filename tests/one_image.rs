@@ -1730,6 +1730,23 @@ fn a_missing_tool_that_the_format_or_the_original_needs_stops_the_run() {
 }
 
 #[test]
+fn a_gentle_run_says_that_a_missing_tool_is_not_installed() {
+    let folder = Folder::new();
+    let original = folder.png(DETAILED, "photo.png");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_converto"))
+        .arg(original)
+        .args("--only images --images jxl --originals keep --mode gentle".split(' '))
+        .env("PATH", folder.path("no tools"))
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let message = text(&output.stderr);
+    assert!(message.contains("`cjxl` isn't installed"), "{message}");
+}
+
+#[test]
 fn an_outdated_tool_stops_the_run() {
     let folder = Folder::new();
     let png = folder.png(DETAILED, "photo.png");

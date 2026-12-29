@@ -609,11 +609,12 @@ fn plan_video<List: FnMut(&Path) -> Vec<EarlierFile>>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::Originals;
+    use crate::cli::{Mode, Originals};
     use crate::scan::{Features, Orientation, Stamp, Subfolders};
 
     const CHOICES: Choices = Choices {
         images: Some(ImageFormat::Jxl),
+        mode: Mode::Fast,
         originals: Originals::Keep,
         subfolders: Subfolders::Included,
         videos: None,

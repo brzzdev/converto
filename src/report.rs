@@ -380,7 +380,7 @@ mod tests {
     use std::sync::mpsc;
 
     use super::*;
-    use crate::cli::{Choices, ImageFormat, Originals};
+    use crate::cli::{Choices, ImageFormat, Mode, Originals};
     use crate::scan::Subfolders;
 
     #[test]
@@ -401,6 +401,7 @@ mod tests {
             Event::FolderScanned(FoundFolder {
                 choices: Choices {
                     images: Some(ImageFormat::Jxl),
+                    mode: Mode::Fast,
                     originals: Originals::Keep,
                     subfolders: Subfolders::Included,
                     videos: None,
