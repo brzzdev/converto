@@ -62,10 +62,12 @@ jobs:
       - run: |
           useradd --create-home tester
           chown --recursive tester .
+      # One package's start-up script can't run in a container, and says so.
       - id: tools
         run: |
-          apt-get install --no-install-recommends --yes ffmpeg libjxl-tools webp libheif-examples \
-            libheif-plugin-libde265 libheif-plugin-x265
+          apt-get install --no-install-recommends --yes \
+            --option Dpkg::Options::=--path-exclude=/etc/init.d/x11-common \
+            ffmpeg libjxl-tools webp libheif-examples libheif-plugin-libde265 libheif-plugin-x265
         background: true
       # `rust-toolchain.toml` also lists Clippy and the other systems' targets, which only `lint` needs.
       - run: |
