@@ -105,6 +105,12 @@ impl<'e, 'f, E: Exec> Planner<'e, 'f, E> {
     pub fn plan(&self, choices: Choices, destination: &Destination, taken: &Taken) -> Plan {
         self.read_videos(&self.videos(choices, destination));
         let mut left_alone = self.live_photos.clone();
+        // One may have gone to the cloud since the scan, such as while a question was open.
+        let videos = self.videos(choices, destination).into_iter();
+        left_alone.extend(videos.filter_map(|video| {
+            let unread = Unread::check(&video.path).ok()??;
+            Some((video.path.clone(), unread.into()))
+        }));
         loop {
             let plan = plan(
                 self.files.to_vec(),

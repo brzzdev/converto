@@ -148,7 +148,11 @@ fn settle<'a, E: Exec>(exec: &'a E, prepared: Prepared<'a, E>) -> Preview<'a, E>
     } = prepared;
     // The folder for results may not be there yet, but would be on the same disk.
     let disk = Disk::around(destination.folder()).or_else(|| Disk::around(destination.originals()));
-    let fits = |needed| disk.is_none_or(|disk| disk.room_for(needed, 0) == Room::Enough);
+    let has_room = |disk: Option<Disk>, needed| {
+        disk.is_none_or(|disk| disk.room_for(needed, 0) == Room::Enough)
+    };
+    let fits = |needed| has_room(disk, needed);
+    let disk_of_originals = Disk::around(destination.originals());
     let fate = |needed, result| {
         if fits(needed) {
             Fate::Become(result)
@@ -174,7 +178,12 @@ fn settle<'a, E: Exec>(exec: &'a E, prepared: Prepared<'a, E>) -> Preview<'a, E>
     // Each one stays, so there's less room for the next.
     let mut downloaded: u64 = 0;
     let downloads = downloads.into_iter().map(|file| {
-        if !fits(space_needed(&file).saturating_add(downloaded)) {
+        let fits = fits(space_needed(&file).saturating_add(downloaded))
+            && has_room(
+                disk_of_originals,
+                file.stamp.size.saturating_add(downloaded),
+            );
+        if !fits {
             return (file.path, Fate::Skip(SkipReason::NoRoom));
         }
         downloaded += file.stamp.size;

@@ -5,11 +5,11 @@ use super::plan_with_tools;
 use super::planner::{Planner, Toolbox};
 use crate::check::FailedCheck;
 use crate::cli::{Choices, Cloud};
-use crate::convert::{Failure, Outcome, Stage};
+use crate::convert::{Failure, Outcome, Stage, skipped_unless_interrupted};
 use crate::exec::Exec;
 use crate::plan::{Conversion, Destination, SkipReason, Taken, VideoConversion};
 use crate::scan::{Contents, ScannedFile};
-use crate::space::Space;
+use crate::space::{Disk, Room, Space};
 use crate::tools::download::download;
 
 /// Plans each file that was only in the cloud once it has been downloaded, around those before it.
@@ -73,8 +73,11 @@ impl<'a, E: Exec> Arrivals<'a, E> {
     ) -> Result<Planned, Outcome> {
         let set_aside = space.set_aside(space_needed(&file));
         start();
-        let Some(set_aside) = set_aside else {
-            return Err(Outcome::Skipped(SkipReason::NoRoom));
+        // The results can go on another disk than the one it downloads to.
+        let disk = Disk::around(self.destination.originals());
+        let fits = disk.is_none_or(|disk| disk.room_for(file.stamp.size, 0) == Room::Enough);
+        let Some(set_aside) = set_aside.filter(|_| fits) else {
+            return Err(skipped_unless_interrupted(self.exec, SkipReason::NoRoom));
         };
         // Something else in its place, such as a link, could lead to a file that nobody chose.
         if !file.is_unchanged().map_err(failed)? {

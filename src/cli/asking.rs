@@ -136,9 +136,9 @@ impl<'a> Asking<'a> {
                         so_far,
                         topic,
                     });
-                    if chosen_before[topic] != Some(answer) {
-                        // Later questions may no longer be about the same files.
-                        chosen_before[topic + 1..].fill(None);
+                    if about == Topic::Kinds && chosen_before[topic] != Some(answer) {
+                        // Agreeing to some downloads isn't agreeing to others.
+                        chosen_before[Topic::Cloud as usize] = None;
                     }
                     chosen_before[topic] = Some(answer);
                     question.answered(answer)

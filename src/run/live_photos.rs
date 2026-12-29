@@ -44,7 +44,9 @@ pub fn find(
             files
                 .into_iter()
                 .filter(|file| {
-                    file.contents.is_picture() || is_movie(&file.path, Some(file.contents))
+                    file.contents.is_picture()
+                        || file.is_only_in_cloud()
+                        || is_movie(&file.path, Some(file.contents))
                 })
                 .map(|file| (file.path.clone(), SkipReason::PossibleLivePhotoUnread)),
         );

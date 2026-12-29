@@ -5,8 +5,8 @@ use std::{fs, io, mem, thread};
 
 use thiserror::Error;
 
-use crate::cli::{Choices, Originals};
-use crate::convert::{Failure, Outcome, Stage, convert, convert_video};
+use crate::cli::{Choices, Cloud, Originals};
+use crate::convert::{Failure, Outcome, Stage, convert, convert_video, skipped_unless_interrupted};
 use crate::exec::{Exec, Interruption};
 use crate::known_folder::KnownFolder;
 use crate::measure::Estimator;
@@ -264,6 +264,7 @@ fn convert_all<E: Exec, T: Trash>(
 ) {
     let exec = arrivals.exec;
     let reason_since = |original: &ScannedFile| live_photos::find_beside(exec, original);
+    let encoding_video = Mutex::new(());
     let take = |kind, turn: Turn| {
         let original = turn.original();
         let path = original.path.clone();
@@ -284,10 +285,15 @@ fn convert_all<E: Exec, T: Trash>(
                     Ok(planned) => planned,
                 },
             };
+            // A download can turn out to be a video that was named as an image.
+            let _only_video = matches!(planned, Planned::Video(_)).then(|| {
+                let turn = encoding_video.lock();
+                turn.expect("converting a video doesn't panic")
+            });
             let set_aside = space.set_aside(planned.space_needed());
             start();
             if set_aside.is_none() {
-                return Outcome::Skipped(SkipReason::NoRoom);
+                return skipped_unless_interrupted(exec, SkipReason::NoRoom);
             }
             match planned {
                 Planned::Image(image) => convert(exec, image, work_folder, removal, reason_since),
@@ -474,7 +480,11 @@ fn make_choices<'a, E: Exec>(
     if found.is_empty() {
         return Ok(Some((flags.settle(), estimator)));
     }
-    let low_space = low_space(found.bytes(), places);
+    let downloads = match flags.cloud {
+        Some(Cloud::Download) => found.in_cloud().bytes,
+        Some(Cloud::Leave) | None => 0,
+    };
+    let low_space = low_space(found.bytes() + downloads, places);
     on_found(found, low_space);
 
     let choices = choose.choose(&Offer {

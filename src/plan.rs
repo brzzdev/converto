@@ -385,9 +385,14 @@ pub fn plan(
             Err(reason) => plan.skipped.push((file.path, reason)),
         }
     }
+    let mut namesakes: HashMap<_, usize> = HashMap::new();
+    for (file, kind) in &in_cloud {
+        *namesakes.entry((place(&file.path), *kind)).or_default() += 1;
+    }
     for (file, kind) in in_cloud {
-        if names.has_result_of(&file, kind) {
-            plan.skipped.push((file.path, SkipReason::AlreadyConverted));
+        let is_only_one = namesakes[&(place(&file.path), kind)] == 1;
+        if let Some(reason) = names.reason_against_download(&file, kind, is_only_one) {
+            plan.skipped.push((file.path, reason));
         } else if choices.cloud == Some(Cloud::Download) {
             plan.downloads.push(file);
         } else {
@@ -396,6 +401,12 @@ pub fn plan(
     }
     plan.taken = names.taken;
     plan
+}
+
+/// Where a file is, with its name in one case and without its extension.
+fn place(file: &Path) -> (PathBuf, OsString) {
+    let folder = file.parent().unwrap_or(file).to_owned();
+    (folder, ignoring_case(file.file_stem().unwrap_or_default()))
 }
 
 /// The kind that a file seems to be from its extension, if it's only in the cloud and the run
@@ -485,26 +496,33 @@ impl<List: FnMut(&Path) -> Vec<EarlierFile>> Names<'_, List> {
         Ok(folder.join(name))
     }
 
-    /// Whether an earlier run made the result that would have an original's first free name. That
-    /// takes only its own name and date, and not its contents.
-    fn has_result_of(&mut self, original: &ScannedFile, kind: Kind) -> bool {
+    /// Finds a reason to skip an original in what an earlier run left at its first free name. That
+    /// takes only its own name and date, and not its contents. If it isn't the only one to download
+    /// with its name, another could be given that name first.
+    fn reason_against_download(
+        &mut self,
+        original: &ScannedFile,
+        kind: Kind,
+        is_only_one: bool,
+    ) -> Option<SkipReason> {
         if matches!(self.destination, Destination::InPlace { .. }) {
-            return false;
+            return None;
         }
         let folder = self.destination.folder_for(&original.path);
         let names = self.destination.names_for(&original.path).into_iter();
-        let free = names
+        let place = names
             .map(|name| (folder.clone(), kind, ignoring_case(&name)))
-            .find(|place| !self.taken.0.contains(place));
-        let Some(place) = free else {
-            return false;
-        };
+            .find(|place| !self.taken.0.contains(place))?;
         let dates = self.earlier_dates(&folder, &place.2, kind);
-        let has_result = dates.contains(&original.stamp.modified);
-        if has_result {
-            self.taken.0.insert(place);
-        }
-        has_result
+        let reason = if dates.contains(&original.stamp.modified) {
+            SkipReason::AlreadyConverted
+        } else if is_only_one && !dates.is_empty() {
+            SkipReason::ResultDiffers
+        } else {
+            return None;
+        };
+        self.taken.0.insert(place);
+        Some(reason)
     }
 
     /// The modification dates of the files already there with this name and any extension, apart
@@ -711,6 +729,7 @@ fn plan_video<List: FnMut(&Path) -> Vec<EarlierFile>>(
 #[cfg(test)]
 mod tests {
     use std::slice;
+    use std::time::Duration;
 
     use super::*;
     use crate::cli::{Mode, Originals};
@@ -1014,6 +1033,9 @@ mod tests {
             in_cloud("a.png"),
             in_cloud("b.png"),
             in_cloud("c.png"),
+            in_cloud("d.heic"),
+            in_cloud("e.heic"),
+            in_cloud("e.png"),
         ];
         let destination = Destination::Separate {
             originals: "/Holiday".into(),
@@ -1025,9 +1047,9 @@ mod tests {
         };
         // The first is what `a.jpg` became, which has the same date.
         let list = |_: &Path| {
-            ["a.jxl", "b.jxl"]
-                .map(|name| EarlierFile {
-                    modified: SystemTime::UNIX_EPOCH,
+            [("a.jxl", 0), ("b.jxl", 0), ("d.jxl", 60), ("e.jxl", 60)]
+                .map(|(name, age)| EarlierFile {
+                    modified: SystemTime::UNIX_EPOCH + Duration::from_secs(age),
                     name: name.into(),
                 })
                 .to_vec()
@@ -1043,10 +1065,18 @@ mod tests {
             |_, _| None,
         );
 
-        assert_eq!(plan.downloads, [in_cloud("a.png"), in_cloud("c.png")]);
+        assert_eq!(
+            plan.downloads,
+            ["a.png", "c.png", "e.heic", "e.png"].map(in_cloud)
+        );
         assert_eq!(
             plan.skipped,
-            ["a.jpg", "b.png"].map(|name| (in_cloud(name).path, SkipReason::AlreadyConverted))
+            [
+                ("a.jpg", SkipReason::AlreadyConverted),
+                ("b.png", SkipReason::AlreadyConverted),
+                ("d.heic", SkipReason::ResultDiffers),
+            ]
+            .map(|(name, reason)| (in_cloud(name).path, reason))
         );
     }
 }

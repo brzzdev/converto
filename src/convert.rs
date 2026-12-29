@@ -202,8 +202,8 @@ fn finish_writing(original: &Path, result: &Path) -> io::Result<Result<(), Strin
     Ok(attributes_copied)
 }
 
-/// An interruption can stop the tool that was looking for the reason.
-fn skipped_unless_interrupted(exec: &impl Exec, reason: SkipReason) -> Outcome {
+/// An interruption can stop the tool that was looking for the reason, or end a wait for space.
+pub fn skipped_unless_interrupted(exec: &impl Exec, reason: SkipReason) -> Outcome {
     if exec.interruption().is_some() {
         return Outcome::NotReached;
     }
