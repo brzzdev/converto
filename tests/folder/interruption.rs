@@ -180,11 +180,8 @@ impl Run {
         assert_eq!(self.end().code(), Some(1), "{}", self.screen());
         wait_until_ended(&self.encoders());
         let screen = self.screen();
-        assert!(
-            screen.contains("0 failed, 0 skipped, 4 not reached"),
-            "{screen}"
-        );
-        assert!(screen.contains("the folder disappeared"), "{screen}");
+        assert!(screen.contains("\n\n  ■      4  not reached\n"), "{screen}");
+        assert!(screen.contains("Holiday disappeared"), "{screen}");
     }
 }
 
@@ -378,7 +375,7 @@ fn an_interrupted_run_tidies_up_and_ends_through_the_same_signal() {
         run.assert_originals_untouched();
         assert!(!run.folder.path("Holiday (converted)").exists());
         let screen = run.screen();
-        assert!(screen.contains("0 failed, 0 skipped, 4 not reached"));
+        assert!(screen.contains("\n\n  ■      4  not reached\n"), "{screen}");
         assert!(screen.contains("Run converto on this folder again"));
         let given = ["the terminal was closed", "asked to quit"]
             .into_iter()
@@ -403,7 +400,7 @@ fn a_paused_run_stops_its_encoders_until_it_continues() {
         run.let_encoders_through();
 
         assert_eq!(run.end().code(), Some(0), "{}", run.screen());
-        assert!(run.screen().contains("4 converted"));
+        assert!(run.screen().contains("4  converted"));
     }
 }
 
@@ -415,7 +412,7 @@ fn a_run_told_to_outlive_its_terminal_does() {
     run.let_encoders_through();
 
     assert_eq!(run.end().code(), Some(0), "{}", run.screen());
-    assert!(run.screen().contains("4 converted"));
+    assert!(run.screen().contains("4  converted"));
 }
 
 #[test]

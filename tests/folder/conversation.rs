@@ -70,7 +70,8 @@ fn the_answers_start_a_run_that_can_be_pasted_to_repeat_it_without_questions() {
     assert!(text.contains("◇  Image             WebP, saves"), "{text}");
     assert!(text.contains("◇  Originals         Keep\n"), "{text}");
     assert!(text.contains("◇  Mode              Gentle\n"), "{text}");
-    assert!(text.contains("1 converted"), "{text}");
+    assert!(text.contains("◆  The result is "), "{text}");
+    assert!(text.contains("1  converted"), "{text}");
     assert!(folder.path("Tom's holiday/beach.png").exists());
     assert!(folder.path("Tom's holiday (converted)/beach.webp").exists());
 

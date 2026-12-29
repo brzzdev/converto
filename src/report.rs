@@ -1,29 +1,29 @@
-use std::collections::BTreeMap;
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::mpsc::Receiver;
+use std::time::Duration;
 
 use crate::cli::Choices;
-use crate::convert::{Failure, OriginalPlace, Outcome, SideEffects};
+use crate::convert::{Failure, Outcome};
 use crate::exec::Interruption;
 use crate::offer::{Found, LowSpace};
-use crate::plan::SkipReason;
-use crate::replace::{Displaced, LeftBehind, Repair, ReplaceError};
+use crate::replace::{LeftBehind, Repair};
 use crate::run::{Event, FoundFolder};
-use crate::scan::{Kind, UnreadableFolder};
+use crate::scan::Kind;
+use crate::terminal::Clock;
 use crate::terminal::text::printable;
 
 mod drawing;
 mod listing;
+mod page;
 mod progress;
+mod summary;
 
 pub use drawing::Canvas;
 use drawing::Drawing;
 pub use listing::{conclude, describe_notice, list};
-
-const HIDDEN_DATA: &str = "a hidden data track, such as motion data";
-const LOST_AT_THE_END: &str = "Its disk may have been disconnected just after that. Once it's back, check that nothing is missing.";
-const MKV: &str = "MKV, which QuickTime can't open";
+pub use page::Look;
+use summary::FinishedRun;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Totals {
@@ -33,23 +33,26 @@ pub struct Totals {
 
 /// Writes each repair and warning to `notices` as it comes, then the summary of the run to
 /// `output`. Shows how far the run has got on a canvas, or writes each failure to `notices` if
-/// there's none.
+/// there's none. The summary's look is chosen once the run is over, because a terminal may change
+/// its size.
 pub fn summarise(
     events: &Receiver<Event>,
     output: &mut impl Write,
     notices: &mut impl Write,
     canvas: Option<Canvas>,
+    look: impl FnOnce() -> Look,
 ) -> io::Result<Totals> {
     let mut drawing = canvas.map(Drawing::new);
     let mut folder: Option<FoundFolder> = None;
     let mut ended = Vec::new();
     let mut interruption = None;
-    let mut is_target_lost = false;
+    let mut target_folder = None;
     let mut not_repaired = 0;
-    let mut trash_need = TrashNeed::NotNeeded;
+    let mut is_trash_needed = false;
+    let mut clock = None;
     let mut notice = |text: &str| {
         // Losing it is better than losing the summary.
-        let _ = notices.write_all(format!("{text}\n").as_bytes());
+        let _ = notices.write_all(format!("{}\n", printable(text)).as_bytes());
     };
     while let Some(event) = match &mut drawing {
         Some(drawing) => drawing.wait_for_event(events),
@@ -66,20 +69,14 @@ pub fn summarise(
                 }
                 ended.push((path, outcome));
             }
+            Event::Finished(known) => target_folder = Some(known),
             Event::FolderScanned(found) => folder = Some(found),
-            Event::Interrupted {
-                cause,
-                is_target_lost: is_lost,
-            } => {
-                interruption = Some(cause);
-                is_target_lost = is_lost;
-            }
-            Event::Planned { .. } | Event::Progressed { .. } | Event::Started { .. } => {}
+            Event::Interrupted(cause) => interruption = Some(cause),
+            Event::Planned { .. } => clock = Some(Clock::start()),
+            Event::Progressed { .. } | Event::Started { .. } => {}
             Event::Repaired(repair) => {
                 not_repaired += usize::from(!repair.is_made());
-                if repair.may_need_trash() {
-                    trash_need = TrashNeed::ForFailedFiles;
-                }
+                is_trash_needed |= repair.may_need_trash();
                 notice(&describe_repair(&repair));
             }
             Event::Found(found) => notice(&format!("{}.", describe_found(&found))),
@@ -87,6 +84,8 @@ pub fn summarise(
         }
     }
 
+    // Read first, because clearing the progress can wait for a stuck terminal.
+    let time_taken = clock.map(|clock| clock.elapsed());
     if let Some(drawing) = &mut drawing {
         drawing.finish();
     }
@@ -98,254 +97,22 @@ pub fn summarise(
             .count()
             + not_repaired,
     };
-    if is_target_lost {
-        trash_need = TrashNeed::UntilDiskIsBack;
-    }
-    if let Some(folder) = folder {
-        let summary = FolderSummary::new(&folder, ended, trash_need);
-        summary.write(output)?;
-        if summary.has_nothing_left() && is_target_lost {
-            writeln!(output, "{LOST_AT_THE_END}")?;
-        } else if summary.not_reached > 0 || is_target_lost {
-            writeln!(output, "{}", running_again(interruption, "folder"))?;
-        }
-        return Ok(totals);
-    }
-    for (path, outcome) in ended {
-        writeln!(output, "{}", describe(&path, &outcome, trash_need))?;
-        if matches!(outcome, Outcome::Converted { .. }) && is_target_lost {
-            writeln!(output, "{LOST_AT_THE_END}")?;
-        } else if matches!(outcome, Outcome::NotReached) || is_target_lost {
-            writeln!(output, "{}", running_again(interruption, "file"))?;
-        }
+    // Checked last, because it may have disappeared while a stuck terminal was waited for.
+    let lost_folder = target_folder
+        .filter(|folder| interruption == Some(Interruption::TargetLost) || !folder.is_there())
+        .map(|folder| folder.path().to_owned());
+    let run = FinishedRun {
+        ended,
+        folder,
+        interruption,
+        is_trash_needed,
+        lost_folder,
+        time_taken,
+    };
+    for line in run.summary(look()) {
+        writeln!(output, "{line}")?;
     }
     Ok(totals)
-}
-
-/// Whether the Trash may have the only good copy of an original.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-enum TrashNeed {
-    NotNeeded,
-    ForFailedFiles,
-    /// The results can't be reached to see that they're all there.
-    UntilDiskIsBack,
-}
-
-struct FolderSummary<'a> {
-    became_mkv: usize,
-    converted: usize,
-    displaced: Vec<(PathBuf, Displaced)>,
-    dropped: Vec<(u64, PathBuf)>,
-    failed: Vec<(PathBuf, Failure)>,
-    folder: &'a FoundFolder,
-    lost_hidden_data: usize,
-    no_room: Vec<PathBuf>,
-    not_reached: usize,
-    original_place: Option<OriginalPlace>,
-    original_size: u64,
-    result_size: u64,
-    skipped: BTreeMap<SkipReason, usize>,
-    trash_need: TrashNeed,
-}
-
-impl<'a> FolderSummary<'a> {
-    fn new(folder: &'a FoundFolder, ended: Vec<(PathBuf, Outcome)>, trash_need: TrashNeed) -> Self {
-        let mut summary = Self {
-            became_mkv: 0,
-            converted: 0,
-            displaced: Vec::new(),
-            dropped: Vec::new(),
-            failed: Vec::new(),
-            folder,
-            lost_hidden_data: 0,
-            no_room: Vec::new(),
-            not_reached: 0,
-            original_place: None,
-            original_size: 0,
-            result_size: 0,
-            skipped: BTreeMap::new(),
-            trash_need,
-        };
-        for (path, outcome) in ended {
-            match outcome {
-                Outcome::Converted {
-                    original_place,
-                    original_size,
-                    result_size,
-                    side_effects,
-                    ..
-                } => {
-                    summary.became_mkv += usize::from(side_effects.became_mkv);
-                    summary.original_place = Some(original_place);
-                    summary.converted += 1;
-                    summary.lost_hidden_data += usize::from(side_effects.lost_hidden_data);
-                    summary.original_size += original_size;
-                    summary.result_size += result_size;
-                }
-                Outcome::Dropped { original_size } => summary.dropped.push((original_size, path)),
-                Outcome::Failed(Failure::NotReplaced(ReplaceError::Displaced(displaced))) => {
-                    summary.trash_need = summary.trash_need.max(TrashNeed::ForFailedFiles);
-                    summary.displaced.push((path, displaced));
-                }
-                Outcome::Failed(failure) => summary.failed.push((path, failure)),
-                Outcome::NotReached => summary.not_reached += 1,
-                Outcome::Skipped(SkipReason::NoRoom) => summary.no_room.push(path),
-                Outcome::Skipped(reason) => *summary.skipped.entry(reason).or_default() += 1,
-            }
-        }
-        summary
-            .displaced
-            .sort_by(|(one, _), (other, _)| one.cmp(other));
-        summary.dropped.sort();
-        summary
-            .failed
-            .sort_by(|(one, _), (other, _)| one.cmp(other));
-        summary.no_room.sort();
-        summary
-    }
-
-    fn has_nothing_left(&self) -> bool {
-        self.not_reached == 0 && self.displaced.is_empty() && self.failed.is_empty()
-    }
-
-    fn write(&self, output: &mut impl Write) -> io::Result<()> {
-        if !self.dropped.is_empty() {
-            writeln!(
-                output,
-                "Left as they were, because the results weren't enough smaller:"
-            )?;
-            for (size, path) in &self.dropped {
-                writeln!(output, "  {} ({})", self.name(path), bytes(*size))?;
-            }
-            writeln!(output)?;
-        }
-        if !self.failed.is_empty() {
-            writeln!(output, "Failed, and left as they were:")?;
-            for (path, failure) in &self.failed {
-                writeln!(output, "  {}: {failure}", self.name(path))?;
-            }
-            writeln!(output)?;
-        }
-        if !self.displaced.is_empty() {
-            writeln!(output, "Failed, and need sorting out:")?;
-            for (path, displaced) in &self.displaced {
-                writeln!(output, "  {}: {displaced}", self.name(path))?;
-            }
-            writeln!(output)?;
-        }
-        if !self.no_room.is_empty() {
-            writeln!(output, "Skipped, because there wasn't enough free space:")?;
-            for path in &self.no_room {
-                writeln!(output, "  {}", self.name(path))?;
-            }
-            writeln!(output)?;
-        }
-        if !self.skipped.is_empty() {
-            writeln!(output, "Skipped:")?;
-            for (reason, count) in &self.skipped {
-                writeln!(output, "  {count} because {reason}")?;
-            }
-            writeln!(output)?;
-        }
-        write_not_opened(self.folder, output)?;
-        write_unreadable_folders(self.folder, output)?;
-        self.write_totals(output)
-    }
-
-    fn write_totals(&self, output: &mut impl Write) -> io::Result<()> {
-        let skipped = self.no_room.len() + self.skipped.values().sum::<usize>();
-        let failed = self.displaced.len() + self.failed.len();
-        let tried = self.converted + self.dropped.len() + failed + self.not_reached;
-        if tried + skipped == 0 {
-            return writeln!(output, "No {} here.", kinds(self.folder.choices));
-        }
-        if tried + self.no_room.len() == 0 {
-            return writeln!(output, "There was nothing to convert. Nothing saved.");
-        }
-
-        let smaller = || smaller(self.original_size, self.result_size);
-        match self.original_place {
-            None => writeln!(output, "Nothing saved.")?,
-            Some(OriginalPlace::Deleted) => {
-                writeln!(output, "The results are {}.\n{DELETED}", smaller())?;
-            }
-            Some(OriginalPlace::Kept) => writeln!(
-                output,
-                "The results are {}, in “{}”.\nThe originals are still there, so nothing is freed yet.",
-                smaller(),
-                file_name(&self.folder.results),
-            )?,
-            Some(OriginalPlace::Trash) => writeln!(
-                output,
-                "The results are {}.\n{}",
-                smaller(),
-                emptying_frees(self.original_size, self.trash_need),
-            )?,
-        }
-        if self.lost_hidden_data > 0 {
-            let videos = files(self.lost_hidden_data, "video");
-            writeln!(output, "{videos} lost {HIDDEN_DATA}.")?;
-        }
-        if self.became_mkv > 0 {
-            let videos = files(self.became_mkv, "video");
-            writeln!(output, "{videos} became {MKV}.")?;
-        }
-        write!(
-            output,
-            "{} converted, {} left as they were, {failed} failed, {skipped} skipped",
-            self.converted,
-            self.dropped.len(),
-        )?;
-        if self.not_reached > 0 {
-            write!(output, ", {} not reached", self.not_reached)?;
-        }
-        writeln!(output, ".")
-    }
-
-    fn name<'p>(&self, path: &'p Path) -> std::path::Display<'p> {
-        name_in(&self.folder.path, path)
-    }
-}
-
-/// Counts what a run left alone on purpose.
-fn write_not_opened(folder: &FoundFolder, output: &mut impl Write) -> io::Result<()> {
-    let FoundFolder {
-        closed_folders,
-        repositories,
-        ..
-    } = folder;
-    if closed_folders + repositories == 0 {
-        return Ok(());
-    }
-    writeln!(output, "Not opened:")?;
-    match closed_folders {
-        0 => {}
-        1 => writeln!(
-            output,
-            "  1 folder that belongs to an app, a disc, or a camcorder"
-        )?,
-        count => writeln!(
-            output,
-            "  {count} folders that belong to an app, a disc, or a camcorder"
-        )?,
-    }
-    match repositories {
-        0 => {}
-        1 => writeln!(output, "  1 Git repository")?,
-        count => writeln!(output, "  {count} Git repositories")?,
-    }
-    writeln!(output)
-}
-
-fn write_unreadable_folders(folder: &FoundFolder, output: &mut impl Write) -> io::Result<()> {
-    if folder.unreadable_folders.is_empty() {
-        return Ok(());
-    }
-    for UnreadableFolder { error, path } in &folder.unreadable_folders {
-        let name = printable(&name_in(&folder.path, path).to_string());
-        writeln!(output, "The folder {name} couldn't be read: {error}")?;
-    }
-    writeln!(output)
 }
 
 fn kinds(choices: Choices) -> &'static str {
@@ -365,98 +132,7 @@ fn describe_failure(path: &Path, folder: Option<&Path>, failure: &Failure) -> St
         Some(folder) => name_in(folder, path).to_string(),
         None => file_name(path),
     };
-    printable(&format!("{name} failed: {failure}"))
-}
-
-const DELETED: &str = "That space is free now.";
-
-/// Says how to finish an interrupted run, and what ended it if that wasn't Ctrl+C.
-fn running_again(interruption: Option<Interruption>, target: &str) -> String {
-    let again = format!("Run converto on this {target} again to do the rest.");
-    let cause = match interruption {
-        Some(Interruption::AskedToQuit) => "converto was asked to quit",
-        Some(Interruption::TargetLost) => {
-            &format!("the {target} disappeared. If its disk was disconnected, connect it")
-        }
-        Some(Interruption::TerminalClosed) => "the terminal was closed",
-        Some(Interruption::CtrlC) | None => return again,
-    };
-    format!("Stopped early, because {cause}. {again}")
-}
-
-fn emptying_frees(trashed_size: u64, trash_need: TrashNeed) -> String {
-    let size = bytes(trashed_size);
-    match trash_need {
-        TrashNeed::NotNeeded => format!("Empty the Trash to free {size}."),
-        TrashNeed::ForFailedFiles => format!(
-            "Before you empty the Trash to free {size}, take out any originals of the files that \
-             failed or couldn't be repaired."
-        ),
-        TrashNeed::UntilDiskIsBack => format!(
-            "Don't empty the Trash until the disk is back and every result is there. Before you \
-             empty it to free {size}, take out any originals of the files that failed or couldn't \
-             be repaired."
-        ),
-    }
-}
-
-fn smaller(original_size: u64, result_size: u64) -> String {
-    let saved = original_size - result_size;
-    format!(
-        "{} smaller ({}%)",
-        bytes(saved),
-        u128::from(saved) * 100 / u128::from(original_size)
-    )
-}
-
-fn describe(path: &Path, outcome: &Outcome, trash_need: TrashNeed) -> String {
-    let name = file_name(path);
-    match outcome {
-        Outcome::Converted {
-            original_place,
-            original_size,
-            result,
-            result_size,
-            side_effects:
-                SideEffects {
-                    became_mkv,
-                    lost_hidden_data,
-                },
-        } => {
-            let (beside, advice) = match original_place {
-                OriginalPlace::Deleted => ("", DELETED.to_owned()),
-                OriginalPlace::Kept => (
-                    " beside it",
-                    "The original is still there, so nothing is freed yet.".to_owned(),
-                ),
-                OriginalPlace::Trash => ("", emptying_frees(*original_size, trash_need)),
-            };
-            let mut lines = vec![format!(
-                "{name} became “{}”{beside}, which is {}.",
-                file_name(result),
-                smaller(*original_size, *result_size),
-            )];
-            if *lost_hidden_data {
-                lines.push(format!("It lost {HIDDEN_DATA}."));
-            }
-            if *became_mkv {
-                lines.push(format!("It became {MKV}."));
-            }
-            lines.push(advice);
-            lines.join("\n")
-        }
-        Outcome::Dropped { .. } => format!(
-            "{name} was left as it was, because the result wasn't enough smaller.\nNothing saved."
-        ),
-        Outcome::Failed(Failure::NotReplaced(ReplaceError::Displaced(displaced))) => {
-            format!("{name} failed: {displaced}.\nNothing saved.")
-        }
-        Outcome::Failed(failure) => {
-            format!("{name} failed, and was left as it was: {failure}.\nNothing saved.")
-        }
-        Outcome::NotReached => format!("{name} wasn't reached, and was left as it was."),
-        Outcome::Skipped(reason) => format!("{name} was skipped: {reason}.\nNothing saved."),
-    }
+    format!("{name} failed: {failure}")
 }
 
 const fn looking_in_trash(may_be_in_trash: bool) -> &'static str {
@@ -603,17 +279,8 @@ pub fn describe_low_space(low: &LowSpace) -> String {
 /// Counts some files, such as `12,480 images`.
 #[must_use]
 pub fn files(count: usize, name: &str) -> String {
-    let digits = count.to_string();
-    let first = digits.len() % 3;
-    let mut grouped = digits[..first].to_owned();
-    for start in (first..digits.len()).step_by(3) {
-        if start > 0 {
-            grouped += ",";
-        }
-        grouped += &digits[start..start + 3];
-    }
     let plural = if count == 1 { "" } else { "s" };
-    format!("{grouped} {name}{plural}")
+    format!("{} {name}{plural}", grouped(count))
 }
 
 /// Writes a size in decimal units, as Finder does.
@@ -636,133 +303,33 @@ pub fn bytes(size: u64) -> String {
     format!("{whole}.{tenth} {name}")
 }
 
-#[cfg(test)]
-mod tests {
-    use std::io::ErrorKind;
-    use std::sync::mpsc;
-
-    use super::*;
-    use crate::cli::{Choices, ImageFormat, Mode, Originals};
-    use crate::scan::Subfolders;
-
-    #[test]
-    fn the_summary_of_a_folder_has_its_lists_first_and_its_totals_last() {
-        let ended = |name: &str, outcome| Event::Ended {
-            outcome,
-            path: Path::new("/Holiday").join(name),
-        };
-        let converted = |original_size, result_size| Outcome::Converted {
-            original_place: OriginalPlace::Kept,
-            original_size,
-            result: "/Holiday (converted)/a.jxl".into(),
-            result_size,
-            side_effects: SideEffects::default(),
-        };
-        let (events, received) = mpsc::channel();
-        for event in [
-            Event::FolderScanned(FoundFolder {
-                choices: Choices {
-                    images: Some(ImageFormat::Jxl),
-                    mode: Mode::Fast,
-                    originals: Originals::Keep,
-                    subfolders: Subfolders::Included,
-                    videos: None,
-                },
-                closed_folders: 1,
-                path: "/Holiday".into(),
-                repositories: 2,
-                results: "/Holiday (converted)".into(),
-                unreadable_folders: vec![UnreadableFolder {
-                    error: ErrorKind::PermissionDenied.into(),
-                    path: "/Holiday/private".into(),
-                }],
-            }),
-            ended("a.png", converted(3000, 1000)),
-            ended(
-                "large.png",
-                Outcome::Dropped {
-                    original_size: 9000,
-                },
-            ),
-            ended("b.png", Outcome::Skipped(SkipReason::Damaged)),
-            ended(
-                "broken.png",
-                Outcome::Failed(Failure::File(ErrorKind::StorageFull.into())),
-            ),
-            ended("c.png", Outcome::Skipped(SkipReason::AlreadyConverted)),
-            ended("June/small.png", Outcome::Dropped { original_size: 80 }),
-            ended("d.png", Outcome::Skipped(SkipReason::AlreadyConverted)),
-            ended("huge.png", Outcome::Skipped(SkipReason::NoRoom)),
-            ended("e.png", converted(5000, 1000)),
-        ] {
-            events.send(event).unwrap();
+/// Writes a number with a comma between its thousands.
+fn grouped(number: usize) -> String {
+    let digits = number.to_string();
+    let mut grouped = String::new();
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            grouped.push(',');
         }
-        drop(events);
-
-        let mut output = Vec::new();
-        let totals = summarise(&received, &mut output, &mut Vec::new(), None).unwrap();
-
-        assert_eq!(totals.failed, 1);
-        assert_eq!(
-            str::from_utf8(&output).unwrap(),
-            "\
-Left as they were, because the results weren't enough smaller:
-  June/small.png (80 bytes)
-  large.png (9.0 kB)
-
-Failed, and left as they were:
-  broken.png: a file couldn't be read or written: no storage space
-
-Skipped, because there wasn't enough free space:
-  huge.png
-
-Skipped:
-  2 because it's already converted
-  1 because it's damaged
-
-Not opened:
-  1 folder that belongs to an app, a disc, or a camcorder
-  2 Git repositories
-
-The folder private couldn't be read: permission denied
-
-The results are 6.0 kB smaller (75%), in “Holiday (converted)”.
-The originals are still there, so nothing is freed yet.
-2 converted, 2 left as they were, 1 failed, 4 skipped.
-"
-        );
+        grouped.push(digit);
     }
+    grouped
+}
 
-    #[test]
-    fn the_trash_is_not_to_be_emptied_while_the_results_are_out_of_reach() {
-        let (events, received) = mpsc::channel();
-        for event in [
-            Event::Ended {
-                outcome: Outcome::Converted {
-                    original_place: OriginalPlace::Trash,
-                    original_size: 3000,
-                    result: "/Holiday/a.jxl".into(),
-                    result_size: 1000,
-                    side_effects: SideEffects::default(),
-                },
-                path: "/Holiday/a.png".into(),
-            },
-            Event::Interrupted {
-                cause: Interruption::CtrlC,
-                is_target_lost: true,
-            },
-        ] {
-            events.send(event).unwrap();
-        }
-        drop(events);
-
-        let mut output = Vec::new();
-        summarise(&received, &mut output, &mut Vec::new(), None).unwrap();
-
-        let output = str::from_utf8(&output).unwrap();
-        assert!(
-            output.contains("Don't empty the Trash until the disk is back"),
-            "{output}"
-        );
+/// Writes a length of time in its one or two largest units.
+fn length_of_time(time: Duration) -> String {
+    let seconds = time.as_secs();
+    let minutes = (seconds + 30) / 60;
+    let hours = (minutes + 30) / 60;
+    if seconds < 60 {
+        format!("{} s", seconds.max(1))
+    } else if minutes < 60 {
+        format!("{minutes} min")
+    } else if minutes < 24 * 60 {
+        format!("{} h {} min", minutes / 60, minutes % 60)
+    } else {
+        let days = hours / 24;
+        let unit = if days == 1 { "day" } else { "days" };
+        format!("{days} {unit} {} h", hours % 24)
     }
 }

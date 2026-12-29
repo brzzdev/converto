@@ -31,11 +31,22 @@ pub enum Outcome {
     },
     Dropped {
         original_size: u64,
+        /// Nothing if it was given up on early.
+        result_size: Option<u64>,
     },
     Failed(Failure),
     /// Left unfinished by an interruption, even if it also hit an error.
     NotReached,
     Skipped(SkipReason),
+}
+
+impl Outcome {
+    const fn dropped(original_size: u64, result_size: Option<u64>) -> Self {
+        Self::Dropped {
+            original_size,
+            result_size,
+        }
+    }
 }
 
 /// How far a video has got, once it has been read.
@@ -118,9 +129,7 @@ fn encode_and_check(
     let efficiency = Efficiency::of(&image);
     let Some(candidate) = Candidate::new(result, encoded.size, original.stamp.size, efficiency)
     else {
-        return Ok(Outcome::Dropped {
-            original_size: original.stamp.size,
-        });
+        return Ok(Outcome::dropped(original.stamp.size, Some(encoded.size)));
     };
 
     let result_checksum = replace::checksum(result)?;

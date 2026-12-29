@@ -1,0 +1,1046 @@
+use std::cmp::{Ordering, Reverse};
+use std::collections::BTreeMap;
+use std::fmt::Display;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use super::page::{Look, Mark, NARROWEST_FOR_TWO_SIDES, Page};
+use super::{bytes, file_name, grouped, kinds, length_of_time, name_in};
+use crate::convert::{Failure, OriginalPlace, Outcome};
+use crate::exec::Interruption;
+use crate::plan::SkipReason;
+use crate::replace::{Displaced, ReplaceError};
+use crate::run::FoundFolder;
+use crate::scan::UnreadableFolder;
+use crate::terminal::text::{Style, printable, width};
+
+const COUNT_COLUMNS: usize = 6;
+/// What a mark and a count take up, with the spaces between and after them.
+const BESIDE_COUNT: usize = 1 + 1 + COUNT_COLUMNS + 2;
+const HIDDEN_DATA: &str = "a hidden data track, such as motion data";
+const MKV: &str = "MKV, which QuickTime can't open";
+const NOTHING_SAVED: &str = "Nothing saved";
+
+const LIST: Mark = (Style::Grey, "◇");
+pub const NOTHING: Mark = (Style::Yellow, "◆");
+const SAVED: Mark = (Style::BoldGreen, "◆");
+const STOPPED: Mark = (Style::Yellow, "■");
+
+/// What the events of a run add up to.
+pub struct FinishedRun {
+    pub ended: Vec<(PathBuf, Outcome)>,
+    /// Nothing if the target is a file.
+    pub folder: Option<FoundFolder>,
+    pub interruption: Option<Interruption>,
+    /// Whether the Trash may have the only good copy of an original that an earlier run left.
+    pub is_trash_needed: bool,
+    /// The target's folder, if that or the target had disappeared by the end.
+    pub lost_folder: Option<PathBuf>,
+    /// Nothing if it didn't get as far as converting.
+    pub time_taken: Option<Duration>,
+}
+
+impl FinishedRun {
+    pub fn summary(self, look: Look) -> Vec<String> {
+        let mut page = Page::new(look);
+        if let Some(folder) = &self.folder {
+            let summary = FolderSummary::new(
+                folder,
+                self.ended,
+                self.is_trash_needed,
+                self.lost_folder.as_deref(),
+            );
+            summary.write(&mut page, self.interruption, self.time_taken);
+        } else if let Some((path, outcome)) = self.ended.first() {
+            self.write_file(&mut page, path, outcome);
+        } else {
+            return Vec::new();
+        }
+        page.end_rail();
+        page.lines
+    }
+
+    fn write_file(&self, page: &mut Page, path: &Path, outcome: &Outcome) {
+        const AGAIN: &str = "this file again";
+
+        let name = file_name(path);
+        let is_unfinished = matches!(
+            outcome,
+            Outcome::NotReached | Outcome::Failed(Failure::NotReplaced(ReplaceError::Displaced(_)))
+        );
+        let reason = match outcome {
+            Outcome::Converted {
+                original_place,
+                original_size,
+                result,
+                result_size,
+                side_effects,
+            } => {
+                let converted = Converted {
+                    files: 1,
+                    original_place: *original_place,
+                    original_size: *original_size,
+                    result_size: *result_size,
+                };
+                converted.write_saving(page, self.time_taken);
+                let place = match original_place {
+                    OriginalPlace::Deleted | OriginalPlace::Trash => "",
+                    OriginalPlace::Kept => " beside it",
+                };
+                let mut sentences = vec![format!(
+                    "{name} became “{}”{place}, which takes up {}.",
+                    file_name(result),
+                    bytes(*result_size),
+                )];
+                if side_effects.lost_hidden_data {
+                    sentences.push(format!("It lost {HIDDEN_DATA}."));
+                }
+                if side_effects.became_mkv {
+                    sentences.push(format!("It's now {MKV}."));
+                }
+                let lost_folder = self.lost_folder.as_deref();
+                sentences.extend(next_steps(None, lost_folder, AGAIN));
+                sentences.push(converted.describe_space(self.is_trash_needed, lost_folder));
+                page.say_wrapped(0, None, &sentences.join(" "));
+                return;
+            }
+            Outcome::NotReached => format!("{name} wasn't converted."),
+            Outcome::Dropped {
+                result_size: None, ..
+            } => format!(
+                "{name} was left as it was. It was given up on early, because it wasn't shrinking \
+                 enough."
+            ),
+            Outcome::Dropped {
+                original_size,
+                result_size,
+            } => format!(
+                "{name} was left as it was, because its result was {}.",
+                compare(*original_size, *result_size)
+            ),
+            Outcome::Failed(Failure::NotReplaced(ReplaceError::Displaced(displaced))) => {
+                format!("{name} failed: {displaced}.")
+            }
+            Outcome::Failed(failure) => {
+                format!("{name} failed, and was left as it was: {failure}.")
+            }
+            Outcome::Skipped(reason) => format!("{name} was skipped, because {reason}."),
+        };
+        let cut_short = self.interruption.filter(|_| is_unfinished);
+        let mut sentences = vec![reason];
+        if let Some(cause) = cut_short {
+            write_stopped(page, cause, path);
+            sentences.insert(0, format!("{NOTHING_SAVED}."));
+        } else {
+            page.say_at(NOTHING, Some(Style::Bold), NOTHING_SAVED);
+        }
+        sentences.extend(next_steps(cut_short, self.lost_folder.as_deref(), AGAIN));
+        page.say_wrapped(0, None, &sentences.join(" "));
+    }
+}
+
+struct FolderSummary<'a> {
+    became_mkv: usize,
+    /// Nothing if no file was.
+    converted: Option<Converted>,
+    displaced: Vec<(PathBuf, Displaced)>,
+    dropped: Vec<DroppedFile>,
+    failed: Vec<(PathBuf, Failure)>,
+    folder: &'a FoundFolder,
+    /// Whether the Trash may have the only good copy of an original.
+    is_trash_needed: bool,
+    lost_folder: Option<&'a Path>,
+    lost_hidden_data: usize,
+    no_room: Vec<PathBuf>,
+    not_reached: usize,
+    /// Includes those there was no room for.
+    skipped: BTreeMap<SkipReason, usize>,
+}
+
+struct Converted {
+    files: usize,
+    original_place: OriginalPlace,
+    original_size: u64,
+    result_size: u64,
+}
+
+struct DroppedFile {
+    original_size: u64,
+    path: PathBuf,
+    result_size: Option<u64>,
+}
+
+impl<'a> FolderSummary<'a> {
+    fn new(
+        folder: &'a FoundFolder,
+        mut ended: Vec<(PathBuf, Outcome)>,
+        is_trash_needed: bool,
+        lost_folder: Option<&'a Path>,
+    ) -> Self {
+        ended.sort_by(|(one, _), (other, _)| one.cmp(other));
+        let mut summary = Self {
+            became_mkv: 0,
+            converted: None,
+            displaced: Vec::new(),
+            dropped: Vec::new(),
+            failed: Vec::new(),
+            folder,
+            is_trash_needed,
+            lost_folder,
+            lost_hidden_data: 0,
+            no_room: Vec::new(),
+            not_reached: 0,
+            skipped: BTreeMap::new(),
+        };
+        for (path, outcome) in ended {
+            match outcome {
+                Outcome::Converted {
+                    original_place,
+                    original_size,
+                    result_size,
+                    side_effects,
+                    ..
+                } => {
+                    summary.became_mkv += usize::from(side_effects.became_mkv);
+                    summary.lost_hidden_data += usize::from(side_effects.lost_hidden_data);
+                    let converted = summary.converted.get_or_insert(Converted {
+                        files: 0,
+                        original_place,
+                        original_size: 0,
+                        result_size: 0,
+                    });
+                    converted.files += 1;
+                    converted.original_size += original_size;
+                    converted.result_size += result_size;
+                }
+                Outcome::Dropped {
+                    original_size,
+                    result_size,
+                } => summary.dropped.push(DroppedFile {
+                    original_size,
+                    path,
+                    result_size,
+                }),
+                Outcome::Failed(Failure::NotReplaced(ReplaceError::Displaced(displaced))) => {
+                    summary.is_trash_needed = true;
+                    summary.displaced.push((path, displaced));
+                }
+                Outcome::Failed(failure) => summary.failed.push((path, failure)),
+                Outcome::NotReached => summary.not_reached += 1,
+                Outcome::Skipped(reason) => {
+                    *summary.skipped.entry(reason).or_default() += 1;
+                    if reason == SkipReason::NoRoom {
+                        summary.no_room.push(path);
+                    }
+                }
+            }
+        }
+        // Files of the same size stay in the order of their paths.
+        summary.dropped.sort_by_key(|file| file.original_size);
+        summary
+    }
+
+    fn write(
+        &self,
+        page: &mut Page,
+        interruption: Option<Interruption>,
+        time_taken: Option<Duration>,
+    ) {
+        self.write_lists(page);
+        let is_unfinished = self.not_reached + self.displaced.len() > 0;
+        let cut_short = interruption.filter(|_| is_unfinished);
+        if let Some(cause) = cut_short {
+            write_stopped(page, cause, &self.folder.path);
+        }
+        self.write_saving(page, time_taken);
+        self.write_counts(page);
+        let again = "this folder again to do the rest";
+        let next = next_steps(cut_short, self.lost_folder, again);
+        if !next.is_empty() {
+            page.leave_a_line();
+            page.say_wrapped(0, Some(Style::Yellow), &next.join(" "));
+        }
+    }
+
+    fn write_lists(&self, page: &mut Page) {
+        let title = one_or_many(
+            self.dropped.len(),
+            "Left as it was, because the result wasn't enough smaller",
+            "Left as they were, because the results weren't enough smaller",
+        );
+        let rows = self.dropped.iter().map(|file| {
+            let detail = compare(file.original_size, file.result_size);
+            (self.name(&file.path), detail)
+        });
+        write_list(page, None, title, rows);
+
+        let title = one_or_many(
+            self.failed.len(),
+            "Failed, and left as it was",
+            "Failed, and left as they were",
+        );
+        write_list(page, Some(Style::Red), title, self.explain(&self.failed));
+
+        let title = one_or_many(
+            self.displaced.len(),
+            "Failed, and needs sorting out",
+            "Failed, and need sorting out",
+        );
+        write_list(page, Some(Style::Red), title, self.explain(&self.displaced));
+
+        let rows = self.no_room.iter();
+        let rows = rows.map(|path| (self.name(path), String::new()));
+        let title = "Skipped, because there wasn't enough free space";
+        write_list(page, Some(Style::Yellow), title, rows);
+
+        write_unreadable_folders(page, self.folder);
+    }
+
+    fn write_saving(&self, page: &mut Page, time_taken: Option<Duration>) {
+        if let Some(converted) = &self.converted {
+            converted.write_saving(page, time_taken);
+            let sizes = converted.describe_sizes(&self.folder.results);
+            let space = converted.describe_space(self.is_trash_needed, self.lost_folder);
+            page.say_wrapped(0, None, &format!("{sizes} {space}"));
+            return;
+        }
+        if self.considered() == 0 {
+            let nothing = nothing_found(self.folder);
+            page.say_at(NOTHING, Some(Style::Bold), &nothing);
+            return;
+        }
+        page.say_at(NOTHING, Some(Style::Bold), NOTHING_SAVED);
+        if self.tried() + self.no_room.len() == 0 {
+            page.say_wrapped(0, None, "There was nothing to convert.");
+        }
+    }
+
+    fn write_counts(&self, page: &mut Page) {
+        if self.considered() + not_opened(self.folder) == 0 {
+            return;
+        }
+        page.leave_a_line();
+        write_count(page, (Style::Green, "✓"), self.converted(), "converted");
+        let videos = one_or_many(self.lost_hidden_data, "video", "videos");
+        let lost = format!("{videos} lost {HIDDEN_DATA}");
+        write_detail(page, self.lost_hidden_data, &lost);
+        let videos = one_or_many(self.became_mkv, "video", "videos");
+        let became = format!("{videos} became {MKV}");
+        write_detail(page, self.became_mkv, &became);
+        let left = one_or_many(
+            self.dropped.len(),
+            "left as it was, listed above",
+            "left as they were, listed above",
+        );
+        write_count(page, (Style::Yellow, "−"), self.dropped.len(), left);
+        let failed = self.displaced.len() + self.failed.len();
+        write_count(page, (Style::Red, "✗"), failed, "failed, listed above");
+        write_count(page, STOPPED, self.not_reached, "not reached");
+
+        let skipped = self.skipped.values().sum();
+        write_count(page, (Style::Grey, "○"), skipped, "skipped");
+        let mut reasons: Vec<_> = self.skipped.iter().collect();
+        reasons.sort_by_key(|&(_, count)| Reverse(count));
+        for (&reason, &count) in reasons {
+            write_detail(page, count, describe_skipped(reason));
+        }
+
+        write_not_opened(page, self.folder);
+    }
+
+    fn explain(
+        &self,
+        failed: &[(PathBuf, impl Display)],
+    ) -> impl ExactSizeIterator<Item = (String, String)> {
+        let failed = failed.iter();
+        failed.map(|(path, error)| (self.name(path), error.to_string()))
+    }
+
+    fn considered(&self) -> usize {
+        self.tried() + self.skipped.values().sum::<usize>()
+    }
+
+    fn converted(&self) -> usize {
+        self.converted
+            .as_ref()
+            .map_or(0, |converted| converted.files)
+    }
+
+    fn tried(&self) -> usize {
+        self.converted()
+            + self.displaced.len()
+            + self.dropped.len()
+            + self.failed.len()
+            + self.not_reached
+    }
+
+    fn name(&self, path: &Path) -> String {
+        name_in(&self.folder.path, path).to_string()
+    }
+}
+
+impl Converted {
+    fn write_saving(&self, page: &mut Page, time_taken: Option<Duration>) {
+        let saved = self.original_size - self.result_size;
+        let share = u128::from(saved) * 100 / u128::from(self.original_size);
+        let time = time_taken.map(|time| format!(" in {}", length_of_time(time)));
+        let details = format!("({share}%){}", time.unwrap_or_default());
+        let (before, after) = match (self.original_place, self.files) {
+            (OriginalPlace::Deleted | OriginalPlace::Trash, _) => ("Saved", ""),
+            (OriginalPlace::Kept, 1) => ("The result is", " smaller"),
+            (OriginalPlace::Kept, _) => ("The results are", " smaller"),
+        };
+        let pieces = [
+            (Style::Bold, before),
+            (Style::BoldGreen, &(bytes(saved) + after)),
+            (Style::Grey, &details),
+        ];
+        page.say_pieces_at(SAVED, &pieces);
+    }
+
+    fn describe_sizes(&self, results: &Path) -> String {
+        let result_size = bytes(self.result_size);
+        let subject = match (self.original_place, self.files) {
+            (OriginalPlace::Deleted | OriginalPlace::Trash, _) => {
+                return format!("{} is now {result_size}.", bytes(self.original_size));
+            }
+            (OriginalPlace::Kept, 1) => "It takes",
+            (OriginalPlace::Kept, _) => "They take",
+        };
+        format!("{subject} up {result_size}, in “{}”.", file_name(results))
+    }
+
+    /// Says what became of the space that the originals took up.
+    fn describe_space(&self, is_trash_needed: bool, lost_folder: Option<&Path>) -> String {
+        let text = match (self.original_place, self.files) {
+            (OriginalPlace::Deleted, 1) => "The original was deleted, so its space is free now.",
+            (OriginalPlace::Deleted, _) => {
+                "The originals were deleted, so their space is free now."
+            }
+            (OriginalPlace::Kept, 1) => "The original was kept, so nothing is freed yet.",
+            (OriginalPlace::Kept, _) => "The originals were kept, so nothing is freed yet.",
+            (OriginalPlace::Trash, _) => {
+                let size = bytes(self.original_size);
+                let failed =
+                    "take out any originals of the files that failed or couldn't be repaired";
+                // Its disk may have lost the last results, or it may be in the Trash itself.
+                let wait = lost_folder.map(file_name).map(|folder| {
+                    format!(
+                        "Don't empty the Trash until “{folder}” is back where it was, with every \
+                         result in it. It may be in the Trash itself."
+                    )
+                });
+                return match (wait, is_trash_needed) {
+                    (None, false) => format!("Empty the Trash to free {size}."),
+                    (None, true) => {
+                        format!("Before you empty the Trash to free {size}, {failed}.")
+                    }
+                    (Some(wait), false) => format!("{wait} Emptying that will then free {size}."),
+                    (Some(wait), true) => {
+                        format!("{wait} Before you empty that to free {size}, {failed}.")
+                    }
+                };
+            }
+        };
+        text.to_owned()
+    }
+}
+
+fn write_stopped(page: &mut Page, cause: Interruption, target: &Path) {
+    let cause = match cause {
+        Interruption::AskedToQuit => ", because converto was asked to quit".to_owned(),
+        Interruption::CtrlC => String::new(),
+        Interruption::TargetLost => format!(", because {} disappeared", target.display()),
+        Interruption::TerminalClosed => ", because the terminal was closed".to_owned(),
+    };
+    page.say_at(STOPPED, Some(Style::Bold), &format!("Stopped early{cause}"));
+}
+
+/// Gives sentences on how to get back a folder that disappeared, and to finish a run that was cut
+/// short.
+fn next_steps(
+    cut_short: Option<Interruption>,
+    lost_folder: Option<&Path>,
+    on: &str,
+) -> Vec<String> {
+    let mut sentences = Vec::new();
+    if let Some(folder) = lost_folder
+        && cut_short != Some(Interruption::TargetLost)
+    {
+        sentences.push(format!("{} has disappeared since then.", folder.display()));
+    }
+    let next = match (lost_folder, cut_short) {
+        (None, None) => return sentences,
+        (None, Some(_)) => format!("Run converto on {on}."),
+        (Some(_), None) => "If its disk was disconnected, connect it, then check that nothing is \
+                            missing."
+            .to_owned(),
+        (Some(_), Some(_)) => {
+            format!("If its disk was disconnected, connect it. Then run converto on {on}.")
+        }
+    };
+    sentences.push(next);
+    sentences
+}
+
+fn compare(original_size: u64, result_size: Option<u64>) -> String {
+    let Some(result_size) = result_size else {
+        return "given up on early".to_owned();
+    };
+    let difference = result_size.abs_diff(original_size);
+    let share = u128::from(difference) * 100 / u128::from(original_size.max(1));
+    match (result_size.cmp(&original_size), share) {
+        (Ordering::Equal, _) => "the same size".to_owned(),
+        (Ordering::Greater, 0) => "less than 1% larger".to_owned(),
+        (Ordering::Greater, _) => format!("{share}% larger"),
+        (Ordering::Less, 0) => "less than 1% smaller".to_owned(),
+        (Ordering::Less, _) => format!("only {share}% smaller"),
+    }
+}
+
+/// Completes a sentence that starts with how many files there are.
+const fn describe_skipped(reason: SkipReason) -> &'static str {
+    match reason {
+        SkipReason::AlreadyConverted => "already converted",
+        SkipReason::AlreadyJpegXl => "already in JPEG XL",
+        SkipReason::AlreadyLossy => "already in an efficient lossy format",
+        SkipReason::Animated => "animated, and the animation would be lost",
+        SkipReason::AudioFormat => "with audio in a format that can't be copied",
+        SkipReason::AudioFormatChanges => "with audio that changes its format partway",
+        SkipReason::ClosedCaptions => "with closed captions in the picture, which would be lost",
+        SkipReason::Cmyk => "in CMYK, which neither image encoder can read",
+        SkipReason::ColoursDiffer => "with colours or HDR details that change partway, or disagree",
+        SkipReason::ColoursUnknown => "with no mention of what the colours are",
+        SkipReason::ColoursUnsupported => {
+            "with colours described in a way that the chosen format can't store"
+        }
+        SkipReason::CompressedDescription => {
+            "with compressed track details, which can't be checked for edits"
+        }
+        SkipReason::CoverArtFormat => "with cover art in a format that can't be copied",
+        SkipReason::Damaged => "damaged",
+        SkipReason::DolbyVision => "in a kind of Dolby Vision that would be lost",
+        SkipReason::DolbyVisionForH265 => {
+            "in Dolby Vision without the screen it was made on, which H.265 needs but AV1 doesn't"
+        }
+        SkipReason::DynamicHdr => "in HDR10+ or a similar kind of HDR that would be lost",
+        SkipReason::Edited => "with edits to speed, length, or sound that would be lost",
+        SkipReason::ExtendedXmp => "with more XMP metadata than converto can keep in this format",
+        SkipReason::ExtraPicture => {
+            "with an extra picture, such as an HDR gain map, that would be lost"
+        }
+        SkipReason::HdrForWebP => "in HDR, which a WebP can't store",
+        SkipReason::HiddenByEdit => {
+            "with sound, subtitles, or chapters cut in a way that can't be copied"
+        }
+        SkipReason::ImagesLeftOut => "left out of this run, which only converts videos",
+        SkipReason::Interlaced => "interlaced",
+        SkipReason::LivePhoto => "in a Live Photo, whose two files belong together",
+        SkipReason::MissingExtension => "with no extension",
+        SkipReason::MotionPhoto => "with a motion photo's video, which would be lost",
+        SkipReason::NamesTaken => "with no free name for a result",
+        SkipReason::NoHeicDecoder => "in HEIC, which the installed `heif-dec` can't decode",
+        SkipReason::NoRoom => "too large for the free space, listed above",
+        SkipReason::NoVideoTrack => "with no video track",
+        SkipReason::OddSizeForH265 => {
+            "with an odd width or height, which H.265 can't store but AV1 can"
+        }
+        SkipReason::OnlyInCloud => "only in the cloud",
+        SkipReason::PictureSizeChanges => "with a picture size that changes partway",
+        SkipReason::PixelFormat => "with colours that aren't stored as 8-bit or 10-bit 4:2:0",
+        SkipReason::PossibleLivePhotoInCloud => {
+            "that may be in a Live Photo, part of which is only in the cloud"
+        }
+        SkipReason::PossibleLivePhotoUnread => {
+            "that may be in a Live Photo, which couldn't be checked"
+        }
+        SkipReason::PossibleLivePhotoWithoutFfprobe => {
+            "that may be in a Live Photo, which only `ffprobe` can tell"
+        }
+        SkipReason::ResultDiffers => {
+            "with a result already there that has a different modification date"
+        }
+        SkipReason::SeveralHardLinks => "with several hard links, so no space would be freed",
+        SkipReason::SeveralVideoTracks => "with several video tracks",
+        SkipReason::SpecialPicture => {
+            "with a transparent, stereo, 360°, or other special picture that would be lost"
+        }
+        SkipReason::SubtitleFormat => "with subtitles in a format that can't be copied",
+        SkipReason::TooDeepForWebP => "with more than the 8 bits a channel that a WebP can store",
+        SkipReason::TooLargeForWebP => {
+            "over 16,383 pixels a side, which is the most a WebP can store"
+        }
+        SkipReason::TooPrecise => "with colours more precise than converto can keep",
+        SkipReason::UndecodableVideo => "that the installed ffmpeg can't decode",
+        SkipReason::UnfamiliarExtension => "with an unfamiliar extension",
+        SkipReason::UnidentifiedTrack => "with a track that ffmpeg can't identify",
+        SkipReason::UnreadableVideo => "that ffprobe can't read, and may be damaged",
+        SkipReason::UnrestorableJpeg => "with a JPEG inside that can't be restored",
+        SkipReason::Unsupported => "in an unsupported format",
+        SkipReason::UnsupportedHeic => "that would look different, or lose some details",
+        SkipReason::UnusualSpeakers => "with audio for an unusual set of speakers",
+        SkipReason::VideosLeftOut => "left out of this run, which only converts images",
+    }
+}
+
+const fn one_or_many(count: usize, one: &'static str, many: &'static str) -> &'static str {
+    if count == 1 { one } else { many }
+}
+
+pub fn write_unreadable_folders(page: &mut Page, folder: &FoundFolder) {
+    let unreadable = &folder.unreadable_folders;
+    let rows = unreadable.iter().map(|UnreadableFolder { error, path }| {
+        let name = name_in(&folder.path, path).to_string();
+        (name, error.to_string())
+    });
+    let title = one_or_many(
+        unreadable.len(),
+        "Not opened, because it couldn't be read",
+        "Not opened, because they couldn't be read",
+    );
+    write_list(page, Some(Style::Yellow), title, rows);
+}
+
+/// Counts what a run doesn't look in.
+pub fn write_not_opened(page: &mut Page, folder: &FoundFolder) {
+    let not_opened = not_opened(folder);
+    let folders = one_or_many(not_opened, "folder not opened", "folders not opened");
+    write_count(page, (Style::Grey, "○"), not_opened, folders);
+    let closed = one_or_many(
+        folder.closed_folders,
+        "belongs to an app, a disc, or a camcorder",
+        "belong to an app, a disc, or a camcorder",
+    );
+    write_detail(page, folder.closed_folders, closed);
+    let repositories = one_or_many(folder.repositories, "Git repository", "Git repositories");
+    write_detail(page, folder.repositories, repositories);
+    let unreadable = folder.unreadable_folders.len();
+    write_detail(page, unreadable, "couldn't be read, listed above");
+}
+
+pub fn not_opened(folder: &FoundFolder) -> usize {
+    folder.closed_folders + folder.repositories + folder.unreadable_folders.len()
+}
+
+pub fn nothing_found(folder: &FoundFolder) -> String {
+    // Any that are in a folder that wasn't opened are still here.
+    let place = if not_opened(folder) == 0 {
+        "here"
+    } else {
+        "found"
+    };
+    format!("No {} {place}", kinds(folder.choices))
+}
+
+fn write_list(
+    page: &mut Page,
+    style: Option<Style>,
+    title: &str,
+    rows: impl ExactSizeIterator<Item = (String, String)>,
+) {
+    if rows.len() == 0 {
+        return;
+    }
+    page.say_at(LIST, style, title);
+    for (name, detail) in rows {
+        write_row(page, &name, &detail);
+    }
+    page.leave_a_line();
+}
+
+fn write_row(page: &mut Page, name: &str, detail: &str) {
+    const GAP: usize = 2;
+
+    if detail.is_empty() {
+        page.say_wrapped(0, None, name);
+        return;
+    }
+    if page.look == Look::Plain {
+        page.say_wrapped(0, None, &format!("{name}: {detail}"));
+        return;
+    }
+    let (name, detail) = (printable(name), printable(detail));
+    let names = page.columns / 2;
+    let is_on_one_line = page.columns >= NARROWEST_FOR_TWO_SIDES
+        && width(&name) <= names
+        && names + GAP + width(&detail) <= page.columns;
+    if is_on_one_line {
+        let between = " ".repeat(names + GAP - width(&name));
+        let detail = page.paint.paint(Style::Grey, &detail);
+        page.say(&format!("{name}{between}{detail}"));
+        return;
+    }
+    page.say_wrapped(0, None, &name);
+    page.say_wrapped(GAP, Some(Style::Grey), &detail);
+}
+
+fn write_count(page: &mut Page, (style, mark): Mark, count: usize, what: &str) {
+    if count == 0 {
+        return;
+    }
+    let mark = page.paint.paint(style, mark);
+    let count = format!("{:>COUNT_COLUMNS$}", grouped(count));
+    let count = page.paint.paint(Style::Bold, &count);
+    let mut beside = format!("{mark} {count}  ");
+    for line in page.wrapped(BESIDE_COUNT, None, what) {
+        page.say(&(beside + &line));
+        beside = " ".repeat(BESIDE_COUNT);
+    }
+}
+
+fn write_detail(page: &mut Page, count: usize, what: &str) {
+    if count > 0 {
+        let detail = format!("{} {what}", grouped(count));
+        page.say_wrapped(BESIDE_COUNT, Some(Style::Grey), &detail);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::ErrorKind;
+
+    use super::*;
+    use crate::cli::{Choices, ImageFormat, Mode, Originals};
+    use crate::convert::SideEffects;
+    use crate::scan::Subfolders;
+    use crate::terminal::text::Paint;
+
+    const fn terminal(columns: usize) -> Look {
+        Look::Terminal {
+            columns,
+            paint: Paint::Plain,
+        }
+    }
+
+    fn converted(original_place: OriginalPlace, original_size: u64, result_size: u64) -> Outcome {
+        Outcome::Converted {
+            original_place,
+            original_size,
+            result: "/Holiday (converted)/beach.jxl".into(),
+            result_size,
+            side_effects: SideEffects::default(),
+        }
+    }
+
+    fn dropped(original_size: u64, result_size: u64) -> Outcome {
+        Outcome::Dropped {
+            original_size,
+            result_size: Some(result_size),
+        }
+    }
+
+    fn folder_run<const N: usize>(ended: [(&str, Outcome); N]) -> FinishedRun {
+        let ended = ended.into_iter();
+        FinishedRun {
+            ended: ended
+                .map(|(name, outcome)| (Path::new("/Holiday").join(name), outcome))
+                .collect(),
+            folder: Some(FoundFolder {
+                choices: Choices {
+                    images: Some(ImageFormat::Jxl),
+                    mode: Mode::Fast,
+                    originals: Originals::Trash,
+                    subfolders: Subfolders::Included,
+                    videos: None,
+                },
+                closed_folders: 0,
+                path: "/Holiday".into(),
+                repositories: 0,
+                results: "/Holiday (converted)".into(),
+                unreadable_folders: Vec::new(),
+            }),
+            interruption: None,
+            is_trash_needed: false,
+            lost_folder: None,
+            time_taken: Some(Duration::from_mins(123)),
+        }
+    }
+
+    fn edited() -> Displaced {
+        Displaced::Edited {
+            result: "/Holiday/.converto/3.jxl".into(),
+            result_error: ErrorKind::AlreadyExists.into(),
+        }
+    }
+
+    fn mixed_run() -> FinishedRun {
+        let changed = Outcome::Converted {
+            original_place: OriginalPlace::Trash,
+            original_size: 5_000_000,
+            result: "/Holiday/pier.mkv".into(),
+            result_size: 1_000_000,
+            side_effects: SideEffects {
+                became_mkv: true,
+                lost_hidden_data: true,
+            },
+        };
+        let mut run = folder_run([
+            (
+                "beach.png",
+                converted(OriginalPlace::Trash, 3_000_000, 1_000_000),
+            ),
+            ("large.png", dropped(9000, 8200)),
+            ("damaged.png", Outcome::Skipped(SkipReason::Damaged)),
+            (
+                "broken.png",
+                Outcome::Failed(Failure::File(ErrorKind::StorageFull.into())),
+            ),
+            ("June/1.png", Outcome::Skipped(SkipReason::OnlyInCloud)),
+            ("June/a photo of the harbour.png", dropped(80, 80)),
+            (
+                "lost.png",
+                Outcome::Failed(Failure::NotReplaced(ReplaceError::Displaced(edited()))),
+            ),
+            ("June/2.png", Outcome::Skipped(SkipReason::OnlyInCloud)),
+            ("huge.png", Outcome::Skipped(SkipReason::NoRoom)),
+            ("pier.mov", changed),
+        ]);
+        let folder = run.folder.as_mut().unwrap();
+        folder.closed_folders = 1;
+        folder.repositories = 2;
+        folder.unreadable_folders.push(UnreadableFolder {
+            error: ErrorKind::PermissionDenied.into(),
+            path: "/Holiday/private".into(),
+        });
+        run
+    }
+
+    #[test]
+    fn a_folder_has_its_lists_first_and_its_totals_last() {
+        assert_eq!(
+            mixed_run().summary(terminal(200)).join("\n"),
+            "\
+◇  Left as they were, because the results weren't enough smaller
+│  June/a photo of the harbour.png                 the same size
+│  large.png                                       only 8% smaller
+│
+◇  Failed, and left as it was
+│  broken.png
+│    a file couldn't be read or written: no storage space
+│
+◇  Failed, and needs sorting out
+│  lost.png
+│    the result couldn't be put in place (entity already exists). The original is in its place,
+│    but it changed after it was converted, so the result was kept. It is
+│    /Holiday/.converto/3.jxl
+│
+◇  Skipped, because there wasn't enough free space
+│  huge.png
+│
+◇  Not opened, because it couldn't be read
+│  private                                         permission denied
+│
+◆  Saved 6.0 MB (75%) in 2 h 3 min
+│  8.0 MB is now 2.0 MB. Before you empty the Trash to free 8.0 MB, take out any originals of
+│  the files that failed or couldn't be repaired.
+│
+│  ✓      2  converted
+│            1 video lost a hidden data track, such as motion data
+│            1 video became MKV, which QuickTime can't open
+│  −      2  left as they were, listed above
+│  ✗      2  failed, listed above
+│  ○      4  skipped
+│            2 only in the cloud
+│            1 damaged
+│            1 too large for the free space, listed above
+│  ○      4  folders not opened
+│            1 belongs to an app, a disc, or a camcorder
+│            2 Git repositories
+│            1 couldn't be read, listed above
+└"
+        );
+    }
+
+    #[test]
+    fn every_part_of_the_summary_wraps_in_a_narrow_terminal() {
+        assert_eq!(
+            mixed_run().summary(terminal(36)).join("\n"),
+            "\
+◇  Left as they were, because the
+│  results weren't enough smaller
+│  June/a photo of the harbour.png
+│    the same size
+│  large.png
+│    only 8% smaller
+│
+◇  Failed, and left as it was
+│  broken.png
+│    a file couldn't be read or
+│    written: no storage space
+│
+◇  Failed, and needs sorting out
+│  lost.png
+│    the result couldn't be put in
+│    place (entity already exists).
+│    The original is in its place,
+│    but it changed after it was
+│    converted, so the result was
+│    kept. It is
+│    /Holiday/.converto/3.jxl
+│
+◇  Skipped, because there wasn't
+│  enough free space
+│  huge.png
+│
+◇  Not opened, because it couldn't
+│  be read
+│  private
+│    permission denied
+│
+◆  Saved 6.0 MB (75%) in 2 h 3 min
+│  8.0 MB is now 2.0 MB. Before you
+│  empty the Trash to free 8.0 MB,
+│  take out any originals of the
+│  files that failed or couldn't be
+│  repaired.
+│
+│  ✓      2  converted
+│            1 video lost a hidden
+│            data track, such as
+│            motion data
+│            1 video became MKV,
+│            which QuickTime can't
+│            open
+│  −      2  left as they were,
+│            listed above
+│  ✗      2  failed, listed above
+│  ○      4  skipped
+│            2 only in the cloud
+│            1 damaged
+│            1 too large for the
+│            free space, listed
+│            above
+│  ○      4  folders not opened
+│            1 belongs to an app, a
+│            disc, or a camcorder
+│            2 Git repositories
+│            1 couldn't be read,
+│            listed above
+└"
+        );
+    }
+
+    #[test]
+    fn a_lost_folder_is_named_as_the_reason_and_what_is_left_is_counted() {
+        let mut run = folder_run([
+            ("beach.png", converted(OriginalPlace::Kept, 3000, 1000)),
+            ("pier.png", converted(OriginalPlace::Kept, 5000, 1000)),
+            ("1.png", Outcome::NotReached),
+            ("2.png", Outcome::NotReached),
+        ]);
+        run.interruption = Some(Interruption::TargetLost);
+        run.lost_folder = Some("/Holiday".into());
+
+        assert_eq!(
+            run.summary(Look::Plain).join("\n"),
+            "\
+Stopped early, because /Holiday disappeared
+The results are 6.0 kB smaller (75%) in 2 h 3 min
+  They take up 2.0 kB, in “Holiday (converted)”. The originals were kept, so nothing is freed yet.
+
+  ✓      2  converted
+  ■      2  not reached
+
+  If its disk was disconnected, connect it. Then run converto on this folder again to do the rest."
+        );
+    }
+
+    #[test]
+    fn a_folder_that_may_be_in_the_trash_is_looked_for_before_that_is_emptied() {
+        let trashed = || ("beach.png", converted(OriginalPlace::Trash, 3000, 1000));
+        let mut finished = folder_run([trashed()]);
+        let mut interrupted = folder_run([trashed(), ("1.png", Outcome::NotReached)]);
+        interrupted.interruption = Some(Interruption::CtrlC);
+        for run in [&mut finished, &mut interrupted] {
+            run.lost_folder = Some("/Holiday".into());
+        }
+
+        assert_eq!(
+            finished.summary(Look::Plain).join("\n"),
+            "\
+Saved 2.0 kB (66%) in 2 h 3 min
+  3.0 kB is now 1.0 kB. Don't empty the Trash until “Holiday” is back where it was, with every result in it. It may be in the Trash itself. Emptying that will then free 3.0 kB.
+
+  ✓      1  converted
+
+  /Holiday has disappeared since then. If its disk was disconnected, connect it, then check that nothing is missing."
+        );
+        assert_eq!(
+            interrupted.summary(Look::Plain).join("\n"),
+            "\
+Stopped early
+Saved 2.0 kB (66%) in 2 h 3 min
+  3.0 kB is now 1.0 kB. Don't empty the Trash until “Holiday” is back where it was, with every result in it. It may be in the Trash itself. Emptying that will then free 3.0 kB.
+
+  ✓      1  converted
+  ■      1  not reached
+
+  /Holiday has disappeared since then. If its disk was disconnected, connect it. Then run converto on this folder again to do the rest."
+        );
+    }
+
+    #[test]
+    fn a_single_file_gets_a_line_or_two() {
+        for (outcome, is_trash_needed, interruption, summary) in [
+            (
+                converted(OriginalPlace::Trash, 3000, 1000),
+                false,
+                None,
+                "\
+Saved 2.0 kB (66%) in 12 s
+  beach.png became “beach.jxl”, which takes up 1.0 kB. Empty the Trash to free 3.0 kB.",
+            ),
+            (
+                converted(OriginalPlace::Trash, 3000, 1000),
+                true,
+                None,
+                "\
+Saved 2.0 kB (66%) in 12 s
+  beach.png became “beach.jxl”, which takes up 1.0 kB. Before you empty the Trash to free 3.0 kB, take out any originals of the files that failed or couldn't be repaired.",
+            ),
+            (
+                converted(OriginalPlace::Kept, 3000, 1000),
+                false,
+                Some(Interruption::TargetLost),
+                "\
+The result is 2.0 kB smaller (66%) in 12 s
+  beach.png became “beach.jxl” beside it, which takes up 1.0 kB. /Holiday has disappeared since then. If its disk was disconnected, connect it, then check that nothing is missing. The original was kept, so nothing is freed yet.",
+            ),
+            (
+                dropped(1000, 1030),
+                false,
+                None,
+                "\
+Nothing saved
+  beach.png was left as it was, because its result was 3% larger.",
+            ),
+            (
+                Outcome::NotReached,
+                false,
+                Some(Interruption::TerminalClosed),
+                "\
+Stopped early, because the terminal was closed
+  Nothing saved. beach.png wasn't converted. Run converto on this file again.",
+            ),
+            (
+                Outcome::Failed(Failure::NotReplaced(ReplaceError::Displaced(edited()))),
+                false,
+                Some(Interruption::AskedToQuit),
+                "\
+Stopped early, because converto was asked to quit
+  Nothing saved. beach.png failed: the result couldn't be put in place (entity already exists). The original is in its place, but it changed after it was converted, so the result was kept. It is /Holiday/.converto/3.jxl. Run converto on this file again.",
+            ),
+        ] {
+            let run = FinishedRun {
+                ended: vec![("/Holiday/beach.png".into(), outcome)],
+                folder: None,
+                interruption,
+                is_trash_needed,
+                lost_folder: (interruption == Some(Interruption::TargetLost))
+                    .then(|| "/Holiday".into()),
+                time_taken: Some(Duration::from_secs(12)),
+            };
+            assert_eq!(run.summary(Look::Plain).join("\n"), summary);
+        }
+    }
+}

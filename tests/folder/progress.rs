@@ -8,7 +8,10 @@ use crate::terminal::Terminal;
 
 #[test]
 fn progress_gives_way_to_the_summary_and_a_bell_even_if_the_run_is_interrupted() {
-    for (interruption, count) in [(None, "4 converted"), (Some(Signal::INT), "4 not reached")] {
+    for (interruption, count) in [
+        (None, "4  converted"),
+        (Some(Signal::INT), "4  not reached"),
+    ] {
         let mut terminal = Terminal::new();
         let mut run =
             Run::start_showing_on(terminal.user(), terminal.user(), Folder::new(), &[], "fast");
@@ -41,5 +44,5 @@ fn a_terminal_that_takes_no_output_holds_up_neither_a_file_nor_the_end() {
     run.let_encoders_through();
 
     assert!(run.end().success());
-    assert!(run.screen().contains("4 converted"));
+    assert!(run.screen().contains("4  converted"));
 }

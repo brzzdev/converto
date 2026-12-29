@@ -1,7 +1,9 @@
 use std::env;
+use std::ffi::OsStr;
 use std::fmt::Display;
 use std::hash::{BuildHasher, RandomState};
 use std::io::{self, IsTerminal, Write};
+use std::os::fd::AsFd;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::{Arc, mpsc};
@@ -12,7 +14,7 @@ use converto::cli::{Cli, Conversation};
 use converto::exec::{Exec, Installed, Signals};
 use converto::offer::Choose;
 use converto::replace::SystemTrash;
-use converto::report::{Canvas, Totals, conclude, describe_notice, list, summarise};
+use converto::report::{Canvas, Look, Totals, conclude, describe_notice, list, summarise};
 use converto::run::{RunError, preview, run};
 use converto::scan::ScanError;
 use converto::terminal::text::{Paint, printable};
@@ -28,7 +30,8 @@ fn main() -> ExitCode {
     release_on_panic();
     let cli = Cli::parse();
     let home = env::home_dir();
-    let can_draw = can_draw_on(&io::stderr(), env::var_os("TERM").as_deref());
+    let term = env::var_os("TERM");
+    let can_draw = can_draw_on(&io::stderr(), term.as_deref());
     // The standard library draws new keys for each run.
     let seed = RandomState::new().hash_one(());
     let paint = Paint::new(env::var_os("NO_COLOR").as_deref());
@@ -60,7 +63,9 @@ fn main() -> ExitCode {
         commands: &commands,
         home: home.as_deref(),
         notices,
+        paint,
         target: &cli.target,
+        term: term.as_deref(),
         trash: SystemTrash::new(
             Arc::clone(&commands),
             home.as_deref(),
@@ -108,7 +113,7 @@ fn main() -> ExitCode {
         Ok(totals) if totals.failed == 0 => ExitCode::SUCCESS,
         Ok(_) => ExitCode::from(SOME_FILES_FAILED),
         Err(error) => {
-            report_error(format_args!("the summary couldn't be written: {error}"));
+            report_error(format_args!("the output couldn't be written: {error}"));
             ExitCode::from(NEEDS_FIXING)
         }
     }
@@ -119,7 +124,9 @@ struct Start<'a> {
     commands: &'a Installed,
     home: Option<&'a Path>,
     notices: Box<dyn Write + Send>,
+    paint: Paint,
     target: &'a Path,
+    term: Option<&'a OsStr>,
     trash: SystemTrash,
 }
 
@@ -129,8 +136,16 @@ impl Start<'_> {
     fn run(mut self, canvas: Option<Canvas>) -> Ended {
         let (events, received) = mpsc::channel();
         thread::scope(|scope| {
-            let summary = scope
-                .spawn(move || summarise(&received, &mut io::stdout(), &mut self.notices, canvas));
+            let summary = scope.spawn(move || {
+                let look = || look_on(&io::stdout(), self.term, self.paint);
+                summarise(
+                    &received,
+                    &mut io::stdout(),
+                    &mut self.notices,
+                    canvas,
+                    look,
+                )
+            });
             let ended = run(
                 self.commands,
                 &self.trash,
@@ -178,10 +193,19 @@ impl Start<'_> {
         };
         if self.commands.interruption().is_none() {
             // The list matters more than what it adds up to.
-            let _ = conclude(&preview.listing, estimates, &mut screen);
+            let look = look_on(&screen, self.term, self.paint);
+            let _ = conclude(&preview.listing, estimates, look, &mut screen);
         }
         (Ok(()), listed.map(|()| Totals::default()))
     }
+}
+
+fn look_on(stream: &(impl AsFd + IsTerminal), term: Option<&OsStr>, paint: Paint) -> Look {
+    if !can_draw_on(stream, term) {
+        return Look::Plain;
+    }
+    let columns = Size::of(stream).columns;
+    Look::Terminal { columns, paint }
 }
 
 fn report_error(error: impl Display) {

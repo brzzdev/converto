@@ -549,15 +549,15 @@ fn a_video_that_would_lose_something_is_skipped_with_the_reason() {
     assert_skipped(
         &folder,
         &[
-            "1 because it's interlaced",
-            "4 because its colours aren't stored as 8-bit or 10-bit 4:2:0",
-            "1 because it has several video tracks",
-            "1 because it has closed captions inside its picture",
-            "1 because its width or height is odd, which H.265 can't store but AV1 can",
-            "1 because it has no video track",
-            "1 because its picture size changes partway",
-            "1 because the installed ffmpeg can't decode it",
-            "1 because ffprobe can't read it",
+            "1 interlaced",
+            "4 with colours that aren't stored as 8-bit or 10-bit 4:2:0",
+            "1 with several video tracks",
+            "1 with closed captions in the picture",
+            "1 with an odd width or height, which H.265 can't store but AV1 can",
+            "1 with no video track",
+            "1 with a picture size that changes partway",
+            "1 that the installed ffmpeg can't decode",
+            "1 that ffprobe can't read",
         ],
     );
 }
@@ -615,11 +615,11 @@ fn hdr_and_special_pictures_that_would_lose_something_are_skipped_with_the_reaso
     assert_skipped(
         &folder,
         &[
-            "1 because it's in HDR10+",
-            "3 because it's in a kind of Dolby Vision that would be lost",
-            "1 because it's in Dolby Vision without the screen it was made on, which H.265 needs but AV1 doesn't",
-            "3 because its colours or HDR details change partway, or are given in two different ways",
-            "6 because its picture is transparent, stereo",
+            "1 in HDR10+",
+            "3 in a kind of Dolby Vision that would be lost",
+            "1 in Dolby Vision without the screen it was made on, which H.265 needs but AV1 doesn't",
+            "3 with colours or HDR details that change partway, or disagree",
+            "6 with a transparent, stereo",
         ],
     );
 }
@@ -787,7 +787,7 @@ fn a_video_is_skipped_if_its_edits_would_be_lost() {
     for original in [slowed, commentary, joined, delayed_and_cut, waits_at_end] {
         let output = converto(&original, "h265");
         assert!(
-            text(&output.stdout).contains("skipped: an editing app changed its speed"),
+            text(&output.stdout).contains("skipped, because an editing app changed its speed"),
             "{output:?}"
         );
     }
@@ -859,7 +859,7 @@ fn a_video_that_already_compresses_well_has_to_halve() {
     let folder = Folder::new();
     for (args, name, summary) in [
         (H264, "ordinary", "became"),
-        (X265, "efficient", "wasn't enough smaller"),
+        (X265, "efficient", "wasn't shrinking enough"),
     ] {
         let original = folder.clip(args, &format!("{name}.mp4"));
         let unpadded = fs::copy(&original, folder.path("trial.mp4")).unwrap();
@@ -1041,7 +1041,7 @@ fn only_a_run_with_videos_needs_a_recent_ffmpeg() {
     }
     assert_eq!(images.status.code(), Some(0), "{images:?}");
     assert!(folder.path("Mixed (converted)/photo.jxl").exists());
-    assert!(text(&images.stdout).contains("1 converted, 0 left as they were, 0 failed, 0 skipped"));
+    assert!(text(&images.stdout).contains("✓      1  converted"));
 }
 
 #[test]

@@ -40,16 +40,14 @@ pub enum Event {
         outcome: Outcome,
         path: PathBuf,
     },
+    /// Sent after every file has ended, with the target's folder. That may have disappeared by now.
+    Finished(KnownFolder),
     /// Sent before any file ends, and only if the target is a folder.
     FolderScanned(FoundFolder),
     /// Sent after any repairs, if there may be something to convert.
     Found(Found),
     /// Sent last.
-    Interrupted {
-        cause: Interruption,
-        /// The target can disappear after another cause has already stopped the run.
-        is_target_lost: bool,
-    },
+    Interrupted(Interruption),
     /// Sent once a run is ready to convert, which it isn't if there's nothing to.
     Planned {
         images: Tally,
@@ -232,9 +230,10 @@ pub fn run(
         &work_folder,
         send,
     );
-    exec.interruption()
-        .map(|cause| interrupted(cause, &location))
-        .map(send);
+    send(Event::Finished(location.folder));
+    if let Some(interruption) = exec.interruption() {
+        send(Event::Interrupted(interruption));
+    }
     Ok(())
 }
 
@@ -283,13 +282,6 @@ fn convert_all<T: Trash>(
             send(Event::Ended { outcome, path });
         });
     });
-}
-
-fn interrupted(cause: Interruption, location: &Location) -> Event {
-    Event::Interrupted {
-        cause,
-        is_target_lost: cause == Interruption::TargetLost || !location.folder.is_there(),
-    }
 }
 
 /// What's known before the target is scanned.
