@@ -91,16 +91,20 @@ impl Page {
         self.say_lines_at(mark, &lines);
     }
 
-    /// Writes short pieces of plain text as one sentence with a mark in place of the rail.
+    /// Writes plain text as one sentence with a mark in place of the rail. Its pieces have their own
+    /// colours if they fit on one line.
     pub fn say_pieces_at(&mut self, mark: Mark, pieces: &[(Style, &str)]) {
-        let words = pieces.iter().flat_map(|(style, piece)| {
-            let words = piece.split(' ');
-            // A line can end after any word that has its own colours.
-            words.map(|word| self.paint.paint(*style, word))
-        });
-        let sentence = words.collect::<Vec<_>>().join(" ");
-        let lines = wrap(&sentence, self.columns);
-        self.say_lines_at(mark, &lines);
+        let texts: Vec<_> = pieces.iter().map(|&(_, text)| text).collect();
+        let sentence = texts.join(" ");
+        if width(&sentence) > self.columns {
+            self.say_at(mark, Some(Style::Bold), &sentence);
+            return;
+        }
+        let pieces = pieces.iter();
+        let painted: Vec<_> = pieces
+            .map(|(style, text)| self.paint.paint(*style, text))
+            .collect();
+        self.say_lines_at(mark, &[painted.join(" ")]);
     }
 
     pub fn end_rail(&mut self) {
@@ -111,10 +115,9 @@ impl Page {
 
     /// Wraps plain text to lines that leave room for an indent.
     pub fn wrapped(&self, indent: usize, style: Option<Style>, text: &str) -> Vec<String> {
-        let text = printable(text);
         let lines = match self.look {
-            Look::Plain => vec![text],
-            Look::Terminal { .. } => wrap(&text, self.columns.saturating_sub(indent)),
+            Look::Plain => vec![printable(text)],
+            Look::Terminal { .. } => wrap(text, self.columns.saturating_sub(indent)),
         };
         let Some(style) = style else {
             return lines;
