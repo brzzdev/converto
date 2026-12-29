@@ -1316,30 +1316,53 @@ mod tests {
     use crate::check::{Candidate, Efficiency, Facts};
     use crate::scan::Dimensions;
 
-    /// Has each file go to the cloud just as it would be moved.
-    struct Evicts;
+    /// Has each original go to the cloud just as it would be moved.
+    struct EvictsOriginal;
 
-    impl Trash for Evicts {
+    impl Trash for EvictsOriginal {
         fn is_available(&self, _: &Path) -> bool {
             true
         }
 
         fn put(&self, original: &Opened) -> io::Result<PathBuf> {
-            fs::set_permissions(original.path(), Permissions::from_mode(0o1000))?;
+            evict(original.path())?;
             original.check_movable()?;
             unreachable!("a file that's only in the cloud isn't movable");
         }
     }
 
-    #[test]
-    fn a_result_is_kept_if_its_original_goes_to_the_cloud_at_the_last_moment() {
-        let folder = tempfile::tempdir().unwrap();
-        let root = fs::canonicalize(folder.path()).unwrap();
-        let photo = root.join("photo.jpg");
-        fs::write(&photo, "the original").unwrap();
-        let opened = Opened::new(&photo).unwrap();
+    /// Has a result go to the cloud once its original has moved.
+    struct EvictsResult {
+        result: PathBuf,
+        trashed: PathBuf,
+    }
+
+    impl Trash for EvictsResult {
+        fn is_available(&self, _: &Path) -> bool {
+            true
+        }
+
+        fn put(&self, original: &Opened) -> io::Result<PathBuf> {
+            fs::rename(original.path(), &self.trashed)?;
+            evict(&self.result)?;
+            Ok(self.trashed.clone())
+        }
+    }
+
+    fn evict(path: &Path) -> io::Result<()> {
+        fs::set_permissions(path, Permissions::from_mode(0o1000))
+    }
+
+    /// Replaces a photo with `photo.jxl` beside it, given what makes a Trash for the result's path.
+    fn replace_photo<T: Trash>(
+        photo: &Path,
+        trash: impl FnOnce(&Path) -> T,
+    ) -> Result<(), ReplaceError> {
+        let root = photo.parent().unwrap();
+        fs::write(photo, "the original").unwrap();
+        let opened = Opened::new(photo).unwrap();
         let original_checksum = opened.checksum().unwrap();
-        let work_folder = WorkFolder::open(&root, &root).unwrap();
+        let work_folder = WorkFolder::open(root, root).unwrap();
         let unfinished = work_folder.create_unfinished().unwrap();
         fs::write(unfinished.path(), "the result").unwrap();
         let size = Dimensions {
@@ -1357,15 +1380,24 @@ mod tests {
             result_dimensions: Ok(Some(size)),
         };
         let candidate = Candidate::new(unfinished.path(), 10, 100, Efficiency::Ordinary);
+        let trash = trash(unfinished.path());
 
-        let replaced = replace(
-            &Removal::Trash(&Evicts),
+        replace(
+            &Removal::Trash(&trash),
             &candidate.unwrap().check(facts).unwrap(),
             unfinished,
             opened,
             original_checksum,
-            &root.join("photo.jxl"),
-        );
+            &photo.with_extension("jxl"),
+        )
+    }
+
+    #[test]
+    fn a_result_is_kept_if_its_original_goes_to_the_cloud_at_the_last_moment() {
+        let folder = tempfile::tempdir().unwrap();
+        let photo = fs::canonicalize(folder.path()).unwrap().join("photo.jpg");
+
+        let replaced = replace_photo(&photo, |_| EvictsOriginal);
 
         let Err(ReplaceError::Displaced(Displaced::OnlyInCloud {
             original, result, ..
@@ -1375,6 +1407,29 @@ mod tests {
         };
         assert_eq!(original, photo);
         assert_eq!(fs::read(result).unwrap(), b"the result");
+    }
+
+    #[test]
+    fn a_result_that_goes_to_the_cloud_as_it_is_put_in_place_keeps_its_record() {
+        let folder = tempfile::tempdir().unwrap();
+        let photo = fs::canonicalize(folder.path()).unwrap().join("photo.jpg");
+        let mut record = PathBuf::new();
+
+        let replaced = replace_photo(&photo, |result| {
+            record = result.with_file_name("record");
+            EvictsResult {
+                result: result.to_owned(),
+                trashed: folder.path().join("trashed.jpg"),
+            }
+        });
+
+        assert!(
+            matches!(replaced, Err(ReplaceError::ResultNotMoved(_))),
+            "{replaced:?}"
+        );
+        assert_eq!(fs::read(&photo).unwrap(), b"the original");
+        assert!(photo.with_extension("jxl").exists());
+        assert!(record.exists());
     }
 
     #[test]
