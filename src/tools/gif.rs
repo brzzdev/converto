@@ -7,17 +7,19 @@ use crate::exec::Exec;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Encoding {
+    /// Joins a frame onto the one before it only if they're exactly the same.
     Lossless,
-    /// Lossy or lossless, whichever suits each frame.
+    /// Lossy or lossless, whichever suits each frame. Also joins frames that are nearly the same.
     Mixed,
 }
 
 impl Encoding {
-    /// The encodings to choose the smallest result from.
+    /// The encodings to choose the smallest result from, starting with the one whose frames any
+    /// other has to match.
     #[must_use]
     pub const fn candidates(format: ImageFormat) -> &'static [Self] {
         match format {
-            ImageFormat::Jxl | ImageFormat::Webp => &[Self::Mixed, Self::Lossless],
+            ImageFormat::Jxl | ImageFormat::Webp => &[Self::Lossless, Self::Mixed],
             ImageFormat::JxlLossless => &[Self::Lossless],
         }
     }

@@ -200,6 +200,7 @@ fn encode_smallest(
             gif::Encoding::candidates(format),
             |_| false,
             |encoding, result| gif::encode_as_webp(exec, encoding, source.path(), result),
+            keeps_frames_of_first(),
             work_folder,
         ),
         (ImageFormat::Jxl | ImageFormat::JxlLossless, _) => smallest(
@@ -208,6 +209,7 @@ fn encode_smallest(
             |encoding, result| {
                 jxl::encode(exec, encoding, source.path(), source.metadata(), result)
             },
+            |_| Ok(true),
             work_folder,
         ),
         (ImageFormat::Webp, _) => smallest(
@@ -216,8 +218,18 @@ fn encode_smallest(
             |encoding, result| {
                 webp::encode(exec, encoding, source.path(), source.metadata(), result)
             },
+            |_| Ok(true),
             work_folder,
         ),
+    }
+}
+
+/// Accepts only files whose frames show for as long as those of the first file it's given.
+fn keeps_frames_of_first() -> impl FnMut(&Path) -> io::Result<bool> {
+    let mut first = None;
+    move |file| {
+        let frames = scan::animated_webp(file)?.map(|webp| webp.animation.frames);
+        Ok(*first.get_or_insert_with(|| frames.clone()) == frames)
     }
 }
 
@@ -225,6 +237,7 @@ fn smallest<E: Copy>(
     encodings: &[E],
     may_be_refused: impl Fn(E) -> bool,
     encode: impl Fn(E, &Path) -> Result<(), ToolFailure>,
+    mut is_acceptable: impl FnMut(&Path) -> io::Result<bool>,
     work_folder: &WorkFolder,
 ) -> Result<Encoded, Failure> {
     let mut smallest: Option<(Unfinished, u64)> = None;
@@ -235,6 +248,9 @@ fn smallest<E: Copy>(
             if !may_be_refused(encoding) {
                 other_failure = Some(failure);
             }
+            continue;
+        }
+        if !is_acceptable(file.path())? {
             continue;
         }
         let size = fs::metadata(file.path())?.len();

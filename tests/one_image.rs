@@ -24,6 +24,8 @@ mod missing;
 
 const CHOICES: [&str; 6] = ["--only", "images", "--originals", "keep", "--mode", "fast"];
 
+/// Five different pictures.
+const CLIP: &str = "testsrc2=duration=1:rate=5:size=64x64";
 /// A picture with a red corner at its top left.
 const MARKED: &str = "mandelbrot=size=320x240:start_scale=0.3,drawbox=0:0:64:48:red:fill";
 
@@ -373,14 +375,13 @@ fn frames_and_plays(webp: &Path) -> (String, String) {
 
 #[test]
 fn an_animated_gif_becomes_an_animated_webp_whichever_format_is_chosen() {
-    const MOVING: &str = "testsrc2=duration=1:rate=5:size=64x64";
     /// Five pictures, each shown by two frames in a row.
     const PAUSING: &str = "testsrc2=duration=1:rate=5:size=64x64,fps=10";
 
     let folder = Folder::new();
     for (name, clip, loops, plays) in [
-        ("endless", MOVING, "0", "0"),
-        ("once", MOVING, "-1", "1"),
+        ("endless", CLIP, "0", "0"),
+        ("once", CLIP, "-1", "1"),
         ("repeated", PAUSING, "3", "4"),
     ] {
         let args = ["-loop", loops, "-gifflags", "-transdiff"];
@@ -417,6 +418,21 @@ fn an_animated_gif_becomes_an_animated_webp_whichever_format_is_chosen() {
             fs::remove_file(result).unwrap();
         }
     }
+}
+
+#[test]
+fn an_animated_gif_keeps_frames_that_are_nearly_the_same() {
+    const FADING: &str = "nullsrc=duration=1:rate=10:size=64x64,\
+        geq=lum=100+N:cb=128:cr=128,split[a][b];[a]palettegen[p];[b][p]paletteuse=dither=none";
+
+    let folder = Folder::new();
+    let original = folder.generate(FADING, &[], "fading.gif");
+
+    let output = converto_to("webp", &original);
+
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let (frames, _) = frames_and_plays(&folder.path("fading (converted).webp"));
+    assert_eq!(frames, "10");
 }
 
 #[test]
@@ -587,14 +603,10 @@ fn contents_decide_the_type_whatever_the_extension() {
 #[test]
 fn files_that_cannot_be_converted_are_skipped_with_a_reason() {
     let folder = Folder::new();
-    folder.generate(
-        "testsrc2=duration=1:rate=5:size=64x64",
-        &["-f", "apng"],
-        "animated.png",
-    );
-    fs::hard_link(folder.jpeg("2", "linked.jpg"), folder.path("other.jpg")).unwrap();
-    let gif = folder.generate("testsrc2=duration=1:rate=5:size=64x64", &[], "cut.gif");
+    folder.generate(CLIP, &["-f", "apng"], "animated.png");
+    let gif = folder.generate(CLIP, &[], "cut.gif");
     cut_short(&gif);
+    fs::hard_link(folder.jpeg("2", "linked.jpg"), folder.path("other.jpg")).unwrap();
     fs::write(folder.path("notes.txt"), "not a picture").unwrap();
     folder.jpeg("2", "photo.bak");
     // Only the header is read, so changing its number of colours is enough.
@@ -643,8 +655,7 @@ fn files_that_suit_only_some_formats_are_skipped_for_the_others() {
     let folder = Folder::new();
     let png = folder.png(DETAILED, "picture.png");
     let png = png.to_str().unwrap();
-    let clip = "testsrc2=duration=1:rate=5:size=64x64";
-    let gif = folder.generate(clip, &[], "clip.gif");
+    let gif = folder.generate(CLIP, &[], "clip.gif");
     let gif = gif.to_str().unwrap();
     let wide = folder.generate("color=size=16384x8", &["-frames:v", "1"], "wide.png");
     let wide_clip = "color=size=16384x8:rate=2:duration=1,hue=b=t*4";
@@ -1238,9 +1249,9 @@ fn run_to(format: &str, exec: &impl Exec, original: &Path) -> Result<Outcome, Ru
 fn a_result_cut_short_by_a_tool_that_reports_success_fails() {
     let folder = Folder::new();
     let png = folder.png(DETAILED, "photo.png");
-    let gif = folder.generate("testsrc2=duration=1:rate=5:size=64x64", &[], "clip.gif");
+    let gif = folder.generate(CLIP, &[], "clip.gif");
 
-    for (original, format) in [(&png, "jxl"), (&png, "webp"), (&gif, "jxl")] {
+    for (original, format) in [(&gif, "jxl"), (&png, "jxl"), (&png, "webp")] {
         let outcome = run_to(format, &DamagedAfterEncoding(cut_short), original).unwrap();
 
         assert!(
@@ -1325,23 +1336,22 @@ fn a_missing_tool_that_the_format_or_the_original_needs_stops_the_run() {
     let name = png.to_str().unwrap();
     let webp = folder.path("photo.webp");
     tool("cwebp", &["-quiet", "-z", "0", name, "-o"], &webp);
-    let clip = "testsrc2=duration=1:rate=5:size=64x64";
-    let gif = folder.generate(clip, &[], "clip.gif");
-    let still_gif = folder.generate(clip, &["-frames:v", "1"], "still.gif");
+    let gif = folder.generate(CLIP, &[], "clip.gif");
+    let still_gif = folder.generate(CLIP, &["-frames:v", "1"], "still.gif");
     let jxl = folder.path("photo.jxl");
     tool("cjxl", &["--quiet", "-d", "0", "-e", "1", name], &jxl);
     let names = folder.names();
 
     for (original, format, tool) in [
+        (&gif, "jxl", "gif2webp"),
+        (&gif, "jxl", "webpmux"),
+        (&jxl, "webp", "djxl"),
         (&png, "jxl", "cjxl"),
         (&png, "jxl-lossless", "djxl"),
         (&png, "webp", "cwebp"),
         (&png, "webp", "webpmux"),
-        (&gif, "jxl", "gif2webp"),
-        (&gif, "jxl", "webpmux"),
         (&still_gif, "webp", "gif2webp"),
         (&webp, "jxl", "dwebp"),
-        (&jxl, "webp", "djxl"),
     ] {
         let error = run_to(format, &Without(tool), original).unwrap_err();
         assert!(matches!(error, RunError::Tool(_)), "{error}");

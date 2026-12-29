@@ -27,7 +27,7 @@ pub fn is_signature(start: &[u8]) -> bool {
 pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>> {
     Ok(Gif::read(reader)?.map(|gif| Image::Gif {
         dimensions: gif.dimensions,
-        motion: if gif.frames.len() > 1 {
+        motion: if gif.animation.frames.len() > 1 {
             Motion::Animated
         } else {
             Motion::Still
@@ -36,14 +36,7 @@ pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>>
 }
 
 pub fn read_animation(reader: &mut (impl Read + Seek)) -> io::Result<Option<Animation>> {
-    Ok(Gif::read(reader)?.map(|gif| Animation {
-        frames: gif.frames,
-        plays: match gif.repeats {
-            None => 1,
-            Some(0) => 0,
-            Some(repeats) => repeats.saturating_add(1),
-        },
-    }))
+    Ok(Gif::read(reader)?.map(|gif| gif.animation))
 }
 
 pub fn read_metadata(reader: &mut (impl Read + Seek)) -> io::Result<Vec<(MetadataKind, Vec<u8>)>> {
@@ -51,12 +44,9 @@ pub fn read_metadata(reader: &mut (impl Read + Seek)) -> io::Result<Vec<(Metadat
 }
 
 struct Gif {
+    animation: Animation,
     dimensions: Dimensions,
-    /// How long each frame shows, in milliseconds.
-    frames: Vec<u32>,
     metadata: Vec<(MetadataKind, Vec<u8>)>,
-    /// How many times it plays again after the first, or 0 if it never stops.
-    repeats: Option<u16>,
 }
 
 impl Gif {
@@ -69,13 +59,15 @@ impl Gif {
         reader.seek_relative(colour_table_length(flags))?;
 
         let mut gif = Self {
+            animation: Animation {
+                frames: Vec::new(),
+                plays: 1,
+            },
             dimensions: Dimensions {
                 height: u16::from_le_bytes([h1, h2]).into(),
                 width: u16::from_le_bytes([w1, w2]).into(),
             },
-            frames: Vec::new(),
             metadata: Vec::new(),
-            repeats: None,
         };
         let mut milliseconds = 0;
         while let Some([kind]) = read_array(reader)? {
@@ -103,16 +95,16 @@ impl Gif {
                         break;
                     };
                     reader.seek_relative(colour_table_length(flags) + CODE_SIZE_LENGTH)?;
-                    if !skip_blocks(reader)? {
+                    if read_blocks(reader)?.is_none() {
                         break;
                     }
                     if milliseconds <= LONGEST_IGNORED {
                         milliseconds = DEFAULT_MILLISECONDS;
                     }
-                    gif.frames.push(milliseconds);
+                    gif.animation.frames.push(milliseconds);
                     milliseconds = 0;
                 }
-                TRAILER if !gif.frames.is_empty() => return Ok(Some(gif)),
+                TRAILER if !gif.animation.frames.is_empty() => return Ok(Some(gif)),
                 _ => break,
             }
         }
@@ -123,7 +115,11 @@ impl Gif {
         let (kind, contents) = match name {
             b"ANIMEXTS1.0" | b"NETSCAPE2.0" => {
                 if let Some(&[1, r1, r2, ..]) = blocks.first().map(Vec::as_slice) {
-                    self.repeats = Some(u16::from_le_bytes([r1, r2]));
+                    // A GIF stores how often it plays again after the first time.
+                    self.animation.plays = match u16::from_le_bytes([r1, r2]) {
+                        0 => 0,
+                        repeats => repeats.saturating_add(1),
+                    };
                 }
                 return;
             }
@@ -169,15 +165,4 @@ fn read_blocks(reader: &mut impl Read) -> io::Result<Option<Vec<Vec<u8>>>> {
         blocks.push(block);
     }
     Ok(None)
-}
-
-/// Gives false if the file ends first.
-fn skip_blocks(reader: &mut (impl Read + Seek)) -> io::Result<bool> {
-    while let Some([length]) = read_array(reader)? {
-        if length == 0 {
-            return Ok(true);
-        }
-        reader.seek_relative(length.into())?;
-    }
-    Ok(false)
 }

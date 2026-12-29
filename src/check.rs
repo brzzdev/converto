@@ -116,6 +116,7 @@ impl Animations {
 /// Whether each frame of a result shows for as long as its original did. `gif2webp` joins a frame
 /// that looks the same as the one before it onto that one, so a frame may stand for several.
 fn keeps_frames(original: &[u32], result: &[u32]) -> bool {
+    let is_animated = result.len() > 1;
     let mut originals = original.iter().map(|&shown| u64::from(shown));
     let all_match = result.iter().map(|&shown| u64::from(shown)).all(|shown| {
         let mut joined = 0;
@@ -125,9 +126,9 @@ fn keeps_frames(original: &[u32], result: &[u32]) -> bool {
             };
             joined += next;
         }
-        joined == shown
+        shown > 0 && joined == shown
     });
-    all_match && originals.next().is_none()
+    is_animated && all_match && originals.next().is_none()
 }
 
 /// A result that passed every check. Only this module can make one.
@@ -245,6 +246,8 @@ mod tests {
                 ..animation.clone()
             })),
             frames(&[]),
+            frames(&[220]),
+            frames(&[100, 0, 50, 70]),
             frames(&[100, 50]),
             frames(&[100, 50, 70, 70]),
             frames(&[100, 120, 70]),
