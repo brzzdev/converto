@@ -5,11 +5,11 @@ use super::plan_with_tools;
 use super::planner::{Planner, Toolbox};
 use crate::check::FailedCheck;
 use crate::cli::{Choices, Cloud};
-use crate::convert::{Failure, Outcome, Stage, skipped_unless_interrupted};
+use crate::convert::{Failure, Outcome, Stage};
 use crate::exec::Exec;
 use crate::plan::{Conversion, Destination, SkipReason, Taken, VideoConversion};
 use crate::scan::{Contents, ScannedFile};
-use crate::space::{Disk, Room, Space};
+use crate::space::Space;
 use crate::tools::download::download;
 
 /// Plans each file that was only in the cloud once it has been downloaded, around those before it.
@@ -17,6 +17,8 @@ pub struct Arrivals<'a, E> {
     choices: Choices,
     destination: &'a Destination,
     pub exec: &'a E,
+    /// On the disk that files download to, which can be another than the results go on.
+    room: Space<'a>,
     taken: Mutex<Taken>,
     tools: &'a Toolbox<'a, E>,
 }
@@ -57,36 +59,41 @@ impl<'a, E: Exec> Arrivals<'a, E> {
             },
             destination,
             exec: tools.exec,
+            room: Space::new(destination.originals()),
             taken: Mutex::new(taken),
             tools,
         }
     }
 
-    /// Downloads a file if there's room for it, or gives what became of it instead.
-    /// Calls `start` once there's room, or never will be.
+    /// Downloads a file if there's room for it, or gives what became of it instead. Calls `start` once
+    /// there's room, or never will be, and again once the file has been downloaded.
     pub fn bring(
         &self,
         space: &Space,
         file: ScannedFile,
-        start: impl FnOnce(),
+        start: impl Fn(),
         move_on: impl Fn(Stage),
     ) -> Result<Planned, Outcome> {
-        let set_aside = space.set_aside(space_needed(&file));
+        let size = file.stamp.size;
+        let set_aside = space
+            .set_aside(space_needed(&file))
+            .and_then(|space| Some((space, self.room.set_aside(size)?)));
         start();
-        // The results can go on another disk than the one it downloads to.
-        let disk = Disk::around(self.destination.originals());
-        let fits = disk.is_none_or(|disk| disk.room_for(file.stamp.size, 0) == Room::Enough);
-        let Some(set_aside) = set_aside.filter(|_| fits) else {
-            return Err(skipped_unless_interrupted(self.exec, SkipReason::NoRoom));
+        if self.exec.interruption().is_some() {
+            return Err(Outcome::NotReached);
+        }
+        let Some(set_aside) = set_aside else {
+            return Err(Outcome::Skipped(SkipReason::NoRoom));
         };
         // Something else in its place, such as a link, could lead to a file that nobody chose.
         if !file.is_unchanged().map_err(failed)? {
             return Err(failed(FailedCheck::OriginalChanged));
         }
         move_on(Stage::Downloading);
-        download(self.exec, &file.path, file.stamp.size).map_err(failed)?;
+        download(self.exec, &file.path, size).map_err(failed)?;
         // It takes up its own space now, and converting it sets aside more.
         drop(set_aside);
+        start();
 
         let planned = self.plan(file.path);
         // An interruption stops the tools that planning goes by.

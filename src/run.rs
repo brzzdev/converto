@@ -6,7 +6,7 @@ use std::{fs, io, mem, thread};
 use thiserror::Error;
 
 use crate::cli::{Choices, Cloud, Originals};
-use crate::convert::{Failure, Outcome, Stage, convert, convert_video, skipped_unless_interrupted};
+use crate::convert::{Failure, Outcome, Stage, convert, convert_video};
 use crate::exec::{Exec, Interruption};
 use crate::known_folder::KnownFolder;
 use crate::measure::Estimator;
@@ -65,8 +65,9 @@ pub enum Event {
     Repaired(Repair),
     /// Sent just after what was found.
     SpaceIsLow(LowSpace),
-    /// Sent for each file in a batch once there's room for it, or never will be, and again for one
-    /// that had to be downloaded first. A file that was skipped beforehand isn't in one.
+    /// Sent for each file in a batch once there's room for it, or never will be, and again once one
+    /// that was only in the cloud has been downloaded. A file that was skipped beforehand isn't in
+    /// a batch.
     Started {
         kind: Kind,
         path: PathBuf,
@@ -277,6 +278,7 @@ fn convert_all<E: Exec, T: Trash>(
             let path = path.clone();
             send(Event::Progressed { path, stage });
         };
+        let is_here = matches!(turn, Turn::Convert(_));
         let outcome = unless_interrupted(exec, location, || {
             let planned = match turn {
                 Turn::Convert(planned) => *planned,
@@ -291,9 +293,14 @@ fn convert_all<E: Exec, T: Trash>(
                 turn.expect("converting a video doesn't panic")
             });
             let set_aside = space.set_aside(planned.space_needed());
-            start();
+            if is_here {
+                start();
+            }
+            if exec.interruption().is_some() {
+                return Outcome::NotReached;
+            }
             if set_aside.is_none() {
-                return skipped_unless_interrupted(exec, SkipReason::NoRoom);
+                return Outcome::Skipped(SkipReason::NoRoom);
             }
             match planned {
                 Planned::Image(image) => convert(exec, image, work_folder, removal, reason_since),

@@ -173,16 +173,23 @@ fn list(folder: &Path, is_wanted: impl Fn(&Path) -> bool) -> io::Result<Vec<Path
 
 /// Goes by the contents of a file whose extension doesn't tell, but not if that would download it.
 fn is_picture(path: &Path) -> bool {
+    is_readable(path) && scan::is_picture(path).unwrap_or_default()
+}
+
+fn is_readable(path: &Path) -> bool {
     matches!(
         Unread::check(path),
         Ok(None | Some(Unread::SeveralHardLinks))
-    ) && scan::is_picture(path).unwrap_or_default()
+    )
 }
 
 fn is_movie(path: &Path, scanned: Option<Contents>) -> bool {
     match scanned {
         Some(Contents::Video(_)) => true,
         Some(contents) if contents.is_picture() => false,
+        None if Extension::of(path) == Extension::Missing => {
+            is_readable(path) && matches!(scan::identify(path), Ok(Contents::Video(_)))
+        }
         _ => Extension::of(path) == Extension::Common(Kind::Video),
     }
 }
