@@ -1,8 +1,8 @@
 use std::env;
-use std::fs;
+use std::fs::{self, DirBuilder};
 use std::io;
 use std::ops::ControlFlow;
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{DirBuilderExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -152,6 +152,9 @@ impl<E: Exec> Sampler<'_, E> {
 /// Another name for a tool's standard output. `heif-dec` writes only to a path that ends in a format's
 /// extension.
 pub struct PngStdout {
+    /// Holds nothing else, because `heif-dec` writes numbered files beside it if there are several
+    /// pictures.
+    folder: PathBuf,
     link: PathBuf,
 }
 
@@ -159,15 +162,17 @@ impl PngStdout {
     pub fn new() -> io::Result<Self> {
         static NUMBER: AtomicUsize = AtomicUsize::new(0);
         let number = NUMBER.fetch_add(1, Ordering::Relaxed);
-        let name = format!("converto-{}-{number}.png", std::process::id());
-        let link = env::temp_dir().join(name);
-        symlink("/dev/stdout", &link)?;
-        Ok(Self { link })
+        let folder = env::temp_dir().join(format!("converto-{}-{number}", std::process::id()));
+        DirBuilder::new().mode(0o700).create(&folder)?;
+        let link = folder.join("stdout.png");
+        let stdout = Self { folder, link };
+        symlink("/dev/stdout", &stdout.link)?;
+        Ok(stdout)
     }
 }
 
 impl Drop for PngStdout {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.link);
+        let _ = fs::remove_dir_all(&self.folder);
     }
 }
