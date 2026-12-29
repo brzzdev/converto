@@ -3,6 +3,10 @@ use std::io::{self, BufRead, ErrorKind, Write};
 use crate::random::Random;
 use crate::scan::{Dimensions, Orientation};
 
+mod exact;
+
+pub use exact::{ExactComparison, read_png};
+
 /// Longer than any header the decoders write.
 const LONGEST_HEADER: usize = 256;
 
@@ -156,6 +160,17 @@ impl Picture {
         (header.file_length() == bytes.len() as u64).then_some(Self { bytes, header })
     }
 
+    /// Gives red, green, blue, and alpha with 16 bits each.
+    fn pixel(&self, column: u32, row: u32) -> [u16; 4] {
+        self.header.with_every_channel(self.stored(column, row))
+    }
+
+    fn stored(&self, column: u32, row: u32) -> &[u8] {
+        let index = row as usize * self.header.dimensions.width as usize + column as usize;
+        let start = self.header.length + index * self.header.bytes_per_pixel;
+        &self.bytes[start..][..self.header.bytes_per_pixel]
+    }
+
     pub fn write_upright(
         &self,
         orientation: Orientation,
@@ -163,15 +178,12 @@ impl Picture {
     ) -> io::Result<()> {
         let stored = self.header.dimensions;
         let upright = stored.displayed(orientation);
-        let pixels = &self.bytes[self.header.length..];
-        let pixel_length = self.header.bytes_per_pixel;
 
         write_header_for(&self.bytes[..self.header.length], upright, output)?;
         for row in 0..upright.height {
             for column in 0..upright.width {
                 let (column, row) = orientation.stored_pixel(column, row, stored);
-                let index = row as usize * stored.width as usize + column as usize;
-                output.write_all(&pixels[index * pixel_length..][..pixel_length])?;
+                output.write_all(self.stored(column, row))?;
             }
         }
         Ok(())
@@ -373,11 +385,6 @@ impl<R: BufRead> Comparison<R> {
             self.compared += 1;
         }
         Ok(())
-    }
-
-    /// Gives nothing if any pixels are missing.
-    pub fn dimensions(&self) -> Option<Dimensions> {
-        self.result.dimensions()
     }
 
     pub fn matches(&self) -> bool {

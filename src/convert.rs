@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use thiserror::Error;
 
-use crate::check::{Animations, Candidate, Checked, Colours, Efficiency, Facts, FailedCheck};
+use crate::check::{Animations, Candidate, Checked, Efficiency, Facts, FailedCheck, Likeness};
 use crate::cli::ImageFormat;
 use crate::exec::Exec;
 use crate::plan::{Conversion, SkipReason};
@@ -94,6 +94,8 @@ pub enum Failure {
     NotPutInPlace(io::Error),
     #[error(transparent)]
     NotReplaced(#[from] ReplaceError),
+    #[error("its pixels couldn't be read, so the result couldn't be compared with them")]
+    Pixels(#[from] png::DecodingError),
     #[error(transparent)]
     Tool(#[from] ToolFailure),
     #[error(transparent)]
@@ -146,23 +148,27 @@ fn encode_and_check(
     };
 
     let result_checksum = replace::checksum(result)?;
-    let compared =
-        encoded
-            .converted
-            .as_ref()
-            .unwrap_or(&source)
-            .compare(exec, result, work_folder)?;
+    let expected_pixels = if encoded.is_lossless_jxl {
+        source::expected_pixels(exec, image, &original.path)?
+    } else {
+        None
+    };
+    let encoded_source = encoded.converted.as_ref().unwrap_or(&source);
+    let compared = encoded_source.compare(exec, result, expected_pixels, work_folder)?;
     // Their other files take up space that the checks may need.
     drop(encoded.converted);
     let added_xmp = source.into_added_xmp();
-    let (animations, colours, result_dimensions) = if is_gif_to_webp {
-        let (animations, dimensions) =
-            read_back_from_gif(exec, image, &original.path, result, work_folder)?;
-        (animations, Colours::Same, dimensions)
+    let (colours, pixels) = compared
+        .as_ref()
+        .map_or((Likeness::Same, Likeness::Same), |compared| {
+            (compared.colours, compared.pixels)
+        });
+    let (animations, result_dimensions) = if is_gif_to_webp {
+        read_back_from_gif(exec, image, &original.path, result, work_folder)?
     } else if let Some(compared) = compared {
-        (None, compared.colours, compared.dimensions)
+        (None, compared.dimensions)
     } else {
-        (None, Colours::Same, tools::decode(exec, format, result))
+        (None, tools::decode(exec, format, result))
     };
     let original_is_complete = match image {
         Image::Jpeg { .. } => scan::jpeg_reaches_end_marker(&original.path)?,
@@ -187,6 +193,7 @@ fn encode_and_check(
         original_dimensions: image.dimensions(),
         original_is_complete,
         original_is_unchanged: opened.is_unchanged()?,
+        pixels,
         result_checksum,
         result_dimensions: result_dimensions.map_err(|failure| failure.to_string()),
     };
@@ -370,6 +377,7 @@ struct Attempt {
     /// What it was made from instead of the source, if macOS would have misread that.
     converted: Option<Source>,
     file: Unfinished,
+    is_lossless_jxl: bool,
 }
 
 impl Attempt {
@@ -377,6 +385,7 @@ impl Attempt {
         Self {
             converted: None,
             file,
+            is_lossless_jxl: false,
         }
     }
 }
@@ -384,6 +393,7 @@ impl Attempt {
 struct Encoded {
     converted: Option<Source>,
     file: Unfinished,
+    is_lossless_jxl: bool,
     /// Why another encoding of the same original failed, if it shouldn't have.
     other_failure: Option<Failure>,
     size: u64,
@@ -468,7 +478,10 @@ fn encode_as_jxl(
         add_xmp_if_still_exact(exec, source.path(), xmp, file.path(), work_folder)?;
     }
     if !encoding.is_lossy() {
-        return Ok(Some(Attempt::from_source(file)));
+        return Ok(Some(Attempt {
+            is_lossless_jxl: true,
+            ..Attempt::from_source(file)
+        }));
     }
 
     let (coordinates, gamma) = match source.reading_of(file.path())? {
@@ -499,7 +512,7 @@ fn encode_as_jxl(
     encode(jxl::Encoding::Lossy, &converted, &file)?;
     Ok(Some(Attempt {
         converted: Some(converted),
-        file,
+        ..Attempt::from_source(file)
     }))
 }
 
@@ -562,13 +575,19 @@ fn smallest<E: Copy, T: PartialEq>(
         }
     }
 
-    let Some((Attempt { converted, file }, size)) = smallest else {
+    let Some((attempt, size)) = smallest else {
         return Err(other_failure
             .expect("the first file matches itself, and one encoding gives a file or a failure"));
     };
+    let Attempt {
+        converted,
+        file,
+        is_lossless_jxl,
+    } = attempt;
     Ok(Encoded {
         converted,
         file,
+        is_lossless_jxl,
         other_failure,
         size,
     })

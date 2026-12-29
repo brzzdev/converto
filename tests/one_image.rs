@@ -419,6 +419,7 @@ fn a_webp_is_the_smaller_of_lossy_and_lossless() {
 fn lossless_jpeg_xl_keeps_every_pixel_and_a_whole_jpeg() {
     let folder = Folder::new();
     let png = folder.png(DETAILED, "from-png.png");
+    insert_png_chunk(&png, b"sBIT", &[5, 6, 5]);
     let png_name = png.to_str().unwrap();
     let pixels = folder.path("pixels.webp");
     tool("cwebp", &["-quiet", "-z", "0", png_name, "-o"], &pixels);
@@ -1413,6 +1414,7 @@ fn a_grey_png_with_transparency_becomes_a_jpeg_xl_with_colours() {
             Some((b"tRNS", clear_and_deep)),
         ),
         ("deep", 2, u16::MAX, None),
+        ("fewer bits named", 2, 255, Some((b"sBIT", &[5, 5]))),
         ("plain", 2, 255, None),
         ("profile", 2, 255, Some((b"iCCP", &profile))),
     ] {
@@ -1614,6 +1616,45 @@ fn a_result_whose_gamma_was_not_converted_properly_fails() {
             "{mistake}: {outcome:?}"
         );
         assert_eq!(folder.names(), names);
+    }
+}
+
+#[test]
+fn a_lossless_result_with_a_single_wrong_pixel_fails() {
+    let folder = Folder::new();
+    let png = folder.png(FLAT, "from-png.png");
+    let webp = folder.path("from-webp.webp");
+    let args = ["-quiet", "-z", "0", png.to_str().unwrap(), "-o"];
+    tool("cwebp", &args, &webp);
+    let one_step_off = "geq=r='r(X,Y)':g='g(X,Y)':b='abs(b(X,Y)-eq(X,9)*eq(Y,7))'";
+    let picture = format!("movie={},format=gbrp,{one_step_off}", png.display());
+    let wrong = folder.png(&picture, "wrong.png");
+    let change_a_pixel = |result: &Path| {
+        let described = Command::new("jxlinfo").arg(result).output().unwrap();
+        if text(&described.stdout).contains("(possibly) lossless") {
+            let args = ["--quiet", "-d", "0", wrong.to_str().unwrap()];
+            tool("cjxl", &args, result);
+        }
+    };
+
+    for (original, format) in [
+        (&png, "jxl"),
+        (&png, "jxl-lossless"),
+        (&webp, "jxl-lossless"),
+    ] {
+        let outcome = run_to(format, &DamagedAfterEncoding(change_a_pixel), original).unwrap();
+
+        assert!(
+            matches!(
+                outcome,
+                Outcome::Failed(Failure::Check(FailedCheck::Pixels))
+            ),
+            "{original:?} to {format}: {outcome:?}"
+        );
+        assert_eq!(
+            folder.names(),
+            ["from-png.png", "from-webp.webp", "wrong.png"]
+        );
     }
 }
 

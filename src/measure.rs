@@ -347,7 +347,19 @@ impl<E: Exec> Subject<'_, E> {
         } else {
             let metadata_size = File::open(path)
                 .and_then(|file| scan::metadata_size(&mut BufReader::new(file), image));
-            (Sample::Original(path), metadata_size)
+            let with_every_bit = match image {
+                Image::Png { .. } => scan::png_with_every_bit(path),
+                _ => Ok(None),
+            };
+            let pixels = match with_every_bit {
+                Ok(Some(png)) => {
+                    decoded = png;
+                    Sample::InMemory(&decoded)
+                }
+                Ok(None) => Sample::Original(path),
+                Err(_) => return Ok(Pixels::Refused),
+            };
+            (pixels, metadata_size)
         };
         let Ok(metadata_size) = metadata_size else {
             return Ok(Pixels::Refused);

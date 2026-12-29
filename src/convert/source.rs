@@ -3,7 +3,7 @@ use std::io::{self, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use super::{Decoded, Failure};
-use crate::check::Colours;
+use crate::check::Likeness;
 use crate::cli::ImageFormat;
 use crate::exec::Exec;
 use crate::plan::Conversion;
@@ -12,7 +12,7 @@ use crate::scan::{
     self, Coordinates, Image, ImageColours, JpegXmp, JxlColours, JxlCurve, JxlReading,
     MetadataKind, Orientation,
 };
-use crate::tools::pam::{Comparison, Converter};
+use crate::tools::pam::{self, Comparison, Converter, ExactComparison, Measure};
 use crate::tools::{Tool, ToolFailure, heif, jxl, webp};
 
 /// What an encoder reads: the original, or a copy in a form that the encoder understands.
@@ -94,8 +94,9 @@ pub struct AddedXmp {
 }
 
 pub struct Compared {
-    pub colours: Colours,
+    pub colours: Likeness,
     pub dimensions: Decoded,
+    pub pixels: Likeness,
 }
 
 impl Source {
@@ -290,54 +291,107 @@ impl Source {
         })
     }
 
-    /// Decodes a whole result and compares its pixels, if they had to be converted to sRGB's curve.
-    /// `djxl` converts the misread result by itself, so a mistake in converto's own conversion shows.
+    /// Decodes a whole result, and compares it with any pixels given and any that were converted to
+    /// sRGB's curve.
     pub fn compare(
         &self,
         exec: &impl Exec,
         result: &Path,
+        mut exact: Option<ExactComparison>,
         work_folder: &WorkFolder,
     ) -> Result<Option<Compared>, Failure> {
-        let Some(Converted {
-            coordinates,
-            misread,
-        }) = &self.converted
-        else {
-            return Ok(None);
+        let mut converted = match &self.converted {
+            Some(converted) => Some(self.compare_with(exec, converted, work_folder)?),
+            None if exact.is_none() => return Ok(None),
+            None => None,
         };
+
+        let mut measure = Measure::default();
+        let mut read = Ok(());
+        let decoded = jxl::decode_to_pam(exec, result, &mut |bytes| {
+            measure.add(bytes);
+            if let Some(exact) = &mut exact {
+                exact.add(bytes);
+            }
+            if let Some(converted) = &mut converted
+                && read.is_ok()
+            {
+                read = converted.add(bytes);
+            }
+        });
+        read?;
+        let has_right_colours = match (&self.converted, converted) {
+            (Some(Converted { coordinates, .. }), Some(converted)) => {
+                let has_coordinates = matches!(
+                    scan::jxl_colours(result)?,
+                    Some(JxlColours::Described { coordinates: Some(described), curve: JxlCurve::Srgb })
+                        if described.look_the_same_as(coordinates)
+                );
+                converted.matches() && has_coordinates
+            }
+            _ => true,
+        };
+        Ok(Some(Compared {
+            colours: likeness(has_right_colours),
+            dimensions: decoded.map(|()| measure.dimensions()),
+            pixels: likeness(exact.is_none_or(|exact| exact.is_same())),
+        }))
+    }
+
+    /// `djxl` converts the misread result by itself, so a mistake in converto's own conversion shows.
+    fn compare_with(
+        &self,
+        exec: &impl Exec,
+        converted: &Converted,
+        work_folder: &WorkFolder,
+    ) -> Result<Comparison<BufReader<File>>, Failure> {
         let mut converted_by_djxl = None;
-        if let Some(misread) = misread {
+        if let Some(misread) = &converted.misread {
             let pam = work_folder.create_unfinished()?;
-            let colour_space = jxl::colour_space_with_srgb_curve(coordinates);
+            let colour_space = jxl::colour_space_with_srgb_curve(&converted.coordinates);
             jxl::decode_to_pam_with_colours(exec, misread.path(), &colour_space, pam.path())?;
             converted_by_djxl = Some(pam);
         }
         let expected = converted_by_djxl
             .as_ref()
             .map_or(self.path(), Unfinished::path);
-        let mut comparison = Comparison::new(BufReader::new(File::open(expected)?))?;
-        let mut read = Ok(());
-        let decoded = jxl::decode_to_pam(exec, result, &mut |bytes| {
-            if read.is_ok() {
-                read = comparison.add(bytes);
-            }
-        });
-        read?;
-        let has_coordinates = matches!(
-            scan::jxl_colours(result)?,
-            Some(JxlColours::Described { coordinates: Some(described), curve: JxlCurve::Srgb })
-                if described.look_the_same_as(coordinates)
-        );
-        let is_same = comparison.matches() && has_coordinates;
-        Ok(Some(Compared {
-            colours: if is_same {
-                Colours::Same
-            } else {
-                Colours::Different
-            },
-            dimensions: decoded.map(|()| comparison.dimensions()),
-        }))
+        Ok(Comparison::new(BufReader::new(File::open(expected)?))?)
     }
+}
+
+const fn likeness(is_same: bool) -> Likeness {
+    if is_same {
+        Likeness::Same
+    } else {
+        Likeness::Different
+    }
+}
+
+/// Reads the pixels that a lossless JPEG XL should have, if its original is a PNG or WebP. They come
+/// from the original itself, so that nothing lost in making a copy goes unnoticed.
+pub fn expected_pixels(
+    exec: &impl Exec,
+    image: Image,
+    original: &Path,
+) -> Result<Option<ExactComparison>, Failure> {
+    let (picture, orientation, gamma) = match image {
+        Image::Png {
+            jxl_reading,
+            orientation,
+            ..
+        } => {
+            let gamma = match jxl_reading {
+                JxlReading::Misread { gamma, .. } => Some(gamma),
+                _ => None,
+            };
+            (pam::read_png(original)?, orientation, gamma)
+        }
+        Image::WebP { orientation, .. } => {
+            (webp::decode_picture(exec, original)?, orientation, None)
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(ExactComparison::new(picture, orientation, gamma)))
 }
 
 fn write_each(
@@ -346,11 +400,7 @@ fn write_each(
 ) -> io::Result<Vec<(MetadataKind, Unfinished)>> {
     metadata
         .into_iter()
-        .map(|(kind, contents)| {
-            let file = work_folder.create_unfinished()?;
-            fs::write(file.path(), contents)?;
-            Ok((kind, file))
-        })
+        .map(|(kind, contents)| Ok((kind, write(&contents, work_folder)?)))
         .collect()
 }
 
@@ -405,15 +455,20 @@ fn prepare_png(
     reading: JxlReading,
     work_folder: &WorkFolder,
 ) -> Result<Prepared, Failure> {
+    let with_every_bit = scan::png_with_every_bit(original)?
+        .map(|png| write(&png, work_folder))
+        .transpose()?;
+    let original = with_every_bit.as_ref().map_or(original, Unfinished::path);
     let copying = match reading {
         JxlReading::Misread { gamma, .. } => Copying::FromGamma(gamma),
         JxlReading::DependsOnProfile
         | JxlReading::MisreadWithCoordinates
         | JxlReading::ReadProperly => {
-            return Ok((None, Vec::new()));
+            return Ok((with_every_bit, Vec::new()));
         }
         JxlReading::OfSrgb => {
-            let copy = copy_marked_as_srgb(original, work_folder)?;
+            // macOS shows a JPEG XL too bright if it holds sRGB's gamma instead of its name.
+            let copy = write(&scan::png_marked_as_srgb(original)?, work_folder)?;
             return Ok((Some(copy), Vec::new()));
         }
         JxlReading::Unseen(ImageColours::Profile | ImageColours::Undescribed) => {
@@ -519,11 +574,10 @@ fn reset_orientation(metadata: &mut Metadata) {
     }
 }
 
-/// macOS shows a JPEG XL too bright if it holds sRGB's gamma instead of its name.
-fn copy_marked_as_srgb(original: &Path, work_folder: &WorkFolder) -> io::Result<Unfinished> {
-    let copy = work_folder.create_unfinished()?;
-    fs::write(copy.path(), scan::png_marked_as_srgb(original)?)?;
-    Ok(copy)
+fn write(contents: &[u8], work_folder: &WorkFolder) -> io::Result<Unfinished> {
+    let file = work_folder.create_unfinished()?;
+    fs::write(file.path(), contents)?;
+    Ok(file)
 }
 
 /// Copies the pixels the right way up, and resets the rotation tag, because some browsers ignore
