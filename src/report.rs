@@ -76,9 +76,7 @@ pub fn summarise(
             Event::Progressed { .. } | Event::Started { .. } => {}
             Event::Repaired(repair) => {
                 not_repaired += usize::from(!repair.is_made());
-                if repair.may_need_trash() {
-                    trash_need = TrashNeed::ForFailedFiles;
-                }
+                is_trash_needed |= repair.may_need_trash();
                 notice(&describe_repair(&repair));
             }
             Event::Found(found) => notice(&format!("{}.", describe_found(&found))),
@@ -333,38 +331,5 @@ fn length_of_time(time: Duration) -> String {
         let days = hours / 24;
         let unit = if days == 1 { "day" } else { "days" };
         format!("{days} {unit} {} h", hours % 24)
-    }
-
-    #[test]
-    fn the_trash_is_not_to_be_emptied_while_the_results_are_out_of_reach() {
-        let (events, received) = mpsc::channel();
-        for event in [
-            Event::Ended {
-                outcome: Outcome::Converted {
-                    original_place: OriginalPlace::Trash,
-                    original_size: 3000,
-                    result: "/Holiday/a.jxl".into(),
-                    result_size: 1000,
-                    side_effects: SideEffects::default(),
-                },
-                path: "/Holiday/a.png".into(),
-            },
-            Event::Interrupted {
-                cause: Interruption::CtrlC,
-                is_target_lost: true,
-            },
-        ] {
-            events.send(event).unwrap();
-        }
-        drop(events);
-
-        let mut output = Vec::new();
-        summarise(&received, &mut output, &mut Vec::new(), None).unwrap();
-
-        let output = str::from_utf8(&output).unwrap();
-        assert!(
-            output.contains("Don't empty the Trash until the disk is back"),
-            "{output}"
-        );
     }
 }

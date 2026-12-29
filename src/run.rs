@@ -47,11 +47,7 @@ pub enum Event {
     /// Sent after any repairs, if there may be something to convert.
     Found(Found),
     /// Sent last.
-    Interrupted {
-        cause: Interruption,
-        /// The target can disappear after another cause has already stopped the run.
-        is_target_lost: bool,
-    },
+    Interrupted(Interruption),
     /// Sent once a run is ready to convert, which it isn't if there's nothing to.
     Planned {
         images: Tally,
@@ -286,13 +282,6 @@ fn convert_all<T: Trash>(
             send(Event::Ended { outcome, path });
         });
     });
-}
-
-fn interrupted(cause: Interruption, location: &Location) -> Event {
-    Event::Interrupted {
-        cause,
-        is_target_lost: cause == Interruption::TargetLost || !location.folder.is_there(),
-    }
 }
 
 /// What's known before the target is scanned.
