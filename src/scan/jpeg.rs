@@ -6,7 +6,6 @@ pub const SIGNATURE: [u8; 3] = [0xFF, 0xD8, 0xFF];
 
 const APP1: u8 = 0xE1;
 const END_OF_IMAGE: u8 = 0xD9;
-const EXIF_PREFIX: &[u8] = b"Exif\0\0";
 const START_OF_SCAN: u8 = 0xDA;
 const XMP_PREFIX: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
 
@@ -43,7 +42,7 @@ fn read_segments_before_scan(reader: &mut (impl BufRead + Seek)) -> io::Result<O
             START_OF_SCAN => break,
             APP1 => {
                 let segment = read_segment(reader, length)?;
-                if exif.is_none() && segment.starts_with(EXIF_PREFIX) {
+                if exif.is_none() && segment.starts_with(exif::PREFIX) {
                     exif = Some(segment);
                 }
             }
@@ -64,7 +63,7 @@ fn read_segments_before_scan(reader: &mut (impl BufRead + Seek)) -> io::Result<O
     }
 
     let orientation = exif.map_or(Orientation::UPRIGHT, |exif| {
-        exif::orientation(&exif[EXIF_PREFIX.len()..])
+        exif::orientation(&exif[exif::PREFIX.len()..])
     });
     Ok(frame.map(|(stored, components)| Image::Jpeg {
         dimensions: stored.displayed(orientation),

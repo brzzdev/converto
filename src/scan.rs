@@ -20,6 +20,7 @@ mod walk;
 mod webp;
 
 use closed::ClosedFolders;
+pub use exif::reset_orientation;
 pub use walk::{RESULTS_SUFFIX, ScannedFolder, UnreadableFile, UnreadableFolder};
 
 const IMAGE_EXTENSIONS: [&str; 16] = [
@@ -331,11 +332,6 @@ pub fn png_exif(path: &Path) -> io::Result<Option<Vec<u8>>> {
 
 pub fn webp_metadata(path: &Path) -> io::Result<Vec<(MetadataKind, Vec<u8>)>> {
     webp::read_metadata(&mut BufReader::new(File::open(path)?))
-}
-
-/// Makes EXIF data say that its picture is upright.
-pub fn reset_orientation(exif: &mut [u8]) {
-    exif::reset_orientation(exif);
 }
 
 fn read_file(path: PathBuf, metadata: &Metadata) -> io::Result<ScannedFile> {

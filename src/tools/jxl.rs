@@ -8,7 +8,6 @@ use crate::cli::ImageFormat;
 use crate::exec::Exec;
 use crate::scan::{Dimensions, Image, MetadataKind};
 
-/// The tools from the package that reads and writes JPEG XL.
 pub const TOOLS: [Tool; 2] = [Tool::Cjxl, Tool::Djxl];
 
 const THREADS: &str = "--num_threads=2";
@@ -23,15 +22,13 @@ pub enum Encoding {
 
 impl Encoding {
     #[must_use]
-    pub fn candidates(image: &Image, format: ImageFormat) -> Vec<Self> {
-        let (lossy, lossless) = match image {
-            Image::Jpeg { .. } => (Self::LossyFromJpeg, Self::ExactRepack),
-            _ => (Self::Lossy, Self::Lossless),
-        };
-        if format == ImageFormat::JxlLossless {
-            return vec![lossless];
+    pub const fn candidates(image: &Image, format: ImageFormat) -> &'static [Self] {
+        match (image, format) {
+            (Image::Jpeg { .. }, ImageFormat::JxlLossless) => &[Self::ExactRepack],
+            (Image::Jpeg { .. }, _) => &[Self::LossyFromJpeg, Self::ExactRepack],
+            (_, ImageFormat::JxlLossless) => &[Self::Lossless],
+            _ => &[Self::Lossy, Self::Lossless],
         }
-        vec![lossy, lossless]
     }
 
     const fn flags(self) -> &'static [&'static str] {

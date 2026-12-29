@@ -49,7 +49,7 @@ impl Source {
                 }
                 (copy, metadata)
             }
-            (ImageFormat::Jxl | ImageFormat::JxlLossless, Image::Jpeg { .. }) => {
+            (ImageFormat::Jxl, Image::Jpeg { .. }) => {
                 let xmp = scan::jpeg_xmp(original)?;
                 let xmp = xmp.map(|xmp| (MetadataKind::Xmp, xmp));
                 (None, xmp.into_iter().collect())
@@ -63,7 +63,11 @@ impl Source {
                 });
                 (Some(png), metadata)
             }
-            (ImageFormat::Jxl | ImageFormat::JxlLossless, Image::Png { .. }) => (None, Vec::new()),
+            // An exact repack keeps a JPEG's metadata by itself.
+            (ImageFormat::JxlLossless, Image::Jpeg { .. })
+            | (ImageFormat::Jxl | ImageFormat::JxlLossless, Image::Png { .. }) => {
+                (None, Vec::new())
+            }
         };
 
         let metadata = metadata

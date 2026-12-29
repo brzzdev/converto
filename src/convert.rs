@@ -111,7 +111,7 @@ fn encode_smallest(
     let source = Source::prepare(exec, conversion, work_folder)?;
     match conversion.format {
         ImageFormat::Jxl | ImageFormat::JxlLossless => smallest(
-            &jxl::Encoding::candidates(&conversion.image, conversion.format),
+            jxl::Encoding::candidates(&conversion.image, conversion.format),
             jxl::Encoding::may_be_refused,
             |encoding, result| {
                 jxl::encode(exec, encoding, source.path(), source.metadata(), result)

@@ -6,7 +6,6 @@ use super::{Tool, ToolFailure, run};
 use crate::exec::Exec;
 use crate::scan::{Dimensions, MetadataKind};
 
-/// The tools from the package that reads and writes WebP.
 pub const TOOLS: [Tool; 3] = [Tool::Cwebp, Tool::Dwebp, Tool::Webpmux];
 
 /// The most pixels a side that WebP can store.

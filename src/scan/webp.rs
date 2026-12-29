@@ -2,7 +2,6 @@ use std::io::{self, Read, Seek, SeekFrom};
 
 use super::{Compression, Dimensions, Image, MetadataKind, Motion, Orientation, exif, read_array};
 
-const EXIF_PREFIX: &[u8] = b"Exif\0\0";
 const LOSSLESS_SIGNATURE: u8 = 0x2F;
 const LOSSY_SIGNATURE: [u8; 3] = [0x9D, 0x01, 0x2A];
 /// The size of a picture takes 14 bits a side.
@@ -86,9 +85,8 @@ pub fn read_metadata(reader: &mut (impl Read + Seek)) -> io::Result<Vec<(Metadat
     Ok(found)
 }
 
-/// Some encoders keep the prefix that marks EXIF data in a JPEG.
 fn without_prefix(exif: &[u8]) -> &[u8] {
-    exif.strip_prefix(EXIF_PREFIX).unwrap_or(exif)
+    exif.strip_prefix(exif::PREFIX).unwrap_or(exif)
 }
 
 struct Chunk {

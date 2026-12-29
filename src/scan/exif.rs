@@ -6,20 +6,23 @@ const ENTRY_LENGTH: usize = 12;
 /// The orientation tag, stored as one 16-bit number.
 const ORIENTATION: [u16; 2] = [0x0112, 3];
 
+/// What marks EXIF data in a JPEG, and in a WebP from some encoders.
+pub const PREFIX: &[u8] = b"Exif\0\0";
+
 /// Reads the rotation tag from the TIFF structure that EXIF data is stored in.
 pub fn orientation(tiff: &[u8]) -> Orientation {
-    ByteOrder::of(tiff)
-        .and_then(|order| order.read_u16(tiff, orientation_value(tiff)?.start))
+    orientation_value(tiff)
+        .and_then(|(order, value)| order.read_u16(tiff, value.start))
         .and_then(|tag| Orientation::from_tag(tag.into()))
         .unwrap_or(Orientation::UPRIGHT)
 }
 
 /// Changes the rotation tag, if there is one, to say that the picture is upright.
 pub fn reset_orientation(tiff: &mut [u8]) {
-    let Some(order) = ByteOrder::of(tiff) else {
+    let Some((order, value)) = orientation_value(tiff) else {
         return;
     };
-    if let Some(value) = orientation_value(tiff).and_then(|value| tiff.get_mut(value)) {
+    if let Some(value) = tiff.get_mut(value) {
         value.copy_from_slice(&match order {
             ByteOrder::Big => 1_u16.to_be_bytes(),
             ByteOrder::Little => 1_u16.to_le_bytes(),
@@ -27,7 +30,7 @@ pub fn reset_orientation(tiff: &mut [u8]) {
     }
 }
 
-fn orientation_value(tiff: &[u8]) -> Option<Range<usize>> {
+fn orientation_value(tiff: &[u8]) -> Option<(ByteOrder, Range<usize>)> {
     let order = ByteOrder::of(tiff)?;
     let directory = usize::try_from(order.read_u32(tiff, 4)?).ok()?;
     let entries = usize::from(order.read_u16(tiff, directory)?);
@@ -37,7 +40,7 @@ fn orientation_value(tiff: &[u8]) -> Option<Range<usize>> {
             [order.read_u16(tiff, entry), order.read_u16(tiff, entry + 2)] == ORIENTATION.map(Some)
                 && order.read_u32(tiff, entry + 4) == Some(1)
         })
-        .map(|entry| entry + 8..entry + 10)
+        .map(|entry| (order, entry + 8..entry + 10))
 }
 
 #[derive(Clone, Copy)]
