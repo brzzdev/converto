@@ -282,25 +282,54 @@ pub fn encode_sample(
     start: Duration,
     length: Duration,
 ) -> Result<Option<SampleSizes>, ToolFailure> {
-    let mut command = command();
-    command.args(["-ss", &start.as_secs_f64().to_string()]);
-    read_from(&mut command, container, original);
-    // Once to encode, and once to list the original's own packets.
-    command.args(["-map", "0:V:0", "-map", "0:V:0"]);
-    encode_picture(&mut command, format, picture);
-    command
-        .args(["-c:v:1", "copy"])
-        // Keeps the encoder's description of itself out of the picture, as in an MP4.
-        .args(["-flags", "+global_header"])
-        .args(["-t", &length.as_secs_f64().to_string()])
-        .args(["-f", "framecrc", "pipe:1"]);
+    let read_sample = || {
+        let mut command = command();
+        command.args(["-ss", &start.as_secs_f64().to_string()]);
+        read_from(&mut command, container, original);
+        command
+            .args(["-map", "0:V:0"])
+            .args(["-t", &length.as_secs_f64().to_string()])
+            .args(["-f", "framecrc"]);
+        command
+    };
+    let mut encode = read_sample();
+    encode_picture(&mut encode, format, picture);
+    // Keeps the encoder's description of itself out of the picture, as in an MP4.
+    encode.args(["-flags", "+global_header"]);
+    // Not in the same command, which would hold every packet from the last key frame to the sample
+    // in memory until the encoder starts.
+    let mut copy = read_sample();
+    copy.args(["-c", "copy"]);
 
-    let mut report = Vec::new();
-    // Ignores errors that don't stop `ffmpeg`: a sound video can give some when read from partway.
-    run(exec, Tool::Ffmpeg, command, &mut |bytes| {
-        report.extend_from_slice(bytes);
+    let mut encoded = Vec::new();
+    read_packets(exec, encode, |packet| encoded.push(packet))?;
+    let Some(first) = encoded.iter().map(|packet| packet.time).min() else {
+        return Ok(None);
+    };
+    let mut copied = Vec::new();
+    read_packets(exec, copy, |packet| {
+        if packet.is_key || packet.time >= first {
+            copied.push(packet);
+        }
     })?;
-    Ok(sample_sizes(&String::from_utf8_lossy(&report)))
+    Ok(sample_sizes(&encoded, &copied))
+}
+
+/// Ignores errors that don't stop `ffmpeg`: a sound video can give some when read from partway.
+fn read_packets(
+    exec: &impl Exec,
+    mut command: Command,
+    mut on_packet: impl FnMut(Packet),
+) -> Result<(), ToolFailure> {
+    command.arg("pipe:1");
+    let mut lines = Lines::default();
+    run(exec, Tool::Ffmpeg, command, &mut |bytes| {
+        lines.read(bytes, |line| {
+            if let Some(packet) = Packet::read(&String::from_utf8_lossy(line)) {
+                on_packet(packet);
+            }
+        });
+    })
 }
 
 fn add_names<'a>(
@@ -454,13 +483,8 @@ fn progress(line: &[u8], name: &[u8]) -> Option<u64> {
     str::from_utf8(number).ok()?.trim().parse().ok()
 }
 
-/// Adds up a list of packets, with the encoded ones as stream 0 and the original's as stream 1.
-/// Gives nothing if either has none in the sample.
-fn sample_sizes(report: &str) -> Option<SampleSizes> {
-    let (encoded, original): (Vec<_>, Vec<_>) = report
-        .lines()
-        .filter_map(Packet::read)
-        .partition(|packet| packet.stream == 0);
+/// Adds up the packets of a sample. Gives nothing if either list has none in it.
+fn sample_sizes(encoded: &[Packet], original: &[Packet]) -> Option<SampleSizes> {
     let times = encoded.iter().map(|packet| packet.time);
     let (first, last) = (times.clone().min()?, times.max()?);
 
