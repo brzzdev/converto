@@ -1,8 +1,7 @@
 use std::fs;
 use std::path::Path;
 use std::process::Command;
-use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::files::{text, tool};
 
@@ -14,13 +13,10 @@ pub struct Disk {
 impl Disk {
     pub fn mount(format: &str, image: &Path, at: &Path) -> Self {
         fs::create_dir_all(at).unwrap();
-        let create = format!("create -quiet -size 20m -fs {format} -volname Photos");
-        tool("hdiutil", &create.split(' ').collect::<Vec<_>>(), image);
-        let output = Command::new("hdiutil")
-            .args(["attach", "-nobrowse"])
-            .arg(image)
-            .arg("-mountpoint")
-            .arg(at)
+        create(format, image);
+        let output = Command::new("diskutil")
+            .args(["image", "attach", "--nobrowse", "--mountPoint"])
+            .args([at, image])
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
@@ -31,24 +27,43 @@ impl Disk {
     }
 }
 
-impl Drop for Disk {
-    /// macOS first asks every program that watches disks, and waits 10 seconds for one that doesn't
-    /// answer. That happens with the first disk on a new CI machine, and detaching can then fail.
-    fn drop(&mut self) {
-        const RETRIES: usize = 5;
+fn create(format: &str, image: &Path) {
+    /// `EX_USAGE` in `sysexits.h`.
+    const USAGE_ERROR: i32 = 64;
 
-        let detach = ["detach", "-force"];
-        for _ in 0..RETRIES {
-            let output = Command::new("hdiutil")
-                .args(detach)
-                .arg(&self.device)
+    let output = Command::new("diskutil")
+        .args(["image", "create", "blank", "--size", "20m", "--fs", format])
+        .args(["--volumeName", "Photos"])
+        .arg(image)
+        .output()
+        .unwrap();
+    if output.status.code() == Some(USAGE_ERROR) {
+        // On macOS 15, `diskutil` has no `--fs`, and `hdiutil` isn't deprecated yet.
+        let create = [
+            "create", "-size", "20m", "-fs", format, "-volname", "Photos",
+        ];
+        tool("hdiutil", &create, image);
+        return;
+    }
+    assert!(output.status.success(), "{output:?}");
+}
+
+impl Drop for Disk {
+    /// A disk stays busy while another program looks at it, even once its folder is unmounted. One on
+    /// CI machines looks at every disk, and took 11 seconds over these.
+    fn drop(&mut self) {
+        const LONGEST_WAIT: Duration = Duration::from_secs(60);
+
+        let start = Instant::now();
+        loop {
+            let output = Command::new("diskutil")
+                .args(["eject", "force", &self.device])
                 .output()
                 .unwrap();
             if output.status.success() {
                 return;
             }
-            thread::sleep(Duration::from_secs(1));
+            assert!(start.elapsed() < LONGEST_WAIT, "{output:?}");
         }
-        tool("hdiutil", &detach, Path::new(&self.device));
     }
 }
