@@ -85,6 +85,8 @@ pub enum Failure {
     Check(#[from] FailedCheck),
     #[error("a file couldn't be read or written: {0}")]
     File(#[from] io::Error),
+    #[error("its colour profile for grey can't become one for RGB, which its transparency needs")]
+    GreyProfile,
     #[error(transparent)]
     NotDownloaded(#[from] NotDownloaded),
     #[error("the result couldn't be put in place: {0}")]

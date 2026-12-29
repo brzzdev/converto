@@ -270,7 +270,7 @@ mod tests {
     use crate::exec::Installed;
     use crate::replace::{InTrash, WaitsFor};
     use crate::scan::{
-        Dimensions, Extension, Features, Gamma, Motion, Orientation, Stamp, Subfolders,
+        Dimensions, Extension, Features, JxlReading, Motion, Orientation, Stamp, Subfolders,
     };
 
     #[test]
@@ -281,7 +281,7 @@ mod tests {
                 width: 1,
             },
             features: Features::PLAIN,
-            gamma: Gamma::ReadProperly,
+            jxl_reading: JxlReading::ReadProperly,
             motion: Motion::Still,
             orientation: Orientation::UPRIGHT,
         });

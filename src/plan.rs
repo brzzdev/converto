@@ -8,8 +8,8 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::cli::{Choices, Cloud, ImageFormat, VideoFormat};
 use crate::scan::{
-    Compression, Container, Contents, Dimensions, Extension, Extra, Gamma, Image, ImageColours,
-    Ink, Kind, Motion, Orientation, RESULTS_SUFFIX, Range, ScannedFile, Unread, Video,
+    Compression, Container, Contents, Dimensions, Extension, Extra, Image, ImageColours, Ink,
+    JxlReading, Kind, Motion, Orientation, RESULTS_SUFFIX, Range, ScannedFile, Unread, Video,
 };
 use crate::tools::{jxl, webp};
 
@@ -105,6 +105,12 @@ impl Conversion {
         matches!(self.image, Image::Gif { .. }) && self.becomes_webp()
     }
 
+    /// Whether macOS would show nothing of its result if that stayed grey.
+    #[must_use]
+    pub const fn is_unseen_unless_rgb(&self) -> bool {
+        !self.becomes_webp() && self.image.is_unseen_in_jxl()
+    }
+
     /// How much space to have free before starting. A result can be larger than its original, but
     /// hardly ever larger than a decoded copy.
     #[must_use]
@@ -130,7 +136,7 @@ impl Conversion {
                 ImageFormat::Jxl,
                 Image::Png {
                     features,
-                    gamma: Gamma::Misread { .. },
+                    jxl_reading: JxlReading::Misread { .. },
                     ..
                 },
             ) => {
@@ -140,6 +146,8 @@ impl Conversion {
                     3
                 }
             }
+            // Grey ones take half as much as one with red, green, and blue.
+            _ if self.is_unseen_unless_rgb() => 2,
             _ => 1,
         }
     }
@@ -879,16 +887,20 @@ fn reason_against_jxl(image: &Image, format: ImageFormat) -> Option<SkipReason> 
         Image::Heic {
             colours: ImageColours::Numbered { curve, primaries },
             ..
+        }
+        | Image::Png {
+            jxl_reading: JxlReading::Unseen(ImageColours::Numbered { curve, primaries }),
+            ..
         } if jxl::colour_space(*primaries, *curve).is_none() => {
             Some(SkipReason::ColoursUnsupported)
         }
         Image::Png {
-            gamma: Gamma::MisreadWithCoordinates,
+            jxl_reading: JxlReading::MisreadWithCoordinates,
             ..
         } => Some(SkipReason::GammaAndCoordinates),
         // Only changing its pixels would help.
         Image::Png {
-            gamma: Gamma::Misread { .. },
+            jxl_reading: JxlReading::Misread { .. },
             ..
         } if format == ImageFormat::JxlLossless => Some(SkipReason::GammaForLosslessJxl),
         _ => None,
@@ -973,7 +985,7 @@ mod tests {
             width: 1,
         },
         features: Features::PLAIN,
-        gamma: Gamma::ReadProperly,
+        jxl_reading: JxlReading::ReadProperly,
         motion: Motion::Still,
         orientation: Orientation::UPRIGHT,
     });
@@ -1017,7 +1029,7 @@ mod tests {
         let png = |orientation| Image::Png {
             dimensions,
             features: Features::PLAIN,
-            gamma: Gamma::ReadProperly,
+            jxl_reading: JxlReading::ReadProperly,
             motion: Motion::Still,
             orientation,
         };

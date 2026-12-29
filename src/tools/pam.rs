@@ -211,19 +211,19 @@ impl Pixels {
     }
 }
 
-/// Converts a decoder's output from a gamma to sRGB's curve as it arrives, with 16 bits a channel. Grey
-/// becomes red, green, and blue, because macOS shows nothing of a transparent grey JPEG XL.
+/// Turns a decoder's grey output into red, green, and blue as it arrives, because macOS shows nothing of
+/// a transparent grey JPEG XL. It can also convert a gamma to sRGB's curve, with 16 bits a channel.
 pub struct Converter<W> {
     /// What each level becomes.
     curve: Vec<u16>,
-    /// In hundred-thousandths.
-    gamma: u32,
+    /// In hundred-thousandths, if it's to be converted.
+    gamma: Option<u32>,
     output: W,
     pixels: Pixels,
 }
 
 impl<W: Write> Converter<W> {
-    pub fn new(gamma: u32, output: W) -> Self {
+    pub fn new(gamma: Option<u32>, output: W) -> Self {
         Self {
             curve: Vec::new(),
             gamma,
@@ -237,20 +237,31 @@ impl<W: Write> Converter<W> {
         let Some(header) = &self.pixels.header else {
             return Ok(());
         };
+        let largest = if self.gamma.is_some() {
+            u16::MAX
+        } else {
+            header.largest
+        };
         if self.curve.is_empty() {
-            self.curve = levels_on_srgb_curve(header.largest, self.gamma);
-            header.write_as_rgb_with_16_bits(&mut self.output)?;
+            self.curve = match self.gamma {
+                Some(gamma) => levels_on_srgb_curve(header.largest, gamma),
+                None => (0..=largest).collect(),
+            };
+            header.write_as_rgb(largest, &mut self.output)?;
         }
+        let unused = size_of::<u16>() - bytes_per_level(largest);
         let copies = if header.is_grey() { 3 } else { 1 };
         for pixel in pixels.chunks_exact(header.bytes_per_pixel) {
             for (channel, level) in header.levels(pixel).enumerate() {
                 if header.is_alpha(channel) {
-                    let alpha = header.with_16_bits(level);
-                    self.output.write_all(&alpha.to_be_bytes())?;
+                    let alpha = scaled(level, header.largest, largest);
+                    self.output.write_all(&alpha.to_be_bytes()[unused..])?;
                     continue;
                 }
-                let converted = [self.curve[usize::from(level)].to_be_bytes(); 3];
-                self.output.write_all(converted[..copies].as_flattened())?;
+                let converted = self.curve[usize::from(level)].to_be_bytes();
+                for _ in 0..copies {
+                    self.output.write_all(&converted[unused..])?;
+                }
             }
         }
         Ok(())
@@ -529,17 +540,11 @@ impl Header {
             })
     }
 
-    fn with_16_bits(&self, level: u16) -> u16 {
-        let largest = u32::from(self.largest);
-        let level = (u32::from(level) * u32::from(u16::MAX) + largest / 2) / largest;
-        u16::try_from(level).unwrap_or(u16::MAX)
-    }
-
     /// Gives red, green, blue, and alpha with 16 bits each, whichever of them a pixel has.
     fn with_every_channel(&self, pixel: &[u8]) -> [u16; 4] {
         let mut levels = [u16::MAX; 4];
         for (level, stored) in levels.iter_mut().zip(self.levels(pixel)) {
-            *level = self.with_16_bits(stored);
+            *level = scaled(stored, self.largest, u16::MAX);
         }
         match (self.channels(), levels) {
             (1, [grey, ..]) => [grey, grey, grey, u16::MAX],
@@ -548,7 +553,7 @@ impl Header {
         }
     }
 
-    fn write_as_rgb_with_16_bits(&self, output: &mut impl Write) -> io::Result<()> {
+    fn write_as_rgb(&self, largest: u16, output: &mut impl Write) -> io::Result<()> {
         let Dimensions { height, width } = self.dimensions;
         let (channels, kind) = if self.channels() % 2 == 0 {
             (4, "RGB_ALPHA")
@@ -557,14 +562,19 @@ impl Header {
         };
         write!(
             output,
-            "P7\nWIDTH {width}\nHEIGHT {height}\nDEPTH {channels}\nMAXVAL {}\nTUPLTYPE {kind}\nENDHDR\n",
-            u16::MAX
+            "P7\nWIDTH {width}\nHEIGHT {height}\nDEPTH {channels}\nMAXVAL {largest}\nTUPLTYPE {kind}\nENDHDR\n"
         )
     }
 
     fn file_length(&self) -> u64 {
         self.length as u64 + self.dimensions.pixels() * self.bytes_per_pixel as u64
     }
+}
+
+fn scaled(level: u16, largest: u16, new_largest: u16) -> u16 {
+    let [level, largest, new_largest] = [level, largest, new_largest].map(u32::from);
+    let scaled = (level * new_largest + largest / 2) / largest;
+    u16::try_from(scaled).unwrap_or(u16::MAX)
 }
 
 const fn bytes_per_level(largest: u16) -> usize {

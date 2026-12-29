@@ -3,8 +3,8 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::RangeInclusive;
 
 use super::{
-    Coordinates, D65, Dimensions, Features, Gamma, Image, Motion, NAMED_PRIMARIES, NAMED_WHITES,
-    Orientation, Range, are_near, exif, read_array,
+    Coordinates, D65, Dimensions, Features, Image, ImageColours, JxlReading, Motion,
+    NAMED_PRIMARIES, NAMED_WHITES, Orientation, Range, are_near, exif, read_array,
 };
 
 pub const SIGNATURE: [u8; 8] = *b"\x89PNG\r\n\x1A\n";
@@ -12,6 +12,8 @@ pub const SIGNATURE: [u8; 8] = *b"\x89PNG\r\n\x1A\n";
 const CHECKSUM_LENGTH: i64 = 4;
 /// Where the first chunk ends, which every PNG has.
 const HEADER_END: usize = 33;
+/// Set in the kind of pixels that a PNG has, if each has its own transparency.
+const HAS_ALPHA: u8 = 1 << 2;
 /// Set in the kind of pixels that a PNG has, unless they're grey.
 const HAS_COLOURS: u8 = 1 << 1;
 /// What the text chunks start with that every result keeps.
@@ -54,7 +56,7 @@ impl Colours {
     }
 
     /// Goes by where macOS draws a JPEG XL more than one step out of 255 away from its PNG.
-    fn gamma_in_jxl(&self, is_grey: bool) -> Gamma {
+    fn gamma_in_jxl(&self, is_grey: bool) -> JxlReading {
         /// How far from sRGB's a coordinate is before macOS tells them apart.
         const FROM_SRGB_POINT: u32 = 49;
         /// `cjxl` refuses any less, and calls those just above linear.
@@ -65,7 +67,7 @@ impl Colours {
 
         let is_described_otherwise = self.has_profile || self.is_srgb || !self.numbers.is_empty();
         if is_described_otherwise || self.gammas.is_empty() {
-            return Gamma::ReadProperly;
+            return JxlReading::ReadProperly;
         }
         let coordinates = self.coordinates.first();
         let coordinates = coordinates.map_or(Coordinates::SRGB, split_points);
@@ -74,11 +76,11 @@ impl Colours {
             && are_near(&white, &D65, FROM_SRGB_POINT)
             && (is_grey || are_near(&primaries, &Coordinates::SRGB.primaries, FROM_SRGB_POINT))
         {
-            return Gamma::OfSrgb;
+            return JxlReading::OfSrgb;
         }
         // `cjxl` refuses a PNG with several.
         let &[gamma] = self.gammas.as_slice() else {
-            return Gamma::ReadProperly;
+            return JxlReading::ReadProperly;
         };
 
         let name_of_primaries = if is_grey {
@@ -95,7 +97,7 @@ impl Colours {
         let ignores_white = name_of_primaries.is_some() && as_named.white != D65;
         let is_kept = coordinates.are_possible() && coordinates.look_the_same_as(&as_named);
         if !is_grey && (ignores_white || !is_kept) {
-            return Gamma::MisreadWithCoordinates;
+            return JxlReading::MisreadWithCoordinates;
         }
 
         let is_read_properly = !KEPT.contains(&gamma)
@@ -104,9 +106,9 @@ impl Colours {
             // Without a name, only the darkest tones of a steep curve change.
             || (gamma > *READ_AS_1_8.end() && name_of_primaries.is_none());
         if is_read_properly {
-            return Gamma::ReadProperly;
+            return JxlReading::ReadProperly;
         }
-        Gamma::Misread {
+        JxlReading::Misread {
             // Grey stays grey, whatever its coordinates.
             coordinates: if is_grey {
                 Coordinates::SRGB
@@ -114,6 +116,19 @@ impl Colours {
                 coordinates
             },
             gamma,
+        }
+    }
+
+    /// What `cjxl` goes by. It can describe a gamma as a profile.
+    fn described(&self, reading: JxlReading) -> ImageColours {
+        if let Some(&[primaries, curve]) = self.numbers.first() {
+            return ImageColours::numbered(primaries.into(), curve.into());
+        }
+        let is_standard = self.is_srgb || self.gammas.is_empty() || reading == JxlReading::OfSrgb;
+        if is_standard && !self.has_profile {
+            ImageColours::Standard
+        } else {
+            ImageColours::Profile
         }
     }
 
@@ -219,8 +234,9 @@ pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>>
     let mut stored = None;
     let mut features = Features::PLAIN;
     let mut frames = 0;
-    let mut gamma = Gamma::ReadProperly;
+    let mut has_transparency = false;
     let mut is_grey = false;
+    let mut jxl_reading = JxlReading::ReadProperly;
     let mut orientation = Orientation::UPRIGHT;
     let mut reached_pixels = false;
 
@@ -233,13 +249,18 @@ pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>>
             b"IDAT" if !reached_pixels => {
                 reached_pixels = true;
                 // `cjxl` ignores one that comes later.
-                gamma = colours.gamma_in_jxl(is_grey);
+                jxl_reading = match colours.gamma_in_jxl(is_grey) {
+                    reading if !(is_grey && has_transparency) => reading,
+                    reading @ JxlReading::Misread { .. } => reading,
+                    reading => JxlReading::Unseen(colours.described(reading)),
+                };
             }
             b"IHDR" => {
                 let Some([w1, w2, w3, w4, h1, h2, h3, h4, bits, kind]) = read_array(reader)? else {
                     break;
                 };
                 read = 10;
+                has_transparency = kind & HAS_ALPHA != 0;
                 is_grey = kind & HAS_COLOURS == 0;
                 features.bits_per_channel = bits.into();
                 stored = Some(Dimensions {
@@ -273,6 +294,7 @@ pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>>
             }
             b"iCCP" => colours.has_profile = true,
             b"sRGB" if !reached_pixels => colours.is_srgb = true,
+            b"tRNS" if !reached_pixels => has_transparency = true,
             b"eXIf" => {
                 let mut tiff = Vec::new();
                 read = reader
@@ -292,7 +314,7 @@ pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>>
     Ok(stored.map(|stored| Image::Png {
         dimensions: stored.displayed(orientation),
         features,
-        gamma,
+        jxl_reading,
         motion: if frames > 1 {
             Motion::Animated
         } else {

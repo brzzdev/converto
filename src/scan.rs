@@ -18,6 +18,7 @@ mod extra;
 mod gif;
 mod heic;
 pub(crate) mod hevc;
+mod icc;
 mod iptc;
 mod jpeg;
 mod jxl;
@@ -224,12 +225,13 @@ pub enum Image {
         compression: Compression,
         dimensions: Dimensions,
         features: Features,
+        is_grey_with_transparency: bool,
         motion: Motion,
     },
     Png {
         dimensions: Dimensions,
         features: Features,
-        gamma: Gamma,
+        jxl_reading: JxlReading,
         motion: Motion,
         orientation: Orientation,
     },
@@ -277,6 +279,21 @@ impl Image {
         }
     }
 
+    /// Whether macOS would show nothing of it in a JPEG XL, unless it's stored as RGB.
+    #[must_use]
+    pub const fn is_unseen_in_jxl(&self) -> bool {
+        matches!(
+            self,
+            Self::JpegXl {
+                is_grey_with_transparency: true,
+                ..
+            } | Self::Png {
+                jxl_reading: JxlReading::Unseen(_),
+                ..
+            }
+        )
+    }
+
     #[must_use]
     pub const fn is_animated_gif(&self) -> bool {
         matches!(
@@ -317,9 +334,9 @@ impl ImageColours {
     }
 }
 
-/// How macOS would read a PNG's gamma from a JPEG XL.
+/// How macOS would read a PNG's pixels from a JPEG XL.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Gamma {
+pub enum JxlReading {
     Misread {
         coordinates: Coordinates,
         /// In hundred-thousandths.
@@ -327,14 +344,14 @@ pub enum Gamma {
     },
     /// Its coordinates would be ignored, replaced, or refused, whatever its curve.
     MisreadWithCoordinates,
-    /// The one that stands for sRGB, which macOS reads properly only by name.
+    /// It has the gamma that stands for sRGB, which macOS reads properly only by name.
     OfSrgb,
-    /// Or there's none that counts.
     ReadProperly,
+    /// It shows nothing of grey with transparency, whatever describes the colours.
+    Unseen(ImageColours),
 }
 
-impl Gamma {
-    /// Gives those that the pixels keep if they're converted to sRGB's curve.
+impl JxlReading {
     #[must_use]
     pub const fn coordinates_to_keep(&self) -> Option<Coordinates> {
         match self {
@@ -354,7 +371,7 @@ pub struct Coordinates {
 impl Coordinates {
     /// How far off they can be before any colour looks different.
     const ROUNDING: u32 = 2;
-    const SRGB: Self = Self {
+    pub const SRGB: Self = Self {
         primaries: [64_000, 33_000, 30_000, 60_000, 15_000, 6_000],
         white: D65,
     };
@@ -869,6 +886,11 @@ pub fn mov_lacks(path: &Path, detail: &str) -> io::Result<bool> {
 pub fn describes_rgb(profile: &[u8]) -> bool {
     const COLOURS: std::ops::Range<usize> = 16..20;
     profile.get(COLOURS) == Some(b"RGB ")
+}
+
+#[must_use]
+pub fn grey_profile_as_rgb(profile: &[u8]) -> Option<Vec<u8>> {
+    icc::grey_as_rgb(profile)
 }
 
 pub fn webp_metadata(path: &Path) -> io::Result<Vec<(MetadataKind, Vec<u8>)>> {

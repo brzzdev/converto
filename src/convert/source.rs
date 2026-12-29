@@ -9,7 +9,7 @@ use crate::exec::Exec;
 use crate::plan::Conversion;
 use crate::replace::{Unfinished, WorkFolder};
 use crate::scan::{
-    self, Coordinates, Gamma, Image, ImageColours, JpegXmp, MetadataKind, Orientation,
+    self, Coordinates, Image, ImageColours, JpegXmp, JxlReading, MetadataKind, Orientation,
 };
 use crate::tools::pam::{Comparison, Converter};
 use crate::tools::{Tool, ToolFailure, heif, jxl, webp};
@@ -100,12 +100,7 @@ impl Source {
                 let exif = exif.map(|exif| (MetadataKind::Exif, exif));
                 (Some(png), exif.into_iter().collect())
             }
-            // `cjxl` reads JPEG XL itself, but before 0.12 it can turn a rotated picture twice.
-            (_, Image::JpegXl { .. }) => {
-                let png = work_folder.create_unfinished()?;
-                jxl::decode_to_png(exec, original, png.path())?;
-                (Some(png), Vec::new())
-            }
+            (_, Image::JpegXl { .. }) => prepare_jpeg_xl(exec, conversion, work_folder)?,
             (
                 ImageFormat::Webp,
                 Image::Jpeg { orientation, .. } | Image::WebP { orientation, .. },
@@ -130,10 +125,10 @@ impl Source {
                 let metadata = scan::webp_metadata(original)?;
                 (Some(png), without_grey_profile(metadata))
             }
-            (ImageFormat::Jxl | ImageFormat::JxlLossless, Image::Png { gamma, .. }) => {
-                converted_coordinates = gamma.coordinates_to_keep();
-                colour_space = colour_space_of_png(gamma);
-                prepare_png(exec, original, gamma, work_folder)?
+            (ImageFormat::Jxl | ImageFormat::JxlLossless, Image::Png { jxl_reading, .. }) => {
+                converted_coordinates = jxl_reading.coordinates_to_keep();
+                colour_space = colour_space_of_png(jxl_reading);
+                prepare_png(exec, original, jxl_reading, work_folder)?
             }
             // An exact repack keeps a JPEG's metadata by itself.
             (ImageFormat::JxlLossless, Image::Jpeg { .. }) => (None, Vec::new()),
@@ -232,41 +227,78 @@ type Metadata = Vec<(MetadataKind, Vec<u8>)>;
 /// A copy for the encoder, if it needs one, and the metadata to go with it.
 type Prepared = (Option<Unfinished>, Metadata);
 
+/// `cjxl` reads JPEG XL itself, but before 0.12 it can turn a rotated picture twice.
+fn prepare_jpeg_xl(
+    exec: &impl Exec,
+    conversion: &Conversion,
+    work_folder: &WorkFolder,
+) -> Result<Prepared, Failure> {
+    let png = work_folder.create_unfinished()?;
+    jxl::decode_to_png(exec, &conversion.original.path, png.path())?;
+    if conversion.is_unseen_unless_rgb() {
+        return copy_as_rgb(exec, png.path(), Copying::WithProfile, work_folder);
+    }
+    Ok((Some(png), Vec::new()))
+}
+
 /// Names a PNG's colours, if its pixels go into a copy that doesn't describe them.
-fn colour_space_of_png(gamma: Gamma) -> Option<String> {
-    let coordinates = gamma.coordinates_to_keep()?;
-    Some(jxl::colour_space_with_srgb_curve(&coordinates))
+fn colour_space_of_png(reading: JxlReading) -> Option<String> {
+    let colours = match reading {
+        JxlReading::Misread { coordinates, .. } => {
+            return Some(jxl::colour_space_with_srgb_curve(&coordinates));
+        }
+        JxlReading::Unseen(colours) => colours,
+        _ => return None,
+    };
+    match colours {
+        ImageColours::Numbered { curve, primaries } => jxl::colour_space(primaries, curve),
+        ImageColours::Profile | ImageColours::Undescribed => None,
+        ImageColours::Standard => Some(jxl::colour_space_with_srgb_curve(&Coordinates::SRGB)),
+    }
 }
 
 fn prepare_png(
     exec: &impl Exec,
     original: &Path,
-    gamma: Gamma,
+    reading: JxlReading,
     work_folder: &WorkFolder,
 ) -> Result<Prepared, Failure> {
-    match gamma {
-        Gamma::Misread { gamma, .. } => {
-            let (pam, metadata) = convert_gamma(exec, original, gamma, work_folder)?;
-            Ok((Some(pam), metadata))
+    let copying = match reading {
+        JxlReading::Misread { gamma, .. } => Copying::FromGamma(gamma),
+        JxlReading::MisreadWithCoordinates | JxlReading::ReadProperly => {
+            return Ok((None, Vec::new()));
         }
-        Gamma::MisreadWithCoordinates | Gamma::ReadProperly => Ok((None, Vec::new())),
-        Gamma::OfSrgb => {
+        JxlReading::OfSrgb => {
             let copy = copy_marked_as_srgb(original, work_folder)?;
-            Ok((Some(copy), Vec::new()))
+            return Ok((Some(copy), Vec::new()));
         }
-    }
+        JxlReading::Unseen(ImageColours::Profile | ImageColours::Undescribed) => {
+            Copying::WithProfile
+        }
+        JxlReading::Unseen(_) => Copying::Unchanged,
+    };
+    copy_as_rgb(exec, original, copying, work_folder)
 }
 
-/// Copies a PNG's pixels from its gamma to sRGB's curve, the right way up, and finds the metadata to go
-/// with them.
-fn convert_gamma(
+#[derive(Clone, Copy)]
+enum Copying {
+    /// To sRGB's curve, from a gamma in hundred-thousandths.
+    FromGamma(u32),
+    Unchanged,
+    /// Without changing the levels, but with a profile that describes them.
+    WithProfile,
+}
+
+/// Copies a PNG's pixels as red, green, and blue, the right way up, and finds the metadata to go with
+/// them.
+fn copy_as_rgb(
     exec: &impl Exec,
     original: &Path,
-    gamma: u32,
+    copying: Copying,
     work_folder: &WorkFolder,
-) -> Result<(Unfinished, Metadata), Failure> {
+) -> Result<Prepared, Failure> {
     // Only `cjxl` reads every kind of PNG without applying the gamma or losing depth.
-    let unconverted = work_folder.create_unfinished()?;
+    let decodable = work_folder.create_unfinished()?;
     jxl::encode(
         exec,
         jxl::Encoding::Intermediate,
@@ -274,18 +306,31 @@ fn convert_gamma(
         None,
         [],
         jxl::MetadataStorage::Plain,
-        unconverted.path(),
+        decodable.path(),
     )?;
 
     let pam = work_folder.create_unfinished()?;
     let output = BufWriter::new(File::create(pam.path())?);
+    let gamma = match copying {
+        Copying::FromGamma(gamma) => Some(gamma),
+        Copying::Unchanged | Copying::WithProfile => None,
+    };
     let mut converter = Converter::new(gamma, output);
     let mut written = Ok(());
-    jxl::decode_to_pam(exec, unconverted.path(), &mut |bytes| {
+    let mut on_pam = |bytes: &[u8]| {
         if written.is_ok() {
             written = converter.add(bytes);
         }
-    })?;
+    };
+    let mut profile = None;
+    if matches!(copying, Copying::WithProfile) {
+        let grey = work_folder.create_unfinished()?;
+        jxl::decode_to_pam_and_profile(exec, decodable.path(), grey.path(), &mut on_pam)?;
+        let rgb = scan::grey_profile_as_rgb(&fs::read(grey.path())?);
+        profile = Some(rgb.ok_or(Failure::GreyProfile)?);
+    } else {
+        jxl::decode_to_pam(exec, decodable.path(), &mut on_pam)?;
+    }
     written?;
     if converter.finish()?.is_none() {
         return Err(ToolFailure::Failed {
@@ -295,9 +340,10 @@ fn convert_gamma(
         .into());
     }
 
-    let mut metadata = scan::jxl_metadata(unconverted.path())?;
+    let mut metadata = scan::jxl_metadata(decodable.path())?;
     reset_orientation(&mut metadata);
-    Ok((pam, metadata))
+    metadata.extend(profile.map(|profile| (MetadataKind::ColourProfile, profile)));
+    Ok((Some(pam), metadata))
 }
 
 fn reset_orientation(metadata: &mut Metadata) {

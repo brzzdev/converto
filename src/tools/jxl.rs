@@ -152,6 +152,20 @@ pub fn decode_to_pam(
     run(exec, Tool::Djxl, decoding_to_pam(source), on_pam)
 }
 
+/// As [`decode_to_pam`], and writes a profile of the colours that the file holds.
+pub fn decode_to_pam_and_profile(
+    exec: &impl Exec,
+    source: &Path,
+    profile: &Path,
+    on_pam: &mut dyn FnMut(&[u8]),
+) -> Result<(), ToolFailure> {
+    let mut argument = OsString::from("--orig_icc_out=");
+    argument.push(profile);
+    let mut command = decoding_to_pam(source);
+    command.arg(argument);
+    run(exec, Tool::Djxl, command, on_pam)
+}
+
 /// Restores the JPEG that a file was repacked from, or fails if it can't be restored exactly.
 pub fn restore_jpeg(exec: &impl Exec, source: &Path, jpeg: &Path) -> Result<(), ToolFailure> {
     let mut command = Command::new(Tool::Djxl.command());
