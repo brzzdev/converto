@@ -35,6 +35,15 @@ impl Folder {
     }
 }
 
+/// Adds an empty box to an MP4, which changes nothing but the size.
+fn pad_to(video: &Path, size: u64) {
+    let padding = u32::try_from(size - fs::metadata(video).unwrap().len()).unwrap();
+    let mut file = File::options().append(true).open(video).unwrap();
+    file.write_all(&padding.to_be_bytes()).unwrap();
+    file.write_all(b"free").unwrap();
+    file.write_all(&vec![0; padding as usize - 8]).unwrap();
+}
+
 fn converto(target: &Path, format: &str) -> Output {
     converto_with_tools_in(&env::var("PATH").unwrap(), target, &["--videos", format])
 }
@@ -508,6 +517,8 @@ fn a_damaged_video_fails_and_is_left_as_it_was() {
         .iter_mut()
         .for_each(|byte| *byte ^= 0x5A);
     fs::write(&scrambled, &bytes).unwrap();
+    // Otherwise the result can be too large before the damage is reached.
+    pad_to(&scrambled, bytes.len() as u64 * 10);
     // Ends with a whole frame, so `ffmpeg` sees nothing wrong with it.
     let cut_off = folder.clip(&format!("{H264} -bf 0 -movflags faststart"), "cut-off.mp4");
     let starts = report(
@@ -542,15 +553,6 @@ fn a_damaged_video_fails_and_is_left_as_it_was() {
 #[test]
 fn a_video_that_already_compresses_well_has_to_halve() {
     let folder = Folder::new();
-    // Padded with an empty box, which changes nothing but the size.
-    let pad_to = |video: &Path, size: u64| {
-        let padding = u32::try_from(size - fs::metadata(video).unwrap().len()).unwrap();
-        let mut file = File::options().append(true).open(video).unwrap();
-        file.write_all(&padding.to_be_bytes()).unwrap();
-        file.write_all(b"free").unwrap();
-        file.write_all(&vec![0; padding as usize - 8]).unwrap();
-    };
-
     for (args, name, summary) in [
         (H264, "ordinary", "became"),
         (X265, "efficient", "wasn't enough smaller"),
