@@ -2,9 +2,9 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use super::estimating::{Estimating, Shown};
-use super::{Flags, ImageFormat, Mode, Only, Originals, VideoFormat};
+use super::{Cloud, Flags, ImageFormat, Mode, Only, Originals, VideoFormat};
 use crate::offer::{Offer, Purpose, Tally};
-use crate::report::{bytes, files};
+use crate::report::{bytes, describe_in_cloud, files};
 use crate::run::RunError;
 use crate::scan::Kind;
 use crate::tools::ToolError;
@@ -13,6 +13,7 @@ use crate::tools::ToolError;
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Topic {
     Kinds,
+    Cloud,
     Images,
     Videos,
     Originals,
@@ -20,8 +21,9 @@ pub enum Topic {
 }
 
 impl Topic {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Kinds,
+        Self::Cloud,
         Self::Images,
         Self::Videos,
         Self::Originals,
@@ -31,6 +33,7 @@ impl Topic {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Answer {
+    Cloud(Cloud),
     Images(ImageFormat),
     /// Both kinds, unless it's only one.
     Kinds(Option<Only>),
@@ -49,6 +52,10 @@ impl Answer {
 
     pub fn apply_to(self, flags: Flags) -> Flags {
         match self {
+            Self::Cloud(cloud) => Flags {
+                cloud: Some(cloud),
+                ..flags
+            },
             Self::Images(format) => Flags {
                 images: Some(format),
                 ..flags
@@ -72,6 +79,8 @@ impl Answer {
     /// How it's shown once it's been given.
     pub const fn name(self) -> &'static str {
         match self {
+            Self::Cloud(Cloud::Download) => "Download",
+            Self::Cloud(Cloud::Leave) => "Leave there",
             Self::Images(ImageFormat::Jxl) => "JPEG XL",
             Self::Images(ImageFormat::JxlLossless) => "JPEG XL lossless",
             Self::Images(ImageFormat::Webp) => "WebP",
@@ -129,11 +138,13 @@ pub struct Question {
     /// What to say about the estimates beside the choices.
     pub about_estimates: Option<String>,
     pub choices: Vec<Choice>,
+    /// How many images there are to download, which the estimates can't count.
+    pub downloads: usize,
     /// Why any choice was left out.
     pub notes: Vec<String>,
     /// What stands before its answer.
     pub subject: &'static str,
-    pub title: &'static str,
+    pub title: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -164,7 +175,11 @@ impl Question {
     }
 
     pub fn show_estimates(&mut self, estimating: &Estimating, images: Tally) {
-        self.about_estimates = Some(estimating.describe(images));
+        let mut about = estimating.describe(images);
+        if self.downloads > 0 && matches!(estimating, Estimating::Done(Some(_))) {
+            about += " Images that are only in the cloud aren't counted.";
+        }
+        self.about_estimates = Some(about);
         for choice in &mut self.choices {
             let format = choice.answer.and_then(Answer::image_format);
             choice.estimate = format.and_then(|format| estimating.beside(format));
@@ -202,6 +217,7 @@ pub fn next(topic: Topic, so_far: Flags, offer: &Offer) -> Result<Next, RunError
     match topic {
         // Reading the videos can find that there's nothing to convert after all.
         Topic::Mode | Topic::Originals if !converts_something(so_far, offer) => Ok(Next::LeaveOut),
+        Topic::Cloud => Ok(cloud(so_far, offer)),
         Topic::Images => {
             let images = images(so_far, offer)?;
             // Done now, so that no missing tool or long wait comes after the image question.
@@ -224,6 +240,14 @@ fn given(subject: &'static str, answer: Answer) -> Next {
     })
 }
 
+/// The files of a kind that will be downloaded.
+fn downloads(kind: Kind, so_far: Flags, offer: &Offer) -> Tally {
+    if so_far.cloud == Some(Cloud::Download) && so_far.include(kind) {
+        return offer.found.tally_in_cloud(kind);
+    }
+    Tally::default()
+}
+
 fn kinds(so_far: Flags, offer: &Offer) -> Next {
     const SUBJECT: &str = "What to convert";
     if offer.is_for_one_file {
@@ -232,42 +256,104 @@ fn kinds(so_far: Flags, offer: &Offer) -> Next {
     if so_far.only.is_some() {
         return given(SUBJECT, Answer::Kinds(so_far.only));
     }
-    let [images, videos] = [Kind::Image, Kind::Video].map(|kind| offer.found.tally(kind));
+    let tallies = [Kind::Image, Kind::Video].map(|kind| {
+        let in_cloud = offer.found.tally_in_cloud(kind).files;
+        (offer.found.tally(kind), in_cloud)
+    });
     let has_both_formats = so_far.images.is_some() && so_far.videos.is_some();
-    if has_both_formats || images.files == 0 || videos.files == 0 {
+    if has_both_formats || tallies.iter().any(|(here, cloud)| here.files + cloud == 0) {
         return Next::LeaveOut;
     }
+    let [(images, cloud_images), (videos, cloud_videos)] = tallies;
+    let describe = |here: Tally, in_cloud, name| {
+        let here =
+            (here.files > 0).then(|| format!("{}, {}", files(here.files, name), bytes(here.bytes)));
+        match (here, in_cloud) {
+            (None, in_cloud) => format!("{}, only in the cloud", files(in_cloud, name)),
+            (Some(here), 0) => here,
+            (Some(here), in_cloud) => format!("{here}, and {in_cloud} more in the cloud"),
+        }
+    };
+    let in_all = match (offer.found.bytes(), cloud_images + cloud_videos) {
+        (_, 0) => format!("{} in all", bytes(offer.found.bytes())),
+        (0, in_cloud) => format!("{}, only in the cloud", files(in_cloud, "file")),
+        (here, in_cloud) => format!("{} in all, and {in_cloud} more in the cloud", bytes(here)),
+    };
     Next::Ask(Question {
         about_estimates: None,
         choices: vec![
-            Choice::new(
-                Answer::Kinds(None),
-                format!("{} in all", bytes(offer.found.bytes())),
-            ),
+            Choice::new(Answer::Kinds(None), in_all),
             Choice::new(
                 Answer::Kinds(Some(Only::Images)),
-                format!("{}, {}", files(images.files, "image"), bytes(images.bytes)),
+                describe(images, cloud_images, "image"),
             ),
             Choice::new(
                 Answer::Kinds(Some(Only::Videos)),
-                format!("{}, {}", files(videos.files, "video"), bytes(videos.bytes)),
+                describe(videos, cloud_videos, "video"),
             ),
         ],
+        downloads: 0,
         notes: Vec::new(),
         subject: SUBJECT,
-        title: "What should converto convert?",
+        title: "What should converto convert?".to_owned(),
+    })
+}
+
+fn cloud(so_far: Flags, offer: &Offer) -> Next {
+    const SUBJECT: &str = "Cloud-only files";
+    let kinds = [Kind::Image, Kind::Video].into_iter();
+    let in_cloud = kinds
+        .filter(|&kind| so_far.include(kind))
+        .map(|kind| offer.found.tally_in_cloud(kind))
+        .fold(Tally::default(), Tally::and);
+    if in_cloud.files == 0 {
+        return Next::LeaveOut;
+    }
+    if let Some(cloud) = so_far.cloud {
+        return given(SUBJECT, Answer::Cloud(cloud));
+    }
+    let (them, once_downloaded) = if in_cloud.files == 1 {
+        ("it", "It stays downloaded, whatever becomes of it")
+    } else {
+        (
+            "them",
+            "Each one downloads when its turn comes, and stays downloaded",
+        )
+    };
+    let choice = |cloud, verb, detail| Choice {
+        label: format!("{verb} {them}"),
+        ..Choice::new(Answer::Cloud(cloud), detail)
+    };
+    Next::Ask(Question {
+        about_estimates: None,
+        choices: vec![
+            choice(
+                Cloud::Leave,
+                "Leave",
+                "Convert only what's already on this computer",
+            ),
+            choice(Cloud::Download, "Download", once_downloaded),
+        ],
+        downloads: 0,
+        notes: Vec::new(),
+        subject: SUBJECT,
+        title: format!(
+            "{} only in the cloud. Download {them}?",
+            describe_in_cloud(in_cloud)
+        ),
     })
 }
 
 fn images(so_far: Flags, offer: &Offer) -> Result<Next, RunError> {
-    let (subject, title) = match offer.found.images.files {
+    if !so_far.include(Kind::Image) {
+        return Ok(Next::LeaveOut);
+    }
+    let downloads = downloads(Kind::Image, so_far, offer).files;
+    let (subject, title) = match offer.found.images.files + downloads {
         0 => return Ok(Next::LeaveOut),
         1 => ("Image", "Which format for the image?"),
         _ => ("Images", "Which format for the images?"),
     };
-    if !so_far.include(Kind::Image) {
-        return Ok(Next::LeaveOut);
-    }
     let formats = so_far
         .images
         .map_or(ImageFormat::OFFERED.to_vec(), |format| vec![format]);
@@ -280,7 +366,7 @@ fn images(so_far: Flags, offer: &Offer) -> Result<Next, RunError> {
                 ImageFormat::Webp => "Looks the same. Opens almost everywhere",
             },
         );
-        (choice, (offer.check_image_tools)(format))
+        (choice, (offer.check_image_tools)(format, so_far.cloud))
     });
     let offered = Offered::new(checked);
     if offered.choices.is_empty() {
@@ -289,17 +375,23 @@ fn images(so_far: Flags, offer: &Offer) -> Result<Next, RunError> {
             Err(several) => RunError::NoImageFormat(several),
         });
     }
-    Ok(offered.question(subject, title).settle())
+    let question = Question {
+        downloads,
+        ..offered.question(subject, title)
+    };
+    Ok(question.settle())
 }
 
 fn videos(so_far: Flags, offer: &Offer) -> Result<Next, RunError> {
-    if !may_have_videos(so_far, offer) {
-        return Ok(Next::LeaveOut);
-    }
     let formats = so_far
         .videos
         .map_or(VideoFormat::OFFERED.to_vec(), |format| vec![format]);
-    let (subject, title) = match (offer.read_videos)(&formats)?.files {
+    let here = if has_videos_here(so_far, offer) {
+        (offer.read_videos)(&formats)?.files
+    } else {
+        0
+    };
+    let (subject, title) = match here + downloads(Kind::Video, so_far, offer).files {
         0 => return Ok(Next::LeaveOut),
         1 => ("Video", "Which format for the video?"),
         _ => ("Videos", "Which format for the videos?"),
@@ -326,11 +418,11 @@ fn videos(so_far: Flags, offer: &Offer) -> Result<Next, RunError> {
 
 /// Whether finding out about a topic takes as long as reading every video.
 pub fn reads_videos(topic: Topic, so_far: Flags, offer: &Offer) -> bool {
-    topic == Topic::Images && may_have_videos(so_far, offer)
+    topic == Topic::Images && has_videos_here(so_far, offer)
 }
 
-/// Whether there are videos to read, though it may be that none can be converted.
-fn may_have_videos(so_far: Flags, offer: &Offer) -> bool {
+/// Whether there are videos here to read, though it may be that none can be converted.
+fn has_videos_here(so_far: Flags, offer: &Offer) -> bool {
     so_far.include(Kind::Video) && offer.found.videos.files > 0
 }
 
@@ -344,7 +436,11 @@ fn converts_something(so_far: Flags, offer: &Offer) -> bool {
             (offer.read_videos)(&[format]).is_ok_and(|videos| videos.files > 0)
         })
     };
-    has_images || (may_have_videos(so_far, offer) && has_videos())
+    let has_downloads = || {
+        let kinds = [Kind::Image, Kind::Video];
+        kinds.map(|kind| downloads(kind, so_far, offer).files) != [0, 0]
+    };
+    has_images || has_downloads() || (has_videos_here(so_far, offer) && has_videos())
 }
 
 /// The formats that the installed tools can write, and why the others are left out.
@@ -386,13 +482,14 @@ impl Offered {
         }
     }
 
-    fn question(self, subject: &'static str, title: &'static str) -> Question {
+    fn question(self, subject: &'static str, title: &str) -> Question {
         Question {
             about_estimates: None,
             choices: self.choices,
+            downloads: 0,
             notes: self.notes,
             subject,
-            title,
+            title: title.to_owned(),
         }
     }
 }
@@ -427,9 +524,10 @@ fn originals(so_far: Flags, offer: &Offer) -> Next {
     Question {
         about_estimates: None,
         choices,
+        downloads: 0,
         notes,
         subject,
-        title,
+        title: title.to_owned(),
     }
     .settle()
 }
@@ -508,9 +606,10 @@ fn mode(so_far: Flags, offer: &Offer) -> Next {
                 )
             })
             .to_vec(),
+        downloads: 0,
         notes: Vec::new(),
         subject: SUBJECT,
-        title: "How hard should converto work?",
+        title: "How hard should converto work?".to_owned(),
     }
     .settle()
 }
@@ -521,12 +620,13 @@ mod tests {
 
     use super::*;
     use crate::exec::Installed;
-    use crate::offer::{Found, Tally};
+    use crate::offer::{Choose, Found, Tally};
     use crate::replace::WorkFolderError;
     use crate::scan::Subfolders;
     use crate::tools::Tool;
 
     const NONE: Flags = Flags {
+        cloud: None,
         images: None,
         mode: None,
         only: None,
@@ -539,13 +639,15 @@ mod tests {
         files: 2,
     };
     const BOTH: Found = Found {
+        cloud_images: Tally { bytes: 0, files: 0 },
+        cloud_videos: Tally { bytes: 0, files: 0 },
         images: SOME,
         videos: SOME,
     };
 
     fn offer(found: Found, exec: &Installed) -> Offer<'_> {
         Offer {
-            check_image_tools: &|_| Ok(()),
+            check_image_tools: &|_, _| Ok(()),
             check_video_tools: &|_| Ok(()),
             count_images: &|_| SOME,
             estimate_images: &|_, _, _| None,
@@ -626,7 +728,7 @@ mod tests {
         assert!(matches!(videos(av1, &offer), Err(RunError::Tool(_))));
 
         let none = Offer {
-            check_image_tools: &|_| missing(Tool::Djxl),
+            check_image_tools: &|_, _| missing(Tool::Djxl),
             check_video_tools: &|_| missing(Tool::Ffmpeg),
             ..offer
         };
@@ -678,5 +780,93 @@ mod tests {
             let offered: Vec<_> = offered.map(|way| way.map(Answer::Originals)).collect();
             assert_eq!(answers(next), offered);
         }
+    }
+
+    #[test]
+    fn cloud_only_files_of_the_chosen_kinds_are_asked_about_and_highlighted_to_be_left() {
+        let exec = Installed::default();
+        let offer = offer(
+            Found {
+                cloud_images: SOME,
+                cloud_videos: SOME,
+                ..BOTH
+            },
+            &exec,
+        );
+        let title = |flags| match cloud(flags, &offer) {
+            Next::Ask(question) => question.title,
+            next => panic!("{next:?}"),
+        };
+        let only_images = Flags {
+            only: Some(Only::Images),
+            ..NONE
+        };
+        let leave = Flags {
+            cloud: Some(Cloud::Leave),
+            ..NONE
+        };
+
+        assert_eq!(
+            title(NONE),
+            "4 files (10.0 MB) are only in the cloud. Download them?"
+        );
+        assert_eq!(
+            title(only_images),
+            "2 files (5.0 MB) are only in the cloud. Download them?"
+        );
+        assert_eq!(
+            answers(cloud(NONE, &offer)),
+            [Cloud::Leave, Cloud::Download].map(|cloud| Some(Answer::Cloud(cloud)))
+        );
+        assert!(matches!(cloud(leave, &offer), Next::Answered { .. }));
+        let none_in_cloud = Offer {
+            found: BOTH,
+            ..offer
+        };
+        assert_eq!(cloud(leave, &none_in_cloud), Next::LeaveOut);
+    }
+
+    #[test]
+    fn nothing_more_is_asked_about_files_that_are_left_in_the_cloud() {
+        let exec = Installed::default();
+        let offer = offer(
+            Found {
+                cloud_images: SOME,
+                ..Found::default()
+            },
+            &exec,
+        );
+        for (cloud, is_asked) in [(Cloud::Download, true), (Cloud::Leave, false)] {
+            let flags = Flags {
+                cloud: Some(cloud),
+                ..NONE
+            };
+
+            for topic in [Topic::Images, Topic::Originals, Topic::Mode] {
+                let next = next(topic, flags, &offer).unwrap();
+                assert_eq!(next != Next::LeaveOut, is_asked, "{topic:?}: {next:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn choices_without_one_for_the_cloud_are_refused_only_if_files_are_there() {
+        let exec = Installed::default();
+        let mut choices = NONE.settle();
+        assert!(choices.choose(&offer(BOTH, &exec)).is_ok());
+
+        let found = Found {
+            cloud_videos: SOME,
+            ..BOTH
+        };
+        let error = choices.choose(&offer(found, &exec)).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "2 files (5.0 MB) are only in the cloud. Use `--cloud download` to download them, or \
+             `--cloud leave` to leave them"
+        );
+        choices.cloud = Some(Cloud::Leave);
+        assert!(choices.choose(&offer(found, &exec)).is_ok());
     }
 }

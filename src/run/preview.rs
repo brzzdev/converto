@@ -1,5 +1,7 @@
 use std::path::{Path, PathBuf};
 
+use super::arrivals::space_needed;
+use super::planner::Toolbox;
 use super::prospects::{candidates_among, count_candidates};
 use super::{
     FoundFolder, Prepared, RunError, Setting, cores, find_after_repairs, find_removing,
@@ -42,7 +44,11 @@ pub struct Listing {
 pub enum Fate {
     /// Its result would have this path.
     Become(PathBuf),
+    /// Only then could it be planned.
+    Download,
     Fail(Failure),
+    /// It would stay in the cloud.
+    Leave,
     Skip(SkipReason),
 }
 
@@ -115,7 +121,8 @@ pub fn preview<'a, E: Exec>(
         on_notice(Notice::Found(found));
         low_space.map(Notice::SpaceIsLow).map(&mut on_notice);
     };
-    let Some(prepared) = prepare(exec, target, &mut choose, setting, on_found)? else {
+    let Some(prepared) = prepare(&Toolbox::new(exec), target, &mut choose, setting, on_found)?
+    else {
         return Ok(None);
     };
     if prepared.plan.has_conversions() {
@@ -151,8 +158,10 @@ fn settle<'a, E: Exec>(exec: &'a E, prepared: Prepared<'a, E>) -> Preview<'a, E>
     };
     let Plan {
         mut conversions,
+        downloads,
         skipped,
         mut video_conversions,
+        ..
     } = plan;
     let images = conversions.iter().map(|image| {
         let fate = fate(image.space_needed(), image.result.clone());
@@ -162,12 +171,27 @@ fn settle<'a, E: Exec>(exec: &'a E, prepared: Prepared<'a, E>) -> Preview<'a, E>
         let fate = fate(video.space_needed(), video.result.clone());
         (video.original.path.clone(), fate)
     });
-    let skipped = skipped.into_iter();
-    let skipped = skipped.map(|(path, reason)| (path, Fate::Skip(reason)));
+    // Each one stays, so there's less room for the next.
+    let mut downloaded: u64 = 0;
+    let downloads = downloads.into_iter().map(|file| {
+        if !fits(space_needed(&file).saturating_add(downloaded)) {
+            return (file.path, Fate::Skip(SkipReason::NoRoom));
+        }
+        downloaded += file.stamp.size;
+        (file.path, Fate::Download)
+    });
+    let skipped = skipped.into_iter().map(|(path, reason)| {
+        let fate = match reason {
+            SkipReason::OnlyInCloud => Fate::Leave,
+            reason => Fate::Skip(reason),
+        };
+        (path, fate)
+    });
     let unreadable = unreadable_files.into_iter();
     let unreadable = unreadable.map(|file| (file.path, Fate::Fail(Failure::File(file.error))));
     let mut files: Vec<_> = images
         .chain(videos)
+        .chain(downloads)
         .chain(skipped)
         .chain(unreadable)
         .collect();

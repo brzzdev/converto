@@ -87,6 +87,34 @@ pub struct ScannedFile {
     pub stamp: Stamp,
 }
 
+impl ScannedFile {
+    #[must_use]
+    pub fn is_only_in_cloud(&self) -> bool {
+        self.contents == Contents::Unread(Unread::OnlyInCloud)
+    }
+
+    #[must_use]
+    pub fn has_extension(&self, extension: &str) -> bool {
+        let found = self.path.extension();
+        found.is_some_and(|found| found.eq_ignore_ascii_case(extension))
+    }
+
+    /// Whether it's still the file that was scanned, which takes no look inside it.
+    pub fn is_unchanged(&self) -> io::Result<bool> {
+        let metadata = fs::symlink_metadata(&self.path)?;
+        Ok(metadata.is_file() && Stamp::of(&metadata)? == self.stamp)
+    }
+
+    /// Reads a file that was scanned before.
+    pub fn read_again(path: PathBuf) -> io::Result<Self> {
+        let metadata = fs::symlink_metadata(&path)?;
+        if !metadata.is_file() {
+            return Err(io::Error::other("it's no longer an ordinary file"));
+        }
+        read_file(path, &metadata)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Contents {
     AnimatedHeic,
@@ -125,10 +153,10 @@ impl Unread {
     }
 
     fn of(metadata: &Metadata) -> Option<Self> {
-        if metadata.nlink() > 1 {
-            Some(Self::SeveralHardLinks)
-        } else if system::is_only_in_cloud(metadata) {
+        if system::is_only_in_cloud(metadata) {
             Some(Self::OnlyInCloud)
+        } else if metadata.nlink() > 1 {
+            Some(Self::SeveralHardLinks)
         } else {
             None
         }

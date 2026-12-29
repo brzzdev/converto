@@ -21,6 +21,7 @@ pub fn command(target: &Path, flags: Flags, found: &Found) -> String {
         command += " --no-subfolders";
     }
     add(&mut command, "only", flags.only);
+    add(&mut command, "cloud", flags.cloud);
     let images = settled.images;
     let images = images.filter(|_| flags.images.is_some() || needs(Kind::Image));
     add(&mut command, "images", images);

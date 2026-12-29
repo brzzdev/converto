@@ -136,7 +136,7 @@ impl Page {
     ) -> Vec<String> {
         const INDENT: &str = "  ";
         let mark = self.paint.paint(Style::Blue, "◆");
-        let mut lines = self.node(&mark, question.title, Some(Style::Bold));
+        let mut lines = self.node(&mark, &question.title, Some(Style::Bold));
         let columns = self.columns.saturating_sub(width(INDENT));
         let has_room_beside = self.columns + RAIL_WIDTH >= NARROWEST_WITH_ESTIMATES;
         let label_widths = question.choices.iter().map(|choice| width(&choice.label));
@@ -260,9 +260,10 @@ mod tests {
                 choice(ImageFormat::Jxl, "JPEG XL", range),
                 choice(ImageFormat::Webp, "WebP", Shown::LittleOrNothing),
             ],
+            downloads: 0,
             notes: Vec::new(),
             subject: "Images",
-            title: "What should images become?",
+            title: "What should images become?".to_owned(),
         };
 
         let lines = Page::new(NARROWEST, Paint::Plain).question(&question, 0, WayBack::None);
@@ -307,9 +308,10 @@ mod tests {
                     "Each one goes once its result passes every check",
                 ),
             ],
+            downloads: 0,
             notes: vec!["Something isn't offered, because of a long reason".to_owned()],
             subject: "Originals",
-            title: "What should happen to the originals?",
+            title: "What should happen to the originals?".to_owned(),
         };
         let page = Page::new(NARROWEST, Paint::Plain);
 

@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use crate::cli::{Choices, Flags, ImageFormat, Originals, VideoFormat};
+use crate::cli::{Choices, Cloud, Flags, ImageFormat, Originals, VideoFormat};
 use crate::estimate::Estimates;
 use crate::exec::{Exec, Stop};
 use crate::replace::{LeftBehind, Repair, WorkFolderError};
@@ -35,7 +35,11 @@ impl Choose for Choices {
         (*self).into()
     }
 
-    fn choose(&mut self, _: &Offer) -> Result<Option<Choices>, RunError> {
+    fn choose(&mut self, offer: &Offer) -> Result<Option<Choices>, RunError> {
+        let cloud = offer.found.in_cloud();
+        if self.cloud.is_none() && cloud.files > 0 {
+            return Err(RunError::CloudNotChosen(cloud));
+        }
         Ok(Some(*self))
     }
 }
@@ -72,11 +76,12 @@ pub type EstimateImages<'a> = dyn Fn(&[ImageFormat], u64, &Stop) -> Option<Estim
 
 /// What a run can do with its target.
 pub struct Offer<'a> {
-    /// Finds whether every tool that a format needs for these images is installed.
-    pub check_image_tools: &'a dyn Fn(ImageFormat) -> Result<(), ToolError>,
+    /// Finds whether every tool that a format needs for these images is installed, given what
+    /// happens to those that are only in the cloud.
+    pub check_image_tools: &'a dyn Fn(ImageFormat, Option<Cloud>) -> Result<(), ToolError>,
     /// Finds whether `ffmpeg` is installed and can write a format.
     pub check_video_tools: &'a dyn Fn(VideoFormat) -> Result<(), ToolError>,
-    /// Counts the images that a format would convert.
+    /// Counts the images that a format would convert, leaving out those that are only in the cloud.
     pub count_images: &'a dyn Fn(ImageFormat) -> Tally,
     pub estimate_images: &'a EstimateImages<'a>,
     pub exec: &'a dyn Exec,
@@ -85,8 +90,8 @@ pub struct Offer<'a> {
     pub keeping: Result<(), RunError>,
     pub low_space: Option<LowSpace>,
     pub purpose: Purpose,
-    /// Reads the videos, and counts those that any of these formats would convert, whether or not
-    /// `ffmpeg` can write them.
+    /// Reads the videos that are here, and counts those that any of these formats would convert,
+    /// whether or not `ffmpeg` can write them.
     pub read_videos: &'a dyn Fn(&[VideoFormat]) -> Result<Tally, ToolError>,
     /// How originals can give up their places. Not looked into if they're kept anyway.
     pub removing: Option<Result<Originals, WorkFolderError>>,
@@ -106,6 +111,10 @@ pub enum Purpose {
 /// The images that at least one choice would convert, and every video.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Found {
+    /// Those that are only in the cloud, going by their extensions. None if they'll be left there
+    /// anyway.
+    pub cloud_images: Tally,
+    pub cloud_videos: Tally,
     pub images: Tally,
     pub videos: Tally,
 }
@@ -120,13 +129,27 @@ impl Found {
     }
 
     #[must_use]
+    pub const fn tally_in_cloud(&self, kind: Kind) -> Tally {
+        match kind {
+            Kind::Image => self.cloud_images,
+            Kind::Video => self.cloud_videos,
+        }
+    }
+
+    /// Leaves out the files that are only in the cloud.
+    #[must_use]
     pub const fn bytes(&self) -> u64 {
         self.images.bytes + self.videos.bytes
     }
 
     #[must_use]
+    pub const fn in_cloud(&self) -> Tally {
+        self.cloud_images.and(self.cloud_videos)
+    }
+
+    #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.images.files + self.videos.files == 0
+        self.images.files + self.videos.files + self.in_cloud().files == 0
     }
 }
 
@@ -134,6 +157,16 @@ impl Found {
 pub struct Tally {
     pub bytes: u64,
     pub files: usize,
+}
+
+impl Tally {
+    #[must_use]
+    pub const fn and(self, other: Self) -> Self {
+        Self {
+            bytes: self.bytes + other.bytes,
+            files: self.files + other.files,
+        }
+    }
 }
 
 /// Less space is free than the originals take up.

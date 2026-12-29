@@ -260,12 +260,12 @@ fn the_next_run_repairs_what_a_crash_left_whichever_target_left_it() {
         ("Holiday/beach.png", "", &[][..]),
         (
             "Holiday/sunset.png",
-            "would convert  sunset.png → sunset (converted).jxl\n",
+            "would convert   sunset.png → sunset (converted).jxl\n",
             &["Holiday/sunset (converted).jxl"],
         ),
         (
             "Holiday",
-            "would convert  sunset.png → sunset.jxl\n",
+            "would convert   sunset.png → sunset.jxl\n",
             &["Holiday (converted)/sunset.jxl"],
         ),
     ] {

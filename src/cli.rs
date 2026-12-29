@@ -110,6 +110,8 @@ impl VideoFormat {
 /// The choices a run is made with. A kind of file with no format is left out of the run.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Choices {
+    /// Nothing if it wasn't chosen, which is only fine if no file is only in the cloud.
+    pub cloud: Option<Cloud>,
     pub images: Option<ImageFormat>,
     pub mode: Mode,
     pub originals: Originals,
@@ -130,6 +132,7 @@ impl Choices {
 /// The choices made so far, by flags and then by answers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Flags {
+    pub cloud: Option<Cloud>,
     pub images: Option<ImageFormat>,
     pub mode: Option<Mode>,
     pub only: Option<Only>,
@@ -153,6 +156,7 @@ impl Flags {
         let has_images = self.include(Kind::Image);
         let has_videos = self.include(Kind::Video);
         Choices {
+            cloud: self.cloud,
             images: has_images.then(|| self.images.unwrap_or(ImageFormat::Jxl)),
             mode: self.mode.unwrap_or_default(),
             originals: self.originals.unwrap_or(Originals::Keep),
@@ -165,6 +169,7 @@ impl Flags {
 impl From<Choices> for Flags {
     fn from(choices: Choices) -> Self {
         Self {
+            cloud: choices.cloud,
             images: choices.images,
             mode: Some(choices.mode),
             only: match (choices.images, choices.videos) {
@@ -185,13 +190,8 @@ impl Cli {
         if let Some(conflict) = self.conflict() {
             return Err(usage_error(ErrorKind::ArgumentConflict, conflict));
         }
-        if let Some(choice) = self.choice_not_built() {
-            return Err(usage_error(
-                ErrorKind::InvalidValue,
-                format!("`{choice}` isn't built yet"),
-            ));
-        }
         Ok(Flags {
+            cloud: self.cloud,
             images: self.images,
             mode: self.mode,
             only: self.only,
@@ -243,15 +243,6 @@ impl Cli {
         .filter_map(|(is_missing, flag)| is_missing.then_some(flag))
         .collect()
     }
-
-    fn choice_not_built(&self) -> Option<&'static str> {
-        [
-            (self.cloud == Some(Cloud::Download), "--cloud download"),
-            (self.cloud == Some(Cloud::Leave), "--cloud leave"),
-        ]
-        .into_iter()
-        .find_map(|(is_chosen, choice)| is_chosen.then_some(choice))
-    }
 }
 
 fn usage_error(kind: ErrorKind, message: impl std::fmt::Display) -> Error {
@@ -279,6 +270,7 @@ mod tests {
         assert_eq!(
             images,
             Ok(Choices {
+                cloud: None,
                 images: Some(ImageFormat::Jxl),
                 mode: Mode::Fast,
                 originals: Originals::Keep,
@@ -289,6 +281,7 @@ mod tests {
         assert_eq!(
             videos,
             Ok(Choices {
+                cloud: None,
                 images: None,
                 mode: Mode::Gentle,
                 originals: Originals::Trash,
@@ -299,8 +292,8 @@ mod tests {
     }
 
     #[test]
-    fn flags_that_are_missing_conflicting_or_not_built_are_refused() {
-        use ErrorKind::{ArgumentConflict, InvalidValue, MissingRequiredArgument};
+    fn flags_that_are_missing_or_conflicting_are_refused() {
+        use ErrorKind::{ArgumentConflict, MissingRequiredArgument};
 
         let complete = "--images jxl --videos h265 --originals keep --mode fast";
         assert!(choices(complete).is_ok());
@@ -326,7 +319,6 @@ mod tests {
             ),
             (&format!("{complete} --only images"), ArgumentConflict),
             (&format!("{complete} --only videos"), ArgumentConflict),
-            (&format!("{complete} --cloud leave"), InvalidValue),
         ] {
             assert_eq!(choices(flags), Err(refusal), "{flags}");
         }

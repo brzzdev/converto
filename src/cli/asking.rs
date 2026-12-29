@@ -3,10 +3,10 @@ use std::io;
 use std::os::fd::AsFd;
 use std::thread::{self, ScopedJoinHandle};
 
-use super::Flags;
 use super::estimating::Estimating;
 use super::page::{Page, WayBack};
 use super::questions::{Answer, Answered, Next, Question, Topic, next, reads_videos};
+use super::{Flags, ImageFormat};
 use crate::estimate::Estimates;
 use crate::exec::{Interruption, Stop};
 use crate::offer::Offer;
@@ -110,10 +110,9 @@ impl<'a> Asking<'a> {
                     } else {
                         WayBack::Open
                     };
-                    let chosen_before = &mut chosen_before[topic];
                     let chosen = match self.ask_and_measure(
                         &mut question,
-                        *chosen_before,
+                        chosen_before[topic],
                         way_back,
                         keyboard,
                     )? {
@@ -137,7 +136,11 @@ impl<'a> Asking<'a> {
                         so_far,
                         topic,
                     });
-                    *chosen_before = Some(answer);
+                    if chosen_before[topic] != Some(answer) {
+                        // Later questions may no longer be about the same files.
+                        chosen_before[topic + 1..].fill(None);
+                    }
+                    chosen_before[topic] = Some(answer);
                     question.answered(answer)
                 }
             };
@@ -165,7 +168,7 @@ impl<'a> Asking<'a> {
         way_back: WayBack,
         keyboard: &mut Keyboard,
     ) -> Result<Reply, RunError> {
-        let formats = question.image_formats();
+        let formats = self.formats_to_estimate(question);
         let offer = self.offer;
         let seed = self.seed;
         let stop = Stop::default();
@@ -190,7 +193,7 @@ impl<'a> Asking<'a> {
         let mut highlighted = choices
             .position(|choice| choice.answer == chosen_before)
             .unwrap_or(0);
-        let has_estimates = !question.image_formats().is_empty();
+        let has_estimates = !self.formats_to_estimate(question).is_empty();
         let mut drawn = None;
         keyboard.listen().map_err(RunError::Terminal)?;
         let mut wakes = 0;
@@ -240,6 +243,14 @@ impl<'a> Asking<'a> {
                 Press::Key(Key::Up) => highlighted = highlighted.saturating_sub(1),
             }
         }
+    }
+
+    /// The formats to choose between, unless there's no image here to try them on.
+    fn formats_to_estimate(&self, question: &Question) -> Vec<ImageFormat> {
+        if self.offer.found.images.files == 0 {
+            return Vec::new();
+        }
+        question.image_formats()
     }
 
     fn lose_terminal(&self) -> Reply {

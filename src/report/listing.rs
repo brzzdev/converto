@@ -9,6 +9,7 @@ use super::{describe_found, describe_left_behind, describe_low_space, file_name,
 use crate::cli::Originals;
 use crate::cli::estimating::{Estimating, LITTLE_OR_NOTHING, Shown};
 use crate::estimate::Estimates;
+use crate::plan::SkipReason;
 use crate::run::{Fate, Listing, Notice};
 use crate::terminal::text::{Style, printable};
 
@@ -51,10 +52,12 @@ fn describe_fate(listing: &Listing, path: &Path, fate: &Fate) -> String {
     };
     let (what, why) = match fate {
         Fate::Become(result) => ("convert", format!(" → {}", name(result))),
+        Fate::Download => ("download", ", and then convert if it can be".to_owned()),
         Fate::Fail(failure) => ("fail", format!(", because {failure}")),
+        Fate::Leave => ("leave", format!(", because {}", SkipReason::OnlyInCloud)),
         Fate::Skip(reason) => ("skip", format!(", because {reason}")),
     };
-    format!("would {what:7}  {}{why}", name(path))
+    format!("would {what:8}  {}{why}", name(path))
 }
 
 /// Writes what the list adds up to, with an estimate if any images would be converted.
@@ -76,7 +79,12 @@ pub fn conclude(
         page.say_wrapped(0, None, "There's no estimate for videos.");
     }
     let mut fates = listing.files.iter().map(|(_, fate)| fate);
-    if fates.any(|fate| matches!(fate, Fate::Become(_))) {
+    if fates.any(|fate| matches!(fate, Fate::Download)) {
+        let unknown = "There's no estimate for files that are only in the cloud.";
+        page.say_wrapped(0, None, unknown);
+    }
+    let mut fates = listing.files.iter().map(|(_, fate)| fate);
+    if fates.any(|fate| matches!(fate, Fate::Become(_) | Fate::Download)) {
         let mut folder = listing.folder.iter();
         if let Some(folder) = folder.find(|folder| folder.choices.originals == Originals::Keep) {
             let results = file_name(&folder.results);
@@ -102,16 +110,20 @@ fn count(listing: &Listing) -> String {
     if let (Some(folder), []) = (&listing.folder, listing.files.as_slice()) {
         return nothing_found(folder);
     }
-    let (mut converted, mut failed, mut skipped) = (0, 0, 0);
+    let (mut converted, mut downloaded, mut failed, mut left, mut skipped) = (0, 0, 0, 0, 0);
     for (_, fate) in &listing.files {
         match fate {
             Fate::Become(_) => converted += 1,
+            Fate::Download => downloaded += 1,
             Fate::Fail(_) => failed += 1,
+            Fate::Leave => left += 1,
             Fate::Skip(_) => skipped += 1,
         }
     }
     let counts = [
         (converted, "would be converted"),
+        (downloaded, "would be downloaded"),
+        (left, "would be left in the cloud"),
         (skipped, "would be skipped"),
         (failed, "would fail"),
     ];

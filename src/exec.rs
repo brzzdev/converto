@@ -1,8 +1,13 @@
+use std::convert::Infallible;
 use std::io::{self, ErrorKind, Read, Write};
 use std::ops::ControlFlow;
 use std::process::{Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Mutex, MutexGuard};
 use std::thread;
+use std::time::Duration;
+
+use rustix::process::{Pid, Signal, kill_process};
 
 use crate::cli::Mode;
 use group::Group;
@@ -36,6 +41,12 @@ pub trait Exec: Sync {
         _: &Stop,
         _on_output: &mut dyn FnMut(&[u8]) -> ControlFlow<()>,
     ) -> io::Result<Ending> {
+        Err(ErrorKind::Unsupported.into())
+    }
+
+    /// As [`Self::run`], but always at full speed, and kills the command once it has run for longer
+    /// than a limit. Hardly any of the time that the run is paused for counts.
+    fn run_within(&self, _limit: Duration, _: Command) -> io::Result<Ending> {
         Err(ErrorKind::Unsupported.into())
     }
 
@@ -154,6 +165,7 @@ impl Installed {
         input: Option<&[u8]>,
         mode: Mode,
         stop: &Stop,
+        limit: Option<Duration>,
         on_output: &mut dyn FnMut(&[u8]) -> ControlFlow<()>,
     ) -> io::Result<Ending> {
         // It would have `ffmpeg` and `ffprobe` write a report, over any file that's already there.
@@ -176,8 +188,20 @@ impl Installed {
         let output = child.stdout.take().expect("standard output is piped");
         let mut errors = child.stderr.take().expect("standard error is piped");
         let feed = child.stdin.take().zip(input);
+        let process = Pid::from_child(&child);
+        let (ended, has_ended) = mpsc::channel();
 
-        let (passed_on, errors) = thread::scope(|scope| {
+        let (passed_on, errors, is_too_slow) = thread::scope(|scope| {
+            let limiter = limit.map(|limit| {
+                scope.spawn(move || {
+                    let is_too_slow = is_reached(limit, &has_ended);
+                    if is_too_slow {
+                        // It isn't waited for until later, so no other process has its ID.
+                        let _ = kill_process(process, Signal::KILL);
+                    }
+                    is_too_slow
+                })
+            });
             let errors = scope.spawn(move || {
                 let mut text = Vec::new();
                 errors.read_to_end(&mut text).map(|_| text)
@@ -191,7 +215,11 @@ impl Installed {
             if let Ok(ControlFlow::Break(())) = passed_on {
                 passed_on = child.kill().map(ControlFlow::Break);
             }
-            (passed_on, errors.join().expect("reading doesn't panic"))
+            let errors = errors.join().expect("reading doesn't panic");
+            drop(ended);
+            let is_too_slow =
+                limiter.is_some_and(|limiter| limiter.join().expect("waiting doesn't panic"));
+            (passed_on, errors, is_too_slow)
         });
         let status = child.wait()?;
         if passed_on?.is_break() {
@@ -202,7 +230,7 @@ impl Installed {
         if status.success() {
             return Ok(Ending::Finished { errors });
         }
-        if self.interruption().is_some() || stop.is_stopped() {
+        if is_too_slow || self.interruption().is_some() || stop.is_stopped() {
             return Ok(Ending::Stopped);
         }
         Ok(Ending::Failed {
@@ -226,7 +254,7 @@ impl Exec for Installed {
         on_output: &mut dyn FnMut(&[u8]) -> ControlFlow<()>,
     ) -> io::Result<Ending> {
         let mode = self.state().mode;
-        self.run_unless_stopped(command, None, mode, &Stop::default(), on_output)
+        self.run_unless_stopped(command, None, mode, &Stop::default(), None, on_output)
     }
 
     fn run_with_input(
@@ -236,7 +264,14 @@ impl Exec for Installed {
         stop: &Stop,
         on_output: &mut dyn FnMut(&[u8]) -> ControlFlow<()>,
     ) -> io::Result<Ending> {
-        self.run_unless_stopped(command, Some(input), Mode::Fast, stop, on_output)
+        self.run_unless_stopped(command, Some(input), Mode::Fast, stop, None, on_output)
+    }
+
+    fn run_within(&self, limit: Duration, command: Command) -> io::Result<Ending> {
+        let stop = Stop::default();
+        self.run_unless_stopped(command, None, Mode::Fast, &stop, Some(limit), &mut |_| {
+            ControlFlow::Continue(())
+        })
     }
 
     fn set_mode(&self, mode: Mode) {
@@ -288,6 +323,21 @@ impl Exec for Installed {
     }
 }
 
+/// Waits until a command has ended or reached its time limit, and gives whether it was the limit.
+fn is_reached(limit: Duration, has_ended: &Receiver<Infallible>) -> bool {
+    // A step that a pause falls into ends as soon as the run goes on.
+    const LONGEST_STEP: Duration = Duration::from_secs(1);
+    let mut left = limit;
+    while !left.is_zero() {
+        let step = left.min(LONGEST_STEP);
+        if has_ended.recv_timeout(step) != Err(RecvTimeoutError::Timeout) {
+            return false;
+        }
+        left -= step;
+    }
+    true
+}
+
 fn pass_on(
     mut output: impl Read,
     on_output: &mut dyn FnMut(&[u8]) -> ControlFlow<()>,
@@ -310,7 +360,7 @@ fn pass_on(
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     use super::*;
 

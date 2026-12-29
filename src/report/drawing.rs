@@ -259,8 +259,11 @@ impl Page {
                     0 => String::new(),
                     others => format!(" and {} more", grouped(others)),
                 };
-                let time = batch.time_left(now).map_or_else(String::new, time_left);
-                self.write_file(file, &others, &time);
+                let state = match file.stage {
+                    Some(Stage::Downloading) => describe_stage(file.stage),
+                    _ => batch.time_left(now).map_or_else(String::new, time_left),
+                };
+                self.write_file(file, &others, &state);
             }
             Kind::Video => self.write_file(file, "", &describe_stage(file.stage)),
         }
@@ -370,6 +373,7 @@ fn describe_stage(stage: Option<Stage>) -> String {
     match stage {
         // Reading an original through, before anything else, finds out if it's damaged.
         None | Some(Stage::Checking) => "checking".to_owned(),
+        Some(Stage::Downloading) => "downloading".to_owned(),
         Some(Stage::Encoding {
             encoded_frames,
             frames,

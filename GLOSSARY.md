@@ -92,6 +92,10 @@ _Avoid_: Temporary folder, cache
 To finish or undo a **Replace** that a crash cut short, so that either the **Original** or its **Result** is in its place. The next **Run** that uses the **Work folder** does it before anything else.
 _Avoid_: Recover, resume, clean up
 
+**Cloud-only**:
+Listed on this Mac, but with contents that are only in iCloud Drive or a similar service. Opening such a file downloads it, so a **Run** opens one only if the user agreed to that.
+_Avoid_: Offline, evicted, placeholder
+
 **Motion photo**:
 A single photo file with a short video hidden after the picture, as some Android phones save. A **Live Photo** is two files instead.
 

@@ -54,9 +54,9 @@ fn files_that_do_not_fit_on_the_disk_are_skipped_by_name_and_the_rest_convert() 
     assert_eq!(
         text(&previewed.stdout),
         "\
-would convert  beach.png → beach.jxl
-would skip     film.mp4, because there isn't enough free space to convert it
-would skip     huge.png, because there isn't enough free space to convert it
+would convert   beach.png → beach.jxl
+would skip      film.mp4, because there isn't enough free space to convert it
+would skip      huge.png, because there isn't enough free space to convert it
 "
     );
 

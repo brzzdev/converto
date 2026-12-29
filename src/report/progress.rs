@@ -35,6 +35,7 @@ impl Progress {
     }
 
     pub fn move_on(&mut self, path: &Path, stage: Stage, now: Duration) {
+        self.images.move_on(path, stage, now);
         self.videos.move_on(path, stage, now);
     }
 
@@ -173,6 +174,11 @@ impl BatchProgress {
 
     fn start(&mut self, path: PathBuf, size: u64, now: Duration) {
         self.started.get_or_insert(now);
+        if let Some(index) = self.find(&path) {
+            // It has been downloaded, which counts as part of the time that it takes.
+            self.active[index].stage = None;
+            return;
+        }
         self.active.push(ActiveFile {
             path,
             size,
@@ -241,12 +247,15 @@ pub struct ActiveFile {
 impl ActiveFile {
     /// Images don't say, so it's true of them until they end.
     const fn is_yet_to_encode(&self) -> bool {
-        matches!(self.stage, None | Some(Stage::Sampling))
+        matches!(
+            self.stage,
+            None | Some(Stage::Downloading | Stage::Sampling)
+        )
     }
 
     fn encoded_bytes(&self) -> u64 {
         match self.stage {
-            None | Some(Stage::Sampling) => 0,
+            None | Some(Stage::Downloading | Stage::Sampling) => 0,
             Some(Stage::Checking) => self.size,
             Some(Stage::Encoding {
                 encoded_frames,
@@ -306,11 +315,15 @@ mod tests {
             ("not reached", Outcome::NotReached),
         ] {
             let path = Path::new(name);
+            // One that's downloaded first starts twice.
+            progress.start(Kind::Image, path.into(), 10, seconds(0));
+            progress.move_on(path, Stage::Downloading, seconds(0));
             progress.start(Kind::Image, path.into(), 10, seconds(0));
             progress.end(path, &outcome, seconds(1));
         }
 
         let images = &progress.images;
+        assert!(images.active.is_empty(), "{:?}", images.active);
         assert_eq!((images.ended, images.failed), (3, 1));
         assert_eq!((images.bytes_behind(), images.saved), (30, 0));
         assert!(!images.is_over());

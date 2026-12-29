@@ -737,6 +737,7 @@ mod tests {
                 .collect(),
             folder: Some(FoundFolder {
                 choices: Choices {
+                    cloud: None,
                     images: Some(ImageFormat::Jxl),
                     mode: Mode::Fast,
                     originals: Originals::Trash,

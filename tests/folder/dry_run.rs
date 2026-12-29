@@ -77,12 +77,12 @@ fn a_dry_run_lists_what_the_run_then_does_and_changes_nothing() {
         assert_eq!(
             text(&output.stdout),
             "\
-would convert  June/two\u{fffd}lines.png → June/two\u{fffd}lines.jxl
-would convert  June/two.jpg → June/two.jxl
-would convert  beach.png → beach.jxl
-would skip     damaged.png, because it's damaged
-would convert  film.mp4 → film.mp4
-would fail     locked.png, because a file couldn't be read or written: \
+would convert   June/two\u{fffd}lines.png → June/two\u{fffd}lines.jxl
+would convert   June/two.jpg → June/two.jxl
+would convert   beach.png → beach.jxl
+would skip      damaged.png, because it's damaged
+would convert   film.mp4 → film.mp4
+would fail      locked.png, because a file couldn't be read or written: \
              Permission denied (os error 13)
 "
         );
@@ -180,7 +180,7 @@ fn a_dry_run_that_asks_leaves_out_the_mode_and_ends_with_the_command_for_a_real_
     );
     assert!(text.contains(&command), "{text}");
     assert!(!text.contains("Mode"), "{text}");
-    assert!(text.contains("\nwould convert  beach.png → beach.jxl\n"));
+    assert!(text.contains("\nwould convert   beach.png → beach.jxl\n"));
     assert!(!text.contains("Trying a few images"), "{text}");
     assert_eq!(state(folder.0.path()), before);
 }

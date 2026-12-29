@@ -5,7 +5,7 @@ use std::time::SystemTime;
 
 use thiserror::Error;
 
-use crate::cli::{Choices, ImageFormat, VideoFormat};
+use crate::cli::{Choices, Cloud, ImageFormat, VideoFormat};
 use crate::scan::{
     Compression, Container, Contents, Dimensions, Extension, Extra, Image, ImageColours, Ink, Kind,
     Motion, Orientation, RESULTS_SUFFIX, Range, ScannedFile, Unread, Video,
@@ -20,16 +20,26 @@ use video::ResultContainer;
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Plan {
     pub conversions: Vec<Conversion>,
+    /// Files to download first, and then plan too.
+    pub downloads: Vec<ScannedFile>,
     pub skipped: Vec<(PathBuf, SkipReason)>,
+    pub taken: Taken,
     pub video_conversions: Vec<VideoConversion>,
 }
 
 impl Plan {
+    /// Whether anything will be converted, or may be once it's downloaded.
     #[must_use]
     pub const fn has_conversions(&self) -> bool {
-        !(self.conversions.is_empty() && self.video_conversions.is_empty())
+        !(self.conversions.is_empty()
+            && self.downloads.is_empty()
+            && self.video_conversions.is_empty())
     }
 }
+
+/// The names that results have already been given.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Taken(HashSet<(PathBuf, Kind, OsString)>);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Conversion {
@@ -318,13 +328,15 @@ impl From<Unread> for SkipReason {
     }
 }
 
-/// Plans every file, where `left_alone` gives any that are already known to be skipped, `list` the
-/// files already in a folder of results, and `read_video` what a video holds if it can be read.
+/// Plans every file, where `left_alone` gives any that are already known to be skipped, `taken` the
+/// names to plan around, `list` the files already in a folder of results, and `read_video` what a
+/// video holds if it can be read.
 pub fn plan(
     mut files: Vec<ScannedFile>,
     choices: Choices,
     left_alone: &BTreeMap<PathBuf, SkipReason>,
     destination: &Destination,
+    taken: Taken,
     list: impl FnMut(&Path) -> Vec<EarlierFile>,
     mut read_video: impl FnMut(&Path, Container) -> Option<Video>,
 ) -> Plan {
@@ -333,15 +345,20 @@ pub fn plan(
         destination,
         earlier: HashMap::new(),
         list,
-        taken: HashSet::new(),
+        taken,
     };
     let mut plan = Plan::default();
+    let mut in_cloud = Vec::new();
     for file in files {
         if !destination.is_for_one_file() && !is_considered(&file, choices) {
             continue;
         }
         if let Some(&reason) = left_alone.get(&file.path) {
             plan.skipped.push((file.path, reason));
+            continue;
+        }
+        if let Some(kind) = kind_to_download(&file, choices) {
+            in_cloud.push((file, kind));
             continue;
         }
         if let Contents::Video(container) = file.contents {
@@ -368,7 +385,27 @@ pub fn plan(
             Err(reason) => plan.skipped.push((file.path, reason)),
         }
     }
+    for (file, kind) in in_cloud {
+        if names.has_result_of(&file, kind) {
+            plan.skipped.push((file.path, SkipReason::AlreadyConverted));
+        } else if choices.cloud == Some(Cloud::Download) {
+            plan.downloads.push(file);
+        } else {
+            plan.skipped.push((file.path, SkipReason::OnlyInCloud));
+        }
+    }
+    plan.taken = names.taken;
     plan
+}
+
+/// The kind that a file seems to be from its extension, if it's only in the cloud and the run
+/// converts that kind.
+#[must_use]
+pub fn kind_to_download(file: &ScannedFile, choices: Choices) -> Option<Kind> {
+    match file.extension {
+        Extension::Common(kind) if file.is_only_in_cloud() && choices.include(kind) => Some(kind),
+        _ => None,
+    }
 }
 
 /// Whether planning a file would read what video it holds.
@@ -410,7 +447,7 @@ struct Names<'a, List> {
     destination: &'a Destination,
     earlier: HashMap<PathBuf, HashMap<OsString, Vec<EarlierFile>>>,
     list: List,
-    taken: HashSet<(PathBuf, Kind, OsString)>,
+    taken: Taken,
 }
 
 impl<List: FnMut(&Path) -> Vec<EarlierFile>> Names<'_, List> {
@@ -431,6 +468,7 @@ impl<List: FnMut(&Path) -> Vec<EarlierFile>> Names<'_, List> {
             .into_iter()
             .find(|name| {
                 self.taken
+                    .0
                     .insert((folder.clone(), kind, ignoring_case(name)))
             })
             .ok_or(SkipReason::NamesTaken)?;
@@ -445,6 +483,28 @@ impl<List: FnMut(&Path) -> Vec<EarlierFile>> Names<'_, List> {
         name.push(".");
         name.push(extension);
         Ok(folder.join(name))
+    }
+
+    /// Whether an earlier run made the result that would have an original's first free name. That
+    /// takes only its own name and date, and not its contents.
+    fn has_result_of(&mut self, original: &ScannedFile, kind: Kind) -> bool {
+        if matches!(self.destination, Destination::InPlace { .. }) {
+            return false;
+        }
+        let folder = self.destination.folder_for(&original.path);
+        let names = self.destination.names_for(&original.path).into_iter();
+        let free = names
+            .map(|name| (folder.clone(), kind, ignoring_case(&name)))
+            .find(|place| !self.taken.0.contains(place));
+        let Some(place) = free else {
+            return false;
+        };
+        let dates = self.earlier_dates(&folder, &place.2, kind);
+        let has_result = dates.contains(&original.stamp.modified);
+        if has_result {
+            self.taken.0.insert(place);
+        }
+        has_result
     }
 
     /// The modification dates of the files already there with this name and any extension, apart
@@ -476,7 +536,7 @@ impl<List: FnMut(&Path) -> Vec<EarlierFile>> Names<'_, List> {
             name.push(".");
             name.push(extension);
             let taken = (folder.to_owned(), kind, ignoring_case(&name));
-            if !has_other && self.taken.insert(taken) {
+            if !has_other && self.taken.0.insert(taken) {
                 return Ok(folder.join(name));
             }
         }
@@ -650,11 +710,14 @@ fn plan_video<List: FnMut(&Path) -> Vec<EarlierFile>>(
 
 #[cfg(test)]
 mod tests {
+    use std::slice;
+
     use super::*;
     use crate::cli::{Mode, Originals};
     use crate::scan::{Features, Orientation, Stamp, Subfolders};
 
     const CHOICES: Choices = Choices {
+        cloud: None,
         images: Some(ImageFormat::Jxl),
         mode: Mode::Fast,
         originals: Originals::Keep,
@@ -695,6 +758,7 @@ mod tests {
             CHOICES,
             &BTreeMap::new(),
             &destination,
+            Taken::default(),
             |_| Vec::new(),
             |_, _| None,
         )
@@ -836,6 +900,7 @@ mod tests {
             CHOICES,
             &BTreeMap::new(),
             &destination,
+            Taken::default(),
             list,
             |_, _| None,
         );
@@ -896,5 +961,92 @@ mod tests {
             ]
         );
         assert_eq!(plan.conversions, []);
+    }
+
+    #[test]
+    fn a_cloud_only_file_is_downloaded_only_if_that_was_chosen_and_it_could_be_converted() {
+        let photo = || file("a.jpg", IN_CLOUD, Extension::Common(Kind::Image));
+        let half = || file("half.jpg", IN_CLOUD, Extension::Common(Kind::Image));
+        let others = || {
+            [
+                file("b", IN_CLOUD, Extension::Missing),
+                file("c.txt", IN_CLOUD, Extension::Unfamiliar),
+                file("d.mp4", IN_CLOUD, Extension::Common(Kind::Video)),
+            ]
+        };
+        let left_alone = [(half().path, SkipReason::PossibleLivePhotoInCloud)].into();
+        let destination = Destination::Separate {
+            originals: "/Holiday".into(),
+            results: "/Holiday (converted)".into(),
+        };
+        let plan_with = |cloud| {
+            let choices = Choices { cloud, ..CHOICES };
+            let files = others().into_iter().chain([photo(), half()]).collect();
+            plan(
+                files,
+                choices,
+                &left_alone,
+                &destination,
+                Taken::default(),
+                |_| Vec::new(),
+                |_, _| None,
+            )
+        };
+        let left_half = (half().path, SkipReason::PossibleLivePhotoInCloud);
+
+        let downloading = plan_with(Some(Cloud::Download));
+        assert_eq!(downloading.downloads, [photo()]);
+        assert_eq!(downloading.skipped, slice::from_ref(&left_half));
+
+        let leaving = plan_with(Some(Cloud::Leave));
+        assert_eq!(leaving.downloads, []);
+        assert_eq!(
+            leaving.skipped,
+            [left_half, (photo().path, SkipReason::OnlyInCloud)]
+        );
+    }
+
+    #[test]
+    fn a_cloud_only_file_that_an_earlier_run_converted_is_not_downloaded_again() {
+        let in_cloud = |name| file(name, IN_CLOUD, Extension::Common(Kind::Image));
+        let files = vec![
+            file("a.jpg", PNG, Extension::Common(Kind::Image)),
+            in_cloud("a.png"),
+            in_cloud("b.png"),
+            in_cloud("c.png"),
+        ];
+        let destination = Destination::Separate {
+            originals: "/Holiday".into(),
+            results: "/Holiday (converted)".into(),
+        };
+        let choices = Choices {
+            cloud: Some(Cloud::Download),
+            ..CHOICES
+        };
+        // The first is what `a.jpg` became, which has the same date.
+        let list = |_: &Path| {
+            ["a.jxl", "b.jxl"]
+                .map(|name| EarlierFile {
+                    modified: SystemTime::UNIX_EPOCH,
+                    name: name.into(),
+                })
+                .to_vec()
+        };
+
+        let plan = plan(
+            files,
+            choices,
+            &BTreeMap::new(),
+            &destination,
+            Taken::default(),
+            list,
+            |_, _| None,
+        );
+
+        assert_eq!(plan.downloads, [in_cloud("a.png"), in_cloud("c.png")]);
+        assert_eq!(
+            plan.skipped,
+            ["a.jpg", "b.png"].map(|name| (in_cloud(name).path, SkipReason::AlreadyConverted))
+        );
     }
 }

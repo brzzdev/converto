@@ -11,24 +11,27 @@ use crate::exec::{Exec, Interruption};
 use crate::known_folder::KnownFolder;
 use crate::measure::Estimator;
 use crate::offer::{Choose, Found, LowSpace, Offer, Purpose, Tally};
-use crate::plan::{Destination, EarlierFile, Plan, SkipReason};
+use crate::plan::{Destination, EarlierFile, Plan, SkipReason, Taken};
 use crate::replace::{
     Claim, Removal, Repair, ReplaceError, Trash, WorkFolder, WorkFolderError, check_replaceable,
     check_results_can_go_in, has_work_folder, repair_left_in,
 };
+use crate::report;
 use crate::scan::{
-    Kind, Location, ScanError, Scanned, ScannedFile, ScannedFolder, Target, UnreadableFile,
-    UnreadableFolder, check_results,
+    Extension, Kind, Location, ScanError, Scanned, ScannedFile, ScannedFolder, Target,
+    UnreadableFile, UnreadableFolder, check_results,
 };
 use crate::space::{Disk, Space};
 use crate::tools::ToolError;
 
+mod arrivals;
 mod live_photos;
 mod planner;
 mod preview;
 mod prospects;
 
-use planner::Planner;
+use arrivals::{Arrivals, Planned};
+use planner::{Planner, Toolbox};
 pub use preview::{Fate, Listing, Notice, Preview, preview};
 use prospects::{Places, Prospects};
 
@@ -53,7 +56,7 @@ pub enum Event {
         images: Tally,
         videos: Tally,
     },
-    /// Sent as a video moves on, and now and then while it's encoded.
+    /// Sent as a file is downloaded, as a video moves on, and now and then while it's encoded.
     Progressed {
         path: PathBuf,
         stage: Stage,
@@ -62,8 +65,8 @@ pub enum Event {
     Repaired(Repair),
     /// Sent just after what was found.
     SpaceIsLow(LowSpace),
-    /// Sent for each file in a batch once there's room for it, or never will be. A file that was
-    /// skipped beforehand isn't in one.
+    /// Sent for each file in a batch once there's room for it, or never will be, and again for one
+    /// that had to be downloaded first. A file that was skipped beforehand isn't in one.
     Started {
         kind: Kind,
         path: PathBuf,
@@ -106,6 +109,13 @@ impl FoundFolder {
 /// A problem that stops the run.
 #[derive(Debug, Error)]
 pub enum RunError {
+    #[error(
+        "{} only in the cloud. Use `--cloud download` to download {}, or `--cloud leave` to leave {}",
+        report::describe_in_cloud(*.0),
+        if .0.files == 1 { "it" } else { "them" },
+        if .0.files == 1 { "it" } else { "them" },
+    )]
+    CloudNotChosen(Tally),
     #[error(
         "the disk that {} is on has a Trash. Use `--originals trash` to move the originals there",
         .0.display()
@@ -183,7 +193,8 @@ pub fn run(
         send(Event::Found(found));
         low_space.map(Event::SpaceIsLow).map(send);
     };
-    let Some(prepared) = prepare(exec, target, &mut choose, setting, on_found)? else {
+    let tools = Toolbox::new(exec);
+    let Some(prepared) = prepare(&tools, target, &mut choose, setting, on_found)? else {
         return Ok(());
     };
     let Prepared {
@@ -197,13 +208,16 @@ pub fn run(
     } = prepared;
     let has_conversions = plan.has_conversions();
     let removal = removal(choices.originals, trash);
-    let images = plan.conversions.iter().map(|image| &image.original);
-    let images = batch(Kind::Image, images, &unreadable_files);
-    let videos = plan.video_conversions.iter().map(|video| &video.original);
-    let videos = batch(Kind::Video, videos, &unreadable_files);
+    let taken = mem::take(&mut plan.taken);
+    let skipped = mem::take(&mut plan.skipped);
+    let (images, videos) = turns(plan);
+    let planned = Event::Planned {
+        images: batch(Kind::Image, &images, &unreadable_files),
+        videos: batch(Kind::Video, &videos, &unreadable_files),
+    };
     let mut found: Vec<_> = folder.map(Event::FolderScanned).into_iter().collect();
     found.extend(unreadable_files.into_iter().flat_map(fail_unread));
-    found.extend(plan.skipped.drain(..).map(|(path, reason)| Event::Ended {
+    found.extend(skipped.into_iter().map(|(path, reason)| Event::Ended {
         outcome: Outcome::Skipped(reason),
         path,
     }));
@@ -218,13 +232,14 @@ pub fn run(
     }
     let work_folder = WorkFolder::open(destination.folder(), destination.originals());
     let work_folder = unless_lost(&location, work_folder)?;
-    send(Event::Planned { images, videos });
+    send(planned);
     found.into_iter().for_each(send);
     let space = Space::new(destination.folder());
+    let arrivals = Arrivals::new(&tools, choices, &destination, taken);
     convert_all(
-        exec,
+        &arrivals,
         &location,
-        plan,
+        (images, videos),
         removal.as_ref(),
         &space,
         &work_folder,
@@ -237,51 +252,97 @@ pub fn run(
     Ok(())
 }
 
-fn convert_all<T: Trash>(
-    exec: &impl Exec,
+/// Takes the turns of the images several at a time, and those of the videos one by one beside them.
+fn convert_all<E: Exec, T: Trash>(
+    arrivals: &Arrivals<E>,
     location: &Location,
-    plan: Plan,
+    (images, videos): (Vec<Turn>, Vec<Turn>),
     removal: Option<&Removal<T>>,
     space: &Space,
     work_folder: &WorkFolder,
     send: impl Fn(Event) + Copy + Send + Sync,
 ) {
+    let exec = arrivals.exec;
     let reason_since = |original: &ScannedFile| live_photos::find_beside(exec, original);
-    thread::scope(|scope| {
-        scope.spawn(|| {
-            for conversion in plan.video_conversions {
-                let path = conversion.original.path.clone();
-                let needed = conversion.space_needed();
-                let started = started(Kind::Video, &conversion.original);
-                let start = || send(started);
-                let move_on = |stage| {
-                    let path = path.clone();
-                    send(Event::Progressed { path, stage });
-                };
-                let convert = || {
-                    convert_video(
-                        exec,
-                        conversion,
-                        work_folder,
-                        removal,
-                        reason_since,
-                        &move_on,
-                    )
-                };
-                let outcome = convert_if_possible(exec, location, space, needed, start, convert);
-                send(Event::Ended { outcome, path });
+    let take = |kind, turn: Turn| {
+        let original = turn.original();
+        let path = original.path.clone();
+        let size = original.stamp.size;
+        let start = || {
+            let path = path.clone();
+            send(Event::Started { kind, path, size });
+        };
+        let move_on = |stage| {
+            let path = path.clone();
+            send(Event::Progressed { path, stage });
+        };
+        let outcome = unless_interrupted(exec, location, || {
+            let planned = match turn {
+                Turn::Convert(planned) => *planned,
+                Turn::Download(file) => match arrivals.bring(space, file, start, move_on) {
+                    Err(outcome) => return outcome,
+                    Ok(planned) => planned,
+                },
+            };
+            let set_aside = space.set_aside(planned.space_needed());
+            start();
+            if set_aside.is_none() {
+                return Outcome::Skipped(SkipReason::NoRoom);
+            }
+            match planned {
+                Planned::Image(image) => convert(exec, image, work_folder, removal, reason_since),
+                Planned::Video(video) => {
+                    convert_video(exec, video, work_folder, removal, reason_since, &move_on)
+                }
             }
         });
-        work_together(plan.conversions, images_at_once(cores()), |conversion| {
-            let path = conversion.original.path.clone();
-            let needed = conversion.space_needed();
-            let started = started(Kind::Image, &conversion.original);
-            let start = || send(started);
-            let convert = || convert(exec, conversion, work_folder, removal, reason_since);
-            let outcome = convert_if_possible(exec, location, space, needed, start, convert);
-            send(Event::Ended { outcome, path });
+        send(Event::Ended { outcome, path });
+    };
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            for video in videos {
+                take(Kind::Video, video);
+            }
+        });
+        work_together(images, images_at_once(cores()), |image| {
+            take(Kind::Image, image);
         });
     });
+}
+
+/// What to do with a file when its turn comes.
+enum Turn {
+    Convert(Box<Planned>),
+    /// Downloads it first, and then converts it if it turns out to be worth it.
+    Download(ScannedFile),
+}
+
+impl Turn {
+    fn original(&self) -> &ScannedFile {
+        match self {
+            Self::Convert(planned) => planned.original(),
+            Self::Download(file) => file,
+        }
+    }
+}
+
+/// Gives the turns of the images, and then of the videos, with those to download after the others.
+fn turns(plan: Plan) -> (Vec<Turn>, Vec<Turn>) {
+    let downloads = plan.downloads.into_iter();
+    let (cloud_videos, cloud_images): (Vec<_>, Vec<_>) = downloads.partition(is_named_as_video);
+    let here = |planned| Turn::Convert(Box::new(planned));
+    let images = plan.conversions.into_iter().map(Planned::Image).map(here);
+    let videos = plan.video_conversions.into_iter();
+    let videos = videos.map(Planned::Video).map(here);
+    let download = |files: Vec<_>| files.into_iter().map(Turn::Download);
+    (
+        images.chain(download(cloud_images)).collect(),
+        videos.chain(download(cloud_videos)).collect(),
+    )
+}
+
+fn is_named_as_video(file: &ScannedFile) -> bool {
+    file.extension == Extension::Common(Kind::Video)
 }
 
 /// What's known before the target is scanned.
@@ -312,7 +373,7 @@ struct Prepared<'a, E> {
 /// Scans a target, makes the choices that are left, and plans every file, all without changing
 /// anything. Gives nothing if the run was interrupted.
 fn prepare<'a, E: Exec>(
-    exec: &'a E,
+    tools: &Toolbox<'a, E>,
     target: Target,
     choose: &mut impl Choose,
     setting: Setting,
@@ -325,6 +386,7 @@ fn prepare<'a, E: Exec>(
         removing,
         results,
     } = setting;
+    let exec = tools.exec;
     let flags = choose.flags();
     let folder = known_folder.path().to_owned();
     let location = target.location(known_folder);
@@ -339,7 +401,7 @@ fn prepare<'a, E: Exec>(
         is_for_one_file: scanned_folder.is_none(),
         results,
     };
-    let planner = Planner::new(exec, &files, cores());
+    let planner = Planner::new(tools, &files, cores());
     let ways = Ways {
         keeping: check_keeping(flags.originals, &files, &places, home),
         removing,
@@ -352,7 +414,12 @@ fn prepare<'a, E: Exec>(
     };
     exec.set_mode(choices.mode);
     let destination = places.destination(choices.originals);
-    let plan = plan_with_tools(exec, &planner, choices, &destination);
+    let plan = plan_with_tools(&planner, choices, &destination, &Taken::default());
+    let plan = if exec.interruption().is_some() {
+        Err(RunError::Stopped)
+    } else {
+        plan.map_err(RunError::from)
+    };
     let plan = unless_lost(&location, plan)?;
     if plan.has_conversions() {
         check_destination(&destination, &files, home)?;
@@ -411,7 +478,7 @@ fn make_choices<'a, E: Exec>(
     on_found(found, low_space);
 
     let choices = choose.choose(&Offer {
-        check_image_tools: &|format| prospects.check_image_tools(format),
+        check_image_tools: &|format, cloud| prospects.check_image_tools(format, cloud),
         check_video_tools: &|format| planner.check_video_tools(format),
         count_images: &|format| prospects.count_images(format),
         estimate_images: &|formats, seed, stop| estimator.estimate(formats, seed, stop),
@@ -453,26 +520,27 @@ fn check_destination(
     check_results(&folders, home)
 }
 
-/// Plans every file, once the tools it takes have been checked.
+/// Plans every file around some names, once the tools it takes have been checked.
 fn plan_with_tools<E: Exec>(
-    exec: &E,
     planner: &Planner<E>,
     choices: Choices,
     destination: &Destination,
-) -> Result<Plan, RunError> {
+    taken: &Taken,
+) -> Result<Plan, ToolError> {
     if !planner.videos(choices, destination).is_empty() {
         planner.check_video_readers()?;
     }
-    let plan = planner.plan(choices, destination);
-    let checked = match choices.videos {
-        Some(format) if !plan.video_conversions.is_empty() => planner.check_video_tools(format),
-        _ => Ok(()),
-    };
-    let checked = checked.and_then(|()| planner.check_image_tools(&plan.conversions));
-    if exec.interruption().is_some() {
-        return Err(RunError::Stopped);
+    let plan = planner.plan(choices, destination, taken);
+    let downloads = plan.downloads.iter().cloned();
+    let (cloud_videos, cloud_images): (Vec<_>, Vec<_>) = downloads.partition(is_named_as_video);
+    if let Some(format) = choices.videos
+        && !(plan.video_conversions.is_empty() && cloud_videos.is_empty())
+    {
+        planner.check_video_tools(format)?;
     }
-    checked?;
+    if let Some(format) = choices.images {
+        planner.check_image_tools(&plan.conversions, &cloud_images, format)?;
+    }
     Ok(plan)
 }
 
@@ -614,24 +682,11 @@ fn fail_unread(file: UnreadableFile) -> [Event; 2] {
     ]
 }
 
-fn started(kind: Kind, original: &ScannedFile) -> Event {
-    Event::Started {
-        kind,
-        path: original.path.clone(),
-        size: original.stamp.size,
-    }
-}
-
-fn batch<'a>(
-    kind: Kind,
-    originals: impl Iterator<Item = &'a ScannedFile>,
-    unreadable_files: &[UnreadableFile],
-) -> Tally {
+fn batch(kind: Kind, turns: &[Turn], unreadable_files: &[UnreadableFile]) -> Tally {
     let unreadable = unreadable_files.iter().filter(|file| file.kind == kind);
-    let sizes: Vec<_> = originals.map(|original| original.stamp.size).collect();
     Tally {
-        bytes: sizes.iter().sum(),
-        files: sizes.len() + unreadable.count(),
+        bytes: turns.iter().map(|turn| turn.original().stamp.size).sum(),
+        files: turns.len() + unreadable.count(),
     }
 }
 
@@ -643,16 +698,13 @@ fn low_space(originals: u64, places: &Places) -> Option<LowSpace> {
     (free < originals).then_some(LowSpace { free, originals })
 }
 
-/// Converts a file if it fits, unless the run has been interrupted, which losing the target does
-/// too. If that happens partway, only a file whose result got as far as being put in place keeps its
-/// own outcome.
-fn convert_if_possible(
+/// Takes a file's turn, unless the run has been interrupted, which losing the target does too. If
+/// that happens partway, only a file whose result got as far as being put in place keeps its own
+/// outcome.
+fn unless_interrupted(
     exec: &impl Exec,
     location: &Location,
-    space: &Space,
-    space_needed: u64,
-    start: impl FnOnce(),
-    convert: impl FnOnce() -> Outcome,
+    take: impl FnOnce() -> Outcome,
 ) -> Outcome {
     let stop_if = |is_lost: bool| {
         if is_lost {
@@ -663,12 +715,7 @@ fn convert_if_possible(
     if stop_if(location.is_lost()).is_some() {
         return Outcome::NotReached;
     }
-    let set_aside = space.set_aside(space_needed);
-    start();
-    let outcome = match set_aside {
-        Some(_set_aside) => convert(),
-        None => Outcome::Skipped(SkipReason::NoRoom),
-    };
+    let outcome = take();
     let interruption = match &outcome {
         // A lost disk can look like a reason to skip a file.
         Outcome::Skipped(_) if !location.is_lost() => return outcome,
