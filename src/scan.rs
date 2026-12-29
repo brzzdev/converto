@@ -226,6 +226,7 @@ pub enum Image {
         compression: Compression,
         dimensions: Dimensions,
         features: Features,
+        has_premultiplied_opacity: bool,
         is_grey_with_transparency: bool,
         motion: Motion,
     },

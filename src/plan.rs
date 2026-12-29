@@ -375,6 +375,8 @@ pub enum SkipReason {
     PossibleLivePhotoUnread,
     #[error("it may be half of a Live Photo, and converto can't tell without `ffprobe`")]
     PossibleLivePhotoWithoutFfprobe,
+    #[error("its colours are stored already multiplied by their opacity, and would get darker")]
+    PremultipliedOpacity,
     #[error("a result with a different modification date is already there")]
     ResultDiffers,
     #[error("it has several hard links, so converting it would free no space")]
@@ -875,6 +877,10 @@ fn reason_to_skip(image: &Image, format: ImageFormat) -> Option<SkipReason> {
             compression: Compression::Lossy,
             ..
         } => return Some(SkipReason::AlreadyLossy),
+        Image::JpegXl {
+            has_premultiplied_opacity: true,
+            ..
+        } => return Some(SkipReason::PremultipliedOpacity),
         _ => {}
     }
     let features = image.features();

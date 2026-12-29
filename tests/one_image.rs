@@ -773,6 +773,9 @@ fn files_that_suit_only_some_formats_are_skipped_for_the_others() {
     let wide_clip = "color=size=16384x8:rate=2:duration=1,hue=b=t*4";
     folder.generate(wide_clip, &[], "wide.gif");
     let widest = folder.generate("color=size=16383x8", &["-frames:v", "1"], "widest.png");
+    let transparent = format!("{DETAILED},format=rgba,colorchannelmixer=aa=0.5");
+    let transparent = folder.png(&transparent, "transparent.png");
+    let transparent = transparent.to_str().unwrap();
     let deep = folder.deep_png(DETAILED, "deep.png");
     let hlg = folder.png(DETAILED, "hlg.png");
     insert_png_chunk(&hlg, b"cICP", &[9, 18, 0, 1]);
@@ -805,8 +808,13 @@ fn files_that_suit_only_some_formats_are_skipped_for_the_others() {
         ("lossless.jxl", "cjxl", &["--quiet", "-d", "0", png]),
         ("lossy.jxl", "cjxl", &["--quiet", "-d", "1", png]),
         ("lossy.webp", "cwebp", &["-quiet", png, "-o"]),
-        ("precise.jxl", "cjxl", &["--quiet", "-d", "0", precise]),
         ("pq.jxl", "cjxl", &["--quiet", "-d", "0", pq]),
+        ("precise.jxl", "cjxl", &["--quiet", "-d", "0", precise]),
+        (
+            "premultiplied.jxl",
+            "cjxl",
+            &["--quiet", "-d", "0", "--premultiply=1", transparent],
+        ),
     ] {
         tool(tool_name, args, &folder.path(name));
     }
@@ -841,6 +849,8 @@ fn files_that_suit_only_some_formats_are_skipped_for_the_others() {
         ("pq.png", "webp", "HDR"),
         ("precise.jxl", "jxl", "more precise"),
         ("precise.jxl", "webp", "more than the 8 bits"),
+        ("premultiplied.jxl", "jxl", "multiplied by their opacity"),
+        ("premultiplied.jxl", "webp", "multiplied by their opacity"),
         ("wide.gif", "jxl", "16,383 pixels"),
         ("wide.png", "webp", "16,383 pixels"),
     ] {

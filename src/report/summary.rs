@@ -609,6 +609,7 @@ const fn describe_skipped(reason: SkipReason) -> &'static str {
         SkipReason::PossibleLivePhotoWithoutFfprobe => {
             "that may be in a Live Photo, which only `ffprobe` can tell"
         }
+        SkipReason::PremultipliedOpacity => "with colours already multiplied by their opacity",
         SkipReason::ResultDiffers => {
             "with a result already there that has a different modification date"
         }
