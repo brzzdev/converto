@@ -5,7 +5,7 @@ use std::{fs, io, mem, thread};
 
 use thiserror::Error;
 
-use crate::cli::{Choices, Cloud, Originals};
+use crate::cli::{Choices, Cloud, Originals, VideoFormat};
 use crate::convert::{Failure, Outcome, PatchSearches, Stage, convert, convert_video};
 use crate::exec::{Exec, Interruption, Watched};
 use crate::known_folder::KnownFolder;
@@ -294,10 +294,9 @@ impl<'a> Shared<'a> {
         let Planned::Video(video) = planned else {
             return false;
         };
-        let pixels = video.pixels();
-        let encoder = self.memory.encoder(video.format, pixels);
         let images = images_at_once(cores());
-        !self.memory.fits_beside_images(encoder, pixels, images)
+        let memory = self.memory;
+        !memory.fits_images_beside(video.format, video.pixels(), images)
     }
 }
 
@@ -524,9 +523,9 @@ fn prepare<'a, E: Exec>(
     if plan.has_conversions() {
         check_destination(&destination, &files, home)?;
     }
-    let low_memory = choices
-        .videos
-        .and_then(|format| memory.shortage(format, largest(&plan.video_conversions)));
+    let low_memory = choices.videos.and_then(|format| {
+        find_low_memory(&planner, memory, format, largest(&plan.video_conversions))
+    });
     let (folder, unreadable_files) = scanned_folder
         .map(|folder| FoundFolder::new(folder, choices, places.results))
         .unzip();
@@ -599,7 +598,9 @@ fn make_choices<'a, E: Exec>(
         count_images: &|format| prospects.count_images(format),
         estimate_images: &|formats, seed, stop| estimator.estimate(formats, seed, stop),
         exec: planner.exec,
-        find_low_memory: &|format| memory.shortage(format, prospects.largest_video(format)),
+        find_low_memory: &|format| {
+            find_low_memory(planner, memory, format, prospects.largest_video(format))
+        },
         found,
         is_for_one_file: places.is_for_one_file,
         keeping: if can_remove { keeping } else { Ok(keeping?) },
@@ -858,6 +859,21 @@ fn low_space(originals: u64, places: &Places) -> Option<LowSpace> {
         // The folder for the results may not be there yet, but it will be beside the originals.
         .or_else(|| Disk::around(&places.folder))?;
     (free < originals).then_some(LowSpace { free, originals })
+}
+
+/// Gives a warning if a video with this many pixels in each frame probably takes too much memory.
+fn find_low_memory<E: Exec>(
+    planner: &Planner<E>,
+    memory: Memory,
+    format: VideoFormat,
+    largest: Option<u64>,
+) -> Option<LowMemory> {
+    let low = memory.shortage(format, largest?)?;
+    let has_av1 = planner.check_video_tools(VideoFormat::Av1).is_ok();
+    Some(LowMemory {
+        needed_by_av1: low.needed_by_av1.filter(|_| has_av1),
+        ..low
+    })
 }
 
 /// Takes a file's turn, unless the run has been interrupted, which losing a folder does too. If that

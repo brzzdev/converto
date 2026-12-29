@@ -42,8 +42,8 @@ type Convertible = BTreeMap<PathBuf, u64>;
 
 /// The videos that a format would convert.
 struct ConvertibleVideos {
-    /// How many pixels are in each frame of the largest.
-    largest: u64,
+    /// How many pixels are in each frame of the largest, if there's any telling.
+    largest: Option<u64>,
     sizes: Convertible,
 }
 
@@ -170,11 +170,11 @@ impl<'a, E: Exec> Prospects<'a, E> {
         Ok(count(&found))
     }
 
-    /// Gives how many pixels are in each frame of the largest video that a format would convert, or
-    /// none until they've been read.
-    pub fn largest_video(&self, format: VideoFormat) -> u64 {
+    /// Gives how many pixels are in each frame of the largest video that a format would convert, out
+    /// of those that have been read.
+    pub fn largest_video(&self, format: VideoFormat) -> Option<u64> {
         let videos = self.videos.borrow();
-        videos.get(&format).map_or(0, |videos| videos.largest)
+        videos.get(&format)?.largest
     }
 
     fn images_for(&self, format: ImageFormat) -> &[Conversion] {
@@ -202,10 +202,10 @@ impl<'a, E: Exec> Prospects<'a, E> {
     }
 }
 
-/// Gives how many pixels are in each frame of the largest video.
-pub fn largest(videos: &[VideoConversion]) -> u64 {
+/// Gives how many pixels are in each frame of the largest video, if there's any telling.
+pub fn largest(videos: &[VideoConversion]) -> Option<u64> {
     let pixels = videos.iter().map(VideoConversion::pixels);
-    pixels.max().unwrap_or(0)
+    pixels.max().filter(|&pixels| pixels > 0)
 }
 
 /// Finds the images that some conversions start from, in the order of their paths.

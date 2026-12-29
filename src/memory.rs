@@ -2,8 +2,8 @@ use crate::cli::VideoFormat;
 
 const GIB: u64 = 1 << 30;
 const MIB: u64 = 1 << 20;
-/// Left for the system and other programs.
-const KEPT_BACK: u64 = 3 * GIB;
+/// The most to leave for the system and other programs.
+const LARGEST_RESERVE: u64 = 3 * GIB;
 /// The most that each image took in tests, with several converting at once.
 const PER_IMAGE: u64 = GIB / 2;
 
@@ -59,7 +59,7 @@ impl Memory {
 
     /// Chooses how to write a format, given how many pixels are in each frame.
     #[must_use]
-    pub const fn encoder(self, format: VideoFormat, pixels: u64) -> Encoder {
+    pub fn encoder(self, format: VideoFormat, pixels: u64) -> Encoder {
         let fastest = Encoder {
             format,
             memory_use: MemoryUse::Ample,
@@ -73,11 +73,16 @@ impl Memory {
         }
     }
 
-    /// Whether images can be converted beside a video.
+    /// Whether a video leaves enough for some images to be converted beside it, without having to
+    /// save memory itself.
     #[must_use]
-    pub const fn fits_beside_images(self, encoder: Encoder, pixels: u64, images: usize) -> bool {
+    pub fn fits_images_beside(self, format: VideoFormat, pixels: u64, images: usize) -> bool {
+        let fastest = Encoder {
+            format,
+            memory_use: MemoryUse::Ample,
+        };
         let images = PER_IMAGE.saturating_mul(images as u64);
-        self.fits(encoder.memory_needed(pixels).saturating_add(images))
+        self.fits(fastest.memory_needed(pixels).saturating_add(images))
     }
 
     /// Finds whether a video probably takes more memory than there is for it, even on its own.
@@ -97,8 +102,10 @@ impl Memory {
         })
     }
 
-    const fn fits(self, needed: u64) -> bool {
-        needed.saturating_add(KEPT_BACK) <= self.installed
+    fn fits(self, needed: u64) -> bool {
+        // With less than 8 GB, they have to make do with the same share of it.
+        let reserve = LARGEST_RESERVE.min(self.installed / 8 * 3);
+        needed.saturating_add(reserve) <= self.installed
     }
 }
 
@@ -108,7 +115,7 @@ pub struct LowMemory {
     pub format: VideoFormat,
     pub installed: u64,
     pub needed: u64,
-    /// Nothing if that wouldn't fit either.
+    /// Nothing if that wouldn't fit either, or `ffmpeg` can't write it.
     pub needed_by_av1: Option<u64>,
 }
 
@@ -121,11 +128,13 @@ mod tests {
         use MemoryUse::{Ample, Sparing};
         use VideoFormat::{Av1, H265};
 
-        const IMAGES: usize = 4;
+        const IMAGES: usize = 2;
+        const HD: u64 = 1280 * 720;
         const FULL_HD: u64 = 1920 * 1080;
         const UHD: u64 = 3840 * 2160;
 
         for (gb, format, pixels, is_low, memory_use, leaves_room) in [
+            (4, H265, HD, false, Ample, true),
             (8, H265, UHD, true, Sparing, false),
             (8, Av1, UHD, false, Sparing, false),
             (8, H265, FULL_HD, false, Ample, true),
@@ -143,7 +152,7 @@ mod tests {
             assert_eq!(low.is_some(), is_low, "{case}");
             assert!(low.is_none_or(|low| low.needed_by_av1.is_some()), "{case}");
             assert_eq!(encoder.memory_use, memory_use, "{case}");
-            let fits = memory.fits_beside_images(encoder, pixels, IMAGES);
+            let fits = memory.fits_images_beside(format, pixels, IMAGES);
             assert_eq!(fits, leaves_room, "{case}");
         }
     }
