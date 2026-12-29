@@ -60,7 +60,8 @@ impl Run {
         let screen = File::create(folder.path("screen")).unwrap();
 
         let program = [launcher, &[env!("CARGO_BIN_EXE_converto")]].concat();
-        let child = Command::new(program[0])
+        let mut command = Command::new(program[0]);
+        command
             .args(&program[1..])
             .arg(&target)
             .args(CHOICES.split(' '))
@@ -71,11 +72,17 @@ impl Run {
             // A process whose whole group is orphaned, as it may be in CI, can't be paused.
             .process_group(0)
             .stderr(screen.try_clone().unwrap())
-            .stdout(screen)
-            .spawn()
-            .unwrap();
+            .stdout(screen);
+        // A shell script that starts the tests with `&` makes them ignore Ctrl+C.
+        // SAFETY: `signal` can be called between `fork` and `exec`.
+        unsafe {
+            command.pre_exec(|| {
+                libc::signal(libc::SIGINT, libc::SIG_DFL);
+                Ok(())
+            });
+        }
         let run = Self {
-            child,
+            child: command.spawn().unwrap(),
             folder,
             originals,
             target,
