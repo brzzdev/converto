@@ -766,13 +766,16 @@ fn runs_that_trash_files_with_the_same_name_at_once_overwrite_none_in_the_trash(
         assert!(run.wait().unwrap().success());
     }
     let user = fs::metadata(folder.0.path()).unwrap().uid();
-    let mut trashed: Vec<_> = contents(&stick.join(format!(".Trashes/{user}")))
+    // macOS can add a file of its own.
+    let trashed: Vec<_> = contents(&stick.join(format!(".Trashes/{user}")))
         .into_iter()
         .map(|(_, bytes)| bytes)
         .collect();
-    trashed.sort();
-    trashed.dedup();
-    assert_eq!(trashed.len(), RUNS * FILES);
+    let written = (0..RUNS).flat_map(|run| (0..FILES).map(move |number| format!("{run} {number}")));
+    let missing: Vec<_> = written
+        .filter(|written| !trashed.iter().any(|bytes| bytes == written.as_bytes()))
+        .collect();
+    assert_eq!(missing, [""; 0]);
 }
 
 #[cfg(target_os = "macos")]
