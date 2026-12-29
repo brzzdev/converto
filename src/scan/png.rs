@@ -5,8 +5,8 @@ use std::ops::RangeInclusive;
 use flate2::read::ZlibDecoder;
 
 use super::{
-    Coordinates, D65, Dimensions, Features, Image, ImageColours, JxlCurve, JxlReading,
-    MisreadCurve, Motion, Orientation, Range, are_near, exif, read_array,
+    Coordinates, D65, Dimensions, Extra, Features, Image, ImageColours, JxlCurve, JxlReading,
+    MisreadCurve, Motion, Orientation, Range, are_near, exif, read_array, xmp,
 };
 
 pub const SIGNATURE: [u8; 8] = *b"\x89PNG\r\n\x1A\n";
@@ -20,16 +20,13 @@ const HAS_ALPHA: u8 = 1 << 2;
 const HAS_COLOURS: u8 = 1 << 1;
 const EXIF_KEYWORD: &[u8] = b"Raw profile type exif\0";
 /// What the text chunks start with that every result keeps.
-const KEPT_KEYWORDS: [&[u8]; 3] = [
-    EXIF_KEYWORD,
-    b"Raw profile type xmp\0",
-    b"XML:com.adobe.xmp\0",
-];
+const KEPT_KEYWORDS: [&[u8]; 3] = [EXIF_KEYWORD, b"Raw profile type xmp\0", XMP_KEYWORD];
 const LONGEST_KEYWORD: u32 = 80;
 /// macOS and `cjxl` ignore any that's longer, compressed or not.
 const LONGEST_TEXT_CHUNK: u32 = 8_000_000;
 
 const SRGB_GAMMA: u32 = 45_455;
+const XMP_KEYWORD: &[u8] = b"XML:com.adobe.xmp\0";
 
 /// Numbers that H.273 gives to primary colours or to a brightness curve.
 const BT_709: u8 = 1;
@@ -311,62 +308,93 @@ pub fn metadata_size(reader: &mut (impl Read + Seek)) -> io::Result<u64> {
     Ok(size)
 }
 
-pub fn read_exif(reader: &mut (impl Read + Seek)) -> io::Result<Option<Vec<u8>>> {
-    reader.seek(SeekFrom::Start(SIGNATURE.len() as u64))?;
-    while let Some([l1, l2, l3, l4, kind @ ..]) = read_array::<8>(reader)? {
-        let length = u32::from_be_bytes([l1, l2, l3, l4]);
-        if kind == *b"eXIf" && length > 0 {
-            let mut tiff = Vec::new();
-            reader.take(length.into()).read_to_end(&mut tiff)?;
-            return Ok(Some(tiff));
-        }
-        reader.seek_relative(i64::from(length) + CHECKSUM_LENGTH)?;
-    }
-    Ok(None)
+/// What a PNG says about its picture, beside what its colours are.
+#[derive(Default)]
+pub struct Details {
+    /// What a result keeps. Its rotation is the one that `NSImage` follows: from the first text chunk
+    /// before the pixels that has any, or else from the first `eXIf` chunk, if that comes before them
+    /// too. `ImageMagick` once wrote EXIF data as text, and `ExifTool` once wrote it after the pixels.
+    pub exif: Option<Vec<u8>>,
+    /// Which way up each packet of XMP says it is, if that's clear. Leaves out any that macOS ignores.
+    in_xmp: Vec<Option<Orientation>>,
 }
 
-/// Reads the EXIF data to keep from a PNG that has some in a text chunk, where `ImageMagick` once
-/// wrote it. Its rotation is the one that macOS follows: from the first such chunk before the pixels
-/// that has any, or else from the `eXIf` chunk.
-pub fn read_exif_as_text(reader: &mut (impl Read + Seek)) -> io::Result<Option<Vec<u8>>> {
+pub fn read_details(reader: &mut (impl Read + Seek)) -> io::Result<Details> {
     let mut decompressed = Vec::new();
+    let mut in_own_chunk = None;
+    let mut in_xmp = Vec::new();
     let mut reached_pixels = false;
     let mut unfollowed = None;
     reader.seek(SeekFrom::Start(SIGNATURE.len() as u64))?;
     while let Some([l1, l2, l3, l4, kind @ ..]) = read_array::<8>(reader)? {
         let length = u32::from_be_bytes([l1, l2, l3, l4]);
         reached_pixels |= kind == *b"IDAT";
-        if !matches!(&kind, b"iTXt" | b"tEXt" | b"zTXt") || length > LONGEST_TEXT_CHUNK {
+        let may_have_details = match &kind {
+            b"eXIf" => length > 0 && in_own_chunk.is_none(),
+            b"iTXt" | b"tEXt" | b"zTXt" => length <= LONGEST_TEXT_CHUNK,
+            _ => false,
+        };
+        if !may_have_details {
             reader.seek_relative(i64::from(length) + CHECKSUM_LENGTH)?;
             continue;
         }
         let mut chunk = Vec::new();
         reader.take(length.into()).read_to_end(&mut chunk)?;
         reader.seek_relative(CHECKSUM_LENGTH)?;
-        let Some(tiff) = decode_exif_text(kind, &chunk, &mut decompressed) else {
+        if kind == *b"eXIf" {
+            if reached_pixels {
+                exif::reset_orientation(&mut chunk);
+            }
+            // macOS passes over one that doesn't start with its byte order.
+            in_own_chunk = Some(chunk).filter(|tiff| {
+                [&b"II"[..], b"MM"]
+                    .iter()
+                    .any(|order| tiff.starts_with(order))
+            });
+            continue;
+        }
+        let keyword = KEPT_KEYWORDS.iter().find(|it| chunk.starts_with(it));
+        let Some((keyword, contents)) = keyword.and_then(|&keyword| {
+            let text = decode_text(kind, &chunk, keyword, &mut decompressed)?;
+            let contents = match keyword {
+                XMP_KEYWORD => text.to_vec(),
+                _ => decode_digits(text)?,
+            };
+            Some((keyword, contents))
+        }) else {
             continue;
         };
-        if !reached_pixels && exif::has_orientation(&tiff) {
-            return Ok(Some(tiff));
+        if keyword != EXIF_KEYWORD {
+            if !reached_pixels {
+                in_xmp.push(xmp::orientation(&contents));
+            }
+            continue;
         }
-        unfollowed = Some(tiff);
+        let tiff = contents.strip_prefix(exif::PREFIX).unwrap_or(&contents);
+        let exif = Some(tiff.to_vec());
+        if !reached_pixels && exif::has_orientation(tiff) {
+            return Ok(Details { exif, in_xmp });
+        }
+        unfollowed = exif;
     }
 
-    let Some(mut unfollowed) = unfollowed else {
-        return Ok(None);
-    };
-    exif::reset_orientation(&mut unfollowed);
-    let unfollowed = Some(unfollowed).filter(|tiff| exif::is_exif(tiff));
-    Ok(read_exif(reader)?.or(unfollowed))
+    if let Some(tiff) = &mut unfollowed {
+        exif::reset_orientation(tiff);
+    }
+    let exif = in_own_chunk.or(unfollowed.filter(|tiff| exif::is_exif(tiff)));
+    Ok(Details { exif, in_xmp })
 }
 
-/// The text is a name, how many bytes there are, and then each byte as two hexadecimal digits, on
-/// lines of any length.
-fn decode_exif_text(kind: [u8; 4], chunk: &[u8], decompressed: &mut Vec<u8>) -> Option<Vec<u8>> {
+fn decode_text<'a>(
+    kind: [u8; 4],
+    chunk: &'a [u8],
+    keyword: &[u8],
+    decompressed: &'a mut Vec<u8>,
+) -> Option<&'a [u8]> {
     const DEFLATE: u8 = 0;
     const END: usize = 1;
 
-    let contents = chunk.strip_prefix(EXIF_KEYWORD)?;
+    let contents = chunk.strip_prefix(keyword)?;
     let (compression, mut text) = match &kind {
         b"iTXt" => {
             let (&[is_compressed, method], contents) = contents.split_first_chunk()?;
@@ -401,7 +429,12 @@ fn decode_exif_text(kind: [u8; 4], chunk: &[u8], decompressed: &mut Vec<u8>) -> 
         }
         text = decompressed;
     }
+    Some(text)
+}
 
+/// The text is a name, how many bytes there are, and then each byte as two hexadecimal digits, on
+/// lines of any length.
+fn decode_digits(text: &[u8]) -> Option<Vec<u8>> {
     let mut lines = text.strip_prefix(b"\n")?.splitn(3, |&byte| byte == b'\n');
     let (_name, length, digits) = (lines.next()?, lines.next()?, lines.next()?);
     let length: usize = str::from_utf8(length).ok()?.trim_start().parse().ok()?;
@@ -414,8 +447,7 @@ fn decode_exif_text(kind: [u8; 4], chunk: &[u8], decompressed: &mut Vec<u8>) -> 
         let (high, low): (u8, u8) = (digits.next()??, digits.next()??);
         contents.push(high << 4 | low);
     }
-    let tiff = contents.strip_prefix(exif::PREFIX).unwrap_or(&contents);
-    Some(tiff.to_vec())
+    Some(contents)
 }
 
 pub fn read_kinds(reader: &mut (impl Read + Seek)) -> io::Result<Vec<[u8; 4]>> {
@@ -434,11 +466,10 @@ pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>>
     let mut stored = None;
     let mut features = Features::PLAIN;
     let mut channels = Channels::default();
+    let mut has_details = false;
     let mut has_needless_numbers = false;
-    let mut has_text = false;
     let mut jxl_reading = JxlReading::ReadProperly;
     let mut motion = Motion::Still;
-    let mut orientation = Orientation::UPRIGHT;
     let mut reached_pixels = false;
 
     reader.seek(SeekFrom::Start(SIGNATURE.len() as u64))?;
@@ -503,24 +534,21 @@ pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>>
             b"iCCP" => colours.has_profile = true,
             b"sRGB" if !reached_pixels => colours.is_srgb = true,
             b"tRNS" if !reached_pixels => channels.have_transparency = true,
-            b"eXIf" => {
-                let mut tiff = Vec::new();
-                read = reader
-                    .by_ref()
-                    .take(length.into())
-                    .read_to_end(&mut tiff)?
-                    .try_into()
-                    .unwrap_or(i64::MAX);
-                orientation = exif::orientation(&tiff);
-            }
-            b"iTXt" | b"tEXt" | b"zTXt" => has_text = true,
+            b"eXIf" | b"iTXt" | b"tEXt" | b"zTXt" => has_details = true,
             _ => {}
         }
         reader.seek_relative(i64::from(length) - read + CHECKSUM_LENGTH)?;
     }
 
-    if has_text && let Some(tiff) = read_exif_as_text(reader)? {
-        orientation = exif::orientation(&tiff);
+    let Details { exif, in_xmp } = if has_details {
+        read_details(reader)?
+    } else {
+        Details::default()
+    };
+    let orientation = exif.map_or(Orientation::UPRIGHT, |tiff| exif::orientation(&tiff));
+    // Quick Look and Safari follow XMP instead of an `eXIf` chunk, even if it names no rotation.
+    if in_xmp.iter().any(|&in_xmp| in_xmp != Some(orientation)) {
+        features.extra = Some(Extra::UnclearRotation);
     }
     features.loses_colours_as_webp = colours.change_in_webp(channels.are_grey);
     Ok(stored.map(|stored| Image::Png {

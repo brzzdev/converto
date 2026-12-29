@@ -9,8 +9,8 @@ use crate::exec::Exec;
 use crate::plan::Conversion;
 use crate::replace::{Unfinished, WorkFolder};
 use crate::scan::{
-    self, Contents, Coordinates, Image, ImageColours, JpegXmp, JxlColours, JxlCurve, JxlReading,
-    MetadataKind, MisreadCurve, Orientation,
+    self, Contents, Coordinates, Extra, Image, ImageColours, JpegXmp, JxlColours, JxlCurve,
+    JxlReading, MetadataKind, MisreadCurve, Orientation,
 };
 use crate::tools::pam::{self, Comparison, Converter, ExactComparison, Measure};
 use crate::tools::{Tool, ToolFailure, heif, jxl, webp};
@@ -170,11 +170,7 @@ impl Source {
             (ImageFormat::Webp, Image::Png { orientation, .. }) => {
                 let (copy, mut metadata) = turn_upright(exec, original, orientation, work_folder)?;
                 // `cwebp` from before 1.6 passes over EXIF data that isn't in a text chunk.
-                let exif = match scan::png_exif_as_text(original)? {
-                    None => scan::png_exif(original)?,
-                    exif => exif,
-                };
-                if let Some(exif) = exif {
+                if let Some(exif) = scan::png_exif(original)? {
                     metadata.retain(|(kind, _)| *kind != MetadataKind::Exif);
                     metadata.push((MetadataKind::Exif, exif));
                 }
@@ -410,7 +406,9 @@ const fn orientation_in_result(format: ImageFormat, original: Image) -> Orientat
 fn has_orientation(encoded: &Path, expected: Orientation) -> io::Result<bool> {
     Ok(matches!(
         scan::identify(encoded)?,
-        Contents::Image(image) if image.orientation() == expected
+        Contents::Image(image)
+            if image.orientation() == expected
+                && image.features().extra != Some(Extra::UnclearRotation)
     ))
 }
 
@@ -514,8 +512,8 @@ fn prepare_png(
         .map(|png| write(&png, work_folder))
         .transpose()?;
     let original = copy.as_ref().map_or(&**original, Unfinished::path);
-    // `cjxl` can follow another of the chunks that have it as text.
-    let exif = scan::png_exif_as_text(original)?;
+    // `cjxl` can follow another of the chunks that have it.
+    let exif = scan::png_exif(original)?;
     let metadata = Vec::from_iter(exif.map(|exif| (MetadataKind::Exif, exif)));
     let copying = match reading {
         JxlReading::Misread { curve, .. } => Copying::FromCurve(curve),

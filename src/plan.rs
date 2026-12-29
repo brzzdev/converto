@@ -405,6 +405,10 @@ pub enum SkipReason {
     TooLargeForWebP,
     #[error("its colours are more precise than converto can keep")]
     TooPrecise,
+    #[error(
+        "its EXIF and XMP metadata don't give it the same rotation, so apps could show it different ways up"
+    )]
+    UnclearRotation,
     #[error("the installed ffmpeg can't decode it")]
     UndecodableVideo,
     #[error("its extension isn't a common one for images or videos")]
@@ -440,6 +444,7 @@ impl SkipReason {
                 Some(Self::IptcUnreadable)
             }
             (Extra::Picture, _) => Some(Self::ExtraPicture),
+            (Extra::UnclearRotation, _) => Some(Self::UnclearRotation),
             (Extra::Video, _) => Some(Self::MotionPhoto),
         }
     }

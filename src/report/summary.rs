@@ -629,6 +629,7 @@ const fn describe_skipped(reason: SkipReason) -> &'static str {
         SkipReason::TooDeepForWebP => "with more than the 8 bits a channel that a WebP can store",
         SkipReason::TooLargeForWebP => "over 16,383 pixels a side, the most a WebP can store",
         SkipReason::TooPrecise => "with colours more precise than converto can keep",
+        SkipReason::UnclearRotation => "with different rotations in the EXIF and XMP metadata",
         SkipReason::UndecodableVideo => "that the installed ffmpeg can't decode",
         SkipReason::UnfamiliarExtension => "with an unfamiliar extension",
         SkipReason::UnidentifiedTrack => "with a track that ffmpeg can't identify",

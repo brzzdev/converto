@@ -93,12 +93,7 @@ impl Folder {
     }
 
     fn names(&self) -> Vec<String> {
-        let mut names: Vec<_> = fs::read_dir(self.0.path())
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-            .collect();
-        names.sort();
-        names
+        names_in(self.0.path())
     }
 }
 
@@ -224,6 +219,15 @@ fn jxl_container(boxes: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
     container
 }
 
+fn names_in(folder: &Path) -> Vec<String> {
+    let mut names: Vec<_> = fs::read_dir(folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
 fn png_checksum(checked: &[u8]) -> [u8; 4] {
     let checksum = checked.iter().fold(u32::MAX, |checksum, &byte| {
         (0..8).fold(checksum ^ u32::from(byte), |checksum, _| {
@@ -248,16 +252,29 @@ fn insert_png_chunk(png: &Path, kind: &[u8], contents: &[u8]) {
     fs::write(png, bytes).unwrap();
 }
 
+/// Adds XMP after the pixels, where macOS doesn't let it change how a rotation in EXIF data counts.
+fn append_xmp(png: &Path) {
+    let itxt = [b"XML:com.adobe.xmp\0\0\0\0\0", XMP].concat();
+    let mut bytes = fs::read(png).unwrap();
+    let end = bytes.len() - png_chunk(b"IEND", &[]).len();
+    bytes.splice(end..end, png_chunk(b"iTXt", &itxt));
+    fs::write(png, bytes).unwrap();
+}
+
 fn points(points: [u32; 8]) -> Vec<u8> {
     points.map(u32::to_be_bytes).concat()
 }
 
-fn xmp_segment(properties: &str) -> Vec<u8> {
+fn xmp(properties: &str) -> Vec<u8> {
     let xmp = str::from_utf8(XMP).unwrap().replace(
         "/></x:xmpmeta>",
         &format!("><rdf:Description {properties}</rdf:RDF></x:xmpmeta>"),
     );
-    jpeg_segment(0xE1, &[b"http://ns.adobe.com/xap/1.0/\0", xmp.as_bytes()])
+    xmp.into_bytes()
+}
+
+fn xmp_segment(properties: &str) -> Vec<u8> {
+    jpeg_segment(0xE1, &[b"http://ns.adobe.com/xap/1.0/\0", &xmp(properties)])
 }
 
 /// Adds a second picture to the end of a JPEG, listed in its index with one of the types that the
@@ -677,9 +694,8 @@ fn every_route_keeps_metadata_and_turns_a_rotated_picture_upright() {
     insert_png_chunk(&png, b"eXIf", &exif(QUARTER_TURN));
     let (kind, text) = exif_text_chunk(&exif_as_text(&exif(QUARTER_TURN)));
     insert_png_chunk(&png_with_text, kind, &text);
-    let itxt = [b"XML:com.adobe.xmp\0\0\0\0\0", XMP].concat();
-    insert_png_chunk(&png, b"iTXt", &itxt);
-    insert_png_chunk(&png_with_text, b"iTXt", &itxt);
+    append_xmp(&png);
+    append_xmp(&png_with_text);
 
     let jpeg = folder.generate(
         MARKED,
@@ -821,15 +837,19 @@ fn a_png_with_unusual_exif_data_is_turned_as_macos_shows_it() {
     let from_imagemagick = png_chunk(b"zTXt", &from_imagemagick);
     let unicode = [EXIF_AS_UNICODE, &rotated_text[..]].concat();
     let unicode = png_chunk(b"iTXt", &unicode);
+    let unusable = png_chunk(b"eXIf", &[b"Exif\0\0", &exif(UPRIGHT)[..]].concat());
+    let repeated = [unusable, own_chunk(HALF_TURN), own_chunk(UPRIGHT)].concat();
     let cut_tag = png_chunk(b"eXIf", &rotated_exif[..rotated_exif.len() - 5]);
 
     let cases = [
-        ("after the pixels", vec![], text(HALF_TURN), "top left"),
         ("cut", chunk(cut), vec![], "top left"),
         ("cut in its own chunk", cut_tag, vec![], "top left"),
         ("from ExifTool", from_exiftool, vec![], "top left"),
         ("from ImageMagick", from_imagemagick, vec![], "top left"),
+        ("late", vec![], own_chunk(HALF_TURN), "top left"),
+        ("late text", vec![], text(HALF_TURN), "top left"),
         ("oversized", oversized, vec![], "top left"),
+        ("repeated", repeated, vec![], "bottom right"),
         ("text as Unicode", unicode, vec![], "bottom right"),
         (
             "text before another",
@@ -887,6 +907,98 @@ fn a_png_with_unusual_exif_data_is_turned_as_macos_shows_it() {
             assert!(!is_turned_again, "{result}");
         }
         fs::remove_dir_all(folder.path("rotated (converted)")).unwrap();
+    }
+}
+
+/// Of those skipped, macOS shows all but two in different ways up, depending on the app. A result
+/// couldn't keep the rotation of the two PNGs that have it only in XMP.
+#[test]
+fn a_picture_with_different_rotations_in_exif_and_xmp_converts_only_if_no_app_follows_the_xmp() {
+    const HALF_TURN: u8 = 3;
+    const TURNED: &str = "tiff:Orientation=\"3\"/>";
+
+    let folder = Folder::new();
+    let originals = folder.path("originals");
+    fs::create_dir(&originals).unwrap();
+    let unturned = fs::read(folder.png(MARKED, "unturned.png")).unwrap();
+    let (before_end, end) = unturned.split_at(unturned.len() - png_chunk(b"IEND", &[]).len());
+    let own_chunk = png_chunk(b"eXIf", &exif(HALF_TURN));
+    let xmp_chunk = |properties| {
+        let itxt = [b"XML:com.adobe.xmp\0\0\0\0\0", &xmp(properties)[..]].concat();
+        png_chunk(b"iTXt", &itxt)
+    };
+    for (name, before_pixels, after_pixels) in [
+        (
+            "both",
+            [&own_chunk[..], &xmp_chunk(TURNED)].concat(),
+            vec![],
+        ),
+        ("exif-after-pixels", xmp_chunk(TURNED), own_chunk.clone()),
+        (
+            "exif-beside-title",
+            [&own_chunk[..], &xmp_chunk("dc:title=\"Kite\"/>")].concat(),
+            vec![],
+        ),
+        ("xmp", xmp_chunk(TURNED), vec![]),
+        ("xmp-after-pixels", vec![], xmp_chunk(TURNED)),
+    ] {
+        const END_OF_HEADER: usize = 33;
+        let (header, pixels) = before_end.split_at(END_OF_HEADER);
+        let png = [header, &before_pixels, pixels, &after_pixels, end].concat();
+        fs::write(originals.join(format!("png-{name}.png")), png).unwrap();
+    }
+    for (name, tag, properties) in [
+        ("both", Some(HALF_TURN), "tiff:Orientation=\"6\"/>"),
+        ("title", None, "dc:title=\"Kite\"/>"),
+        ("upright", None, "tiff:Orientation=\"1\"/>"),
+        (
+            "xmp",
+            None,
+            "><tiff:Orientation>3</tiff:Orientation></rdf:Description>",
+        ),
+    ] {
+        let jpeg = folder.jpeg("2", &format!("originals/jpeg-{name}.jpg"));
+        insert_after_start(&jpeg, &xmp_segment(properties));
+        if let Some(tag) = tag {
+            insert_after_start(&jpeg, &jpeg_segment(0xE1, &[b"Exif\0\0", &exif(tag)]));
+        }
+    }
+    let turned = originals.join("jpeg-xmp.jpg");
+    let args = [
+        "-quiet",
+        "-z",
+        "0",
+        "-metadata",
+        "all",
+        turned.to_str().unwrap(),
+        "-o",
+    ];
+    tool("cwebp", &args, &originals.join("webp-xmp.webp"));
+
+    for format in ["jxl", "jxl-lossless", "webp"] {
+        let output = converto_to(format, &originals);
+
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let summary = text(&output.stdout);
+        assert!(summary.contains("5 with different rotations"), "{summary}");
+        let extension = if format == "webp" { "webp" } else { "jxl" };
+        let results = folder.path("originals (converted)");
+        assert_eq!(
+            names_in(&results),
+            [
+                "jpeg-both",
+                "jpeg-title",
+                "jpeg-upright",
+                "png-both",
+                "png-xmp-after-pixels"
+            ]
+            .map(|name| format!("{name}.{extension}"))
+        );
+        if format == "webp" {
+            let xmp = metadata(&results.join("png-xmp-after-pixels.webp"), "xmp");
+            assert!(text(&xmp).contains("tiff:Orientation=\"1\""), "{xmp:?}");
+        }
+        fs::remove_dir_all(results).unwrap();
     }
 }
 
@@ -1431,7 +1543,6 @@ fn a_png_with_a_gamma_that_macos_misreads_looks_the_same_as_a_jpeg_xl() {
     let folder = Folder::new();
     let gamma = GAMMA.to_be_bytes();
     let exif_data = exif(QUARTER_TURN);
-    let itxt = [b"XML:com.adobe.xmp\0\0\0\0\0", XMP].concat();
     let display_p3 = points(DISPLAY_P3);
     let clear_grey = &[0, 200][..];
     let clear_colour = &[0, 200, 0, 64, 0, 20][..];
@@ -1456,13 +1567,10 @@ fn a_png_with_a_gamma_that_macos_misreads_looks_the_same_as_a_jpeg_xl() {
             name,
             noisy_rows: 0,
         };
-        let mut chunks = vec![
-            (&b"eXIf"[..], &exif_data[..]),
-            (b"gAMA", &gamma),
-            (b"iTXt", &itxt),
-        ];
+        let mut chunks = vec![(&b"eXIf"[..], &exif_data[..]), (b"gAMA", &gamma)];
         chunks.extend(more);
         let png = patches.png(&folder, &chunks);
+        append_xmp(&png);
 
         let output = converto(&png);
         assert_eq!(output.status.code(), Some(0), "{name}: {output:?}");
@@ -1523,7 +1631,6 @@ fn write_photos_with_gamma(folder: &Folder) {
         "RGB_D65_DCI_Rel_g0.5",
     ]
     .map(|colours| with_true_dark_levels(folder.profile(colours)));
-    let itxt = [b"XML:com.adobe.xmp\0\0\0\0\0", XMP].concat();
     for (name, channels, largest, profile) in [
         ("deep", 3, u16::MAX, &wide),
         ("grey", 1, 255, &grey),
@@ -1540,9 +1647,8 @@ fn write_photos_with_gamma(folder: &Folder) {
         let chunks = [
             (&b"eXIf"[..], &exif_data[..]),
             (b"iCCP", &png_profile(profile)),
-            (b"iTXt", &itxt),
         ];
-        patches.png(folder, &chunks);
+        append_xmp(&patches.png(folder, &chunks));
     }
     let bare = Patches {
         channels: 3,

@@ -2,7 +2,7 @@ use std::io::{self, BufRead, ErrorKind, Read, Seek};
 
 use super::{
     Dimensions, Extra, Features, Image, Ink, JpegXmp, Orientation, describes_rgb, exif, extra,
-    iptc, mpf,
+    iptc, mpf, xmp,
 };
 
 mod damage;
@@ -170,6 +170,7 @@ fn read_segments_before_scan(reader: &mut (impl BufRead + Seek)) -> io::Result<O
     let mut extra = None;
     let mut frame = None;
     let mut has_grey_profile = false;
+    let mut is_turned_by_xmp = false;
     loop {
         let marker = next_marker(reader)?;
         if marker == END_OF_IMAGE {
@@ -184,6 +185,9 @@ fn read_segments_before_scan(reader: &mut (impl BufRead + Seek)) -> io::Result<O
                 extra = extra.max(extra_in_segment(marker, &segment));
                 if let Some([_count, profile @ ..]) = segment.strip_prefix(PROFILE_PREFIX) {
                     has_grey_profile = !describes_rgb(profile);
+                }
+                if let Some(packet) = segment.strip_prefix(XMP_PREFIX) {
+                    is_turned_by_xmp |= xmp::orientation(packet) != Some(Orientation::UPRIGHT);
                 }
                 if exif.is_none() && marker == APP1 && segment.starts_with(exif::PREFIX) {
                     exif = Some(segment);
@@ -207,11 +211,15 @@ fn read_segments_before_scan(reader: &mut (impl BufRead + Seek)) -> io::Result<O
     }
 
     let extra = extra.max(details.xmp_with_iptc().err());
-    let orientation = exif.map_or(Orientation::UPRIGHT, |mut exif| {
+    let orientation = exif.and_then(|mut exif| {
         // Only in a JPEG does macOS follow a rotation tag that's missing the padding at its end.
         exif.extend([0; 2]);
-        exif::orientation(&exif[exif::PREFIX.len()..])
+        let tiff = &exif[exif::PREFIX.len()..];
+        exif::has_orientation(tiff).then(|| exif::orientation(tiff))
     });
+    let is_unclear = orientation.is_none() && is_turned_by_xmp;
+    let extra = extra.max(is_unclear.then_some(Extra::UnclearRotation));
+    let orientation = orientation.unwrap_or(Orientation::UPRIGHT);
     Ok(
         frame.map(|(stored, components, bits_per_channel)| Image::Jpeg {
             dimensions: stored.displayed(orientation),
