@@ -3,6 +3,7 @@ use std::fs::{File, TryLockError};
 use std::io::{self, ErrorKind};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -16,12 +17,17 @@ use super::{Opened, Trash};
 /// macOS sometimes can't find the Trash's folder while another file is being moved there.
 const TRIES: usize = 5;
 
-pub struct SystemTrash;
+pub struct SystemTrash {
+    /// Files of one run wait here for as long as it takes, so that only another run can hold them up.
+    queue: Mutex<()>,
+}
 
 impl SystemTrash {
     #[must_use]
     pub fn new(_: Option<&Path>, _: Option<OsString>) -> Self {
-        Self
+        Self {
+            queue: Mutex::new(()),
+        }
     }
 }
 
@@ -47,6 +53,10 @@ impl Trash for SystemTrash {
         autoreleasepool(|_| {
             let url = NSURL::from_file_path(original.path()).ok_or(ErrorKind::InvalidFilename)?;
             let mut trashed = None;
+            let take_turn = || {
+                let queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+                Ok((queue, wait_for_other_runs()?))
+            };
             put_in_turn(original, take_turn, || {
                 NSFileManager::defaultManager()
                     .trashItemAtURL_resultingItemURL_error(&url, Some(&mut trashed))
@@ -90,7 +100,7 @@ fn put_in_turn<T>(
 
 /// Waits until no other run is using the Trash. macOS names a trashed file after the time, and
 /// overwrites one that another process trashed under the same name in the same millisecond.
-fn take_turn() -> io::Result<File> {
+fn wait_for_other_runs() -> io::Result<File> {
     const PATIENCE: Duration = Duration::from_secs(10);
     const PAUSE: Duration = Duration::from_millis(1);
 
