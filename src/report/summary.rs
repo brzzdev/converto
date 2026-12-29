@@ -455,24 +455,26 @@ impl Converted {
             (OriginalPlace::Kept, 1) => "The original was kept, so nothing is freed yet.",
             (OriginalPlace::Kept, _) => "The originals were kept, so nothing is freed yet.",
             (OriginalPlace::Trash, _) => {
-                let mut precautions = Vec::new();
-                if is_trash_needed {
-                    let failed =
-                        "take out any originals of the files that failed or couldn't be repaired";
-                    precautions.push(failed.to_owned());
-                }
-                if let Some(folder) = lost_folder {
-                    let folder = file_name(folder);
-                    precautions.push(format!("make sure that “{folder}” isn't in there too"));
-                }
-                let original_size = bytes(self.original_size);
-                if precautions.is_empty() {
-                    return format!("Empty the Trash to free {original_size}.");
-                }
-                let precautions = precautions.join(", and ");
-                return format!(
-                    "Before you empty the Trash to free {original_size}, {precautions}."
-                );
+                let size = bytes(self.original_size);
+                let failed =
+                    "take out any originals of the files that failed or couldn't be repaired";
+                // Its disk may have lost the last results, or it may be in the Trash itself.
+                let wait = lost_folder.map(file_name).map(|folder| {
+                    format!(
+                        "Don't empty the Trash until you've found “{folder}”, which may be in \
+                         there too, and checked that it has every result."
+                    )
+                });
+                return match (wait, is_trash_needed) {
+                    (None, false) => format!("Empty the Trash to free {size}."),
+                    (None, true) => {
+                        format!("Before you empty the Trash to free {size}, {failed}.")
+                    }
+                    (Some(wait), false) => format!("{wait} Emptying it will then free {size}."),
+                    (Some(wait), true) => {
+                        format!("{wait} Before you empty it to free {size}, {failed}.")
+                    }
+                };
             }
         };
         text.to_owned()
@@ -688,7 +690,7 @@ mod tests {
     use std::io::ErrorKind;
 
     use super::*;
-    use crate::cli::{Choices, ImageFormat, Originals};
+    use crate::cli::{Choices, ImageFormat, Mode, Originals};
     use crate::convert::SideEffects;
     use crate::scan::Subfolders;
     use crate::terminal::text::Paint;
@@ -726,6 +728,7 @@ mod tests {
             folder: Some(FoundFolder {
                 choices: Choices {
                     images: Some(ImageFormat::Jxl),
+                    mode: Mode::Fast,
                     originals: Originals::Trash,
                     subfolders: Subfolders::Included,
                     videos: None,
@@ -807,8 +810,8 @@ mod tests {
 │
 ◇  Failed, and needs sorting out
 │  lost.png
-│    the result couldn't be put in place (entity already exists). The original is back in its
-│    place, but it changed after it was converted, so the result was kept. It is
+│    the result couldn't be put in place (entity already exists). The original is in its place,
+│    but it changed after it was converted, so the result was kept. It is
 │    /Holiday/.converto/3.jxl
 │
 ◇  Skipped, because there wasn't enough free space
@@ -859,10 +862,10 @@ mod tests {
 │  lost.png
 │    the result couldn't be put in
 │    place (entity already exists).
-│    The original is back in its
-│    place, but it changed after it
-│    was converted, so the result
-│    was kept. It is
+│    The original is in its place,
+│    but it changed after it was
+│    converted, so the result was
+│    kept. It is
 │    /Holiday/.converto/3.jxl
 │
 ◇  Skipped, because there wasn't
@@ -946,7 +949,7 @@ The results are 6.0 kB smaller (75%) in 2 h 3 min
             finished.summary(Look::Plain).join("\n"),
             "\
 Saved 2.0 kB (66%) in 2 h 3 min
-  3.0 kB is now 1.0 kB. Before you empty the Trash to free 3.0 kB, make sure that “Holiday” isn't in there too.
+  3.0 kB is now 1.0 kB. Don't empty the Trash until you've found “Holiday”, which may be in there too, and checked that it has every result. Emptying it will then free 3.0 kB.
 
   ✓      1  converted
 
@@ -957,7 +960,7 @@ Saved 2.0 kB (66%) in 2 h 3 min
             "\
 Stopped early
 Saved 2.0 kB (66%) in 2 h 3 min
-  3.0 kB is now 1.0 kB. Before you empty the Trash to free 3.0 kB, make sure that “Holiday” isn't in there too.
+  3.0 kB is now 1.0 kB. Don't empty the Trash until you've found “Holiday”, which may be in there too, and checked that it has every result. Emptying it will then free 3.0 kB.
 
   ✓      1  converted
   ■      1  not reached
@@ -1015,7 +1018,7 @@ Stopped early, because the terminal was closed
                 Some(Interruption::AskedToQuit),
                 "\
 Stopped early, because converto was asked to quit
-  Nothing saved. beach.png failed: the result couldn't be put in place (entity already exists). The original is back in its place, but it changed after it was converted, so the result was kept. It is /Holiday/.converto/3.jxl. Run converto on this file again.",
+  Nothing saved. beach.png failed: the result couldn't be put in place (entity already exists). The original is in its place, but it changed after it was converted, so the result was kept. It is /Holiday/.converto/3.jxl. Run converto on this file again.",
             ),
         ] {
             let run = FinishedRun {

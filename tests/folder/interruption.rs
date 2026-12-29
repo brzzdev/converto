@@ -443,7 +443,7 @@ fn a_run_stops_early_if_its_target_disappears() {
 
 #[test]
 fn an_interrupted_run_says_if_its_folder_was_replaced() {
-    let mut run = Run::start(&[]);
+    let mut run = Run::start(&[], "fast");
 
     fs::rename(&run.target, run.folder.path("Elsewhere")).unwrap();
     fs::create_dir(&run.target).unwrap();
