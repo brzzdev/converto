@@ -1,8 +1,8 @@
 use std::env;
-use std::fs::{self, DirBuilder};
+use std::fs::{self, DirBuilder, Permissions};
 use std::io;
 use std::ops::ControlFlow;
-use std::os::unix::fs::{DirBuilderExt, symlink};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -169,8 +169,8 @@ impl<E: Exec> Sampler<'_, E> {
 /// Another name for a tool's standard output. `heif-dec` writes only to a path that ends in a format's
 /// extension.
 pub struct PngStdout {
-    /// Holds nothing else, because `heif-dec` writes numbered files beside it if there are several
-    /// pictures.
+    /// Can't be written to, because `heif-dec` would put numbered files beside the link if there are
+    /// several pictures.
     folder: PathBuf,
     link: PathBuf,
 }
@@ -184,12 +184,14 @@ impl PngStdout {
         let link = folder.join("stdout.png");
         let stdout = Self { folder, link };
         symlink("/dev/stdout", &stdout.link)?;
+        fs::set_permissions(&stdout.folder, Permissions::from_mode(0o500))?;
         Ok(stdout)
     }
 }
 
 impl Drop for PngStdout {
     fn drop(&mut self) {
+        let _ = fs::set_permissions(&self.folder, Permissions::from_mode(0o700));
         let _ = fs::remove_dir_all(&self.folder);
     }
 }
