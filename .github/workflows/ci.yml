@@ -10,6 +10,10 @@ on:
 permissions:
   contents: read
 
+env:
+  # A failed test still names its file and line, but a backtrace doesn't.
+  CARGO_PROFILE_DEV_DEBUG: 0
+
 # A push to a pull request or to `main` replaces its older run. The run ID gives every other run a group
 # of its own, so nothing cancels it. Re-running an old `main` run is one of those, so it can't replace the
 # newest.

@@ -9,6 +9,10 @@ license = "AGPL-3.0-or-later"
 publish = false
 repository = "https://github.com/brzzdev/converto"
 
+[lib]
+# There are no examples in the docs to test, and looking for them takes seconds.
+doctest = false
+
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 libc = "0.2"
