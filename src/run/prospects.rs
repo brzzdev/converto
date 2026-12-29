@@ -7,7 +7,7 @@ use crate::cli::{Cloud, Flags, ImageFormat, Only, Originals, VideoFormat};
 use crate::exec::Exec;
 use crate::measure::Candidate;
 use crate::offer::{Found, Tally};
-use crate::plan::{Conversion, Destination, Taken};
+use crate::plan::{Conversion, Destination, Taken, VideoConversion};
 use crate::scan::{Kind, ScannedFile};
 use crate::threads::map_together;
 use crate::tools::ToolError;
@@ -40,6 +40,13 @@ impl Places {
 /// The originals that something would convert, with how large each is.
 type Convertible = BTreeMap<PathBuf, u64>;
 
+/// The videos that a format would convert.
+struct ConvertibleVideos {
+    /// How many pixels are in each frame of the largest, if there's any telling.
+    largest: Option<u64>,
+    sizes: Convertible,
+}
+
 /// What each choice of format would convert, whatever is chosen after it.
 pub struct Prospects<'a, E> {
     destinations: Vec<Destination>,
@@ -48,7 +55,7 @@ pub struct Prospects<'a, E> {
     /// Images that are only in the cloud, and could be converted once they're downloaded.
     images_in_cloud: Vec<ScannedFile>,
     planner: &'a Planner<'a, 'a, E>,
-    videos: RefCell<HashMap<VideoFormat, Convertible>>,
+    videos: RefCell<HashMap<VideoFormat, ConvertibleVideos>>,
 }
 
 impl<'a, E: Exec> Prospects<'a, E> {
@@ -156,10 +163,18 @@ impl<'a, E: Exec> Prospects<'a, E> {
                 videos
                     .entry(format)
                     .or_insert_with(|| self.convertible_videos(format))
+                    .sizes
                     .clone(),
             );
         }
         Ok(count(&found))
+    }
+
+    /// Gives how many pixels are in each frame of the largest video that a format would convert, out
+    /// of those that have been read.
+    pub fn largest_video(&self, format: VideoFormat) -> Option<u64> {
+        let videos = self.videos.borrow();
+        videos.get(&format)?.largest
     }
 
     fn images_for(&self, format: ImageFormat) -> &[Conversion] {
@@ -169,7 +184,7 @@ impl<'a, E: Exec> Prospects<'a, E> {
             .map_or(&[], |(_, conversions)| conversions)
     }
 
-    fn convertible_videos(&self, format: VideoFormat) -> Convertible {
+    fn convertible_videos(&self, format: VideoFormat) -> ConvertibleVideos {
         let choices = Flags {
             only: Some(Only::Videos),
             videos: Some(format),
@@ -180,8 +195,17 @@ impl<'a, E: Exec> Prospects<'a, E> {
             self.planner.plan(choices.settle(), destination, taken)
         });
         let conversions: Vec<_> = plans.flat_map(|plan| plan.video_conversions).collect();
-        sizes(conversions.iter().map(|conversion| &conversion.original))
+        ConvertibleVideos {
+            largest: largest(&conversions),
+            sizes: sizes(conversions.iter().map(|conversion| &conversion.original)),
+        }
     }
+}
+
+/// Gives how many pixels are in each frame of the largest video, if there's any telling.
+pub fn largest(videos: &[VideoConversion]) -> Option<u64> {
+    let pixels = videos.iter().map(VideoConversion::pixels);
+    pixels.max().filter(|&pixels| pixels > 0)
 }
 
 /// Finds the images that some conversions start from, in the order of their paths.

@@ -244,6 +244,16 @@ Converting videos can take hours. `fast` finishes soonest, but may slow down oth
 
 On Linux, `gentle` doesn't help across separate logins, such as when someone uses the desktop while you run converto over SSH. It may not help programs in your other terminal windows either. On a Mac, use `fast` if a tool that you didn't get from Homebrew doesn't start.
 
+### Large videos and memory
+
+A 4K video takes about 8 GB of memory to convert, and a 1080p one takes about 2.5 GB. If your computer has too little for that, such as 8 GB in all, converto does three things, none of which makes a result worse:
+
+- **It uses less memory.** AV1 for a 4K video then takes about 4 GB, but about two and a half times as long. H.265 can't save more than a little.
+- **It leaves photos until the video is done**, if the video needs most of the memory.
+- **It warns you before it starts** if the largest video probably won't fit even so. It still converts the video, but that may be very slow. For a 4K video on a computer with 8 GB, choose AV1. converto can't warn you about videos that are still in the cloud.
+
+These figures come from a Mac with more memory. converto hasn't been tried with a 4K video on a computer with only 8 GB.
+
 ### Stopping and running again
 
 - **Ctrl+C** stops converto. **Ctrl+Z** pauses it, and typing `fg` carries on.

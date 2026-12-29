@@ -14,6 +14,7 @@ use crate::estimate::Estimates;
 use crate::exec::{Exec, Stop};
 use crate::known_folder::KnownFolder;
 use crate::measure::Estimator;
+use crate::memory::{LowMemory, Memory};
 use crate::offer::{Choose, Found, LowSpace, Purpose, Tally};
 use crate::plan::{Plan, SkipReason};
 use crate::replace::{Claim, FindTrash, LeftBehind, WorkFolder, find_left_in};
@@ -53,11 +54,12 @@ pub enum Fate {
     Skip(SkipReason),
 }
 
-/// Something to say before the files are known.
+/// Something to say before the files are listed.
 #[derive(Clone, Debug)]
 pub enum Notice {
     Found(Found),
     LeftBehind(LeftBehind),
+    MemoryIsLow(LowMemory),
     SpaceIsLow(LowSpace),
 }
 
@@ -79,6 +81,7 @@ pub fn preview<'a, E: Exec>(
     trash: &impl FindTrash,
     target: &Path,
     home: Option<&Path>,
+    memory: Memory,
     mut choose: impl Choose,
     mut on_notice: impl FnMut(Notice),
 ) -> Result<Option<Preview<'a, E>>, RunError> {
@@ -119,6 +122,7 @@ pub fn preview<'a, E: Exec>(
         home,
         known_folder,
         known_results,
+        memory,
         purpose: Purpose::Preview,
         removing,
         results,
@@ -139,6 +143,7 @@ pub fn preview<'a, E: Exec>(
         let checked = WorkFolder::check(prepared.destination.folder());
         unless_lost(&prepared.location, checked)?;
     }
+    prepared.low_memory.map(Notice::MemoryIsLow).map(on_notice);
     Ok(Some(settle(exec, prepared)))
 }
 
@@ -152,6 +157,7 @@ fn settle<'a, E: Exec>(exec: &'a E, prepared: Prepared<'a, E>) -> Preview<'a, E>
         location,
         plan,
         unreadable_files,
+        ..
     } = prepared;
     // The folder for results may not be there yet, but would be on the same disk.
     let disk = Disk::around(destination.folder()).or_else(|| Disk::around(destination.originals()));

@@ -3,9 +3,10 @@ use std::path::Path;
 use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
-use crate::cli::{Choices, quoted};
+use crate::cli::{Choices, VideoFormat, quoted};
 use crate::convert::{Failure, Outcome};
 use crate::exec::{Interruption, Watched};
+use crate::memory::LowMemory;
 use crate::offer::{Found, LowSpace, Tally};
 use crate::replace::{InTrash, LeftBehind, Repair, WaitingRepair, WaitsFor};
 use crate::run::{Event, FoundFolder};
@@ -84,6 +85,7 @@ pub fn summarise(
                 notice(&on_one_line(describe_repair(&repair), repair.waiting()));
             }
             Event::Found(found) => notice(&format!("{}.", describe_found(&found))),
+            Event::MemoryIsLow(low) => notice(&describe_low_memory(&low)),
             Event::SpaceIsLow(low) => notice(&describe_low_space(&low)),
         }
     }
@@ -374,6 +376,31 @@ pub fn describe_in_cloud(cloud: Tally) -> String {
 
 fn sized_files(tally: Tally) -> String {
     format!("{} ({})", files(tally.files, "file"), bytes(tally.bytes))
+}
+
+/// Writes memory in binary units, as computers are sold.
+#[must_use]
+pub fn describe_low_memory(low: &LowMemory) -> String {
+    const GB: u64 = 1 << 30;
+    let LowMemory {
+        format,
+        installed,
+        needed,
+        needed_by_av1,
+    } = low;
+    let suggestion = needed_by_av1.map(|needed| {
+        let av1 = VideoFormat::Av1.name();
+        format!(" {av1} needs about {} GB.", needed.div_ceil(GB))
+    });
+    format!(
+        "Memory is low: the largest video needs about {} GB for {}, and this computer has {} GB in \
+         all. It may be very slow.{}",
+        needed.div_ceil(GB),
+        format.name(),
+        // The system can keep a little of it out of sight.
+        installed.saturating_add(GB / 2) / GB,
+        suggestion.unwrap_or_default(),
+    )
 }
 
 #[must_use]

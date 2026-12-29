@@ -3,6 +3,7 @@ use std::path::Path;
 use crate::cli::{Choices, Cloud, Flags, ImageFormat, Originals, VideoFormat};
 use crate::estimate::Estimates;
 use crate::exec::{Exec, Stop};
+use crate::memory::LowMemory;
 use crate::replace::{LeftBehind, Repair, WorkFolderError};
 use crate::run::RunError;
 use crate::scan::Kind;
@@ -85,6 +86,9 @@ pub struct Offer<'a> {
     pub count_images: &'a dyn Fn(ImageFormat) -> Tally,
     pub estimate_images: &'a EstimateImages<'a>,
     pub exec: &'a dyn Exec,
+    /// Finds whether memory is low for the largest video that a format would convert, going by those
+    /// that have been read.
+    pub find_low_memory: &'a dyn Fn(VideoFormat) -> Option<LowMemory>,
     pub found: Found,
     pub is_for_one_file: bool,
     pub keeping: Result<(), RunError>,

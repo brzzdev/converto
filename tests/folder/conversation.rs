@@ -9,6 +9,7 @@ use std::{env, fs, mem, thread};
 use clap::Parser;
 use converto::cli::{Cli, Conversation};
 use converto::exec::{Exec, Installed};
+use converto::memory::Memory;
 use converto::replace::{Opened, Trash};
 use converto::run::run;
 use converto::terminal::text::Paint;
@@ -195,7 +196,16 @@ fn enter_deletes_nothing_where_originals_can_neither_be_kept_nor_trashed() {
         let conversation = Conversation::new(holiday.into(), flags, None, Paint::new(None), 0);
         let exec = Installed::default();
         let (events, _received) = mpsc::channel();
-        run(&exec, &Absent, &cli.target, None, conversation, &events).unwrap();
+        run(
+            &exec,
+            &Absent,
+            &cli.target,
+            None,
+            Memory::of_this_computer(),
+            conversation,
+            &events,
+        )
+        .unwrap();
         exec.interruption().unwrap().end_process();
     }
     let folder = Folder::new();

@@ -5,6 +5,7 @@ pub mod estimate;
 pub mod exec;
 pub mod known_folder;
 pub mod measure;
+pub mod memory;
 pub mod offer;
 pub mod plan;
 mod random;

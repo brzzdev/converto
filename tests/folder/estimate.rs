@@ -13,6 +13,7 @@ use converto::cli::{Choices, Cli, Flags, ImageFormat};
 use converto::estimate::{Estimates, Saving};
 use converto::exec::{Ending, Exec, Installed, Interruption, Stop};
 use converto::measure::{Candidate, Sampling, measure};
+use converto::memory::Memory;
 use converto::offer::{Choose, Offer};
 use converto::replace::SystemTrash;
 use converto::run::{RunError, run};
@@ -107,6 +108,7 @@ fn run_after_estimating(exec: &impl Exec, target: &Path, stop: &Stop) -> Option<
         &trash,
         Path::new(target),
         None,
+        Memory::of_this_computer(),
         &mut estimating,
         &events,
     )
