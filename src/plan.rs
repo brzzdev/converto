@@ -6,7 +6,7 @@ use std::time::SystemTime;
 use thiserror::Error;
 
 use crate::cli::Choices;
-use crate::scan::{Contents, Extension, Image, Ink, Kind, Motion, ScannedFile};
+use crate::scan::{Contents, Extension, Image, Ink, Kind, Motion, RESULTS_SUFFIX, ScannedFile};
 
 const JPEG_XL_EXTENSION: &str = "jxl";
 
@@ -27,7 +27,6 @@ pub struct Conversion {
 /// Where results go when originals are kept.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Destination {
-    /// The folder a single file is in.
     Beside(PathBuf),
     /// A folder with the same layout as the originals' own.
     Separate {
@@ -69,7 +68,7 @@ impl Destination {
         match self {
             Self::Beside(_) => {
                 let mut name = stem.to_owned();
-                name.push(" (converted)");
+                name.push(RESULTS_SUFFIX);
                 vec![name]
             }
             Self::Separate { .. } => {
@@ -82,7 +81,6 @@ impl Destination {
     }
 }
 
-/// A file that was already where results go.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EarlierFile {
     pub modified: SystemTime,

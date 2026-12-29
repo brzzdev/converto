@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use super::{Extension, Kind, ScannedFile, Subfolders, read_file};
 
-const RESULTS_SUFFIX: &str = " (converted)";
+pub const RESULTS_SUFFIX: &str = " (converted)";
 /// Stands in for the name of the disk at `/`, which has none.
 const UNNAMED_DISK: &str = "Disk";
 
@@ -67,7 +67,6 @@ pub fn walk(folder: PathBuf, subfolders: Subfolders) -> io::Result<ScannedFolder
 }
 
 impl ScannedFolder {
-    /// Adds the files among some entries, and gives the folders.
     fn add(&mut self, entries: &[DirEntry]) -> Vec<PathBuf> {
         let mut folders = Vec::new();
         for entry in entries {
@@ -85,13 +84,15 @@ impl ScannedFolder {
         let read = entry
             .metadata()
             .and_then(|metadata| read_file(path.clone(), &metadata));
-        match (read, Extension::of(&path)) {
-            (Ok(file), _) => self.files.push(file),
-            (Err(error), Extension::Common(kind)) if error.kind() != ErrorKind::NotFound => {
-                self.unreadable_files
-                    .push(UnreadableFile { error, kind, path });
+        match read {
+            Ok(file) => self.files.push(file),
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => {
+                if let Extension::Common(kind) = Extension::of(&path) {
+                    self.unreadable_files
+                        .push(UnreadableFile { error, kind, path });
+                }
             }
-            (Err(_), _) => {}
         }
     }
 }

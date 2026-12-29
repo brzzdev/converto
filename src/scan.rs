@@ -12,7 +12,7 @@ mod jpeg;
 mod png;
 mod walk;
 
-pub use walk::{ScannedFolder, UnreadableFile, UnreadableFolder};
+pub use walk::{RESULTS_SUFFIX, ScannedFolder, UnreadableFile, UnreadableFolder};
 
 const IMAGE_EXTENSIONS: [&str; 16] = [
     "apng", "avif", "bmp", "gif", "heic", "heif", "hif", "jfif", "jpe", "jpeg", "jpg", "jxl",
