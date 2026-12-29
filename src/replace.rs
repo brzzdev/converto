@@ -28,7 +28,7 @@ pub use repair::{
     InTrash, LeftBehind, Repair, WaitingRepair, find_left_in, has_work_folder, repair_left_in,
 };
 pub use slot::checksum;
-use slot::{Contents, READS, Record, Slot, is_there, kept_changing, open_on_disk};
+use slot::{Contents, READS, Record, Slot, check_on_disk, is_there, kept_changing, open_on_disk};
 pub use trash::{FindTrash, SystemTrash, Trash};
 
 const LOCK_ATTEMPTS: u32 = 100;
@@ -351,7 +351,7 @@ pub enum Displaced {
     #[error(
         "the result couldn't be put in place ({result_error}). The original is in its place, but \
          it's only in the cloud, where converto can't check it, so the result was kept. Download \
-         {}, then run converto again to settle that. The result is {}",
+         {}, then run converto again. The result is {}",
         original.display(), result.display()
     )]
     OnlyInCloud {
@@ -1009,6 +1009,7 @@ fn rename_and_check(
 /// Copies the group, permissions, dates, and extended attributes, with the creation date on macOS.
 pub fn copy_attributes(original: &Path, result: &Path) -> io::Result<()> {
     let original = open_on_disk(original)?;
+    check_on_disk(result)?;
     let result = File::options().write(true).open(result)?;
     let metadata = original.metadata()?;
 
@@ -1146,6 +1147,7 @@ fn lock(parent: &Path, work_folder: &Path) -> Result<File, WorkFolderError> {
 
 fn open_lock(work_folder: &Path) -> io::Result<File> {
     let path = work_folder.join(LOCK_NAME);
+    check_on_disk(&path)?;
     // NFS shares a lock only through a file that's open for reading, and holds one alone only
     // through one that's open for writing.
     File::options().read(true).write(true).open(path)

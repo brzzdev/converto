@@ -178,10 +178,9 @@ pub fn run(
     if may_need_repairs(&target_folder) || may_need_repairs(&results) {
         choose.show_repairing();
     }
-    let mut awaiting_repair = Vec::new();
+    let mut waiting_repairs = Vec::new();
     let repaired = repair_and_find(exec, target, home, &known_folder, &results, |repair| {
-        let waiting = repair.waiting().into_iter();
-        awaiting_repair.extend(waiting.flat_map(WaitingRepair::files));
+        waiting_repairs.extend(repair.waiting().cloned());
         choose.show_repair(&repair);
         send(Event::Repaired(repair));
     });
@@ -189,12 +188,12 @@ pub fn run(
         return Ok(());
     };
     let setting = Setting {
-        awaiting_repair,
         home,
         known_folder,
         purpose: Purpose::Convert,
         removing,
         results,
+        waiting_repairs,
     };
     let on_found = |found, low_space: Option<LowSpace>| {
         send(Event::Found(found));
@@ -374,8 +373,6 @@ fn is_named_as_video(file: &ScannedFile) -> bool {
 
 /// What's known before the target is scanned.
 struct Setting<'a> {
-    /// Files that a repair still needs as they are.
-    awaiting_repair: Vec<PathBuf>,
     home: Option<&'a Path>,
     /// The target, or the folder it's in if it's a single file.
     known_folder: KnownFolder,
@@ -384,6 +381,7 @@ struct Setting<'a> {
     removing: Option<Result<Originals, WorkFolderError>>,
     /// Where the results go if originals are kept.
     results: PathBuf,
+    waiting_repairs: Vec<WaitingRepair>,
 }
 
 /// Everything that's settled before a run changes any file.
@@ -409,12 +407,12 @@ fn prepare<'a, E: Exec>(
     on_found: impl FnOnce(Found, Option<LowSpace>),
 ) -> Result<Option<Prepared<'a, E>>, RunError> {
     let Setting {
-        awaiting_repair,
         home,
         known_folder,
         purpose,
         removing,
         results,
+        waiting_repairs,
     } = setting;
     let exec = tools.exec;
     let flags = choose.flags();
@@ -431,7 +429,7 @@ fn prepare<'a, E: Exec>(
         is_for_one_file: scanned_folder.is_none(),
         results,
     };
-    let planner = Planner::new(tools, &files, cores()).without(awaiting_repair);
+    let planner = Planner::new(tools, &files, cores()).around(&waiting_repairs);
     let ways = Ways {
         keeping: check_keeping(flags.originals, &files, &places, home),
         removing,

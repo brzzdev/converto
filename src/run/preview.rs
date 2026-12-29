@@ -15,7 +15,7 @@ use crate::known_folder::KnownFolder;
 use crate::measure::Estimator;
 use crate::offer::{Choose, Found, LowSpace, Purpose, Tally};
 use crate::plan::{Plan, SkipReason};
-use crate::replace::{Claim, FindTrash, LeftBehind, WaitingRepair, WorkFolder, find_left_in};
+use crate::replace::{Claim, FindTrash, LeftBehind, WorkFolder, find_left_in};
 use crate::scan::Location;
 use crate::space::{Disk, Room};
 
@@ -102,7 +102,7 @@ pub fn preview<'a, E: Exec>(
     let mut originals = left_behind.iter().filter_map(LeftBehind::original);
     let is_target_reported = originals.any(|original| Some(original) == target_file.as_deref());
     let waiting = left_behind.iter().filter_map(LeftBehind::waiting);
-    let awaiting_repair = waiting.flat_map(WaitingRepair::files).collect();
+    let waiting_repairs = waiting.cloned().collect();
     for left in left_behind {
         choose.show_left_behind(&left);
         on_notice(Notice::LeftBehind(left));
@@ -113,12 +113,12 @@ pub fn preview<'a, E: Exec>(
     };
 
     let setting = Setting {
-        awaiting_repair,
         home,
         known_folder,
         purpose: Purpose::Preview,
         removing,
         results,
+        waiting_repairs,
     };
     let on_found = |found, low_space: Option<LowSpace>| {
         on_notice(Notice::Found(found));

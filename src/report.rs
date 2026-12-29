@@ -264,10 +264,12 @@ pub fn describe_repair(repair: &Repair) -> String {
     }
 }
 
-/// Writes a command that downloads the file a repair waits for, if it's in iCloud Drive.
+/// Writes a command that downloads the files a repair waits for, from whatever service has them.
 #[must_use]
 pub fn download_command(waiting: &WaitingRepair) -> String {
-    format!("brctl download {}", quoted(waiting.file.as_os_str()))
+    let files = waiting.files.iter();
+    let files: Vec<_> = files.map(|file| quoted(file.as_os_str())).collect();
+    format!("cat {} > /dev/null", files.join(" "))
 }
 
 fn on_one_line(text: String, waiting: Option<&WaitingRepair>) -> String {
@@ -287,15 +289,20 @@ fn describe_waiting(waiting: &WaitingRepair) -> String {
             )
         },
     );
+    let files = waiting.files.iter().map(|file| file.display().to_string());
+    let files = files.collect::<Vec<_>>().join(" and ");
+    let (are, them) = match waiting.files.len() {
+        1 => ("is", "it"),
+        _ => ("are", "them"),
+    };
     let and_trash = match waiting.in_trash {
         InTrash::Nothing => "",
         InTrash::OnlyGoodCopy | InTrash::SameFile => ", and don't empty the Trash",
     };
     format!(
-        "{problem} can't be repaired yet, because {} is only in the cloud. Download that file, \
-         then run converto again. Until then, leave the work folder as it is{and_trash}. If the \
-         file is in iCloud Drive, this downloads it:",
-        waiting.file.display()
+        "{problem} can't be repaired yet, because {files} {are} only in the cloud. Download \
+         {them}, then run converto again. Until then, leave the work folder as it \
+         is{and_trash}. This downloads {them}:"
     )
 }
 

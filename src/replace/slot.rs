@@ -87,6 +87,21 @@ impl Slot {
         &self.path
     }
 
+    /// The folder that its record gives paths from.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn record(&self) -> PathBuf {
+        self.path.join(RECORD_NAME)
+    }
+
+    /// The files that a repair goes by, whether or not they're there.
+    pub fn files(&self) -> [PathBuf; 4] {
+        let result = self.result.clone();
+        [self.record(), self.original(), aside(&result), result]
+    }
+
     /// Where an original waits to be deleted.
     pub fn original(&self) -> PathBuf {
         self.path.join(ORIGINAL_NAME)
@@ -160,7 +175,16 @@ impl Slot {
 
     /// Gives nothing if neither the original nor the result had moved yet.
     pub fn read_record(&self) -> io::Result<Option<Record>> {
-        let mut record = match open_on_disk(&self.path.join(RECORD_NAME)) {
+        let unreadable = || io::Error::other("its record can't be read");
+        let path = self.record();
+        let opened = fs::symlink_metadata(&path).and_then(|metadata| {
+            if metadata.is_file() {
+                open_on_disk(&path)
+            } else {
+                Err(unreadable())
+            }
+        });
+        let mut record = match opened {
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 if self.folder.has(RECORD_NAME)? {
                     return Err(error);
@@ -173,7 +197,7 @@ impl Slot {
         record.read_to_end(&mut bytes)?;
         Record::decode(&bytes, &self.root)
             .map(Some)
-            .ok_or_else(|| io::Error::other("its record can't be read"))
+            .ok_or_else(unreadable)
     }
 
     /// Deletes the slot and what converto put in it, other than an original. Anything else that's
@@ -292,13 +316,18 @@ pub fn aside(result: &Path) -> PathBuf {
 }
 
 #[derive(Debug, Error)]
-#[error("{} is only in the cloud", .0.display())]
+#[error("{} is only in the cloud, so it has to be downloaded first", .0.display())]
 struct OnlyInCloud(PathBuf);
 
 /// The file that has to be downloaded first, if that's why something failed.
 pub fn file_to_download(error: &io::Error) -> Option<&Path> {
     let OnlyInCloud(file) = error.get_ref()?.downcast_ref()?;
     Some(file)
+}
+
+/// Fails if opening a file would download it.
+pub fn check_on_disk(path: &Path) -> io::Result<()> {
+    refuse_only_in_cloud(&fs::metadata(path)?, path)
 }
 
 fn refuse_only_in_cloud(metadata: &Metadata, path: &Path) -> io::Result<()> {
@@ -310,7 +339,7 @@ fn refuse_only_in_cloud(metadata: &Metadata, path: &Path) -> io::Result<()> {
 
 /// Opens a file to read, unless that would download it.
 pub fn open_on_disk(path: &Path) -> io::Result<File> {
-    refuse_only_in_cloud(&fs::metadata(path)?, path)?;
+    check_on_disk(path)?;
     File::open(path)
 }
 

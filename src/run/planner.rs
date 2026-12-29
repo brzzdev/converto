@@ -10,6 +10,7 @@ use crate::exec::Exec;
 use crate::plan::{
     Conversion, Destination, Plan, SkipReason, Taken, kind_to_download, plan, would_read_video,
 };
+use crate::replace::WaitingRepair;
 use crate::scan::{Container, Contents, Image, Kind, ScannedFile, Unread, Video, read_video_edits};
 use crate::tools::{
     Tool, ToolError, check_installed, ffmpeg, ffprobe, heif, needed, needed_after_download,
@@ -80,8 +81,10 @@ pub struct Planner<'e, 'f, E> {
     at_once: usize,
     pub exec: &'e E,
     files: &'f [ScannedFile],
-    /// Files that are, or could be, half of a Live Photo, and any that a repair waits for.
+    /// Files that are, or could be, half of a Live Photo, and any that a waiting repair may need.
     left_alone: BTreeMap<PathBuf, SkipReason>,
+    /// Where a waiting repair may still put a file.
+    reserved: Vec<PathBuf>,
     tools: &'f Toolbox<'e, E>,
     /// What each video holds, or nothing if it can't be read.
     videos: RefCell<HashMap<PathBuf, Option<Video>>>,
@@ -95,16 +98,23 @@ impl<'e, 'f, E: Exec> Planner<'e, 'f, E> {
             exec,
             files,
             left_alone: live_photos::find(exec, files, at_once),
+            reserved: Vec::new(),
             tools,
             videos: RefCell::default(),
         }
     }
 
-    /// Leaves out files that a repair still needs as they are.
-    pub fn without(mut self, awaiting_repair: impl IntoIterator<Item = PathBuf>) -> Self {
-        let files = awaiting_repair.into_iter();
+    /// Leaves alone every file that some repairs may still need, and the names they'd give back.
+    pub fn around(mut self, waiting: &[WaitingRepair]) -> Self {
+        let files = self.files.iter().map(|file| &file.path);
+        let needed = files.filter(|file| waiting.iter().any(|repair| repair.may_need(file)));
         self.left_alone
-            .extend(files.map(|file| (file, SkipReason::AwaitsRepair)));
+            .extend(needed.map(|file| (file.clone(), SkipReason::AwaitsRepair)));
+        self.reserved = waiting
+            .iter()
+            .filter_map(|repair| repair.places.clone())
+            .flatten()
+            .collect();
         self
     }
 
@@ -112,6 +122,8 @@ impl<'e, 'f, E: Exec> Planner<'e, 'f, E> {
     /// checked.
     pub fn plan(&self, choices: Choices, destination: &Destination, taken: &Taken) -> Plan {
         self.read_videos(&self.videos(choices, destination));
+        let mut taken = taken.clone();
+        self.reserved.iter().for_each(|file| taken.reserve(file));
         let mut left_alone = self.left_alone.clone();
         // One may have gone to the cloud since the scan, such as while a question was open.
         let videos = self.videos(choices, destination).into_iter();
@@ -230,4 +242,75 @@ fn is_heic(conversion: &Conversion) -> bool {
 fn seems_heic(file: &ScannedFile) -> bool {
     let mut extensions = HEIC_EXTENSIONS.iter();
     extensions.any(|extension| file.has_extension(extension))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::SystemTime;
+
+    use super::*;
+    use crate::cli::{Mode, Originals};
+    use crate::exec::Installed;
+    use crate::replace::InTrash;
+    use crate::scan::{Dimensions, Extension, Features, Motion, Orientation, Stamp, Subfolders};
+
+    #[test]
+    fn a_waiting_repair_keeps_every_file_and_name_that_it_may_need() {
+        const PNG: Contents = Contents::Image(Image::Png {
+            dimensions: Dimensions {
+                height: 1,
+                width: 1,
+            },
+            features: Features::PLAIN,
+            is_srgb_by_gamma: false,
+            motion: Motion::Still,
+            orientation: Orientation::UPRIGHT,
+        });
+        let choices = Choices {
+            cloud: None,
+            images: Some(ImageFormat::Jxl),
+            mode: Mode::Fast,
+            originals: Originals::Trash,
+            subfolders: Subfolders::Included,
+            videos: None,
+        };
+        let folder = tempfile::tempdir().unwrap();
+        let folder = folder.path();
+        let destination = Destination::InPlace {
+            folder: folder.to_owned(),
+            is_for_one_file: false,
+        };
+        let files = ["photo.jpg", "photo.png"].map(|name| ScannedFile {
+            contents: PNG,
+            extension: Extension::Common(Kind::Image),
+            path: folder.join(name),
+            stamp: Stamp {
+                modified: SystemTime::UNIX_EPOCH,
+                size: 1,
+            },
+        });
+        let exec = Installed::default();
+        let tools = Toolbox::new(&exec);
+        let plan_around = |places| {
+            let waiting = WaitingRepair {
+                files: vec![folder.join(".converto/1-0/result")],
+                in_trash: InTrash::OnlyGoodCopy,
+                places,
+                root: folder.to_owned(),
+            };
+            let planner = Planner::new(&tools, &files, 1).around(&[waiting]);
+            planner.plan(choices, &destination, &Taken::default())
+        };
+        let [jpg, png] = files.each_ref().map(|file| file.path.clone());
+
+        let plan = plan_around(Some([jpg.clone(), jpg.with_extension("jxl")]));
+        assert_eq!(plan.skipped, [(jpg.clone(), SkipReason::AwaitsRepair)]);
+        let results: Vec<_> = plan.conversions.iter().map(|image| &image.result).collect();
+        assert_eq!(results, [&folder.join("photo.png.jxl")]);
+
+        // It could be about any of them.
+        let plan = plan_around(None);
+        let all = [jpg, png].map(|file| (file, SkipReason::AwaitsRepair));
+        assert_eq!(plan.skipped, all);
+    }
 }

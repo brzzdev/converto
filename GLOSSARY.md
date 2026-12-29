@@ -89,7 +89,7 @@ The hidden folder where a **Run** builds each **Result** before it goes into pla
 _Avoid_: Temporary folder, cache
 
 **Repair**:
-To finish or undo a **Replace** that a crash cut short, so that either the **Original** or its **Result** is in its place. The next **Run** that uses the **Work folder** does it before anything else.
+To finish or undo a **Replace** that a crash cut short, so that either the **Original** or its **Result** is in its place. The next **Run** that uses the **Work folder** does it before anything else, unless it needs a **Cloud-only** file, which the user has to download first.
 _Avoid_: Recover, resume, clean up
 
 **Cloud-only**:

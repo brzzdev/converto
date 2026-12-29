@@ -45,6 +45,16 @@ pub struct Taken(HashMap<Name, PathBuf>);
 type Name = (PathBuf, Kind, OsString);
 
 impl Taken {
+    /// Keeps the name of a file from every result in the same folder.
+    pub fn reserve(&mut self, file: &Path) {
+        let folder = file.parent().unwrap_or(file);
+        let name = comparable(file.file_name().unwrap_or_default());
+        for kind in [Kind::Image, Kind::Video] {
+            let taken = (folder.to_owned(), kind, name.clone());
+            self.0.insert(taken, file.to_owned());
+        }
+    }
+
     fn is_free_for(&self, original: &ScannedFile, name: &Name) -> bool {
         self.0.get(name).is_none_or(|other| *other == original.path)
     }
@@ -229,12 +239,12 @@ pub enum SkipReason {
     AlreadyLossy,
     #[error("it's animated, and the animation would be lost")]
     Animated,
-    #[error("an earlier run's repair of it has to wait for a download")]
-    AwaitsRepair,
     #[error("its audio is in a format that converto can't copy")]
     AudioFormat,
     #[error("its audio changes its format partway, which a copy can't follow")]
     AudioFormatChanges,
+    #[error("a repair that may need it has to wait for a download")]
+    AwaitsRepair,
     #[error("it has closed captions inside its picture, which would be lost")]
     ClosedCaptions,
     #[error("it's a CMYK JPEG, which neither image encoder can read")]
