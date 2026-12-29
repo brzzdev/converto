@@ -664,10 +664,13 @@ fn photos_with_another_picture_or_a_video_inside_are_skipped_for_every_format() 
         &photo("gain-map-by-standard.jpg"),
         &jpeg_segment(0xE2, &[b"urn:iso:std:iso:ts:21496:-1\0\0\0\0\0"]),
     );
-    insert_after_start(
-        &photo("thermal.jpg"),
-        &jpeg_segment(0xE1, &[b"FLIR\0\x01\0\0pixels"]),
-    );
+    for (name, marker, contents) in [
+        ("thermal-from-dji.jpg", 0xE3, &b"\x1C\x20\x1D\x20pixels"[..]),
+        ("thermal-from-flir.jpg", 0xE1, b"FLIR\0\x01\0\0pixels"),
+        ("thermal-from-parrot.jpg", 0xE1, b"PARROT\0II*\0pixels"),
+    ] {
+        insert_after_start(&photo(name), &jpeg_segment(marker, &[contents]));
+    }
     add_listed_picture(&photo("listed.jpg"), &small, UNDEFINED);
     add_listed_picture(&photo("depth.jpg"), &small, DISPARITY);
     append(&photo("unlisted.jpg"), &small);
@@ -698,7 +701,9 @@ fn photos_with_another_picture_or_a_video_inside_are_skipped_for_every_format() 
         ("motion-element.jpg", "motion photo"),
         ("motion-older.jpg", "motion photo"),
         ("motion-unmarked.jpg", "motion photo"),
-        ("thermal.jpg", "more than its main picture"),
+        ("thermal-from-dji.jpg", "more than its main picture"),
+        ("thermal-from-flir.jpg", "more than its main picture"),
+        ("thermal-from-parrot.jpg", "more than its main picture"),
         ("unlisted.jpg", "more than its main picture"),
     ] {
         for format in ["jxl", "jxl-lossless", "webp"] {
@@ -709,7 +714,7 @@ fn photos_with_another_picture_or_a_video_inside_are_skipped_for_every_format() 
 }
 
 #[test]
-fn photos_with_only_thumbnails_convert() {
+fn photos_with_only_thumbnails_or_details_convert() {
     let folder = Folder::new();
     let small = folder.generate("color=size=16x16", &["-frames:v", "1"], "small.jpg");
     let small = fs::read(small).unwrap();
@@ -727,10 +732,12 @@ fn photos_with_only_thumbnails_convert() {
     insert_after_start(&in_exif, &jpeg_segment(0xE1, &exif));
     let at_end = folder.jpeg("2", "at-end.jpg");
     add_listed_picture(&at_end, &small, LARGE_THUMBNAIL);
+    let kodak = folder.jpeg("2", "kodak.jpg");
+    insert_after_start(&kodak, &jpeg_segment(0xE3, &[b"Meta\0\0II*\0"]));
     let still = folder.jpeg("2", "still.jpg");
     insert_after_start(&still, &xmp_segment("GCamera:MotionPhoto=\"0\"/>"));
 
-    for original in [in_exif, at_end, still] {
+    for original in [in_exif, at_end, kodak, still] {
         let output = converto(&original);
         assert_eq!(output.status.code(), Some(0), "{output:?}");
         let summary = text(&output.stdout);
@@ -815,13 +822,21 @@ fn a_result_that_saves_too_little_is_dropped_even_if_its_original_is_damaged() {
 fn a_jpeg_cut_short_fails() {
     let folder = Folder::new();
     let original = folder.jpeg("2", "photo.jpg");
+    let repacked = folder.path("repacked.jxl");
+    let args = ["--quiet", "-d", "0", original.to_str().unwrap()];
+    tool("cjxl", &args, &repacked);
     cut_short(&original);
+    cut_short(&repacked);
 
-    let output = converto(&original);
-
-    assert_eq!(output.status.code(), Some(3), "{output:?}");
-    assert!(text(&output.stdout).contains("the end of the picture is missing"));
-    assert_eq!(folder.names(), ["photo.jpg"]);
+    for (original, reason) in [
+        (original, "the end of the picture is missing"),
+        (repacked, "`djxl` gave an error"),
+    ] {
+        let output = converto(&original);
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
+        assert!(text(&output.stdout).contains(reason), "{output:?}");
+    }
+    assert_eq!(folder.names(), ["photo.jpg", "repacked.jxl"]);
 }
 
 #[test]

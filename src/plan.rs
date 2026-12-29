@@ -132,10 +132,10 @@ pub enum SkipReason {
     TooPrecise,
     #[error("its extension isn't a common one for images or videos")]
     UnfamiliarExtension,
-    #[error("converto can't convert this kind of file")]
-    Unsupported,
     #[error("the JPEG inside it can't be restored, so converto can't tell what would be lost")]
     UnrestorableJpeg,
+    #[error("converto can't convert this kind of file")]
+    Unsupported,
 }
 
 impl From<Extra> for SkipReason {
@@ -305,13 +305,15 @@ fn reason_to_skip(image: &Image, format: ImageFormat) -> Option<SkipReason> {
         } => return Some(SkipReason::AlreadyLossy),
         _ => {}
     }
-    if let Some(extra) = image.features().extra {
+    let features = image.features();
+    if let Some(extra) = features.extra {
         return Some(extra.into());
     }
     match format {
-        ImageFormat::Jxl | ImageFormat::JxlLossless => (image.features().bits_per_channel
-            > jxl::MOST_BITS_PER_CHANNEL)
-            .then_some(SkipReason::TooPrecise),
+        ImageFormat::Jxl | ImageFormat::JxlLossless => {
+            let is_too_precise = features.bits_per_channel > jxl::MOST_BITS_PER_CHANNEL;
+            is_too_precise.then_some(SkipReason::TooPrecise)
+        }
         ImageFormat::Webp => reason_against_webp(image),
     }
 }

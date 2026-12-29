@@ -114,7 +114,11 @@ fn reason_out_of_sight(
         } => {
             let jpeg = work_folder.create_unfinished()?;
             match jxl::restore_jpeg(exec, original, jpeg.path()) {
-                Err(ToolFailure::Failed { .. }) => Ok(Some(SkipReason::UnrestorableJpeg)),
+                Err(ToolFailure::Failed { .. }) => {
+                    // A damaged file fails here too.
+                    jxl::decode(exec, original)?;
+                    Ok(Some(SkipReason::UnrestorableJpeg))
+                }
                 Err(failure) => Err(failure.into()),
                 Ok(()) => Ok(scan::jpeg_extra(jpeg.path())?.map(SkipReason::from)),
             }

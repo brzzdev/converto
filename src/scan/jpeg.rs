@@ -6,12 +6,24 @@ pub const SIGNATURE: [u8; 3] = [0xFF, 0xD8, 0xFF];
 
 const APP1: u8 = 0xE1;
 const APP2: u8 = 0xE2;
+const APP3: u8 = 0xE3;
 const END_OF_IMAGE: u8 = 0xD9;
 const GAIN_MAP_PREFIX: &[u8] = b"urn:iso:std:iso:ts:21496:-1\0";
 const INDEX_PREFIX: &[u8] = b"MPF\0";
 const START_OF_SCAN: u8 = 0xDA;
-const THERMAL_PREFIX: &[u8] = b"FLIR\0";
+const THERMAL_PREFIXES: [&[u8]; 2] = [b"FLIR\0", b"PARROT\0"];
 const XMP_PREFIX: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
+
+/// The start of every known use of APP3 but one: thermal pictures, which have no mark of their own.
+/// They are Kodak's details, two kinds of details about 3D photos, and thumbnails.
+const APP3_PREFIXES: [&[u8]; 6] = [
+    &SIGNATURE,
+    b"Exif\0",
+    b"META\0",
+    b"Meta\0",
+    b"Stim\0",
+    b"_JPSJPS_",
+];
 
 pub fn read_header(reader: &mut (impl BufRead + Seek)) -> io::Result<Option<Image>> {
     none_if_cut_short(read_segments_before_scan(reader))
@@ -48,7 +60,7 @@ fn find_extra(reader: &mut (impl BufRead + Seek), extra: &mut Option<Extra>) -> 
             break;
         }
         let length = segment_length(reader)?;
-        if !matches!(marker, APP1 | APP2) {
+        if !matches!(marker, APP1 | APP2 | APP3) {
             reader.seek_relative(length)?;
             continue;
         }
@@ -79,8 +91,10 @@ fn find_extra(reader: &mut (impl BufRead + Seek), extra: &mut Option<Extra>) -> 
 }
 
 fn extra_in_segment(marker: u8, segment: &[u8]) -> Option<Extra> {
+    let starts_with_any =
+        |prefixes: &[&[u8]]| prefixes.iter().any(|prefix| segment.starts_with(prefix));
     match marker {
-        APP1 if segment.starts_with(THERMAL_PREFIX) => Some(Extra::Picture),
+        APP1 if starts_with_any(&THERMAL_PREFIXES) => Some(Extra::Picture),
         APP1 => extra::in_xmp(segment.strip_prefix(XMP_PREFIX)?),
         APP2 if segment.starts_with(GAIN_MAP_PREFIX) => Some(Extra::Picture),
         APP2 => {
@@ -89,6 +103,7 @@ fn extra_in_segment(marker: u8, segment: &[u8]) -> Option<Extra> {
                 listed.is_none_or(|listed| listed.iter().any(|picture| !picture.is_thumbnail));
             has_picture.then_some(Extra::Picture)
         }
+        APP3 if !starts_with_any(&APP3_PREFIXES) => Some(Extra::Picture),
         _ => None,
     }
 }
@@ -105,7 +120,7 @@ fn read_segments_before_scan(reader: &mut (impl BufRead + Seek)) -> io::Result<O
         let length = segment_length(reader)?;
         match marker {
             START_OF_SCAN => break,
-            APP1 | APP2 => {
+            APP1 | APP2 | APP3 => {
                 let segment = read_segment(reader, length)?;
                 extra = extra.max(extra_in_segment(marker, &segment));
                 if exif.is_none() && segment.starts_with(exif::PREFIX) {
