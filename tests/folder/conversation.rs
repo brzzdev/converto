@@ -174,8 +174,10 @@ fn a_panic_puts_the_terminal_back_even_if_nothing_is_dropped() {
         keyboard.read().unwrap();
         println!("held");
         while keyboard.read().unwrap() != Press::Key(Key::Enter) {}
-        mem::forget(keyboard);
         let _ = thread::spawn(|| panic!("on another thread")).join();
+        // A question can still be open while a panic is reported.
+        keyboard.read().unwrap();
+        mem::forget(keyboard);
         std::process::abort();
     }
     let mut command = Command::new(env::current_exe().unwrap());

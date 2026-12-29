@@ -1,5 +1,5 @@
 use std::io::{self, IsTerminal, Stdin};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use std::{panic, thread};
@@ -13,6 +13,7 @@ use rustix::termios::{
 
 /// The modes to put back once keys are no longer read.
 static CHANGED_FROM: Mutex<Option<Termios>> = Mutex::new(None);
+static HAS_PANICKED: AtomicBool = AtomicBool::new(false);
 static PAUSES: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -98,15 +99,21 @@ impl Keyboard {
         Ok(take_key(&mut self.pending).map_or(Press::Nothing, Press::Key))
     }
 
-    /// Does nothing if they're still changed. A shell can put its own back just after `fg`.
+    /// Does nothing if they're still changed, or have to stay as they were because a panic is ending
+    /// converto. A shell can put its own back just after `fg`.
     fn change_modes(&self) -> io::Result<()> {
         let mut changed_from = changed_from();
+        if HAS_PANICKED.load(Ordering::SeqCst) {
+            return Ok(());
+        }
         let now = tcgetattr(&self.input)?;
         if !now.local_modes.contains(LocalModes::ICANON) && changed_from.is_some() {
             return Ok(());
         }
         let mut modes = now.clone();
         modes.local_modes -= LocalModes::ECHO | LocalModes::ICANON | LocalModes::IEXTEN;
+        // Without it, Ctrl+C would only be a key.
+        modes.local_modes |= LocalModes::ISIG;
         // Its signal would end converto without putting the terminal back.
         modes.special_codes[SpecialCodeIndex::VQUIT] = libc::_POSIX_VDISABLE;
         modes.special_codes[SpecialCodeIndex::VMIN] = 0;
@@ -152,6 +159,7 @@ pub fn pauses() -> usize {
 pub fn release_on_panic() {
     let report = panic::take_hook();
     panic::set_hook(Box::new(move |panic| {
+        HAS_PANICKED.store(true, Ordering::SeqCst);
         release();
         report(panic);
         // Its message is below whatever was drawn, as a shell's is after a pause.
