@@ -7,8 +7,8 @@ use super::system;
 
 /// Listed because macOS recognises only some of these folders, and Linux none.
 const EXTENSIONS: [&str; 28] = [
-    "app",
     "aplibrary",
+    "app",
     "band",
     "cmproj",
     "cocatalog",
@@ -39,16 +39,18 @@ const EXTENSIONS: [&str; 28] = [
 const NAMES: [&str; 5] = [
     "AVCHD",
     "BDMV",
+    "iPhoto Library",
     "Photo Booth Library",
     "VIDEO_TS",
-    "iPhoto Library",
 ];
 
 /// Tells which folders belong to an app, a disc, or a camcorder.
 pub struct ClosedFolders {
-    /// iCloud Drive and similar, which are inside the home `Library` but aren't closed.
-    cloud_folders: Vec<Identity>,
+    /// Holds a folder for each account with Dropbox and similar.
+    cloud_storage: Option<Identity>,
     library: Option<Identity>,
+    /// Holds iCloud Drive.
+    mobile_documents: Option<Identity>,
 }
 
 impl ClosedFolders {
@@ -56,33 +58,39 @@ impl ClosedFolders {
         let library = home
             .filter(|_| cfg!(target_os = "macos"))
             .map(|home| home.join("Library"));
+        let inside_library = |name| Identity::of(&library.as_ref()?.join(name));
         Self {
-            cloud_folders: library
-                .iter()
-                .flat_map(|library| ["CloudStorage", "Mobile Documents"].map(|n| library.join(n)))
-                .filter_map(|folder| Identity::of(&folder))
-                .collect(),
+            cloud_storage: inside_library("CloudStorage"),
             library: library.as_deref().and_then(Identity::of),
+            mobile_documents: inside_library("Mobile Documents"),
         }
     }
 
     pub fn include(&self, folder: &Path) -> bool {
-        has_closed_name(folder) || self.is_library(folder) || system::is_package(folder)
+        is_same(self.library, folder)
+            || (has_closed_name(folder) || system::is_package(folder)) && !self.is_account(folder)
     }
 
     /// The closed folder that a folder is, or is inside.
     pub fn around<'a>(&self, folder: &'a Path) -> Option<&'a Path> {
         let is_in_cloud_folder = folder.ancestors().any(|ancestor| {
-            Identity::of(ancestor).is_some_and(|identity| self.cloud_folders.contains(&identity))
+            is_same(self.cloud_storage, ancestor) || is_same(self.mobile_documents, ancestor)
         });
         folder.ancestors().find(|ancestor| {
-            self.include(ancestor) && !(is_in_cloud_folder && self.is_library(ancestor))
+            self.include(ancestor) && !(is_in_cloud_folder && is_same(self.library, ancestor))
         })
     }
 
-    fn is_library(&self, folder: &Path) -> bool {
-        self.library.is_some() && self.library == Identity::of(folder)
+    /// Whether a folder is named after a cloud account, whose domain can look like an app's name.
+    fn is_account(&self, folder: &Path) -> bool {
+        folder
+            .parent()
+            .is_some_and(|parent| is_same(self.cloud_storage, parent))
     }
+}
+
+fn is_same(known: Option<Identity>, folder: &Path) -> bool {
+    known.is_some() && known == Identity::of(folder)
 }
 
 /// Finds a folder whichever way its path is written.

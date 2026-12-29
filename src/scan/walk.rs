@@ -40,7 +40,8 @@ pub struct UnreadableFolder {
     pub path: PathBuf,
 }
 
-/// Finds every file in a folder that a run may touch. Fails only if the folder itself can't be read.
+/// Finds every file in a folder that a run may touch. Fails only if the folder itself can't be
+/// read.
 pub fn walk(
     folder: PathBuf,
     subfolders: Subfolders,

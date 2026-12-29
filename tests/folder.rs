@@ -357,18 +357,18 @@ fn a_closed_folder_or_anything_inside_it_is_refused_as_a_target() {
 #[test]
 fn cloud_folders_work_as_targets_but_closed_folders_inside_them_are_left_alone() {
     let folder = Folder::new();
-    for cloud in ["CloudStorage", "Mobile Documents"] {
-        folder.png(DETAILED, &format!("Library/{cloud}/Drive/beach.png"));
-        folder.png(
-            DETAILED,
-            &format!("Library/{cloud}/Drive/Film.fcpbundle/a.png"),
-        );
+    for drive in [
+        // Named after an account, whose domain can look like an app.
+        "Library/CloudStorage/GoogleDrive-jo@studio.app",
+        "Library/Mobile Documents/Drive",
+    ] {
+        folder.png(DETAILED, &format!("{drive}/beach.png"));
+        folder.png(DETAILED, &format!("{drive}/Film.fcpbundle/a.png"));
 
-        let target = folder.path(&format!("Library/{cloud}/Drive"));
-        let output = converto_at_home(folder.0.path(), &target);
+        let output = converto_at_home(folder.0.path(), &folder.path(drive));
 
         assert_eq!(output.status.code(), Some(0), "{output:?}");
-        let results = folder.path(&format!("Library/{cloud}/Drive (converted)"));
+        let results = folder.path(&format!("{drive} (converted)"));
         assert_eq!(tree(&results), ["beach.jxl"]);
     }
 }
