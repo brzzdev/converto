@@ -174,7 +174,7 @@ mod tests {
             rows: 24,
         };
         let choice = |originals, label: &str, detail: &str| Choice {
-            answer: Answer::Originals(originals),
+            answer: Some(Answer::Originals(originals)),
             detail: detail.to_owned(),
             label: label.to_owned(),
         };

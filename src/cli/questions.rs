@@ -83,7 +83,8 @@ impl Answer {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Choice {
-    pub answer: Answer,
+    /// Nothing if it stops the run.
+    pub answer: Option<Answer>,
     pub detail: String,
     pub label: String,
 }
@@ -91,15 +92,23 @@ pub struct Choice {
 impl Choice {
     fn new(answer: Answer, detail: impl Into<String>) -> Self {
         Self {
-            answer,
+            answer: Some(answer),
             detail: detail.into(),
             label: answer.name().to_owned(),
         }
     }
 
+    fn stop() -> Self {
+        Self {
+            answer: None,
+            detail: "Nothing is converted or deleted".to_owned(),
+            label: "Stop, and leave everything as it is".to_owned(),
+        }
+    }
+
     /// Whether it loses files for good.
     pub fn is_permanent(&self) -> bool {
-        self.answer == Answer::Originals(Originals::Delete)
+        self.answer == Some(Answer::Originals(Originals::Delete))
     }
 }
 
@@ -133,11 +142,16 @@ pub enum Next {
 }
 
 impl Question {
-    /// Answers itself if there's nothing to choose between. Deleting files is always asked about.
+    /// Answers itself if there's nothing to choose between.
     fn settle(self) -> Next {
         match self.choices.as_slice() {
-            [only] if !only.is_permanent() => Next::Answered(Answered {
-                answer: only.answer,
+            &[
+                Choice {
+                    answer: Some(answer),
+                    ..
+                },
+            ] => Next::Answered(Answered {
+                answer,
                 notes: self.notes,
                 subject: self.subject,
             }),
@@ -344,7 +358,12 @@ fn originals(so_far: Flags, offer: &Offer) -> Next {
     match &offer.removing {
         None => {}
         Some(Ok(Originals::Trash)) => choices.insert(0, trash(offer)),
-        Some(Ok(_)) => choices.push(delete(offer)),
+        Some(Ok(_)) => {
+            if choices.is_empty() {
+                choices.push(Choice::stop());
+            }
+            choices.push(delete(offer));
+        }
         Some(Err(error)) => notes.push(error.to_string()),
     }
     Question {
@@ -478,9 +497,9 @@ mod tests {
     }
 
     /// The answers a question offers, in order, or the one it already has.
-    fn answers(next: Next) -> Vec<Answer> {
+    fn answers(next: Next) -> Vec<Option<Answer>> {
         match next {
-            Next::Answered(answered) => vec![answered.answer],
+            Next::Answered(answered) => vec![Some(answered.answer)],
             Next::Ask(question) => {
                 let choices = question.choices.into_iter();
                 choices.map(|choice| choice.answer).collect()
@@ -564,12 +583,18 @@ mod tests {
             path: "/Holiday".into(),
             source: ErrorKind::PermissionDenied.into(),
         };
+        let stop = None;
         for (keeping, removing, offered, is_asked) in [
-            (Ok(()), Ok(Trash), vec![Trash, Keep], true),
-            (Ok(()), Ok(Delete), vec![Keep, Delete], true),
-            (Ok(()), Err(refused()), vec![Keep], false),
-            (Err(refused().into()), Ok(Trash), vec![Trash], false),
-            (Err(refused().into()), Ok(Delete), vec![Delete], true),
+            (Ok(()), Ok(Trash), vec![Some(Trash), Some(Keep)], true),
+            (Ok(()), Ok(Delete), vec![Some(Keep), Some(Delete)], true),
+            (Ok(()), Err(refused()), vec![Some(Keep)], false),
+            (Err(refused().into()), Ok(Trash), vec![Some(Trash)], false),
+            (
+                Err(refused().into()),
+                Ok(Delete),
+                vec![stop, Some(Delete)],
+                true,
+            ),
         ] {
             let offer = Offer {
                 keeping,
@@ -579,7 +604,8 @@ mod tests {
             let next = originals(NONE, &offer);
 
             assert_eq!(matches!(next, Next::Ask(_)), is_asked, "{next:?}");
-            let offered: Vec<_> = offered.into_iter().map(Answer::Originals).collect();
+            let offered = offered.into_iter();
+            let offered: Vec<_> = offered.map(|way| way.map(Answer::Originals)).collect();
             assert_eq!(answers(next), offered);
         }
     }

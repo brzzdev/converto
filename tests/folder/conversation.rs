@@ -1,12 +1,21 @@
+use std::io::{self, ErrorKind};
 use std::os::unix::process::ExitStatusExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::mpsc;
 use std::{env, fs, mem, thread};
 
+use clap::Parser;
+use converto::cli::{Cli, Conversation};
+use converto::exec::{Exec, Installed};
+use converto::replace::{Opened, Trash};
+use converto::run::run;
+use converto::terminal::text::Paint;
 use converto::terminal::{Key, Keyboard, Press, release_on_panic};
 
 use crate::files::{DETAILED, Folder};
 use crate::screen::{CTRL_C, DOWN, ENTER, LEFT, Screen};
+use crate::set_mode;
 use crate::videos::{CLIP, H264};
 
 const WIDE: u16 = 200;
@@ -104,6 +113,54 @@ fn a_long_paste_answers_only_the_question_on_the_screen() {
     screen.wait_for("● JPEG XL");
     screen.press(DOWN);
     screen.wait_for("● WebP");
+}
+
+struct Absent;
+
+impl Trash for Absent {
+    fn is_available(&self, _: &Path) -> bool {
+        false
+    }
+
+    fn put(&self, _: &Opened) -> io::Result<PathBuf> {
+        Err(ErrorKind::Unsupported.into())
+    }
+}
+
+#[test]
+fn enter_deletes_nothing_where_originals_can_neither_be_kept_nor_trashed() {
+    const HOLIDAY: &str = "CONVERTO_TEST_HOLIDAY";
+    const THIS_TEST: &str =
+        "conversation::enter_deletes_nothing_where_originals_can_neither_be_kept_nor_trashed";
+    if let Some(holiday) = env::var_os(HOLIDAY) {
+        let cli = Cli::parse_from(["converto".into(), holiday.clone()]);
+        let flags = cli.flags().unwrap();
+        let conversation = Conversation::new(holiday.into(), flags, None, Paint::new(None));
+        let exec = Installed::default();
+        let (events, _received) = mpsc::channel();
+        run(&exec, &Absent, &cli.target, None, conversation, &events).unwrap();
+        exec.interruption().unwrap().end_process();
+    }
+    let folder = Folder::new();
+    let photo = folder.png(DETAILED, "Holiday/beach.png");
+    set_mode(folder.0.path(), 0o555);
+    let mut command = Command::new(env::current_exe().unwrap());
+    command.args(["--exact", THIS_TEST, "--nocapture"]);
+    command.env(HOLIDAY, folder.path("Holiday"));
+    let mut screen = Screen::start(command, WIDE);
+    screen.wait_for("● JPEG XL");
+    screen.press(ENTER);
+    screen.wait_for("Delete originals permanently");
+
+    screen.press(ENTER);
+
+    let ended = screen.end();
+    set_mode(folder.0.path(), 0o755);
+    let text = screen.text();
+    assert_eq!(ended.signal(), Some(libc::SIGINT), "{text}");
+    assert!(text.contains("└  Nothing was changed"), "{text}");
+    assert_eq!(fs::read_dir(folder.path("Holiday")).unwrap().count(), 1);
+    assert!(photo.exists());
 }
 
 #[test]

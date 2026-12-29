@@ -110,12 +110,15 @@ impl<'a> Asking<'a> {
                             Reply::Chosen(chosen) => chosen,
                             Reply::Interrupted => return Ok(Ended::Interrupted),
                         };
+                    let Some(answer) = question.choices[chosen].answer else {
+                        self.offer.exec.interrupt(Interruption::CtrlC);
+                        return Ok(Ended::Interrupted);
+                    };
                     asked.push(Asked {
                         answers_before: self.answered.len(),
                         so_far,
                         topic,
                     });
-                    let answer = question.choices[chosen].answer;
                     chosen_before[topic] = Some(answer);
                     Answered {
                         answer,
@@ -143,7 +146,7 @@ impl<'a> Asking<'a> {
     ) -> Result<Reply, RunError> {
         let mut choices = question.choices.iter();
         let mut highlighted = choices
-            .position(|choice| Some(choice.answer) == chosen_before)
+            .position(|choice| choice.answer == chosen_before)
             .unwrap_or(0);
         let mut drawn = None;
         keyboard.forget_typed();
