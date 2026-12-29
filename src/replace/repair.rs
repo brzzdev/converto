@@ -424,7 +424,7 @@ fn put_right(slot: &Slot, record: &Record) -> io::Result<Option<Repair>> {
 /// Fails if another program has edited a result that's about to be deleted, which it can do through a
 /// file that it opened while the result was in place.
 fn check_result_unedited(slot: &Slot, record: &Record) -> io::Result<()> {
-    if is_there(slot.result())? && !is_at(record.result_stamp, slot.result())? {
+    if slot.has_result()? && !is_at(record.result_stamp, slot.result())? {
         return Err(io::Error::other("its result was edited"));
     }
     Ok(())

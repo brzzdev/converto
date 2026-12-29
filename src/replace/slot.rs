@@ -101,6 +101,11 @@ impl Slot {
         self.folder.has(ORIGINAL_NAME)
     }
 
+    /// Whether a finished result is there, even if the slot's path leads elsewhere by now.
+    pub fn has_result(&self) -> io::Result<bool> {
+        self.folder.has(RESULT_NAME)
+    }
+
     pub fn result(&self) -> &Path {
         &self.result
     }
@@ -436,7 +441,7 @@ mod tests {
     }
 
     #[test]
-    fn a_record_and_an_original_that_are_out_of_reach_are_not_missing() {
+    fn whatever_is_out_of_reach_in_a_slot_is_not_missing() {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("1-0");
         let slot = Slot::create(folder.path(), path.clone(), RESULT_NAME).unwrap();
@@ -449,6 +454,7 @@ mod tests {
 
         assert!(slot.read_record().is_err());
         assert!(slot.has_original().unwrap());
+        assert!(slot.has_result().unwrap());
     }
 
     #[test]
