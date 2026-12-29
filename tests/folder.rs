@@ -366,7 +366,7 @@ fn a_closed_folder_or_anything_inside_it_is_refused_as_a_target() {
 fn a_link_cannot_lead_results_into_a_closed_folder() {
     for link in ["Trip (converted)", "Trip (converted)/day"] {
         let folder = Folder::new();
-        folder.png(DETAILED, "Trip/day/a.png");
+        folder.png(DETAILED, "Trip/day/morning/a.png");
         folder.png(DETAILED, "Photos.photoslibrary/originals/b.png");
         let link = folder.path(link);
         fs::create_dir_all(link.parent().unwrap()).unwrap();
