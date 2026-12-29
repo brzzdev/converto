@@ -716,13 +716,6 @@ fn files_that_suit_only_some_formats_are_skipped_for_the_others() {
     let wide = folder.generate("color=size=16384x8", &["-frames:v", "1"], "wide.png");
     let wide_clip = "color=size=16384x8:rate=2:duration=1,hue=b=t*4";
     folder.generate(wide_clip, &[], "wide.gif");
-    let grey_png =
-        |name: &str| folder.generate(DETAILED, &["-frames:v", "1", "-pix_fmt", "gray"], name);
-    let grey = grey_png("grey.png");
-    insert_png_chunk(&grey, b"iCCP", b"grey\0\0");
-    let grey_without_profile = grey_png("grey without a profile.png");
-    let grey_jpeg = folder.jpeg("2", "grey.jpg");
-    insert_after_start(&grey_jpeg, &grey_profile_segment());
     let widest = folder.generate("color=size=16383x8", &["-frames:v", "1"], "widest.png");
     let deep = folder.deep_png(DETAILED, "deep.png");
     let hlg = folder.png(DETAILED, "hlg.png");
@@ -780,8 +773,6 @@ fn files_that_suit_only_some_formats_are_skipped_for_the_others() {
         ("deep.heic", "webp", "more than the 8 bits"),
         ("deep.jxl", "webp", "more than the 8 bits"),
         ("deep.png", "webp", "more than the 8 bits"),
-        ("grey.jpg", "webp", "colours are described"),
-        ("grey.png", "webp", "colours are described"),
         ("hlg.jxl", "webp", "HDR"),
         ("hlg.png", "webp", "HDR"),
         ("lossless.jxl", "jxl-lossless", "already a JPEG XL"),
@@ -801,15 +792,35 @@ fn files_that_suit_only_some_formats_are_skipped_for_the_others() {
     }
     assert_eq!(folder.names(), names);
 
-    for (original, format) in [
-        (grey_without_profile, "webp"),
-        (widest, "webp"),
-        (wide, "jxl"),
-    ] {
+    for (original, format) in [(widest, "webp"), (wide, "jxl")] {
         let output = converto_to(format, &original);
         let summary = text(&output.stdout);
         assert!(!summary.contains("skipped"), "{format}: {summary}");
     }
+}
+
+#[test]
+fn grey_photos_with_a_profile_are_skipped_for_webp() {
+    let folder = Folder::new();
+    let grey_png = |name: &str| {
+        let args = ["-frames:v", "1", "-pix_fmt", "gray"];
+        folder.generate(DETAILED, &args, name)
+    };
+    let png = grey_png("grey.png");
+    insert_png_chunk(&png, b"iCCP", b"grey\0\0");
+    let jpeg = folder.jpeg("2", "grey.jpg");
+    insert_after_start(&jpeg, &grey_profile_segment());
+    let plain = grey_png("plain.png");
+    // `djxl` makes a profile for these colours.
+    let colours = "color_space=Gra_D65_Rel_709";
+    let args = ["--quiet", "-d", "0", "-x", colours, plain.to_str().unwrap()];
+    tool("cjxl", &args, &folder.path("grey.jxl"));
+
+    for name in ["grey.jpg", "grey.jxl", "grey.png"] {
+        assert_skipped(&folder, name, "webp", "colours are described");
+    }
+    let output = converto_to("webp", &plain);
+    assert!(text(&output.stdout).contains("became"), "{output:?}");
 }
 
 #[test]

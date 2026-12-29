@@ -24,6 +24,7 @@ const COLOUR_FILTER: u32 = 5;
 const FLOATING_POINT: u32 = 32;
 
 const GREY: u32 = 1;
+const SRGB_CURVE: u32 = 13;
 const XYB: u32 = 2;
 
 /// Marks a white point or primary colours given as coordinates instead of by name.
@@ -289,7 +290,8 @@ impl<'a> Bits<'a> {
         Some(FLOATING_POINT)
     }
 
-    /// Reads how bright the colours can be, and whether the picture is grey with a profile.
+    /// Reads how bright the colours can be, and whether the picture is grey and has a profile once it's
+    /// decoded.
     fn range_and_grey_profile(&mut self) -> Option<(Range, bool)> {
         let all_default = self.flag()?;
         if all_default {
@@ -312,8 +314,9 @@ impl<'a> Bits<'a> {
         if is_gamma {
             return Some((Range::Standard, false));
         }
-        self.one_of(NAMED)
-            .map(|curve| (Range::of_curve(curve), false))
+        let curve = self.one_of(NAMED)?;
+        // `djxl` makes a profile from any other curve that has a name.
+        Some((Range::of_curve(curve), space == GREY && curve != SRGB_CURVE))
     }
 
     fn skip_points(&mut self, points: u32) -> Option<()> {

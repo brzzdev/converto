@@ -431,7 +431,7 @@ fn convertible_image(
         Contents::Unsupported | Contents::UnsupportedImage | Contents::Video(_) => {
             return Err(SkipReason::Unsupported);
         }
-        Contents::UnsupportedHeic => return Err(SkipReason::UnsupportedHeic),
+        Contents::UnsupportedHeic => Err(SkipReason::UnsupportedHeic),
     };
     let Some(format) = choices.images else {
         return Err(SkipReason::ImagesLeftOut);
