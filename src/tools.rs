@@ -14,7 +14,9 @@ use crate::scan::{Dimensions, Image};
 pub mod ffmpeg;
 pub mod ffprobe;
 pub mod gif;
+pub mod heif;
 pub mod jxl;
+pub mod live_photo;
 mod pam;
 pub mod webp;
 
@@ -37,6 +39,7 @@ pub enum Tool {
     Ffmpeg,
     Ffprobe,
     Gif2webp,
+    HeifDec,
     Webpmux,
 }
 
@@ -50,6 +53,7 @@ impl Tool {
             Self::Ffmpeg => "ffmpeg",
             Self::Ffprobe => "ffprobe",
             Self::Gif2webp => "gif2webp",
+            Self::HeifDec => "heif-dec",
             Self::Webpmux => "webpmux",
         }
     }
@@ -60,6 +64,7 @@ impl Tool {
             Self::Cjxl | Self::Djxl => "jpeg-xl",
             Self::Cwebp | Self::Dwebp | Self::Gif2webp | Self::Webpmux => "webp",
             Self::Ffmpeg | Self::Ffprobe => "ffmpeg",
+            Self::HeifDec => "libheif",
         }
     }
 
@@ -93,6 +98,10 @@ impl Tool {
                 Version { major: 1, minor: 5 }
             }
             Self::Ffmpeg | Self::Ffprobe => Version { major: 7, minor: 1 },
+            Self::HeifDec => Version {
+                major: 1,
+                minor: 21,
+            },
         }
     }
 
@@ -104,6 +113,7 @@ impl Tool {
             | Self::Djxl
             | Self::Dwebp
             | Self::Gif2webp
+            | Self::HeifDec
             | Self::Webpmux => "",
             Self::Ffmpeg | Self::Ffprobe => " Or leave videos out with `--only images`.",
         }
@@ -111,7 +121,7 @@ impl Tool {
 
     const fn version_flag(self) -> &'static str {
         match self {
-            Self::Cjxl | Self::Djxl => "--version",
+            Self::Cjxl | Self::Djxl | Self::HeifDec => "--version",
             Self::Cwebp
             | Self::Dwebp
             | Self::Ffmpeg
@@ -188,7 +198,8 @@ pub enum ToolFailure {
     Unreadable { reason: String, tool: Tool },
 }
 
-/// The tools it takes to read every original, and to write its result and read it back.
+/// The tools it takes to read every original apart from HEIC, and to write its result and read it
+/// back.
 #[must_use]
 pub fn needed(conversions: &[Conversion]) -> Vec<Tool> {
     let any = |is_needed: fn(&Conversion) -> bool| conversions.iter().any(is_needed);
@@ -219,25 +230,7 @@ pub fn decode(
 
 pub fn check_installed(exec: &impl Exec, tools: &[Tool]) -> Result<(), ToolError> {
     for &tool in tools {
-        let mut output = Vec::new();
-        let mut command = Command::new(tool.command());
-        command.arg(tool.version_flag());
-        let unusable = |reason| ToolError::Unusable { reason, tool };
-
-        let ending = exec.run(command, &mut |bytes| {
-            output.extend_from_slice(bytes);
-            ControlFlow::Continue(())
-        });
-        match ending {
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                return Err(ToolError::Missing { tool });
-            }
-            Err(error) => return Err(unusable(error.to_string())),
-            Ok(Ending::Failed { errors }) => return Err(unusable(errors)),
-            Ok(Ending::Stopped) => return Err(unusable("it was stopped".to_owned())),
-            Ok(Ending::Finished { .. }) => {}
-        }
-        match Version::find(&String::from_utf8_lossy(&output)) {
+        match Version::find(&read_output(exec, tool, tool.version_flag())?) {
             Some(found) if found < tool.minimum() => {
                 return Err(ToolError::TooOld { found, tool });
             }
@@ -246,6 +239,26 @@ pub fn check_installed(exec: &impl Exec, tools: &[Tool]) -> Result<(), ToolError
         }
     }
     Ok(())
+}
+
+/// Runs a tool with a flag that makes it describe itself.
+fn read_output(exec: &impl Exec, tool: Tool, flag: &str) -> Result<String, ToolError> {
+    let mut output = Vec::new();
+    let mut command = Command::new(tool.command());
+    command.arg(flag);
+    let unusable = |reason| ToolError::Unusable { reason, tool };
+
+    let ending = exec.run(command, &mut |bytes| {
+        output.extend_from_slice(bytes);
+        ControlFlow::Continue(())
+    });
+    match ending {
+        Err(error) if error.kind() == ErrorKind::NotFound => Err(ToolError::Missing { tool }),
+        Err(error) => Err(unusable(error.to_string())),
+        Ok(Ending::Failed { errors }) => Err(unusable(errors)),
+        Ok(Ending::Stopped) => Err(unusable("it was stopped".to_owned())),
+        Ok(Ending::Finished { .. }) => Ok(String::from_utf8_lossy(&output).into_owned()),
+    }
 }
 
 fn run(

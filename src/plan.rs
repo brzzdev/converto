@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -7,8 +7,8 @@ use thiserror::Error;
 
 use crate::cli::{Choices, ImageFormat, VideoFormat};
 use crate::scan::{
-    Compression, Container, Contents, Dimensions, Extension, Extra, Image, Ink, Kind, Motion,
-    RESULTS_SUFFIX, Range, ScannedFile, Unread, Video,
+    Compression, Container, Contents, Dimensions, Extension, Extra, Image, ImageColours, Ink, Kind,
+    Motion, RESULTS_SUFFIX, Range, ScannedFile, Unread, Video,
 };
 use crate::tools::{jxl, webp};
 
@@ -139,6 +139,10 @@ pub enum SkipReason {
     Cmyk,
     #[error("its colours or HDR details change partway, or are given in two different ways")]
     ColoursDiffer,
+    #[error("it doesn't say what its colours are, so converto can't be sure of keeping them")]
+    ColoursUnknown,
+    #[error("its colours are described in a way that the chosen format can't store")]
+    ColoursUnsupported,
     #[error("it describes its tracks in a compressed form, which converto can't check for edits")]
     CompressedDescription,
     #[error("its cover art is in a format that converto can't copy")]
@@ -169,12 +173,16 @@ pub enum SkipReason {
     ImagesLeftOut,
     #[error("it's interlaced")]
     Interlaced,
+    #[error("it's half of a Live Photo, whose two files belong together")]
+    LivePhoto,
     #[error("it has no extension")]
     MissingExtension,
     #[error("it's a motion photo, and its video would be lost")]
     MotionPhoto,
     #[error("other results already have the names its own could have")]
     NamesTaken,
+    #[error("the installed `heif-dec` can't decode HEIC")]
+    NoHeicDecoder,
     #[error("it has no video track")]
     NoVideoTrack,
     #[error("its width or height is odd, which H.265 can't store but AV1 can")]
@@ -185,6 +193,12 @@ pub enum SkipReason {
     PictureSizeChanges,
     #[error("its colours aren't stored as 8-bit or 10-bit 4:2:0")]
     PixelFormat,
+    #[error("it may be half of a Live Photo, and part of that is only in the cloud")]
+    PossibleLivePhotoInCloud,
+    #[error("it may be half of a Live Photo, and converto couldn't check")]
+    PossibleLivePhotoUnread,
+    #[error("it may be half of a Live Photo, and converto can't tell without `ffprobe`")]
+    PossibleLivePhotoWithoutFfprobe,
     #[error("a result with a different modification date is already there")]
     ResultDiffers,
     #[error("it has several hard links, so converting it would free no space")]
@@ -215,6 +229,8 @@ pub enum SkipReason {
     UnrestorableJpeg,
     #[error("converto can't convert this kind of file")]
     Unsupported,
+    #[error("converting it would change how it looks, or leave out some of its details")]
+    UnsupportedHeic,
     #[error("its audio is for an unusual set of speakers, which a copy wouldn't say")]
     UnusualSpeakers,
     #[error("it's a video, and this run only converts images")]
@@ -243,11 +259,12 @@ impl From<Unread> for SkipReason {
     }
 }
 
-/// Plans every file, where `list` gives the files already in a folder of results, and `read_video`
-/// gives what a video holds if it can be read.
+/// Plans every file, where `left_alone` gives any that are already known to be skipped, `list` the
+/// files already in a folder of results, and `read_video` what a video holds if it can be read.
 pub fn plan(
     mut files: Vec<ScannedFile>,
     choices: Choices,
+    left_alone: &BTreeMap<PathBuf, SkipReason>,
     destination: &Destination,
     list: impl FnMut(&Path) -> Vec<EarlierFile>,
     mut read_video: impl FnMut(&Path, Container) -> Option<Video>,
@@ -262,6 +279,10 @@ pub fn plan(
     let mut plan = Plan::default();
     for file in files {
         if matches!(destination, Destination::Separate { .. }) && !is_considered(&file, choices) {
+            continue;
+        }
+        if let Some(&reason) = left_alone.get(&file.path) {
+            plan.skipped.push((file.path, reason));
             continue;
         }
         if let Contents::Video(container) = file.contents {
@@ -310,9 +331,14 @@ fn check_extension(file: &ScannedFile, destination: &Destination) -> Result<(), 
 /// Whether a file found in a folder is of a kind that the run converts.
 fn is_considered(file: &ScannedFile, choices: Choices) -> bool {
     match (file.contents, file.extension) {
-        (Contents::Damaged | Contents::Image(_) | Contents::UnsupportedImage, _) => {
-            choices.include(Kind::Image)
-        }
+        (
+            Contents::AnimatedHeic
+            | Contents::Damaged
+            | Contents::Image(_)
+            | Contents::UnsupportedHeic
+            | Contents::UnsupportedImage,
+            _,
+        ) => choices.include(Kind::Image),
         (Contents::Unread(_) | Contents::Unsupported, Extension::Common(kind)) => {
             choices.include(kind)
         }
@@ -398,12 +424,14 @@ fn convertible_image(
     destination: &Destination,
 ) -> Result<(Image, ImageFormat), SkipReason> {
     let image = match file.contents {
+        Contents::AnimatedHeic => Err(SkipReason::Animated),
         Contents::Damaged => Err(SkipReason::Damaged),
         Contents::Image(image) => Ok(image),
         Contents::Unread(unread) => return Err(unread.into()),
         Contents::Unsupported | Contents::UnsupportedImage | Contents::Video(_) => {
             return Err(SkipReason::Unsupported);
         }
+        Contents::UnsupportedHeic => return Err(SkipReason::UnsupportedHeic),
     };
     let Some(format) = choices.images else {
         return Err(SkipReason::ImagesLeftOut);
@@ -451,11 +479,32 @@ fn reason_to_skip(image: &Image, format: ImageFormat) -> Option<SkipReason> {
     {
         return Some(reason);
     }
+    if let Image::Heic {
+        colours: ImageColours::Undescribed,
+        ..
+    } = image
+    {
+        return Some(SkipReason::ColoursUnknown);
+    }
     if becomes_webp(image, format) {
         return reason_against_webp(image);
     }
-    let is_too_precise = features.bits_per_channel > jxl::MOST_BITS_PER_CHANNEL;
-    is_too_precise.then_some(SkipReason::TooPrecise)
+    reason_against_jxl(image)
+}
+
+fn reason_against_jxl(image: &Image) -> Option<SkipReason> {
+    if image.features().bits_per_channel > jxl::MOST_BITS_PER_CHANNEL {
+        return Some(SkipReason::TooPrecise);
+    }
+    match image {
+        Image::Heic {
+            colours: ImageColours::Numbered { curve, primaries },
+            ..
+        } if jxl::colour_space(*primaries, *curve).is_none() => {
+            Some(SkipReason::ColoursUnsupported)
+        }
+        _ => None,
+    }
 }
 
 fn reason_against_webp(image: &Image) -> Option<SkipReason> {
@@ -465,6 +514,14 @@ fn reason_against_webp(image: &Image) -> Option<SkipReason> {
     }
     if features.bits_per_channel > webp::MOST_BITS_PER_CHANNEL {
         return Some(SkipReason::TooDeepForWebP);
+    }
+    // It could only store them as a profile, which `heif-dec` doesn't make from them.
+    if let Image::Heic {
+        colours: ImageColours::Numbered { .. },
+        ..
+    } = image
+    {
+        return Some(SkipReason::ColoursUnsupported);
     }
     let Dimensions { height, width } = image.dimensions();
     (height.max(width) > webp::LONGEST_SIDE).then_some(SkipReason::TooLargeForWebP)
@@ -543,7 +600,14 @@ mod tests {
             originals: "/Holiday".into(),
             results: "/Holiday (converted)".into(),
         };
-        plan(files, CHOICES, &destination, |_| Vec::new(), |_, _| None)
+        plan(
+            files,
+            CHOICES,
+            &BTreeMap::new(),
+            &destination,
+            |_| Vec::new(),
+            |_, _| None,
+        )
     }
 
     #[test]

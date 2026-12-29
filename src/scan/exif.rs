@@ -30,6 +30,12 @@ pub fn reset_orientation(tiff: &mut [u8]) {
     }
 }
 
+/// Whether this starts as EXIF data should.
+#[must_use]
+pub fn is_exif(tiff: &[u8]) -> bool {
+    ByteOrder::of(tiff).is_some()
+}
+
 fn orientation_value(tiff: &[u8]) -> Option<(ByteOrder, Range<usize>)> {
     let order = ByteOrder::of(tiff)?;
     let [tag, kind] = ORIENTATION;

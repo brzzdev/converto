@@ -13,9 +13,11 @@ mod container;
 mod exif;
 mod extra;
 mod gif;
+mod heic;
 pub(crate) mod hevc;
 mod jpeg;
 mod jxl;
+mod mov;
 pub(crate) mod mp4;
 mod mpf;
 mod png;
@@ -28,7 +30,7 @@ mod walk;
 mod webp;
 
 use closed::ClosedFolders;
-pub use exif::reset_orientation;
+pub use exif::{is_exif, reset_orientation};
 pub use video::{
     AudioTrack, Colours, CoverArt, DolbyVision, Edits, FrameKind, FrameTimes, Frames, Hidden,
     MASTERING_DISPLAY, Rotation, STILL_HDR_DATA, Span, Storage, SubtitleTrack, Timeline, Video,
@@ -85,13 +87,26 @@ pub struct ScannedFile {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Contents {
+    AnimatedHeic,
     Damaged,
     Image(Image),
     Unread(Unread),
     Unsupported,
+    /// One that the tools would change, or leave part of out.
+    UnsupportedHeic,
     /// A raw photo, TIFF, BMP, or AVIF.
     UnsupportedImage,
     Video(Container),
+}
+
+impl Contents {
+    #[must_use]
+    pub const fn is_picture(&self) -> bool {
+        matches!(
+            self,
+            Self::AnimatedHeic | Self::Image(_) | Self::UnsupportedHeic | Self::UnsupportedImage
+        )
+    }
 }
 
 /// Why a file was left unopened.
@@ -139,6 +154,13 @@ pub enum Image {
         dimensions: Dimensions,
         motion: Motion,
     },
+    Heic {
+        colours: ImageColours,
+        dimensions: Dimensions,
+        features: Features,
+        has_exif: bool,
+        has_xmp: bool,
+    },
     Jpeg {
         dimensions: Dimensions,
         features: Features,
@@ -171,6 +193,7 @@ impl Image {
     pub const fn dimensions(&self) -> Dimensions {
         match self {
             Self::Gif { dimensions, .. }
+            | Self::Heic { dimensions, .. }
             | Self::Jpeg { dimensions, .. }
             | Self::JpegXl { dimensions, .. }
             | Self::Png { dimensions, .. }
@@ -181,7 +204,8 @@ impl Image {
     #[must_use]
     pub const fn features(&self) -> Features {
         match self {
-            Self::Jpeg { features, .. }
+            Self::Heic { features, .. }
+            | Self::Jpeg { features, .. }
             | Self::JpegXl { features, .. }
             | Self::Png { features, .. } => *features,
             Self::Gif { .. } | Self::WebP { .. } => Features::PLAIN,
@@ -197,6 +221,34 @@ impl Image {
                 ..
             }
         )
+    }
+}
+
+/// How a file describes the colours that its pixels stand for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ImageColours {
+    /// By the numbers that H.273 gives to primary colours and brightness curves.
+    Numbered {
+        curve: u16,
+        primaries: u16,
+    },
+    Profile,
+    /// As sRGB.
+    Standard,
+    /// Not at all, though the compressed pixels may say more.
+    Undescribed,
+}
+
+impl ImageColours {
+    const fn numbered(primaries: u16, curve: u16) -> Self {
+        const BT_709: u16 = 1;
+        const SRGB: u16 = 13;
+        const UNSPECIFIED: u16 = 2;
+        match (primaries, curve) {
+            (BT_709, SRGB) => Self::Standard,
+            (UNSPECIFIED, _) | (_, UNSPECIFIED) => Self::Undescribed,
+            _ => Self::Numbered { curve, primaries },
+        }
     }
 }
 
@@ -234,7 +286,7 @@ pub enum Range {
 }
 
 impl Range {
-    /// Goes by the numbers that H.273 gives to brightness curves, which PNG and JPEG XL share.
+    /// Goes by the numbers that H.273 gives to brightness curves, which every format shares.
     const fn of_curve(number: u32) -> Self {
         const HLG: u32 = 18;
         const PQ: u32 = 16;
@@ -347,6 +399,7 @@ impl Dimensions {
 pub struct Orientation(u8);
 
 impl Orientation {
+    const QUARTER_TURN: Self = Self(6);
     pub const UPRIGHT: Self = Self(1);
 
     fn from_tag(tag: u32) -> Option<Self> {
@@ -482,6 +535,11 @@ pub fn gif_metadata(path: &Path) -> io::Result<Vec<(MetadataKind, Vec<u8>)>> {
     gif::read_metadata(&mut BufReader::new(File::open(path)?))
 }
 
+/// Whether a file's contents are a photo or picture of any kind that converto knows.
+pub fn is_picture(path: &Path) -> io::Result<bool> {
+    Ok(identify(path)?.is_picture())
+}
+
 /// Reads a whole JPEG for anything besides its main picture and thumbnails, because its header
 /// doesn't always say what comes after its end marker.
 pub fn jpeg_extra(path: &Path) -> io::Result<Option<Extra>> {
@@ -498,6 +556,25 @@ pub fn jpeg_xmp(path: &Path) -> io::Result<Option<Vec<u8>>> {
 
 pub fn png_exif(path: &Path) -> io::Result<Option<Vec<u8>>> {
     png::read_exif(&mut BufReader::new(File::open(path)?))
+}
+
+/// Lists the kinds of chunk in a PNG, in order.
+pub fn png_chunks(path: &Path) -> io::Result<Vec<[u8; 4]>> {
+    png::read_kinds(&mut BufReader::new(File::open(path)?))
+}
+
+/// Whether a `.MOV` holds everything that it should, with no detail of this name among it. `ffprobe`
+/// doesn't mention what is missing, and misreads details that several programs have written.
+pub fn mov_lacks(path: &Path, detail: &str) -> io::Result<bool> {
+    mov::lacks(&mut File::open(path)?, detail.as_bytes())
+}
+
+/// Whether image viewers and encoders can use a colour profile beside RGB pixels. One for grey
+/// pictures is ignored or refused.
+#[must_use]
+pub fn describes_rgb(profile: &[u8]) -> bool {
+    const COLOURS: std::ops::Range<usize> = 16..20;
+    profile.get(COLOURS) == Some(b"RGB ")
 }
 
 pub fn webp_metadata(path: &Path) -> io::Result<Vec<(MetadataKind, Vec<u8>)>> {
@@ -551,11 +628,39 @@ fn identify(path: &Path) -> io::Result<Contents> {
         webp::read_header(&mut reader)?
     } else if unsupported::is_image(&header) {
         return Ok(Contents::UnsupportedImage);
+    } else if brands(&header).iter().any(|&brand| heic::is_brand(brand)) {
+        return heic::read_header(&mut reader);
     } else {
         let video = container::identify(&header).filter(|_| !has_audio_extension(path));
         return Ok(video.map_or(Contents::Unsupported, Contents::Video));
     };
     Ok(image.map_or(Contents::Damaged, Contents::Image))
+}
+
+/// The brands in the box that starts a HEIC, an AVIF, or an MP4, with a version number among them.
+fn brands(header: &[u8]) -> &[[u8; 4]] {
+    let length = header
+        .first_chunk()
+        .filter(|_| header.get(4..8) == Some(b"ftyp"))
+        .map_or(0, |length| u32::from_be_bytes(*length) as usize);
+    header
+        .get(8..length.min(header.len()))
+        .unwrap_or_default()
+        .as_chunks()
+        .0
+}
+
+/// Reads the length and kind of the next box in a HEIC or a `.MOV`, where a length of 0 means that it
+/// runs to the end of the file.
+fn read_box_header(reader: &mut impl Read) -> io::Result<Option<(u64, [u8; 4])>> {
+    let Some([l1, l2, l3, l4, kind @ ..]) = read_array::<8>(reader)? else {
+        return Ok(None);
+    };
+    let length = match u32::from_be_bytes([l1, l2, l3, l4]) {
+        1 => read_array(reader)?.map_or(0, u64::from_be_bytes),
+        length => length.into(),
+    };
+    Ok(Some((length, kind)))
 }
 
 /// Gives nothing where the file ends first.

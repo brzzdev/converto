@@ -6,7 +6,7 @@ use super::pam::Measure;
 use super::{Tool, ToolFailure, run};
 use crate::cli::ImageFormat;
 use crate::exec::Exec;
-use crate::scan::{Dimensions, Image, MetadataKind};
+use crate::scan::{Dimensions, Image, ImageColours, MetadataKind};
 
 pub const TOOLS: [Tool; 2] = [Tool::Cjxl, Tool::Djxl];
 
@@ -50,11 +50,34 @@ impl Encoding {
     }
 }
 
-/// Encodes a GIF, JPEG, or PNG file, adding the metadata that `cjxl` wouldn't find in it.
+/// Names colours as `cjxl` does. Gives nothing for those that it can't store.
+#[must_use]
+pub fn colour_space(primaries: u16, curve: u16) -> Option<String> {
+    let primaries = match primaries {
+        1 => "SRG",
+        5 => "0.64;0.33;0.29;0.6;0.15;0.06",
+        6 | 7 => "0.63;0.34;0.31;0.595;0.155;0.07",
+        9 => "202",
+        12 => "DCI",
+        _ => return None,
+    };
+    let curve = match curve {
+        1 | 6 | 14 | 15 => "709",
+        8 => "Lin",
+        13 => "SRG",
+        16 => "PeQ",
+        18 => "HLG",
+        _ => return None,
+    };
+    Some(format!("RGB_D65_{primaries}_Rel_{curve}"))
+}
+
+/// Encodes a GIF, JPEG, or PNG file, adding the colours and metadata that `cjxl` wouldn't find in it.
 pub fn encode<'a>(
     exec: &impl Exec,
     encoding: Encoding,
     source: &Path,
+    colours: Option<ImageColours>,
     metadata: impl IntoIterator<Item = (MetadataKind, &'a Path)>,
     result: &Path,
 ) -> Result<(), ToolFailure> {
@@ -63,6 +86,11 @@ pub fn encode<'a>(
         .args([source, result])
         .args(encoding.flags())
         .args([THREADS, "--quiet"]);
+    if let Some(ImageColours::Numbered { curve, primaries }) = colours
+        && let Some(colour_space) = colour_space(primaries, curve)
+    {
+        command.args(["-x", &format!("color_space={colour_space}")]);
+    }
     // An exact repack keeps everything already, and couldn't be undone if anything were added.
     if encoding != Encoding::ExactRepack {
         for (kind, contents) in metadata {

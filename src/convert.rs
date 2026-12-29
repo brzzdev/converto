@@ -78,12 +78,12 @@ fn encode_and_check(
         result: destination,
     } = conversion;
     let result = encoded.file.path();
-    let Some(candidate) = Candidate::new(
-        result,
-        encoded.size,
-        original.stamp.size,
-        Efficiency::Ordinary,
-    ) else {
+    let efficiency = match image {
+        Image::Heic { .. } => Efficiency::Efficient,
+        _ => Efficiency::Ordinary,
+    };
+    let Some(candidate) = Candidate::new(result, encoded.size, original.stamp.size, efficiency)
+    else {
         return Ok(Outcome::Dropped {
             original_size: original.stamp.size,
         });
@@ -97,7 +97,11 @@ fn encode_and_check(
     let original_is_complete = match image {
         Image::Jpeg { .. } => scan::jpeg_reaches_end_marker(&original.path)?,
         // Reading a GIF's header already takes reading to its end.
-        Image::Gif { .. } | Image::JpegXl { .. } | Image::Png { .. } | Image::WebP { .. } => true,
+        Image::Gif { .. }
+        | Image::Heic { .. }
+        | Image::JpegXl { .. }
+        | Image::Png { .. }
+        | Image::WebP { .. } => true,
     };
     let attributes_copied =
         replace::copy_attributes(&original.path, result).map_err(|error| error.to_string());
@@ -166,9 +170,11 @@ fn reason_out_of_sight(
                 Ok(()) => Ok(reason_in(jpeg.path())?),
             }
         }
-        Image::Gif { .. } | Image::JpegXl { .. } | Image::Png { .. } | Image::WebP { .. } => {
-            Ok(None)
-        }
+        Image::Gif { .. }
+        | Image::Heic { .. }
+        | Image::JpegXl { .. }
+        | Image::Png { .. }
+        | Image::WebP { .. } => Ok(None),
     }
 }
 
@@ -230,7 +236,14 @@ fn encode_smallest(
             jxl::Encoding::candidates(&conversion.image, conversion.format),
             jxl::Encoding::may_be_refused,
             |encoding, result| {
-                jxl::encode(exec, encoding, source.path(), source.metadata(), result)
+                jxl::encode(
+                    exec,
+                    encoding,
+                    source.path(),
+                    source.colours(),
+                    source.metadata(),
+                    result,
+                )
             },
             |_| Ok(()),
             work_folder,

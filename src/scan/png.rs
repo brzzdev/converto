@@ -20,6 +20,17 @@ pub fn read_exif(reader: &mut (impl Read + Seek)) -> io::Result<Option<Vec<u8>>>
     Ok(None)
 }
 
+pub fn read_kinds(reader: &mut (impl Read + Seek)) -> io::Result<Vec<[u8; 4]>> {
+    let mut kinds = Vec::new();
+    reader.seek(SeekFrom::Start(SIGNATURE.len() as u64))?;
+    while let Some([l1, l2, l3, l4, kind @ ..]) = read_array::<8>(reader)? {
+        kinds.push(kind);
+        let length = u32::from_be_bytes([l1, l2, l3, l4]);
+        reader.seek_relative(i64::from(length) + CHECKSUM_LENGTH)?;
+    }
+    Ok(kinds)
+}
+
 pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>> {
     let mut stored = None;
     let mut features = Features::PLAIN;
