@@ -102,11 +102,17 @@ impl Source {
                 let metadata = scan::webp_metadata(original)?;
                 (Some(png), without_grey_profile(metadata))
             }
-            // An exact repack keeps a JPEG's metadata by itself.
-            (ImageFormat::JxlLossless, Image::Jpeg { .. })
-            | (ImageFormat::Jxl | ImageFormat::JxlLossless, Image::Png { .. }) => {
-                (None, Vec::new())
+            (
+                ImageFormat::Jxl | ImageFormat::JxlLossless,
+                Image::Png {
+                    is_srgb_by_gamma, ..
+                },
+            ) => {
+                let copy = is_srgb_by_gamma.then(|| copy_marked_as_srgb(original, work_folder));
+                (copy.transpose()?, Vec::new())
             }
+            // An exact repack keeps a JPEG's metadata by itself.
+            (ImageFormat::JxlLossless, Image::Jpeg { .. }) => (None, Vec::new()),
         };
 
         let metadata = metadata
@@ -149,6 +155,13 @@ fn without_grey_profile(
         *kind != MetadataKind::ColourProfile || scan::describes_rgb(contents)
     });
     metadata
+}
+
+/// macOS shows a JPEG XL too bright if it holds sRGB's gamma instead of its name.
+fn copy_marked_as_srgb(original: &Path, work_folder: &WorkFolder) -> io::Result<Unfinished> {
+    let copy = work_folder.create_unfinished()?;
+    fs::write(copy.path(), scan::png_marked_as_srgb(original)?)?;
+    Ok(copy)
 }
 
 type Upright = (Option<Unfinished>, Vec<(MetadataKind, Vec<u8>)>);

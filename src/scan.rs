@@ -176,6 +176,8 @@ pub enum Image {
     Png {
         dimensions: Dimensions,
         features: Features,
+        /// Whether its colours are sRGB, but described only by a gamma.
+        is_srgb_by_gamma: bool,
         motion: Motion,
         orientation: Orientation,
     },
@@ -257,9 +259,8 @@ impl ImageColours {
 pub struct Features {
     pub bits_per_channel: u32,
     pub extra: Option<Extra>,
-    /// Whether a profile says how light its greys are. Viewers ignore it beside a WebP's pixels, which
-    /// always have colours.
-    pub has_grey_profile: bool,
+    /// Whether its colours would change in a WebP, which holds only sRGB, or RGB with a profile.
+    pub loses_colours_as_webp: bool,
     pub range: Range,
 }
 
@@ -267,7 +268,7 @@ impl Features {
     pub const PLAIN: Self = Self {
         bits_per_channel: 8,
         extra: None,
-        has_grey_profile: false,
+        loses_colours_as_webp: false,
         range: Range::Standard,
     };
 }
@@ -565,6 +566,13 @@ pub fn png_exif(path: &Path) -> io::Result<Option<Vec<u8>>> {
 /// Lists the kinds of chunk in a PNG, in order.
 pub fn png_chunks(path: &Path) -> io::Result<Vec<[u8; 4]>> {
     png::read_kinds(&mut BufReader::new(File::open(path)?))
+}
+
+/// Reads a whole PNG, and adds a chunk that says its colours are sRGB.
+pub fn png_marked_as_srgb(path: &Path) -> io::Result<Vec<u8>> {
+    let mut png = fs::read(path)?;
+    png::mark_as_srgb(&mut png);
+    Ok(png)
 }
 
 /// Whether a `.MOV` holds everything that it should, with no detail of this name among it. `ffprobe`

@@ -162,7 +162,7 @@ fn read_segments_before_scan(reader: &mut (impl BufRead + Seek)) -> io::Result<O
             features: Features {
                 bits_per_channel,
                 extra,
-                has_grey_profile,
+                loses_colours_as_webp: has_grey_profile,
                 ..Features::PLAIN
             },
             ink: if components == 4 {

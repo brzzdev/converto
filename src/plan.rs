@@ -515,15 +515,7 @@ fn reason_against_webp(image: &Image) -> Option<SkipReason> {
     if features.bits_per_channel > webp::MOST_BITS_PER_CHANNEL {
         return Some(SkipReason::TooDeepForWebP);
     }
-    // It could only store them as a profile, which `heif-dec` doesn't make from them.
-    if let Image::Heic {
-        colours: ImageColours::Numbered { .. },
-        ..
-    } = image
-    {
-        return Some(SkipReason::ColoursUnsupported);
-    }
-    if features.has_grey_profile {
+    if features.loses_colours_as_webp {
         return Some(SkipReason::ColoursUnsupported);
     }
     let Dimensions { height, width } = image.dimensions();
@@ -582,6 +574,7 @@ mod tests {
             width: 1,
         },
         features: Features::PLAIN,
+        is_srgb_by_gamma: false,
         motion: Motion::Still,
         orientation: Orientation::UPRIGHT,
     });

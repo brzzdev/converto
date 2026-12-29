@@ -280,8 +280,9 @@ impl<'a> Meta<'a> {
             features: Features {
                 bits_per_channel,
                 extra,
+                // It could only store them as a profile, which `heif-dec` doesn't make from numbers.
+                loses_colours_as_webp: matches!(colours, ImageColours::Numbered { .. }),
                 range,
-                ..Features::PLAIN
             },
             has_exif: self.items.values().any(|item| item.kind == EXIF),
             has_xmp: self.items.values().any(Item::is_xmp),
