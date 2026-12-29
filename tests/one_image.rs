@@ -440,11 +440,9 @@ fn a_jpeg_that_cannot_be_encoded_as_lossy_or_may_be_damaged_is_repacked_exactly(
 }
 
 #[test]
-fn a_jpeg_that_may_be_damaged_fails_if_its_repack_cannot_restore_it() {
+fn an_exact_repack_fails_if_its_jpeg_cannot_be_restored() {
     let folder = Folder::new();
     let original = folder.jpeg("2", "photo.jpg");
-    let end = fs::read(&original).unwrap().len() - 2;
-    insert_at(end, &original, &[0; 500]);
     let spoil_restoration = |repack: &Path| {
         let mut contents = fs::read(repack).unwrap();
         let kind = contents.windows(4).position(|kind| kind == b"jbrd");
@@ -454,10 +452,14 @@ fn a_jpeg_that_may_be_damaged_fails_if_its_repack_cannot_restore_it() {
         fs::write(repack, contents).unwrap();
     };
 
-    let outcome = run_with(&DamagedAfterEncoding(spoil_restoration), &original).unwrap();
+    let exec = DamagedAfterEncoding(spoil_restoration);
+    let outcome = run_to("jxl-lossless", &exec, &original).unwrap();
 
     assert!(
-        matches!(outcome, Outcome::Failed(Failure::Damaged)),
+        matches!(
+            outcome,
+            Outcome::Failed(Failure::Check(FailedCheck::Restoration))
+        ),
         "{outcome:?}"
     );
     assert_eq!(folder.names(), ["photo.jpg"]);

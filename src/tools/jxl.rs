@@ -208,6 +208,23 @@ pub fn decode_to_pam_and_profile(
 
 /// Restores the JPEG that a file was repacked from, or fails if it can't be restored exactly.
 pub fn restore_jpeg(exec: &impl Exec, source: &Path, jpeg: &Path) -> Result<(), ToolFailure> {
+    run(exec, Tool::Djxl, restoring_jpeg(source, jpeg), &mut |_| {})
+}
+
+/// Whether the JPEG that's restored from an exact repack is the same as the one it was made from.
+pub fn restores(exec: &impl Exec, repack: &Path, jpeg: &[u8]) -> Result<bool, ToolFailure> {
+    let mut rest = Some(jpeg);
+    let restoring = restoring_jpeg(repack, Path::new("-"));
+    match run(exec, Tool::Djxl, restoring, &mut |bytes| {
+        rest = rest.and_then(|rest| rest.strip_prefix(bytes));
+    }) {
+        Err(ToolFailure::Failed { .. }) => return Ok(false),
+        ending => ending?,
+    }
+    Ok(rest == Some(&[]))
+}
+
+fn restoring_jpeg(source: &Path, jpeg: &Path) -> Command {
     let mut command = Command::new(Tool::Djxl.command());
     command
         .args([source, jpeg])
@@ -215,7 +232,7 @@ pub fn restore_jpeg(exec: &impl Exec, source: &Path, jpeg: &Path) -> Result<(), 
         // Instead of failing, `djxl` would encode a new JPEG from the pixels. Only that reads the
         // colour space, so one that doesn't exist makes it fail.
         .args(["--color_space", "none"]);
-    run(exec, Tool::Djxl, command, &mut |_| {})
+    command
 }
 
 /// Decodes to an upright PNG, with its metadata.

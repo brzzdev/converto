@@ -355,9 +355,9 @@ impl Source {
             _ => true,
         };
         Ok(Some(Compared {
-            colours: likeness(has_right_colours),
+            colours: Likeness::of(has_right_colours),
             dimensions: decoded.map(|()| measure.dimensions()),
-            pixels: likeness(exact.is_none_or(|exact| exact.is_same())),
+            pixels: Likeness::of(exact.is_none_or(|exact| exact.is_same())),
         }))
     }
 
@@ -379,14 +379,6 @@ impl Source {
             .as_ref()
             .map_or(self.path(), Unfinished::path);
         Ok(Comparison::new(BufReader::new(File::open(expected)?))?)
-    }
-}
-
-const fn likeness(is_same: bool) -> Likeness {
-    if is_same {
-        Likeness::Same
-    } else {
-        Likeness::Different
     }
 }
 

@@ -186,6 +186,9 @@ fn encode_and_check(
     } else {
         None
     };
+    let is_exact_repack = encoded.is_lossless_jxl && matches!(image, Image::Jpeg { .. });
+    let restored_jpeg =
+        Likeness::of(!is_exact_repack || jxl::restores(exec, result, &fs::read(&original.path)?)?);
     let encoded_source = encoded.converted.as_ref().unwrap_or(&source);
     let compared = encoded_source.compare(exec, result, expected_pixels, work_folder)?;
     // Their other files take up space that the checks may need.
@@ -227,6 +230,7 @@ fn encode_and_check(
         original_is_complete,
         original_is_unchanged: opened.is_unchanged()?,
         pixels,
+        restored_jpeg,
         result_checksum,
         result_dimensions: result_dimensions.map_err(|failure| failure.to_string()),
     };
@@ -473,12 +477,6 @@ fn encode_smallest(
                     {
                         let repack = attempt.file.path();
                         may_be_damaged = scan::repacked_jpeg_has_spare_bytes(repack)?;
-                        // `cjxl` can pack damage in a way that `djxl` can't undo.
-                        if may_be_damaged
-                            && !is_restorable(exec, source.path(), repack, work_folder)?
-                        {
-                            return Err(Failure::Damaged);
-                        }
                     }
                     Ok(attempt)
                 },
@@ -601,24 +599,10 @@ fn add_xmp_if_still_exact(
     };
     let candidate = work_folder.create_unfinished()?;
     fs::write(candidate.path(), &with_xmp)?;
-    if is_restorable(exec, jpeg, candidate.path(), work_folder)? {
+    if jxl::restores(exec, candidate.path(), &fs::read(jpeg)?)? {
         fs::write(repack, with_xmp)?;
     }
     Ok(())
-}
-
-fn is_restorable(
-    exec: &impl Exec,
-    jpeg: &Path,
-    repack: &Path,
-    work_folder: &WorkFolder,
-) -> Result<bool, Failure> {
-    let restored = work_folder.create_unfinished()?;
-    match jxl::restore_jpeg(exec, repack, restored.path()) {
-        Err(ToolFailure::Failed { .. }) => return Ok(false),
-        ending => ending?,
-    }
-    Ok(fs::read(restored.path())? == fs::read(jpeg)?)
 }
 
 /// Finds the smallest file, out of those with the same `trait_to_match` as the first. At least one

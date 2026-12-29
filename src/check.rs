@@ -83,6 +83,9 @@ impl Candidate {
         if facts.pixels == Likeness::Different {
             return Err(FailedCheck::Pixels);
         }
+        if facts.restored_jpeg == Likeness::Different {
+            return Err(FailedCheck::Restoration);
+        }
         if let Some(animations) = facts.animations {
             animations.check()?;
         }
@@ -106,6 +109,12 @@ pub enum Likeness {
     Same,
 }
 
+impl Likeness {
+    pub(crate) const fn of(is_same: bool) -> Self {
+        if is_same { Self::Same } else { Self::Different }
+    }
+}
+
 /// What was found out about an original and its result, with a reason for whatever went wrong.
 #[derive(Clone, Debug)]
 pub struct Facts {
@@ -122,6 +131,8 @@ pub struct Facts {
     pub original_is_unchanged: bool,
     /// Compared only for some lossless results.
     pub pixels: Likeness,
+    /// Compared only for exact repacks.
+    pub restored_jpeg: Likeness,
     /// Found before the result was read back.
     pub result_checksum: u64,
     /// Nothing if the result decoded without an error but had pixels missing.
@@ -227,6 +238,10 @@ pub enum FailedCheck {
     Pixels,
     #[error("the result doesn't repeat as many times as the original")]
     Repeats,
+    #[error(
+        "the same JPEG can't be restored from the result, although it should be an exact repack"
+    )]
+    Restoration,
     #[error("the result's subtitles aren't the same")]
     Subtitles,
     #[error("the result has the wrong tracks")]
@@ -276,6 +291,7 @@ mod tests {
             original_is_complete: true,
             original_is_unchanged: true,
             pixels: Likeness::Same,
+            restored_jpeg: Likeness::Same,
             result_checksum: 0,
             result_dimensions: Ok(Some(size)),
         };
