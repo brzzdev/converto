@@ -351,3 +351,20 @@ fn copy_extended_attributes(original: &File, result: &File) -> io::Result<()> {
     };
     copied.and(freed).map_err(Into::into)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn another_group_can_do_no_more_than_everyone() {
+        for (original, result) in [
+            (0o640, 0o600),
+            (0o644, 0o644),
+            (0o775, 0o755),
+            (0o2770, 0o700),
+        ] {
+            assert_eq!(mode_for_another_group(original), result, "{original:o}");
+        }
+    }
+}
