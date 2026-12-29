@@ -311,7 +311,7 @@ fn would_lose_edits(file: &mut (impl Read + Seek), track: Mp4Box) -> io::Result<
     match handler(file, track)? {
         Some(PICTURE) => return Ok(false),
         Some(SOUND) => {}
-        // Two packets would then have the same time, which a copy can't.
+        // Two packets would then have the same time, which a copy can't keep.
         _ => return Ok(parts.len() > 1 && parts.iter().any(|part| part.length == 0)),
     }
     let is_delayed = parts.len() < edits.len();
