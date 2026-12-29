@@ -106,8 +106,12 @@ fn reason_out_of_sight(
     work_folder: &WorkFolder,
 ) -> Result<Option<SkipReason>, Failure> {
     let original = &conversion.original.path;
+    let reason_in = |jpeg: &Path| -> io::Result<_> {
+        Ok(scan::jpeg_extra(jpeg)?
+            .and_then(|extra| SkipReason::for_extra(extra, conversion.format)))
+    };
     match conversion.image {
-        Image::Jpeg { .. } => Ok(scan::jpeg_extra(original)?.map(SkipReason::from)),
+        Image::Jpeg { .. } => Ok(reason_in(original)?),
         Image::JpegXl {
             compression: Compression::RepackedJpeg,
             ..
@@ -120,7 +124,7 @@ fn reason_out_of_sight(
                     Ok(Some(SkipReason::UnrestorableJpeg))
                 }
                 Err(failure) => Err(failure.into()),
-                Ok(()) => Ok(scan::jpeg_extra(jpeg.path())?.map(SkipReason::from)),
+                Ok(()) => Ok(reason_in(jpeg.path())?),
             }
         }
         Image::JpegXl { .. } | Image::Png { .. } | Image::WebP { .. } => Ok(None),

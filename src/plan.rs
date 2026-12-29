@@ -104,6 +104,8 @@ pub enum SkipReason {
     Cmyk,
     #[error("it's damaged")]
     Damaged,
+    #[error("it has more XMP metadata than converto can keep")]
+    ExtendedXmp,
     #[error(
         "it holds more than its main picture, such as an HDR gain map or a depth map, which would be lost"
     )]
@@ -138,11 +140,15 @@ pub enum SkipReason {
     Unsupported,
 }
 
-impl From<Extra> for SkipReason {
-    fn from(extra: Extra) -> Self {
-        match extra {
-            Extra::Picture => Self::ExtraPicture,
-            Extra::Video => Self::MotionPhoto,
+impl SkipReason {
+    /// The reason to skip an original because of an extra, unless its result would keep it.
+    #[must_use]
+    pub const fn for_extra(extra: Extra, format: ImageFormat) -> Option<Self> {
+        match (extra, format) {
+            (Extra::ExtendedXmp, ImageFormat::JxlLossless) => None,
+            (Extra::ExtendedXmp, ImageFormat::Jxl | ImageFormat::Webp) => Some(Self::ExtendedXmp),
+            (Extra::Picture, _) => Some(Self::ExtraPicture),
+            (Extra::Video, _) => Some(Self::MotionPhoto),
         }
     }
 }
@@ -306,8 +312,11 @@ fn reason_to_skip(image: &Image, format: ImageFormat) -> Option<SkipReason> {
         _ => {}
     }
     let features = image.features();
-    if let Some(extra) = features.extra {
-        return Some(extra.into());
+    if let Some(reason) = features
+        .extra
+        .and_then(|extra| SkipReason::for_extra(extra, format))
+    {
+        return Some(reason);
     }
     match format {
         ImageFormat::Jxl | ImageFormat::JxlLossless => {
