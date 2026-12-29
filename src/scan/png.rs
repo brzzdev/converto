@@ -10,7 +10,7 @@ pub fn read_exif(reader: &mut (impl Read + Seek)) -> io::Result<Option<Vec<u8>>>
     reader.seek(SeekFrom::Start(SIGNATURE.len() as u64))?;
     while let Some([l1, l2, l3, l4, kind @ ..]) = read_array::<8>(reader)? {
         let length = u32::from_be_bytes([l1, l2, l3, l4]);
-        if kind == *b"eXIf" {
+        if kind == *b"eXIf" && length > 0 {
             let mut tiff = Vec::new();
             reader.take(length.into()).read_to_end(&mut tiff)?;
             return Ok(Some(tiff));

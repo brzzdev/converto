@@ -100,7 +100,7 @@ pub enum SkipReason {
     AlreadyLossy,
     #[error("it's animated, and the animation would be lost")]
     Animated,
-    #[error("it's a CMYK JPEG, which cjxl can't read")]
+    #[error("it's a CMYK JPEG, which neither image encoder can read")]
     Cmyk,
     #[error("it's damaged")]
     Damaged,
