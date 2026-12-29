@@ -89,7 +89,7 @@ fn put_in_turn<T>(
     let _turn = take_turn()?;
     let mut tries_left = TRIES;
     loop {
-        original.check_in_place()?;
+        original.check_movable()?;
         tries_left -= 1;
         match put() {
             Err(refusal) if refusal.may_pass && tries_left > 0 => {}
@@ -140,34 +140,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_version_saved_while_waiting_or_between_tries_is_never_moved() {
+    fn a_version_saved_or_linked_to_while_waiting_or_between_tries_is_never_moved() {
         let folder = tempfile::tempdir().unwrap();
         let photo = folder.path().join("photo.png");
-        let save = || {
-            fs::rename(&photo, folder.path().join("backup.png"))?;
-            fs::write(&photo, "an edit")
-        };
-
-        for (saves_while_waiting, expected_tries) in [(true, 0), (false, 1)] {
+        let other = folder.path().join("other");
+        let save_beside_a_backup = || {
+            fs::rename(&photo, &other).unwrap();
             fs::write(&photo, "the original").unwrap();
-            let original = Opened::new(&photo).unwrap();
-            let tries = Cell::new(0);
+        };
+        let save_in_place = || fs::write(&photo, "an edit").unwrap();
+        let link = || fs::hard_link(&photo, &other).unwrap();
 
-            let moved = put_in_turn(
-                &original,
-                || if saves_while_waiting { save() } else { Ok(()) },
-                || {
-                    tries.set(tries.get() + 1);
-                    save().unwrap();
-                    Err(Refusal {
-                        error: ErrorKind::Other.into(),
-                        may_pass: true,
-                    })
-                },
-            );
+        for meanwhile in [&save_beside_a_backup as &dyn Fn(), &save_in_place, &link] {
+            for (is_while_waiting, expected_tries) in [(true, 0), (false, 1)] {
+                fs::write(&photo, "the original").unwrap();
+                let original = Opened::new(&photo).unwrap();
+                let tries = Cell::new(0);
 
-            assert!(moved.is_err());
-            assert_eq!(tries.get(), expected_tries);
+                let moved = put_in_turn(
+                    &original,
+                    || {
+                        if is_while_waiting {
+                            meanwhile();
+                        }
+                        Ok(())
+                    },
+                    || {
+                        tries.set(tries.get() + 1);
+                        if tries.get() == 1 {
+                            meanwhile();
+                        }
+                        Err(Refusal {
+                            error: ErrorKind::Other.into(),
+                            may_pass: true,
+                        })
+                    },
+                );
+
+                assert!(moved.is_err());
+                assert_eq!(tries.get(), expected_tries);
+                fs::remove_file(&photo).unwrap();
+                let _ = fs::remove_file(&other);
+            }
         }
     }
 }

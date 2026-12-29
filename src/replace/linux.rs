@@ -151,7 +151,7 @@ fn put_as(original: &Opened, trashed: &Path, info: &Path, description: &str) -> 
     let mut created = File::create_new(info)?;
     created
         .write_all(description.as_bytes())
-        .and_then(|()| original.check_in_place())
+        .and_then(|()| original.check_movable())
         .and_then(|()| rename_without_overwriting(original.path(), trashed))
         .inspect_err(|_| {
             let _ = fs::remove_file(info);

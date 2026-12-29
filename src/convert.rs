@@ -181,10 +181,6 @@ fn put_in_place(
     side_effects: SideEffects,
 ) -> Result<Outcome, Failure> {
     let original_place = if let Some(trash) = trash {
-        // This may have changed while it was converted.
-        if let Some(unread) = Unread::check(original.path())? {
-            return Ok(Outcome::Skipped(unread.into()));
-        }
         replace::replace(trash, checked, file, original, &destination)?;
         OriginalPlace::Trash
     } else {

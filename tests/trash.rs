@@ -96,6 +96,7 @@ impl<F: Fn(&Path) + Sync> Trash for StandIn<F> {
     }
 
     fn put(&self, original: &Opened) -> io::Result<PathBuf> {
+        original.check_movable()?;
         let file = original.path();
         let trashed = self.folder.join(file.file_name().unwrap());
         fs::rename(file, &trashed)?;
@@ -316,7 +317,7 @@ fn a_photo_or_video_goes_to_the_trash_unless_it_is_replaced_or_linked_to_as_it_i
 
         let linked = summary(run_with(&link, &trash, original).unwrap());
 
-        assert!(linked.contains("it has several hard links"), "{linked}");
+        assert!(linked.contains("it gained a hard link"), "{linked}");
         assert_eq!(names(&folder.path("Trash")), [""; 0]);
         fs::remove_file(&other).unwrap();
         let replace = MeanwhileOnce::new(|| {

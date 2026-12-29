@@ -14,7 +14,7 @@ pub trait Trash: Sync {
     fn is_available(&self, folder: &Path) -> bool;
 
     /// Moves a file to the Trash of the disk it's on, and gives where it went. Never copies it.
-    /// Checks that it's in place at the last moment, in case another program has replaced it.
+    /// Calls [`Opened::check_movable`] at the last moment, in case another program has changed it.
     fn put(&self, original: &Opened) -> io::Result<PathBuf>;
 
     /// Moves a file out of the Trash. Fails if anything has taken its place.

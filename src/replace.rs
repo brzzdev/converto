@@ -13,7 +13,7 @@ use rustix::io::Errno;
 use thiserror::Error;
 
 use crate::check::Checked;
-use crate::scan::Stamp;
+use crate::scan::{Stamp, Unread};
 #[cfg(target_os = "macos")]
 use acl::Acl;
 
@@ -21,12 +21,12 @@ mod trash;
 
 pub use trash::{SystemTrash, Trash};
 
-const WORK_FOLDER_NAME: &str = ".converto";
-const LOCK_NAME: &str = "lock";
-const PRIVATE_FILE: u32 = 0o600;
 /// What macOS adds beside the lock on disks that can't store extended attributes.
 const LOCK_ATTRIBUTES_NAME: &str = "._lock";
+const LOCK_NAME: &str = "lock";
+const PRIVATE_FILE: u32 = 0o600;
 const PRIVATE_FOLDER: u32 = 0o700;
+const WORK_FOLDER_NAME: &str = ".converto";
 
 #[derive(Debug, Error)]
 pub enum WorkFolderError {
@@ -344,13 +344,18 @@ impl Opened {
         Ok(self.is_at(&self.path)? && !self.is_edited()?)
     }
 
-    /// Fails if another program has moved, replaced, or deleted it.
-    pub fn check_in_place(&self) -> io::Result<()> {
-        if self.is_at(&self.path)? {
-            return Ok(());
+    /// Fails if it's no longer fit to be moved, whatever was true before it was converted.
+    pub fn check_movable(&self) -> io::Result<()> {
+        if !self.is_unchanged()? {
+            return Err(io::Error::other("it changed just before"));
         }
-        let message = "another program moved or replaced it just before";
-        Err(io::Error::new(ErrorKind::NotFound, message))
+        match Unread::check(&self.path)? {
+            None => Ok(()),
+            Some(Unread::OnlyInCloud) => Err(io::Error::other("it went to the cloud just before")),
+            Some(Unread::SeveralHardLinks) => {
+                Err(io::Error::other("it gained a hard link just before"))
+            }
+        }
     }
 
     /// Where a path can't be looked up, being in the same folder is enough.
