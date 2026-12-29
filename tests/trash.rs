@@ -796,20 +796,27 @@ fn an_original_stays_if_the_other_half_of_its_live_photo_arrives_as_it_is_conver
     let half = live_photo_video(&folder, "half.mov", Some(IDENTIFIER));
     let ordinary = live_photo_video(&folder, "ordinary.mov", None);
 
-    // The first look finds an ordinary video here, and then the half takes its place.
-    fs::copy(&ordinary, photo.with_extension("mov")).unwrap();
+    for originals_are_deleted in [false, true] {
+        // The first look finds an ordinary video here, and then the half takes its place.
+        fs::copy(&ordinary, photo.with_extension("mov")).unwrap();
 
-    for (original, other, extension) in [(&photo, &half, "mov"), (&video, &photo, "png")] {
-        let arrived = original.with_extension(extension);
-        let arrive = MeanwhileOnce::new(|| {
-            fs::copy(other, &arrived).unwrap();
-        });
+        for (original, other, extension) in [(&photo, &half, "mov"), (&video, &photo, "png")] {
+            let arrived = original.with_extension(extension);
+            let arrive = MeanwhileOnce::new(|| {
+                fs::copy(other, &arrived).unwrap();
+            });
 
-        let left_alone = summary(run_with(&arrive, &trash, original).unwrap());
+            let events = if originals_are_deleted {
+                run_choosing(DELETE, &arrive, &Absent, original)
+            } else {
+                run_with(&arrive, &trash, original)
+            };
 
-        assert!(left_alone.contains("half of a Live Photo"), "{left_alone}");
-        assert!(original.exists());
-        fs::remove_file(arrived).unwrap();
+            let left_alone = summary(events.unwrap());
+            assert!(left_alone.contains("half of a Live Photo"), "{left_alone}");
+            assert!(original.exists());
+            fs::remove_file(arrived).unwrap();
+        }
     }
     assert_eq!(names(&folder.path("Trash")), [""; 0]);
 
