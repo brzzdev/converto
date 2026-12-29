@@ -14,8 +14,7 @@ const START_OF_SCAN: u8 = 0xDA;
 const THERMAL_PREFIXES: [&[u8]; 2] = [b"FLIR\0", b"PARROT\0"];
 const XMP_PREFIX: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
 
-/// The start of every known use of APP3 but one: thermal pictures, which have no mark of their own.
-/// They are Kodak's details, two kinds of details about 3D photos, and thumbnails.
+/// How every known use of APP3 starts, except thermal pictures, which have no mark of their own.
 const APP3_PREFIXES: [&[u8]; 6] = [
     b"Exif\0",
     b"META\0",
@@ -30,9 +29,7 @@ pub fn read_header(reader: &mut (impl BufRead + Seek)) -> io::Result<Option<Imag
 }
 
 pub fn read_extra(reader: &mut (impl BufRead + Seek)) -> io::Result<Option<Extra>> {
-    let mut extra = None;
-    none_if_cut_short(find_extra(reader, &mut extra).map(Some))?;
-    Ok(extra)
+    none_if_cut_short(find_extra(reader))
 }
 
 pub fn reaches_end_marker(reader: &mut (impl BufRead + Seek)) -> io::Result<bool> {
@@ -51,8 +48,8 @@ fn skip_to_end_marker(reader: &mut (impl BufRead + Seek)) -> io::Result<()> {
     Ok(())
 }
 
-/// Looks through a whole file, and keeps what it found if the file is cut short.
-fn find_extra(reader: &mut (impl BufRead + Seek), extra: &mut Option<Extra>) -> io::Result<()> {
+fn find_extra(reader: &mut (impl BufRead + Seek)) -> io::Result<Option<Extra>> {
+    let mut extra = None;
     let mut thumbnails = Vec::new();
     loop {
         let marker = next_marker(reader)?;
@@ -60,13 +57,13 @@ fn find_extra(reader: &mut (impl BufRead + Seek), extra: &mut Option<Extra>) -> 
             break;
         }
         let length = segment_length(reader)?;
-        if !matches!(marker, APP1 | APP2 | APP3) {
+        if !matches!(marker, APP1..=APP3) {
             reader.seek_relative(length)?;
             continue;
         }
         let start = reader.stream_position()? + INDEX_PREFIX.len() as u64;
         let segment = read_segment(reader, length)?;
-        *extra = (*extra).max(extra_in_segment(marker, &segment));
+        extra = extra.max(extra_in_segment(marker, &segment));
         if marker != APP2 {
             continue;
         }
@@ -89,8 +86,7 @@ fn find_extra(reader: &mut (impl BufRead + Seek), extra: &mut Option<Extra>) -> 
         let position = end + offset as u64;
         thumbnails.iter().any(|range| range.contains(&position))
     });
-    *extra = (*extra).max(after_end);
-    Ok(())
+    Ok(extra.max(after_end))
 }
 
 fn extra_in_segment(marker: u8, segment: &[u8]) -> Option<Extra> {
@@ -123,7 +119,7 @@ fn read_segments_before_scan(reader: &mut (impl BufRead + Seek)) -> io::Result<O
         let length = segment_length(reader)?;
         match marker {
             START_OF_SCAN => break,
-            APP1 | APP2 | APP3 => {
+            APP1..=APP3 => {
                 let segment = read_segment(reader, length)?;
                 extra = extra.max(extra_in_segment(marker, &segment));
                 if exif.is_none() && marker == APP1 && segment.starts_with(exif::PREFIX) {

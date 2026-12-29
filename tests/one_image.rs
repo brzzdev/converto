@@ -660,6 +660,12 @@ fn photos_with_another_picture_or_a_video_inside_are_skipped_for_every_format() 
          <Container:Item Item:Semantic=\"GainMap\"/></rdf:Description>",
     );
     with_xmp("depth-in-xmp.jpg", "GDepth:Mime=\"image/png\"/>");
+    let after_pixels = photo("depth-after-pixels.jpg");
+    let mut bytes = fs::read(&after_pixels).unwrap();
+    let end_marker = bytes.len() - 2;
+    let xmp = xmp_segment("GDepth:Mime=\"image/png\"/>");
+    bytes.splice(end_marker..end_marker, xmp);
+    fs::write(&after_pixels, bytes).unwrap();
     insert_after_start(
         &photo("gain-map-by-standard.jpg"),
         &jpeg_segment(0xE2, &[b"urn:iso:std:iso:ts:21496:-1\0\0\0\0\0"]),
@@ -690,6 +696,7 @@ fn photos_with_another_picture_or_a_video_inside_are_skipped_for_every_format() 
 
     for (name, reason) in [
         ("beside-thumbnail.jpg", "more than its main picture"),
+        ("depth-after-pixels.jpg", "more than its main picture"),
         ("depth-at-end.jpg", "more than its main picture"),
         ("depth-in-xmp.jpg", "more than its main picture"),
         ("depth.jpg", "more than its main picture"),
