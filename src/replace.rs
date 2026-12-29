@@ -1321,7 +1321,7 @@ fn copy_extended_attributes(original: &File, result: &File) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::check::{Candidate, Efficiency, Facts};
+    use crate::check::{Candidate, Colours, Efficiency, Facts};
     use crate::scan::Dimensions;
 
     /// Has each original go to the cloud just as it would be moved.
@@ -1382,6 +1382,7 @@ mod tests {
         let facts = Facts {
             animations: None,
             attributes_copied: Ok(()),
+            colours: Colours::Same,
             encoding_failure: None,
             has_added_xmp: true,
             original_dimensions: size,

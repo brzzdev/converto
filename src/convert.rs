@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use thiserror::Error;
 
-use crate::check::{Animations, Candidate, Checked, Efficiency, Facts, FailedCheck};
+use crate::check::{Animations, Candidate, Checked, Colours, Efficiency, Facts, FailedCheck};
 use crate::cli::ImageFormat;
 use crate::exec::Exec;
 use crate::plan::{Conversion, SkipReason};
@@ -128,8 +128,6 @@ fn encode_and_check(
     let original_checksum = removal.map(|_| opened.checksum()).transpose()?;
     let source = Source::prepare(exec, &conversion, xmp, work_folder)?;
     let encoded = encode_smallest(exec, &conversion, &source, work_folder)?;
-    // Its other files take up space that the checks may need.
-    let added_xmp = source.into_added_xmp();
     let is_gif_to_webp = conversion.is_gif_to_webp();
     let Conversion {
         format,
@@ -145,10 +143,17 @@ fn encode_and_check(
     };
 
     let result_checksum = replace::checksum(result)?;
-    let (animations, result_dimensions) = if is_gif_to_webp {
-        read_back_from_gif(exec, image, &original.path, result, work_folder)?
+    let compared = source.compare(exec, result)?;
+    // Its other files take up space that the checks may need.
+    let added_xmp = source.into_added_xmp();
+    let (animations, colours, result_dimensions) = if is_gif_to_webp {
+        let (animations, dimensions) =
+            read_back_from_gif(exec, image, &original.path, result, work_folder)?;
+        (animations, Colours::Same, dimensions)
+    } else if let Some(compared) = compared {
+        (None, compared.colours, compared.dimensions)
     } else {
-        (None, tools::decode(exec, format, result))
+        (None, Colours::Same, tools::decode(exec, format, result))
     };
     let original_is_complete = match image {
         Image::Jpeg { .. } => scan::jpeg_reaches_end_marker(&original.path)?,
@@ -167,6 +172,7 @@ fn encode_and_check(
     let facts = Facts {
         animations,
         attributes_copied,
+        colours,
         encoding_failure: encoded.other_failure.map(|failure| failure.to_string()),
         has_added_xmp,
         original_dimensions: image.dimensions(),
@@ -384,7 +390,7 @@ fn encode_smallest(
                     exec,
                     encoding,
                     source.path(),
-                    source.colours(),
+                    source.colour_space(),
                     source.metadata(),
                     if source.added_xmp().is_some() {
                         jxl::MetadataStorage::Plain

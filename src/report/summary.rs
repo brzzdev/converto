@@ -572,6 +572,8 @@ const fn describe_skipped(reason: SkipReason) -> &'static str {
         SkipReason::ExtraPicture => {
             "with an extra picture, such as an HDR gain map, that would be lost"
         }
+        SkipReason::GammaAndCoordinates => "with a gamma and colours macOS misreads in JPEG XL",
+        SkipReason::GammaForLosslessJxl => "with a gamma macOS misreads in lossless JPEG XL",
         SkipReason::HdrForWebP => "in HDR, which a WebP can't store",
         SkipReason::HiddenByEdit => {
             "with sound, subtitles, or chapters cut in a way that can't be copied"

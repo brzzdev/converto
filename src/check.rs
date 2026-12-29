@@ -77,6 +77,9 @@ impl Candidate {
                 result,
             });
         }
+        if facts.colours == Colours::Different {
+            return Err(FailedCheck::Colours);
+        }
         if let Some(animations) = facts.animations {
             animations.check()?;
         }
@@ -93,12 +96,20 @@ impl Candidate {
     }
 }
 
+/// How a result looks beside its original's pixels, once those were changed. Otherwise it's the same.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Colours {
+    Different,
+    Same,
+}
+
 /// What was found out about an original and its result, with a reason for whatever went wrong.
 #[derive(Clone, Debug)]
 pub struct Facts {
     /// Nothing if the original isn't animated.
     pub animations: Option<Animations>,
     pub attributes_copied: Result<(), String>,
+    pub colours: Colours,
     pub encoding_failure: Option<String>,
     /// Whether the result has every field that was to be added to its XMP.
     pub has_added_xmp: bool,
@@ -250,6 +261,7 @@ mod tests {
                 result: Some(animation.clone()),
             }),
             attributes_copied: Ok(()),
+            colours: Colours::Same,
             encoding_failure: None,
             has_added_xmp: true,
             original_dimensions: size,
@@ -294,6 +306,10 @@ mod tests {
             frames(&[110, 110]),
             Facts {
                 attributes_copied: Err("the disk is full".to_owned()),
+                ..sound.clone()
+            },
+            Facts {
+                colours: Colours::Different,
                 ..sound.clone()
             },
             Facts {

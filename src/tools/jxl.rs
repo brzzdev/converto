@@ -7,7 +7,7 @@ use super::sample::{Sample, Sampler};
 use super::{Tool, ToolFailure, run};
 use crate::cli::ImageFormat;
 use crate::exec::Exec;
-use crate::scan::{Dimensions, Image, ImageColours, MetadataKind};
+use crate::scan::{Coordinates, Dimensions, Image, MetadataKind};
 
 pub const TOOLS: [Tool; 2] = [Tool::Cjxl, Tool::Djxl];
 
@@ -19,6 +19,8 @@ const THREADS: &str = "--num_threads=2";
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Encoding {
     ExactRepack,
+    /// Lossless and quick, for a file that is only a step on the way to a result.
+    Intermediate,
     Lossless,
     Lossy,
     LossyFromJpeg,
@@ -38,6 +40,7 @@ impl Encoding {
     const fn flags(self) -> &'static [&'static str] {
         match self {
             Self::ExactRepack => &["-j", "1", "-d", "0", "-e", "7"],
+            Self::Intermediate => &["-j", "0", "-d", "0", "-e", "1"],
             Self::Lossless => &["-d", "0", "-e", "7"],
             Self::Lossy => &["-q", "90", "-e", "4"],
             Self::LossyFromJpeg => &["-j", "0", "-q", "90", "-e", "4"],
@@ -81,12 +84,28 @@ pub fn colour_space(primaries: u16, curve: u16) -> Option<String> {
     Some(format!("RGB_D65_{primaries}_Rel_{curve}"))
 }
 
-/// Encodes a GIF, JPEG, or PNG file, adding the colours and metadata that `cjxl` wouldn't find in it.
+/// Names a PNG's colours as `cjxl` does, but with sRGB's curve instead of the gamma.
+#[must_use]
+pub fn colour_space_with_srgb_curve(coordinates: &Coordinates) -> String {
+    let points = |points: &[u32]| {
+        let points = points.iter().map(|&hundred_thousandths| {
+            let (whole, part) = (hundred_thousandths / 100_000, hundred_thousandths % 100_000);
+            format!("{whole}.{part:05}")
+        });
+        points.collect::<Vec<_>>().join(";")
+    };
+    let white = points(&coordinates.white);
+    let primaries = points(&coordinates.primaries);
+    format!("RGB_{white}_{primaries}_Rel_SRG")
+}
+
+/// Encodes a GIF, JPEG, PAM, or PNG file, adding the colours and metadata that `cjxl` wouldn't find in
+/// it.
 pub fn encode<'a>(
     exec: &impl Exec,
     encoding: Encoding,
     source: &Path,
-    colours: Option<ImageColours>,
+    colour_space: Option<&str>,
     metadata: impl IntoIterator<Item = (MetadataKind, &'a Path)>,
     storage: MetadataStorage,
     result: &Path,
@@ -96,9 +115,7 @@ pub fn encode<'a>(
         .args([source, result])
         .args(encoding.flags())
         .args([THREADS, "--quiet"]);
-    if let Some(ImageColours::Numbered { curve, primaries }) = colours
-        && let Some(colour_space) = colour_space(primaries, curve)
-    {
+    if let Some(colour_space) = colour_space {
         command.args(["-x", &format!("color_space={colour_space}")]);
     }
     // An exact repack keeps everything already, and couldn't be undone if anything were added.
@@ -122,10 +139,17 @@ pub fn encode<'a>(
 /// Decodes a whole file, and gives its size as displayed if every pixel came out.
 pub fn decode(exec: &impl Exec, result: &Path) -> Result<Option<Dimensions>, ToolFailure> {
     let mut measure = Measure::default();
-    run(exec, Tool::Djxl, decoding_to_pam(result), &mut |bytes| {
-        measure.add(bytes);
-    })?;
+    decode_to_pam(exec, result, &mut |bytes| measure.add(bytes))?;
     Ok(measure.dimensions())
+}
+
+/// Decodes to a PAM with its pixels as they were stored, but the right way up.
+pub fn decode_to_pam(
+    exec: &impl Exec,
+    source: &Path,
+    on_pam: &mut dyn FnMut(&[u8]),
+) -> Result<(), ToolFailure> {
+    run(exec, Tool::Djxl, decoding_to_pam(source), on_pam)
 }
 
 /// Restores the JPEG that a file was repacked from, or fails if it can't be restored exactly.
@@ -156,8 +180,7 @@ pub fn encode_quickly(
     pixels: Sample<'_>,
 ) -> Result<Vec<u8>, ToolFailure> {
     let mut encoded = Vec::new();
-    let flags = &["-j", "0", "-d", "0", "-e", "1"];
-    run_cjxl(sampler, flags, pixels, &mut |bytes| {
+    encode_sample(sampler, Encoding::Intermediate, pixels, &mut |bytes| {
         encoded.extend_from_slice(bytes);
     })?;
     Ok(encoded)
@@ -169,20 +192,11 @@ pub fn encode_sample(
     sample: Sample<'_>,
     on_output: &mut dyn FnMut(&[u8]),
 ) -> Result<(), ToolFailure> {
-    run_cjxl(sampler, encoding.flags(), sample, on_output)
-}
-
-fn run_cjxl(
-    sampler: &Sampler<'_, impl Exec>,
-    flags: &[&str],
-    sample: Sample<'_>,
-    on_output: &mut dyn FnMut(&[u8]),
-) -> Result<(), ToolFailure> {
     let (name, input) = sample.name_and_input();
     let mut command = Command::new(Tool::Cjxl.command());
     command
         .args([name, Path::new("-")])
-        .args(flags)
+        .args(encoding.flags())
         .args([THREADS, "--quiet"]);
     sampler.run(Tool::Cjxl, command, input, on_output)
 }

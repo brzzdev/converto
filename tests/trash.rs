@@ -10,7 +10,7 @@ use std::process::{self, Command, Output};
 use std::sync::{Mutex, mpsc};
 
 use clap::Parser;
-use converto::check::{Candidate, Checked, Efficiency, Facts};
+use converto::check::{Candidate, Checked, Colours, Efficiency, Facts};
 use converto::cli::Cli;
 use converto::convert::{Failure, Outcome};
 use converto::exec::{Ending, Exec, Installed, Interruption, Watched};
@@ -903,6 +903,7 @@ fn checked(result: &Path) -> Checked {
     let facts = Facts {
         animations: None,
         attributes_copied: Ok(()),
+        colours: Colours::Same,
         encoding_failure: None,
         has_added_xmp: true,
         original_dimensions: size,

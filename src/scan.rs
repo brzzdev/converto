@@ -229,8 +229,7 @@ pub enum Image {
     Png {
         dimensions: Dimensions,
         features: Features,
-        /// Whether its colours are sRGB, but described only by a gamma.
-        is_srgb_by_gamma: bool,
+        gamma: Gamma,
         motion: Motion,
         orientation: Orientation,
     },
@@ -316,6 +315,85 @@ impl ImageColours {
             _ => Self::Numbered { curve, primaries },
         }
     }
+}
+
+/// How macOS would read a PNG's gamma from a JPEG XL.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Gamma {
+    Misread {
+        coordinates: Coordinates,
+        /// In hundred-thousandths.
+        gamma: u32,
+    },
+    /// Its coordinates would be ignored, replaced, or refused, whatever its curve.
+    MisreadWithCoordinates,
+    /// The one that stands for sRGB, which macOS reads properly only by name.
+    OfSrgb,
+    /// Or there's none that counts.
+    ReadProperly,
+}
+
+impl Gamma {
+    /// Gives those that the pixels keep if they're converted to sRGB's curve.
+    #[must_use]
+    pub const fn coordinates_to_keep(&self) -> Option<Coordinates> {
+        match self {
+            Self::Misread { coordinates, .. } => Some(*coordinates),
+            _ => None,
+        }
+    }
+}
+
+/// Where white, and red, green, and blue are, in hundred-thousandths.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Coordinates {
+    pub primaries: [u32; 6],
+    pub white: [u32; 2],
+}
+
+impl Coordinates {
+    /// How far off they can be before any colour looks different.
+    const ROUNDING: u32 = 2;
+    const SRGB: Self = Self {
+        primaries: [64_000, 33_000, 30_000, 60_000, 15_000, 6_000],
+        white: D65,
+    };
+
+    /// Whether they're within the colours that exist, and apart from each other.
+    fn are_possible(&self) -> bool {
+        const WHOLE: u64 = 100_000;
+        let (points, _) = self.primaries.as_chunks::<2>();
+        let are_in_range = points
+            .iter()
+            .chain([&self.white])
+            .all(|&[x, y]| u64::from(x) + u64::from(y) <= WHOLE);
+        if !are_in_range || self.white[1] == 0 {
+            return false;
+        }
+        let [red_x, red_y, green_x, green_y, blue_x, blue_y] = self.primaries.map(i64::from);
+        (green_x - red_x) * (blue_y - red_y) != (blue_x - red_x) * (green_y - red_y)
+    }
+
+    #[must_use]
+    pub fn look_the_same_as(&self, other: &Self) -> bool {
+        are_near(&self.primaries, &other.primaries, Self::ROUNDING)
+            && are_near(&self.white, &other.white, Self::ROUNDING)
+    }
+}
+
+const D65: [u32; 2] = [31_270, 32_900];
+/// The points that `cjxl` has names for, with the number that a JPEG XL gives each.
+const NAMED_PRIMARIES: [(u32, [u32; 6]); 3] = [
+    (1, Coordinates::SRGB.primaries),
+    (9, [70_800, 29_200, 17_000, 79_700, 13_100, 4_600]),
+    (11, [68_000, 32_000, 26_500, 69_000, 15_000, 6_000]),
+];
+const NAMED_WHITES: [(u32, [u32; 2]); 3] =
+    [(1, D65), (10, [33_333, 33_333]), (11, [31_400, 35_100])];
+
+fn are_near(points: &[u32], others: &[u32], tolerance: u32) -> bool {
+    let mut pairs = points.iter().zip(others);
+    pairs.all(|(point, other)| point.abs_diff(*other) <= tolerance)
 }
 
 /// What a photo can hold that a conversion might lose.
@@ -719,6 +797,16 @@ pub fn jpeg_xmp(path: &Path) -> io::Result<JpegXmp> {
 pub fn repacked_jpeg_xmp(jpeg: &Path, jxl: &Path) -> io::Result<JpegXmp> {
     let packets = jxl::read_xmp(&mut BufReader::new(File::open(jxl)?))?;
     jpeg::read_xmp(&mut BufReader::new(File::open(jpeg)?), packets)
+}
+
+/// Finds where a JPEG XL's colours are, if it's an RGB picture on sRGB's curve.
+pub fn jxl_coordinates_on_srgb_curve(path: &Path) -> io::Result<Option<Coordinates>> {
+    jxl::read_coordinates_on_srgb_curve(&mut BufReader::new(File::open(path)?))
+}
+
+/// Reads the metadata of a JPEG XL that was encoded without compressing it.
+pub fn jxl_metadata(path: &Path) -> io::Result<Vec<(MetadataKind, Vec<u8>)>> {
+    jxl::read_metadata(&mut BufReader::new(File::open(path)?))
 }
 
 /// Reads the XMP of a JPEG XL. Gives nothing if it's compressed.

@@ -1,10 +1,15 @@
-use std::io::{self, Write};
+use std::io::{self, BufRead, ErrorKind, Write};
 
 use crate::random::Random;
 use crate::scan::{Dimensions, Orientation};
 
 /// Longer than any header the decoders write.
 const LONGEST_HEADER: usize = 256;
+
+/// Where a pixel with every channel holds how opaque it is.
+const ALPHA: usize = 3;
+
+const BLOCK_SIDE: usize = 32;
 
 /// Larger pictures are cut into tiles.
 const MOST_PIXELS_KEPT_WHOLE: u64 = 2_000_000;
@@ -173,6 +178,244 @@ impl Picture {
     }
 }
 
+/// Splits a decoder's output into whole pixels as it arrives.
+#[derive(Default)]
+struct Pixels {
+    count: u64,
+    header: Option<Header>,
+    unfinished: Vec<u8>,
+}
+
+impl Pixels {
+    /// Gives those that were finished by some more output.
+    fn add(&mut self, bytes: &[u8]) -> Vec<u8> {
+        self.unfinished.extend_from_slice(bytes);
+        if self.header.is_none() {
+            self.header = Header::parse(&self.unfinished);
+            let length = self.header.as_ref().map_or(0, |header| header.length);
+            self.unfinished.drain(..length);
+        }
+        let Some(header) = &self.header else {
+            return Vec::new();
+        };
+        let count = self.unfinished.len() / header.bytes_per_pixel;
+        self.count += count as u64;
+        let rest = self.unfinished.split_off(count * header.bytes_per_pixel);
+        std::mem::replace(&mut self.unfinished, rest)
+    }
+
+    /// Gives nothing if any are missing.
+    fn dimensions(&self) -> Option<Dimensions> {
+        let dimensions = self.header.as_ref()?.dimensions;
+        (self.count == dimensions.pixels() && self.unfinished.is_empty()).then_some(dimensions)
+    }
+}
+
+/// Converts a decoder's output from a gamma to sRGB's curve as it arrives, with 16 bits a channel. Grey
+/// becomes red, green, and blue, because macOS shows nothing of a transparent grey JPEG XL.
+pub struct Converter<W> {
+    /// What each level becomes.
+    curve: Vec<u16>,
+    /// In hundred-thousandths.
+    gamma: u32,
+    output: W,
+    pixels: Pixels,
+}
+
+impl<W: Write> Converter<W> {
+    pub fn new(gamma: u32, output: W) -> Self {
+        Self {
+            curve: Vec::new(),
+            gamma,
+            output,
+            pixels: Pixels::default(),
+        }
+    }
+
+    pub fn add(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let pixels = self.pixels.add(bytes);
+        let Some(header) = &self.pixels.header else {
+            return Ok(());
+        };
+        if self.curve.is_empty() {
+            self.curve = levels_on_srgb_curve(header.largest, self.gamma);
+            header.write_as_rgb_with_16_bits(&mut self.output)?;
+        }
+        let copies = if header.is_grey() { 3 } else { 1 };
+        for pixel in pixels.chunks_exact(header.bytes_per_pixel) {
+            for (channel, level) in header.levels(pixel).enumerate() {
+                if header.is_alpha(channel) {
+                    let alpha = header.with_16_bits(level);
+                    self.output.write_all(&alpha.to_be_bytes())?;
+                    continue;
+                }
+                let converted = [self.curve[usize::from(level)].to_be_bytes(); 3];
+                self.output.write_all(converted[..copies].as_flattened())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Gives nothing if any pixels are missing.
+    pub fn finish(mut self) -> io::Result<Option<W>> {
+        self.output.flush()?;
+        Ok(self.pixels.dimensions().map(|_| self.output))
+    }
+}
+
+/// Gives what every level becomes, up to the largest.
+fn levels_on_srgb_curve(largest: u16, gamma: u32) -> Vec<u16> {
+    const LINEAR_BELOW: f64 = 0.003_130_8;
+    let exponent = 100_000.0 / f64::from(gamma);
+    let mut nearest = 0_u16;
+    let levels = (0..=largest).map(|level| {
+        let light = (f64::from(level) / f64::from(largest)).powf(exponent);
+        let encoded = if light <= LINEAR_BELOW {
+            12.92 * light
+        } else {
+            1.055 * light.powf(1.0 / 2.4) - 0.055
+        };
+        while f64::from(nearest) + 0.5 <= encoded * f64::from(u16::MAX) {
+            nearest += 1;
+        }
+        nearest
+    });
+    levels.collect()
+}
+
+/// Tells whether every part of a result has the colours and the opacity of the pixels it was made from.
+/// Lossy encoding changes single pixels a lot, but hardly the average of some in the way that `cjxl`
+/// stores colours.
+pub struct Comparison<R> {
+    blocks: Vec<Block>,
+    compared: usize,
+    expected: R,
+    expected_header: Header,
+    /// How much light each level on sRGB's curve stands for.
+    light: Vec<f64>,
+    opacity_matches: bool,
+    result: Pixels,
+}
+
+/// How a result's pixels in one square differ, added up.
+#[derive(Clone, Copy, Default)]
+struct Block {
+    mixes: [f64; 3],
+    pixels: f64,
+}
+
+impl<R: BufRead> Comparison<R> {
+    pub fn new(mut expected: R) -> io::Result<Self> {
+        let mut start = Vec::new();
+        let expected_header = loop {
+            if expected.read_until(b'\n', &mut start)? == 0 {
+                return Err(ErrorKind::UnexpectedEof.into());
+            }
+            if let Some(header) = Header::parse(&start) {
+                break header;
+            }
+        };
+        Ok(Self {
+            blocks: Vec::new(),
+            compared: 0,
+            expected,
+            expected_header,
+            light: (0..=u16::MAX).map(light_on_srgb_curve).collect(),
+            opacity_matches: true,
+            result: Pixels::default(),
+        })
+    }
+
+    pub fn add(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let pixels = self.result.add(bytes);
+        let Some(header) = &self.result.header else {
+            return Ok(());
+        };
+        if header.dimensions != self.expected_header.dimensions {
+            return Ok(());
+        }
+        let height = header.dimensions.height as usize;
+        let width = header.dimensions.width as usize;
+        let columns = blocks_along(width);
+        self.blocks
+            .resize(columns * blocks_along(height), Block::default());
+        let mut expected = vec![0; self.expected_header.bytes_per_pixel];
+        for pixel in pixels.chunks_exact(header.bytes_per_pixel) {
+            self.expected.read_exact(&mut expected)?;
+            let [expected, result] = [
+                self.expected_header.with_every_channel(&expected),
+                header.with_every_channel(pixel),
+            ];
+            // `cjxl` keeps every pixel's opacity.
+            self.opacity_matches &= expected[ALPHA].abs_diff(result[ALPHA]) <= u16::MAX / 255;
+            let opacity = f64::from(expected[ALPHA]) / f64::from(u16::MAX);
+            let [expected, result] =
+                [expected, result].map(|levels| mixes_on_cube_root(levels, &self.light));
+            let row = block_at(self.compared / width, height);
+            let column = block_at(self.compared % width, width);
+            let block = &mut self.blocks[row * columns + column];
+            let mixes = expected.into_iter().zip(result);
+            for (total, (expected, result)) in block.mixes.iter_mut().zip(mixes) {
+                *total += (result - expected) * opacity;
+            }
+            block.pixels += 1.0;
+            self.compared += 1;
+        }
+        Ok(())
+    }
+
+    /// Gives nothing if any pixels are missing.
+    pub fn dimensions(&self) -> Option<Dimensions> {
+        self.result.dimensions()
+    }
+
+    pub fn matches(&self) -> bool {
+        // Lossy encoding moved the least suitable pictures by up to 4.7, 0.5, and 6.5 steps.
+        const BRIGHTNESS: f64 = 5.0 / 255.0;
+        const RED_AGAINST_GREEN: f64 = 1.0 / 255.0;
+        const BLUE: f64 = 8.0 / 255.0;
+        self.opacity_matches
+            && self.blocks.iter().all(|block| {
+                let [reddish, greenish, blueish] = block.mixes.map(|total| total / block.pixels);
+                reddish.abs().max(greenish.abs()) <= BRIGHTNESS
+                    && (reddish - greenish).abs() <= RED_AGAINST_GREEN
+                    && blueish.abs() <= BLUE
+            })
+    }
+}
+
+/// The last block of a side takes what's left over, or would be too small to average.
+fn blocks_along(side: usize) -> usize {
+    (side / BLOCK_SIDE).max(1)
+}
+
+fn block_at(pixel: usize, side: usize) -> usize {
+    (pixel / BLOCK_SIDE).min(blocks_along(side) - 1)
+}
+
+fn light_on_srgb_curve(level: u16) -> f64 {
+    let encoded = f64::from(level) / f64::from(u16::MAX);
+    if encoded <= 0.040_45 {
+        encoded / 12.92
+    } else {
+        ((encoded + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Mixes a colour's light as `cjxl` does for sRGB's primaries, which is close enough for any others.
+fn mixes_on_cube_root([red, green, blue, _]: [u16; 4], light: &[f64]) -> [f64; 3] {
+    const LEAST: f64 = 0.0038;
+    const MIXES: [[f64; 3]; 3] = [
+        [0.3, 0.622, 0.078],
+        [0.23, 0.692, 0.078],
+        [0.243, 0.205, 0.552],
+    ];
+    let [red, green, blue] = [red, green, blue].map(|level| light[usize::from(level)]);
+    MIXES.map(|[of_red, of_green, of_blue]| {
+        (of_red * red + of_green * green + of_blue * blue + LEAST).cbrt()
+    })
+}
+
 /// Finds the parts of a picture that stand for all of it: every pixel of a small one, and otherwise
 /// four tiles, spread over both sides if both have room. Each is somewhere at random in its part,
 /// because the middles hold more detail than the edges.
@@ -232,6 +475,8 @@ fn write_header_for(header: &[u8], size: Dimensions, output: &mut impl Write) ->
 struct Header {
     bytes_per_pixel: usize,
     dimensions: Dimensions,
+    /// The level that stands for white, or for opaque.
+    largest: u16,
     length: usize,
 }
 
@@ -246,20 +491,84 @@ impl Header {
                 .find_map(|line| line.strip_prefix(name)?.trim().parse::<u32>().ok())
         };
 
-        let bytes_per_sample = if value("MAXVAL")? > 255 { 2 } else { 1 };
+        let largest = value("MAXVAL")
+            .and_then(|largest| u16::try_from(largest).ok())
+            .filter(|&largest| largest > 0)?;
+        let depth = value("DEPTH").filter(|depth| (1..=4).contains(depth))?;
         Some(Self {
-            bytes_per_pixel: value("DEPTH")? as usize * bytes_per_sample,
+            bytes_per_pixel: depth as usize * bytes_per_level(largest),
             dimensions: Dimensions {
                 height: value("HEIGHT")?,
                 width: value("WIDTH")?,
             },
+            largest,
             length,
         })
+    }
+
+    const fn channels(&self) -> usize {
+        self.bytes_per_pixel / bytes_per_level(self.largest)
+    }
+
+    const fn is_grey(&self) -> bool {
+        self.channels() < 3
+    }
+
+    /// Whether a channel, counted from 0, comes after the grey or the red, green, and blue.
+    const fn is_alpha(&self, channel: usize) -> bool {
+        channel % 2 == 1 && channel + 1 == self.channels()
+    }
+
+    fn levels(&self, pixel: &[u8]) -> impl Iterator<Item = u16> {
+        pixel
+            .chunks_exact(bytes_per_level(self.largest))
+            .map(|bytes| {
+                bytes
+                    .iter()
+                    .fold(0, |level, &byte| level << 8 | u16::from(byte))
+            })
+    }
+
+    fn with_16_bits(&self, level: u16) -> u16 {
+        let largest = u32::from(self.largest);
+        let level = (u32::from(level) * u32::from(u16::MAX) + largest / 2) / largest;
+        u16::try_from(level).unwrap_or(u16::MAX)
+    }
+
+    /// Gives red, green, blue, and alpha with 16 bits each, whichever of them a pixel has.
+    fn with_every_channel(&self, pixel: &[u8]) -> [u16; 4] {
+        let mut levels = [u16::MAX; 4];
+        for (level, stored) in levels.iter_mut().zip(self.levels(pixel)) {
+            *level = self.with_16_bits(stored);
+        }
+        match (self.channels(), levels) {
+            (1, [grey, ..]) => [grey, grey, grey, u16::MAX],
+            (2, [grey, alpha, ..]) => [grey, grey, grey, alpha],
+            _ => levels,
+        }
+    }
+
+    fn write_as_rgb_with_16_bits(&self, output: &mut impl Write) -> io::Result<()> {
+        let Dimensions { height, width } = self.dimensions;
+        let (channels, kind) = if self.channels() % 2 == 0 {
+            (4, "RGB_ALPHA")
+        } else {
+            (3, "RGB")
+        };
+        write!(
+            output,
+            "P7\nWIDTH {width}\nHEIGHT {height}\nDEPTH {channels}\nMAXVAL {}\nTUPLTYPE {kind}\nENDHDR\n",
+            u16::MAX
+        )
     }
 
     fn file_length(&self) -> u64 {
         self.length as u64 + self.dimensions.pixels() * self.bytes_per_pixel as u64
     }
+}
+
+const fn bytes_per_level(largest: u16) -> usize {
+    if largest > 255 { 2 } else { 1 }
 }
 
 #[cfg(test)]

@@ -1,6 +1,11 @@
+use std::array;
 use std::io::{self, Read, Seek, SeekFrom};
+use std::ops::RangeInclusive;
 
-use super::{Dimensions, Features, Image, Motion, Orientation, Range, exif, read_array};
+use super::{
+    Coordinates, D65, Dimensions, Features, Gamma, Image, Motion, NAMED_PRIMARIES, NAMED_WHITES,
+    Orientation, Range, are_near, exif, read_array,
+};
 
 pub const SIGNATURE: [u8; 8] = *b"\x89PNG\r\n\x1A\n";
 
@@ -16,6 +21,8 @@ const KEPT_KEYWORDS: [&[u8]; 3] = [
     b"XML:com.adobe.xmp\0",
 ];
 const LONGEST_KEYWORD: u32 = 80;
+
+const SRGB_GAMMA: u32 = 45_455;
 
 /// Every value that a PNG gives, even where a decoder would ignore a repeated or misplaced one. The
 /// coordinates and gammas are in hundred-thousandths.
@@ -46,36 +53,106 @@ impl Colours {
         !self.is_srgb && self.has_unusual_coordinates()
     }
 
-    /// Whether they're sRGB, but described only by a gamma.
-    fn are_srgb_by_gamma(&self) -> bool {
-        !self.gammas.is_empty()
-            && self.gammas.iter().all(|&gamma| is_gamma_of_srgb(gamma))
-            && !self.has_profile
-            && !self.is_srgb
-            && self.numbers.is_empty()
-            && !self.has_unusual_coordinates()
+    /// Goes by where macOS draws a JPEG XL more than one step out of 255 away from its PNG.
+    fn gamma_in_jxl(&self, is_grey: bool) -> Gamma {
+        /// How far from sRGB's a coordinate is before macOS tells them apart.
+        const FROM_SRGB_POINT: u32 = 49;
+        /// `cjxl` refuses any less, and calls those just above linear.
+        const KEPT: RangeInclusive<u32> = 13..=99_899;
+        const NAMED_AS_DIGITAL_CINEMA: RangeInclusive<u32> = 38_362..=38_561;
+        const READ_AS_1_8: RangeInclusive<u32> = 55_472..=55_712;
+        const READ_AS_SRGB: RangeInclusive<u32> = 45_445..=45_464;
+
+        let is_described_otherwise = self.has_profile || self.is_srgb || !self.numbers.is_empty();
+        if is_described_otherwise || self.gammas.is_empty() {
+            return Gamma::ReadProperly;
+        }
+        let coordinates = self.coordinates.first();
+        let coordinates = coordinates.map_or(Coordinates::SRGB, split_points);
+        let Coordinates { primaries, white } = coordinates;
+        if self.gammas.iter().all(|gamma| READ_AS_SRGB.contains(gamma))
+            && are_near(&white, &D65, FROM_SRGB_POINT)
+            && (is_grey || are_near(&primaries, &Coordinates::SRGB.primaries, FROM_SRGB_POINT))
+        {
+            return Gamma::OfSrgb;
+        }
+        // `cjxl` refuses a PNG with several.
+        let &[gamma] = self.gammas.as_slice() else {
+            return Gamma::ReadProperly;
+        };
+
+        let name_of_primaries = if is_grey {
+            None
+        } else {
+            points_with_name(NAMED_PRIMARIES, &primaries)
+        };
+        let name_of_white = points_with_name(NAMED_WHITES, &white);
+        let as_named = Coordinates {
+            primaries: name_of_primaries.unwrap_or(primaries),
+            white: name_of_white.unwrap_or(white),
+        };
+        // macOS goes by the name of the primary colours alone.
+        let ignores_white = name_of_primaries.is_some() && as_named.white != D65;
+        let is_kept = coordinates.are_possible() && coordinates.look_the_same_as(&as_named);
+        if !is_grey && (ignores_white || !is_kept) {
+            return Gamma::MisreadWithCoordinates;
+        }
+
+        let is_read_properly = !KEPT.contains(&gamma)
+            || NAMED_AS_DIGITAL_CINEMA.contains(&gamma)
+            || READ_AS_1_8.contains(&gamma)
+            // Without a name, only the darkest tones of a steep curve change.
+            || (gamma > *READ_AS_1_8.end() && name_of_primaries.is_none());
+        if is_read_properly {
+            return Gamma::ReadProperly;
+        }
+        Gamma::Misread {
+            // Grey stays grey, whatever its coordinates.
+            coordinates: if is_grey {
+                Coordinates::SRGB
+            } else {
+                coordinates
+            },
+            gamma,
+        }
     }
 
     fn has_unusual_coordinates(&self) -> bool {
-        const SRGB: [u32; 8] = [
-            31_270, 32_900, 64_000, 33_000, 30_000, 60_000, 15_000, 6_000,
-        ];
         /// Leaves out the colours of analogue television, which differ by 1,000.
         const TOLERANCE: u32 = 500;
         self.coordinates.iter().any(|coordinates| {
-            let (coordinates, _) = coordinates.as_chunks();
-            coordinates
-                .iter()
-                .zip(SRGB)
-                .any(|(bytes, usual)| u32::from_be_bytes(*bytes).abs_diff(usual) > TOLERANCE)
+            let Coordinates { primaries, white } = split_points(coordinates);
+            !are_near(&white, &D65, TOLERANCE)
+                || !are_near(&primaries, &Coordinates::SRGB.primaries, TOLERANCE)
         })
     }
 }
 
 /// Goes by the difference that `cwebp` ignores.
 fn is_gamma_of_srgb(gamma: u32) -> bool {
-    const SRGB: u32 = 45_455;
-    gamma.abs_diff(SRGB) <= SRGB / 20
+    gamma.abs_diff(SRGB_GAMMA) <= SRGB_GAMMA / 20
+}
+
+/// Gives the points that `cjxl` would name, and so use, in place of these.
+fn points_with_name<const N: usize>(
+    named: [(u32, [u32; N]); 3],
+    points: &[u32; N],
+) -> Option<[u32; N]> {
+    const FARTHEST: u32 = 100;
+    let mut named = named.into_iter().map(|(_, named)| named);
+    named.find(|named| are_near(points, named, FARTHEST))
+}
+
+/// They start with white.
+fn split_points(points: &[u8; 32]) -> Coordinates {
+    let coordinate = |index: usize| {
+        let start = index * 4;
+        u32::from_be_bytes(array::from_fn(|byte| points[start + byte]))
+    };
+    Coordinates {
+        primaries: array::from_fn(|index| coordinate(index + 2)),
+        white: array::from_fn(coordinate),
+    }
 }
 
 pub fn mark_as_srgb(png: &mut Vec<u8>) {
@@ -142,6 +219,7 @@ pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>>
     let mut stored = None;
     let mut features = Features::PLAIN;
     let mut frames = 0;
+    let mut gamma = Gamma::ReadProperly;
     let mut is_grey = false;
     let mut orientation = Orientation::UPRIGHT;
     let mut reached_pixels = false;
@@ -152,7 +230,11 @@ pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>>
         let mut read = 0;
         match &kind {
             b"IEND" => break,
-            b"IDAT" => reached_pixels = true,
+            b"IDAT" if !reached_pixels => {
+                reached_pixels = true;
+                // `cjxl` ignores one that comes later.
+                gamma = colours.gamma_in_jxl(is_grey);
+            }
             b"IHDR" => {
                 let Some([w1, w2, w3, w4, h1, h2, h3, h4, bits, kind]) = read_array(reader)? else {
                     break;
@@ -210,7 +292,7 @@ pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>>
     Ok(stored.map(|stored| Image::Png {
         dimensions: stored.displayed(orientation),
         features,
-        is_srgb_by_gamma: colours.are_srgb_by_gamma(),
+        gamma,
         motion: if frames > 1 {
             Motion::Animated
         } else {
