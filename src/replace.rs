@@ -1,9 +1,9 @@
 #[cfg(target_os = "macos")]
 mod acl;
 
-use std::fs::{self, DirBuilder, File, FileTimes, TryLockError};
+use std::fs::{self, DirBuilder, File, FileTimes, Permissions, TryLockError};
 use std::io::{self, ErrorKind};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, fchown};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -152,14 +152,14 @@ fn rename_without_overwriting(result: &Path, destination: &Path) -> io::Result<(
     }
 }
 
-/// Copies permissions, dates, and extended attributes, with the creation date on macOS.
+/// Copies the group, permissions, dates, and extended attributes, with the creation date on macOS.
 pub fn copy_attributes(original: &Path, result: &Path) -> io::Result<()> {
     let original = File::open(original)?;
     let result = File::options().write(true).open(result)?;
     let metadata = original.metadata()?;
 
     copy_extended_attributes(&original, &result)?;
-    result.set_permissions(metadata.permissions())?;
+    set_group_and_mode(&result, metadata.gid(), metadata.mode())?;
     let times = FileTimes::new().set_modified(metadata.modified()?);
     #[cfg(target_os = "macos")]
     let times = std::os::macos::fs::FileTimesExt::set_created(times, metadata.created()?);
@@ -187,12 +187,39 @@ fn create_folder_like(original: &Path, folder: &Path) -> io::Result<bool> {
     if folder.is_dir() {
         return Ok(false);
     }
-    let mode = fs::metadata(original)?.permissions().mode() | PRIVATE_FOLDER;
-    match DirBuilder::new().mode(mode).create(folder) {
+    let original = fs::metadata(original)?;
+    match DirBuilder::new().mode(PRIVATE_FOLDER).create(folder) {
         // Another conversion or run got there first.
-        Err(error) if error.kind() == ErrorKind::AlreadyExists && folder.is_dir() => Ok(false),
-        other => other.map(|()| true),
+        Err(error) if error.kind() == ErrorKind::AlreadyExists && folder.is_dir() => {
+            return Ok(false);
+        }
+        other => other?,
     }
+    File::open(folder)
+        .and_then(|created| {
+            set_group_and_mode(&created, original.gid(), original.mode() | PRIVATE_FOLDER)
+        })
+        .inspect_err(|_| remove_if_empty(folder))?;
+    Ok(true)
+}
+
+fn set_group_and_mode(result: &File, group: u32, mode: u32) -> io::Result<()> {
+    let has_group = result.metadata()?.gid() == group || fchown(result, None, Some(group)).is_ok();
+    let mode = if has_group {
+        mode
+    } else {
+        mode_for_another_group(mode)
+    };
+    result.set_permissions(Permissions::from_mode(mode))
+}
+
+/// Lets a group that the original isn't in do no more than everyone can.
+fn mode_for_another_group(mode: u32) -> u32 {
+    const GROUP: u32 = 0o070;
+    const SET_GROUP: u32 = 0o2000;
+
+    let everyone_as_group = (mode & 0o007) << 3;
+    mode & !(GROUP | SET_GROUP) | (mode & everyone_as_group)
 }
 
 fn lock(parent: &Path, work_folder: &Path) -> Result<File, WorkFolderError> {

@@ -1,6 +1,6 @@
 use std::fs::{self, File, FileTimes, Permissions};
 use std::io;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
 use std::path::Path;
 use std::process::{Command, Output};
 use std::sync::{Condvar, Mutex, mpsc};
@@ -35,6 +35,13 @@ fn converto_with(target: &Path, flags: &[&str]) -> Output {
 
 fn set_mode(path: &Path, mode: u32) {
     fs::set_permissions(path, Permissions::from_mode(mode)).unwrap();
+}
+
+/// One of this user's groups, and not the one that new files get if there's another.
+fn another_group() -> u32 {
+    let output = Command::new("id").arg("-G").output().unwrap();
+    let groups = text(&output.stdout).split_whitespace();
+    groups.last().unwrap().parse().unwrap()
 }
 
 /// Lists every file and empty folder inside a folder, however deep.
@@ -224,14 +231,23 @@ fn a_second_run_cannot_use_the_same_work_folder() {
 #[test]
 fn the_results_of_a_private_folder_stay_private() {
     let folder = Folder::new();
-    folder.png(DETAILED, "Holiday/private/beach.png");
-    set_mode(&folder.path("Holiday/private"), 0o700);
+    let beach = folder.png(DETAILED, "Holiday/private/beach.png");
+    let private = folder.path("Holiday/private");
+    for (path, mode) in [(&beach, 0o640), (&private, 0o750)] {
+        chown(path, None, Some(another_group())).unwrap();
+        set_mode(path, mode);
+    }
 
     assert_eq!(converto(&folder.path("Holiday")).status.code(), Some(0));
 
     let results = folder.path("Holiday (converted)/private");
-    let mode = fs::metadata(results).unwrap().permissions().mode();
-    assert_eq!(mode & 0o777, 0o700);
+    for (original, result) in [(beach, results.join("beach.jxl")), (private, results)] {
+        let [original, result] = [original, result].map(|path| fs::metadata(path).unwrap());
+        assert_eq!(
+            (result.gid(), result.mode()),
+            (original.gid(), original.mode())
+        );
+    }
 }
 
 /// Runs the real tools, but holds each `cjxl` back until a number of them are running.
