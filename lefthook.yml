@@ -1,8 +1,9 @@
 # Installed by `just tools`, which needs another run when the `lefthook:` line or the list of hooks changes.
 
-# Without the flag, lefthook hides unstaged changes during `pre-commit` and can lose an edit saved meanwhile.
+# Without `--force`, lefthook skips the tests when a push only deletes files.
+# Without `--no-stage-fixed`, it hides unstaged changes during `pre-commit` and can lose an edit saved meanwhile.
 # Escaped, because the installed hook also puts this line inside double quotes.
-lefthook: eval set -- \"\$@\" --no-stage-fixed; lefthook
+lefthook: eval set -- \"\$@\" --force --no-stage-fixed; lefthook
 
 # Worktrees share one hooks folder, so a hook run in one would otherwise reinstall them all from its own branch.
 no_auto_install: true
@@ -12,8 +13,8 @@ pre-commit:
   jobs:
     - name: format
       run: just format-staged
-    - name: lint
-      run: just lint-staged
+    - name: check
+      run: just check-staged
 
 pre-push:
   jobs:

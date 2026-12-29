@@ -4,6 +4,10 @@ set default-list
 format:
   cargo fmt
 
+# Check the source code is formatted, without rewriting it. Mirrors CI.
+format-check:
+  cargo fmt --check
+
 [private]
 format-staged:
   git-format-staged --formatter 'rustfmt --edition 2024' '*.rs'
@@ -15,12 +19,16 @@ lint:
     --target x86_64-unknown-linux-musl \
     -- -D warnings
 
-# Lint the staged content rather than the working tree.
+# Check the staged content rather than the working tree.
 [private]
-lint-staged:
-  rm -rf target/staged
-  git checkout-index --all --prefix=target/staged/
-  CARGO_TARGET_DIR="$PWD/target" just --justfile target/staged/justfile lint
+check-staged:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  # Outside the checkout, whose unstaged Cargo and rustfmt settings would otherwise apply.
+  staged="$(mktemp -d)"
+  trap 'rm -rf "$staged"' EXIT
+  git checkout-index --all --prefix="$staged/"
+  CARGO_TARGET_DIR="$PWD/target" just --justfile "$staged/justfile" format-check lint
 
 # Run the tests, which need every tool converto runs.
 test:

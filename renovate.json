@@ -2,5 +2,18 @@
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
     "github>brzzdev/renovate-config:rust"
+  ],
+  "packageRules": [
+    {
+      "description": "The Linux test systems hold the oldest tool versions converto supports, so replacing one is a decision rather than an update.",
+      "enabled": false,
+      "matchDepTypes": [
+        "container",
+        "github-runner"
+      ],
+      "matchManagers": [
+        "github-actions"
+      ]
+    }
   ]
 }
