@@ -1,6 +1,46 @@
+use std::io;
+use std::process::ExitCode;
+use std::sync::mpsc;
+use std::thread;
+
 use clap::Parser;
 use converto::cli::Cli;
+use converto::exec::Installed;
+use converto::report::summarise;
+use converto::run::{RunError, run};
+use converto::scan::ScanError;
 
-fn main() {
-    Cli::parse();
+const NEEDS_FIXING: u8 = 1;
+const WRONG_COMMAND: u8 = 2;
+const SOME_FILES_FAILED: u8 = 3;
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let choices = cli.choices().unwrap_or_else(|error| error.exit());
+
+    let (events, received) = mpsc::channel();
+    let (ended, summarised) = thread::scope(|scope| {
+        let summary = scope.spawn(|| summarise(received, &mut io::stdout()));
+        let ended = run(&Installed, &cli.target, choices, &events);
+        drop(events);
+        (ended, summary.join().expect("reporting doesn't panic"))
+    });
+
+    if let Err(error) = ended {
+        eprintln!("error: {error}");
+        return ExitCode::from(match error {
+            RunError::Scan(ScanError::Unreadable { .. })
+            | RunError::Tool(_)
+            | RunError::WorkFolder(_) => NEEDS_FIXING,
+            RunError::Scan(_) => WRONG_COMMAND,
+        });
+    }
+    match summarised {
+        Ok(totals) if totals.failed == 0 => ExitCode::SUCCESS,
+        Ok(_) => ExitCode::from(SOME_FILES_FAILED),
+        Err(error) => {
+            eprintln!("error: the summary couldn't be written: {error}");
+            ExitCode::from(NEEDS_FIXING)
+        }
+    }
 }

@@ -1,0 +1,72 @@
+use std::io::{self, Read, Seek, SeekFrom};
+
+use super::{Dimensions, Image, Motion, exif};
+
+pub const SIGNATURE: [u8; 8] = *b"\x89PNG\r\n\x1A\n";
+
+const CHECKSUM_LENGTH: i64 = 4;
+
+pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>> {
+    let mut stored = None;
+    let mut frames = 0;
+    let mut orientation = None;
+    let mut reached_pixels = false;
+
+    reader.seek(SeekFrom::Start(SIGNATURE.len() as u64))?;
+    while let Some([l1, l2, l3, l4, kind @ ..]) = read_array::<8>(reader)? {
+        let length = u32::from_be_bytes([l1, l2, l3, l4]);
+        let mut read = 0;
+        match &kind {
+            b"IEND" => break,
+            b"IDAT" => reached_pixels = true,
+            b"IHDR" => {
+                let Some([w1, w2, w3, w4, h1, h2, h3, h4]) = read_array(reader)? else {
+                    break;
+                };
+                read = 8;
+                stored = Some(Dimensions {
+                    height: u32::from_be_bytes([h1, h2, h3, h4]),
+                    width: u32::from_be_bytes([w1, w2, w3, w4]),
+                });
+            }
+            b"acTL" if !reached_pixels => {
+                let Some(count) = read_array(reader)? else {
+                    break;
+                };
+                read = 4;
+                frames = u32::from_be_bytes(count);
+            }
+            b"eXIf" => {
+                let mut tiff = Vec::new();
+                read = reader
+                    .by_ref()
+                    .take(length.into())
+                    .read_to_end(&mut tiff)?
+                    .try_into()
+                    .unwrap_or(i64::MAX);
+                orientation = exif::orientation(&tiff);
+            }
+            _ => {}
+        }
+        reader.seek_relative(i64::from(length) - read + CHECKSUM_LENGTH)?;
+    }
+
+    Ok(stored.map(|stored| Image::Png {
+        dimensions: stored.displayed(orientation),
+        motion: if frames > 1 {
+            Motion::Animated
+        } else {
+            Motion::Still
+        },
+    }))
+}
+
+/// Gives nothing where the file ends first.
+fn read_array<const N: usize>(reader: &mut impl Read) -> io::Result<Option<[u8; N]>> {
+    let mut bytes = [0; N];
+    match reader.read_exact(&mut bytes) {
+        Ok(()) => Ok(Some(bytes)),
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(None),
+        Err(error) => Err(error),
+    }
+}
