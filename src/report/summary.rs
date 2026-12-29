@@ -680,8 +680,8 @@ mod tests {
 │  private                                         permission denied
 │
 ◆  Saved 6.0 MB (75%) in 2 h 3 min
-│  8.0 MB is now 2.0 MB. Before you empty the Trash to free 8.0 MB, take out any original that an
-│  unfinished replacement left there.
+│  8.0 MB is now 2.0 MB. Before you empty the Trash to free 8.0 MB, take out any original that
+│  an unfinished replacement left there.
 │
 │  ✓      2  converted
 │  −      2  left as they were, listed above
@@ -733,7 +733,8 @@ mod tests {
 │  8.0 MB is now 2.0 MB. Before you
 │  empty the Trash to free 8.0 MB,
 │  take out any original that an
-│  unfinished replacement left there.
+│  unfinished replacement left
+│  there.
 │
 │  ✓      2  converted
 │  −      2  left as they were,
