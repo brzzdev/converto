@@ -14,9 +14,10 @@ pre-commit:
     - name: format
       run: just format-staged
     - name: check
-      run: just check-staged
+      # A tree of the index has every staged file, even outside a sparse checkout, and none that is only `git add -N`.
+      run: just on-copy "$(git write-tree)" format-check lint
 
 pre-push:
   jobs:
     - name: test
-      run: just test-committed
+      run: just on-copy HEAD test
