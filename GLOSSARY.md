@@ -8,6 +8,10 @@ A command-line tool that shrinks the images and videos in a folder by re-encodin
 The one folder or file that a **Run** is pointed at. A folder includes its subfolders.
 _Avoid_: Path, directory
 
+**Closed folder**:
+A folder whose files belong to an app, a disc, or a camcorder, such as a Photos library. A **Run** never enters one, and refuses it as a **Target**.
+_Avoid_: Package, bundle, app library
+
 **Run**:
 One invocation of converto on a **Target**, holding at most one image **Batch** and one video **Batch**.
 _Avoid_: Session

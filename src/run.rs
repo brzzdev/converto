@@ -29,7 +29,9 @@ pub enum Event {
 #[derive(Debug)]
 pub struct FoundFolder {
     pub choices: Choices,
+    pub closed_folders: usize,
     pub path: PathBuf,
+    pub repositories: usize,
     pub results: PathBuf,
     pub unreadable_folders: Vec<UnreadableFolder>,
 }
@@ -49,11 +51,12 @@ pub enum RunError {
 pub fn run(
     exec: &impl Exec,
     target: &Path,
+    home: Option<&Path>,
     choices: Choices,
     events: &Sender<Event>,
 ) -> Result<(), RunError> {
     let mut found = Vec::new();
-    let (files, destination) = match scan(target, choices.subfolders)? {
+    let (files, destination) = match scan(target, choices.subfolders, home)? {
         Scanned::File(file) => {
             let folder = file.path.parent().unwrap_or(Path::new("/")).to_owned();
             (vec![file], Destination::Beside(folder))
@@ -65,7 +68,9 @@ pub fn run(
             };
             found.push(Event::FolderScanned(FoundFolder {
                 choices,
+                closed_folders: folder.closed_folders,
                 path: folder.path,
+                repositories: folder.repositories,
                 results: folder.results,
                 unreadable_folders: folder.unreadable_folders,
             }));

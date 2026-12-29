@@ -1,11 +1,12 @@
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, DirEntry};
+use std::fs::{self, DirEntry, Metadata};
 use std::io::{self, ErrorKind};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use super::{Extension, Kind, ScannedFile, Subfolders, read_file};
+use super::closed::ClosedFolders;
+use super::{Contents, Extension, Kind, ScannedFile, Subfolders, Unread, read_file, system};
 
 pub const RESULTS_SUFFIX: &str = " (converted)";
 /// Stands in for the name of the disk at `/`, which has none.
@@ -13,8 +14,12 @@ const UNNAMED_DISK: &str = "Disk";
 
 #[derive(Debug)]
 pub struct ScannedFolder {
+    /// How many folders that belong to an app, a disc, or a camcorder were left alone.
+    pub closed_folders: usize,
     pub files: Vec<ScannedFile>,
     pub path: PathBuf,
+    /// How many Git repositories inside the folder were left alone.
+    pub repositories: usize,
     /// Where the results go when originals are kept.
     pub results: PathBuf,
     pub unreadable_files: Vec<UnreadableFile>,
@@ -35,11 +40,17 @@ pub struct UnreadableFolder {
     pub path: PathBuf,
 }
 
-/// Finds every ordinary file in a folder. Fails only if the folder itself can't be read.
-pub fn walk(folder: PathBuf, subfolders: Subfolders) -> io::Result<ScannedFolder> {
+/// Finds every file in a folder that a run may touch. Fails only if the folder itself can't be read.
+pub fn walk(
+    folder: PathBuf,
+    subfolders: Subfolders,
+    closed_folders: &ClosedFolders,
+) -> io::Result<ScannedFolder> {
     let disk = fs::metadata(&folder)?.dev();
     let mut scanned = ScannedFolder {
+        closed_folders: 0,
         files: Vec::new(),
+        repositories: 0,
         results: results_folder(&folder)?,
         path: folder,
         unreadable_files: Vec::new(),
@@ -52,8 +63,11 @@ pub fn walk(folder: PathBuf, subfolders: Subfolders) -> io::Result<ScannedFolder
         return Ok(scanned);
     }
     while let Some(path) = waiting.pop() {
-        match enter(&path, disk) {
-            Ok(entries) => waiting.extend(scanned.add(&entries)),
+        match enter(&path, disk, closed_folders) {
+            Ok(Entered::Closed) => scanned.closed_folders += 1,
+            Ok(Entered::LeftOut) => {}
+            Ok(Entered::Listed(entries)) => waiting.extend(scanned.add(&entries)),
+            Ok(Entered::Repository) => scanned.repositories += 1,
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => scanned
                 .unreadable_folders
@@ -70,21 +84,23 @@ impl ScannedFolder {
     fn add(&mut self, entries: &[DirEntry]) -> Vec<PathBuf> {
         let mut folders = Vec::new();
         for entry in entries {
+            let metadata = entry.metadata();
+            if is_hidden(&entry.file_name(), metadata.as_ref().ok()) {
+                continue;
+            }
             match entry.file_type() {
                 Ok(kind) if kind.is_dir() => folders.push(entry.path()),
-                Ok(kind) if kind.is_file() => self.add_file(entry),
+                Ok(kind) if kind.is_file() => self.add_file(entry.path(), metadata),
                 _ => {}
             }
         }
         folders
     }
 
-    fn add_file(&mut self, entry: &DirEntry) {
-        let path = entry.path();
-        let read = entry
-            .metadata()
-            .and_then(|metadata| read_file(path.clone(), &metadata));
+    fn add_file(&mut self, path: PathBuf, metadata: io::Result<Metadata>) {
+        let read = metadata.and_then(|metadata| read_file(path.clone(), &metadata));
         match read {
+            Ok(file) if file.contents == Contents::Unread(Unread::SeveralHardLinks) => {}
             Ok(file) => self.files.push(file),
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => {
@@ -97,12 +113,30 @@ impl ScannedFolder {
     }
 }
 
-/// Lists a subfolder, as empty if it's one that a run leaves out.
-fn enter(folder: &Path, disk: u64) -> io::Result<Vec<DirEntry>> {
+enum Entered {
+    Closed,
+    /// Another disk, or the results of an earlier run.
+    LeftOut,
+    Listed(Vec<DirEntry>),
+    Repository,
+}
+
+fn enter(folder: &Path, disk: u64, closed_folders: &ClosedFolders) -> io::Result<Entered> {
     if fs::symlink_metadata(folder)?.dev() != disk || holds_results(folder)? {
-        return Ok(Vec::new());
+        return Ok(Entered::LeftOut);
     }
-    list(folder)
+    if closed_folders.include(folder) {
+        return Ok(Entered::Closed);
+    }
+    let entries = list(folder)?;
+    if entries.iter().any(|entry| entry.file_name() == ".git") {
+        return Ok(Entered::Repository);
+    }
+    Ok(Entered::Listed(entries))
+}
+
+fn is_hidden(name: &OsStr, metadata: Option<&Metadata>) -> bool {
+    name.as_bytes().starts_with(b".") || metadata.is_some_and(system::is_hidden)
 }
 
 fn list(folder: &Path) -> io::Result<Vec<DirEntry>> {

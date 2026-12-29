@@ -137,8 +137,9 @@ fn contents_decide_the_type_whatever_the_extension() {
     let folder = Folder::new();
     folder.jpeg("2", "mislabelled.png");
     folder.jpeg("2", "bare");
+    folder.jpeg("2", ".hidden.jpg");
 
-    for name in ["mislabelled.png", "bare"] {
+    for name in ["mislabelled.png", "bare", ".hidden.jpg"] {
         let output = converto(&folder.path(name));
         assert_eq!(output.status.code(), Some(0), "{output:?}");
     }
@@ -146,6 +147,8 @@ fn contents_decide_the_type_whatever_the_extension() {
     assert_eq!(
         folder.names(),
         [
+            ".hidden (converted).jxl",
+            ".hidden.jpg",
             "bare",
             "bare (converted).jxl",
             "mislabelled (converted).jxl",
@@ -162,6 +165,7 @@ fn files_that_cannot_be_converted_are_skipped_with_a_reason() {
         &["-f", "apng"],
         "animated.png",
     );
+    fs::hard_link(folder.jpeg("2", "linked.jpg"), folder.path("other.jpg")).unwrap();
     fs::write(folder.path("notes.txt"), "not a picture").unwrap();
     folder.jpeg("2", "photo.bak");
     // Only the header is read, so changing its number of colours is enough.
@@ -177,6 +181,7 @@ fn files_that_cannot_be_converted_are_skipped_with_a_reason() {
 
     for (name, reason) in [
         ("animated.png", "animated"),
+        ("linked.jpg", "hard link"),
         ("notes.txt", "kind of file"),
         ("photo.bak", "extension"),
         ("print.jpg", "CMYK"),
@@ -429,7 +434,7 @@ fn run_with(exec: &impl Exec, original: &Path) -> Result<Outcome, RunError> {
     let args = ["converto", original.to_str().unwrap()];
     let cli = Cli::try_parse_from(args.into_iter().chain(CHOICES)).unwrap();
     let (events, received) = mpsc::channel();
-    converto::run::run(exec, &cli.target, cli.choices().unwrap(), &events)?;
+    converto::run::run(exec, &cli.target, None, cli.choices().unwrap(), &events)?;
     match received.recv().unwrap() {
         Event::Ended { outcome, .. } => Ok(outcome),
         Event::FolderScanned(_) => panic!("the target is a file"),

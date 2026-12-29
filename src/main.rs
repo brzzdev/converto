@@ -1,3 +1,4 @@
+use std::env;
 use std::io;
 use std::process::ExitCode;
 use std::sync::mpsc;
@@ -18,10 +19,11 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let choices = cli.choices().unwrap_or_else(|error| error.exit());
 
+    let home = env::home_dir();
     let (events, received) = mpsc::channel();
     let (ended, summarised) = thread::scope(|scope| {
         let summary = scope.spawn(|| summarise(received, &mut io::stdout()));
-        let ended = run(&Installed, &cli.target, choices, &events);
+        let ended = run(&Installed, &cli.target, home.as_deref(), choices, &events);
         drop(events);
         (ended, summary.join().expect("reporting doesn't panic"))
     });

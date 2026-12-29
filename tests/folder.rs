@@ -1,6 +1,6 @@
 use std::fs::{self, File, FileTimes, Permissions};
 use std::io;
-use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, chown, symlink};
 use std::path::Path;
 use std::process::{Command, Output};
 use std::sync::{Condvar, Mutex, mpsc};
@@ -253,6 +253,159 @@ fn the_results_of_a_private_folder_stay_private() {
     }
 }
 
+/// Runs converto as if this folder were the user's home.
+fn converto_at_home(home: &Path, target: &Path) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_converto"))
+        .arg(target)
+        .args(CHOICES.split(' '))
+        .env("HOME", home)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn hidden_linked_and_closed_items_and_repositories_are_left_alone() {
+    let folder = Folder::new();
+    let beach = folder.png(DETAILED, "Home/beach.png");
+    let copy = |name: &str| {
+        let path = folder.path("Home").join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::copy(&beach, &path).unwrap();
+        path
+    };
+    // The target is in a repository itself.
+    fs::create_dir(folder.path("Home/.git")).unwrap();
+    for name in [
+        ".cache/a.png",
+        ".hidden.png",
+        "Camera/AVCHD/a.png",
+        "Film.fcpbundle/a.png",
+        "Pictures/Photos Library.PHOTOSLIBRARY/originals/a.png",
+        "code/site/logo.png",
+        "code/submodule/logo.png",
+    ] {
+        copy(name);
+    }
+    fs::create_dir(folder.path("Home/code/site/.git")).unwrap();
+    fs::write(folder.path("Home/code/submodule/.git"), "gitdir: ..").unwrap();
+    fs::hard_link(copy("one.png"), folder.path("Home/other.png")).unwrap();
+    symlink(&beach, folder.path("Home/link.png")).unwrap();
+    let mut closed = 3;
+    if cfg!(target_os = "macos") {
+        copy("Library/a.png");
+        // One that only macOS knows about.
+        copy("Letter.rtfd/a.png");
+        closed += 2;
+        let marked = [copy("marked.png"), copy("Marked/a.png")];
+        files::tool("chflags", &["hidden"], &marked[0]);
+        files::tool("chflags", &["hidden"], marked[1].parent().unwrap());
+    }
+
+    let output = converto_at_home(&folder.path("Home"), &folder.path("Home"));
+
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(tree(&folder.path("Home (converted)")), ["beach.jxl"]);
+    let summary = text(&output.stdout);
+    assert!(
+        summary.contains(&format!(
+            "Not opened:\n  {closed} folders that belong to an app, a disc, or a camcorder\n  \
+             2 Git repositories\n\n"
+        )),
+        "{summary}"
+    );
+    assert!(summary.contains("1 converted, 0 left as they were, 0 failed, 0 skipped"));
+}
+
+#[test]
+fn a_closed_folder_or_anything_inside_it_is_refused_as_a_target() {
+    let folder = Folder::new();
+    let home = folder.path("Home");
+    let photo = folder.png(DETAILED, "Home/Photos.photoslibrary/originals/a.png");
+    folder.png(DETAILED, "Home/Film/VIDEO_TS/a.png");
+    let link = folder.path("Home/link");
+    symlink(photo.parent().unwrap(), &link).unwrap();
+    let mut refused = vec![
+        folder.path("Home/Film/VIDEO_TS"),
+        folder.path("Home/Photos.photoslibrary"),
+        link.join("a.png"),
+        link,
+        photo,
+    ];
+    if cfg!(target_os = "macos") {
+        folder.png(DETAILED, "Home/Library/Caches/a.png");
+        folder.png(DETAILED, "Home/Library/Mobile Documents/Old.app/a.png");
+        refused.extend([
+            folder.path("Home/Library"),
+            folder.path("Home/Library/Caches/a.png"),
+            folder.path("Home/Library/Mobile Documents/Old.app"),
+        ]);
+    }
+    let before = tree(folder.0.path());
+
+    for target in refused {
+        let output = converto_at_home(&home, &target);
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(
+            text(&output.stderr).contains("belong to an app"),
+            "{output:?}"
+        );
+    }
+    assert_eq!(tree(folder.0.path()), before);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn cloud_folders_work_as_targets_but_closed_folders_inside_them_are_left_alone() {
+    let folder = Folder::new();
+    for cloud in ["CloudStorage", "Mobile Documents"] {
+        folder.png(DETAILED, &format!("Library/{cloud}/Drive/beach.png"));
+        folder.png(
+            DETAILED,
+            &format!("Library/{cloud}/Drive/Film.fcpbundle/a.png"),
+        );
+
+        let target = folder.path(&format!("Library/{cloud}/Drive"));
+        let output = converto_at_home(folder.0.path(), &target);
+
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let results = folder.path(&format!("Library/{cloud}/Drive (converted)"));
+        assert_eq!(tree(&results), ["beach.jxl"]);
+    }
+}
+
+#[test]
+fn raw_photos_and_other_unsupported_images_are_counted_whatever_they_are_called() {
+    let folder = Folder::new();
+    for (name, contents) in [
+        ("canon.cr3", &b"\0\0\0\x18ftypcrx \0\0\0\x01crx isom"[..]),
+        ("canon.mp4", b"\0\0\0\x18ftypcrx \0\0\0\x01crx isom"),
+        ("fuji.raf", b"FUJIFILMCCD-RAW 0201"),
+        ("nikon.jpg", b"MM\0*\0\0\0\x08"),
+        ("nikon.nef", b"MM\0*\0\0\0\x08"),
+        ("photo.unknown", b"\0\0\0\x1Cftypmif1\0\0\0\0mif1miafavif"),
+        // Neither is an image.
+        ("BMW.txt", b"BMW is a maker of cars and motorcycles"),
+        ("film.mp4", b"\0\0\0\x18ftypisom\0\0\0\0isommp42"),
+    ] {
+        fs::create_dir_all(folder.path("Holiday")).unwrap();
+        fs::write(folder.path("Holiday").join(name), contents).unwrap();
+    }
+    let bmp = ["-frames:v", "1", "-c:v", "bmp", "-f", "image2"];
+    folder.generate(FLAT, &bmp, "Holiday/old.dib");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_converto"))
+        .arg(folder.path("Holiday"))
+        .args("--only images --images jxl --originals keep --mode fast".split(' '))
+        .output()
+        .unwrap();
+
+    let summary = text(&output.stdout);
+    assert!(
+        summary.contains("7 because converto can't convert this kind of file"),
+        "{summary}"
+    );
+}
+
 /// Runs the real tools, but holds each `cjxl` back until a number of them are running.
 struct Gathering {
     changed: Condvar,
@@ -310,7 +463,14 @@ fn half_as_many_images_run_at_once_as_there_are_cores() {
     let cli = Cli::try_parse_from(args.into_iter().chain(CHOICES.split(' '))).unwrap();
     let (events, _received) = mpsc::channel();
 
-    converto::run::run(&gathering, &cli.target, cli.choices().unwrap(), &events).unwrap();
+    converto::run::run(
+        &gathering,
+        &cli.target,
+        None,
+        cli.choices().unwrap(),
+        &events,
+    )
+    .unwrap();
 
     assert_eq!(gathering.state.into_inner().unwrap().most, expected);
     assert_eq!(
