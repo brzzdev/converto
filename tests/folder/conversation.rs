@@ -37,8 +37,13 @@ fn last_line_starting<'a>(text: &'a str, start: &str) -> &'a str {
 fn the_answers_start_a_run_that_can_be_pasted_to_repeat_it_without_questions() {
     let folder = Folder::new();
     folder.png(DETAILED, "Tom's holiday/beach.png");
+    let unconvertible = "-c:v libx264 -pix_fmt yuv444p";
+    let unconvertible: Vec<_> = unconvertible.split(' ').collect();
+    folder.generate(CLIP, &unconvertible, "Tom's holiday/party.mp4");
     let mut screen = Screen::start(converto(&folder.path("Tom's holiday"), ""), WIDE);
 
+    screen.wait_for("● Images and videos");
+    screen.press(ENTER);
     screen.wait_for("● JPEG XL");
     screen.press(ENTER);
     screen.wait_for("● Move to the Trash");

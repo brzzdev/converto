@@ -31,9 +31,7 @@ impl Choose for Conversation {
 
     fn show_repairing(&mut self) {
         let page = self.start();
-        let mark = self.paint.paint(Style::Grey, "◇");
-        let text = "Checking what an earlier run left unfinished";
-        let mut lines = page.node(&mark, text, Some(Style::Grey));
+        let mut lines = page.wait("Checking what an earlier run left unfinished");
         lines.push(page.rail());
         self.print(&lines);
     }
@@ -77,7 +75,7 @@ impl Choose for Conversation {
             return Ok(None);
         };
         if was_asked {
-            let command = command(&self.target, flags);
+            let command = command(&self.target, flags, &offer.found);
             // It's one line however long it is, so that all of it can be copied.
             self.print(&[self.paint.paint(Style::Grey, &command), String::new()]);
         }

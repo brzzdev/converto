@@ -6,27 +6,26 @@ use std::path::Path;
 use clap::ValueEnum;
 
 use super::Flags;
+use crate::offer::Found;
 use crate::scan::{Kind, Subfolders};
 
 /// Writes a run as a command that a shell can take, which asks nothing on the same target.
-pub fn command(target: &Path, flags: Flags) -> String {
+pub fn command(target: &Path, flags: Flags, found: &Found) -> String {
+    // A format can be left open if none of what was found is converted, but it's asked for again
+    // unless it's given.
+    let settled = flags.settle();
+    let needs = |kind| found.tally(kind).files > 0;
     let mut command = format!("converto {}", quoted(target.as_os_str()));
     if flags.subfolders == Subfolders::LeftOut {
         command += " --no-subfolders";
     }
     add(&mut command, "only", flags.only);
-    let includes_images = flags.include(Kind::Image);
-    add(
-        &mut command,
-        "images",
-        flags.images.filter(|_| includes_images),
-    );
-    let includes_videos = flags.include(Kind::Video);
-    add(
-        &mut command,
-        "videos",
-        flags.videos.filter(|_| includes_videos),
-    );
+    let images = settled.images;
+    let images = images.filter(|_| flags.images.is_some() || needs(Kind::Image));
+    add(&mut command, "images", images);
+    let videos = settled.videos;
+    let videos = videos.filter(|_| flags.videos.is_some() || needs(Kind::Video));
+    add(&mut command, "videos", videos);
     add(&mut command, "originals", flags.originals);
     add(&mut command, "mode", flags.mode);
     command

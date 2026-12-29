@@ -4,7 +4,7 @@ use std::os::fd::AsFd;
 
 use super::Flags;
 use super::page::{Page, WayBack};
-use super::questions::{Answer, Answered, Next, Question, Topic, next};
+use super::questions::{Answer, Answered, Next, Question, Topic, next, reads_videos};
 use crate::exec::Interruption;
 use crate::offer::Offer;
 use crate::run::RunError;
@@ -60,9 +60,6 @@ impl<'a> Asking<'a> {
         let size = Size::of(&self.screen);
         let page = Page::new(size, self.paint);
         let mut lines = self.answers(page);
-        if !lines.is_empty() {
-            lines.push(page.rail());
-        }
         lines.extend(last_lines(&page, &ended));
         // If the terminal is gone, there's nobody to show them to.
         let _ = self.region.finish(&mut self.screen, &lines, size);
@@ -77,6 +74,9 @@ impl<'a> Asking<'a> {
         // What to highlight again after going back.
         let mut chosen_before = [None; Topic::ALL.len()];
         while let Some(&about) = Topic::ALL.get(topic) {
+            if reads_videos(about, so_far, self.offer) {
+                self.show_wait("Reading the videos");
+            }
             let next = next(about, so_far, self.offer);
             if self.offer.exec.interruption().is_some() {
                 return Ok(Ended::Interrupted);
@@ -156,9 +156,6 @@ impl<'a> Asking<'a> {
             if drawn != view && keyboard.is_in_front() {
                 let page = Page::new(size, self.paint);
                 let mut lines = self.answers(page);
-                if !lines.is_empty() {
-                    lines.push(page.rail());
-                }
                 lines.extend(page.question(question, highlighted, way_back));
                 match self.region.draw(&mut self.screen, &lines, size) {
                     Ok(()) => drawn = view,
@@ -192,10 +189,25 @@ impl<'a> Asking<'a> {
         Reply::Interrupted
     }
 
+    /// Shows the answers so far above what takes a while.
+    fn show_wait(&mut self, text: &str) {
+        let size = Size::of(&self.screen);
+        let page = Page::new(size, self.paint);
+        let mut lines = self.answers(page);
+        lines.extend(page.wait(text));
+        // If the terminal is gone, the next question finds out.
+        let _ = self.region.draw(&mut self.screen, &lines, size);
+    }
+
+    /// The answers so far, with a gap below them if there are any.
     fn answers(&self, page: Page) -> Vec<String> {
         let answered = self.answered.iter();
-        answered
+        let mut lines: Vec<_> = answered
             .flat_map(|given| page.answer(given.subject, given.answer.name(), &given.notes))
-            .collect()
+            .collect();
+        if !lines.is_empty() {
+            lines.push(page.rail());
+        }
+        lines
     }
 }

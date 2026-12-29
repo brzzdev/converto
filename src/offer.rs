@@ -57,6 +57,8 @@ pub struct Offer<'a> {
     pub check_image_tools: &'a dyn Fn(ImageFormat) -> Result<(), ToolError>,
     /// Finds whether `ffmpeg` is installed and can write a format.
     pub check_video_tools: &'a dyn Fn(VideoFormat) -> Result<(), ToolError>,
+    /// Counts the images that a format would convert.
+    pub count_images: &'a dyn Fn(ImageFormat) -> Tally,
     pub exec: &'a dyn Exec,
     pub found: Found,
     pub is_for_one_file: bool,
@@ -64,7 +66,7 @@ pub struct Offer<'a> {
     pub low_space: Option<LowSpace>,
     /// Reads the videos, and finds those that any of these formats would convert. Its tools have to
     /// be checked first.
-    pub read_videos: &'a dyn Fn(&[VideoFormat]) -> Batch,
+    pub read_videos: &'a dyn Fn(&[VideoFormat]) -> Tally,
     /// How originals can give up their places. Not looked into if they're kept anyway.
     pub removing: Option<Result<Originals, WorkFolderError>>,
     /// Where the results go if originals are kept.
@@ -75,13 +77,13 @@ pub struct Offer<'a> {
 /// The images that at least one choice would convert, and every video.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Found {
-    pub images: Batch,
-    pub videos: Batch,
+    pub images: Tally,
+    pub videos: Tally,
 }
 
 impl Found {
     #[must_use]
-    pub const fn batch(&self, kind: Kind) -> Batch {
+    pub const fn tally(&self, kind: Kind) -> Tally {
         match kind {
             Kind::Image => self.images,
             Kind::Video => self.videos,
@@ -100,7 +102,7 @@ impl Found {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct Batch {
+pub struct Tally {
     pub bytes: u64,
     pub files: usize,
 }

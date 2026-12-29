@@ -1,16 +1,18 @@
 use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
-use super::{files_in, live_photos};
+use super::{files_in, live_photos, work_together};
 use crate::cli::{Choices, VideoFormat};
 use crate::exec::Exec;
 use crate::plan::{Conversion, Destination, Plan, SkipReason, plan, would_read_video};
-use crate::scan::{Image, ScannedFile, Video, read_video_edits};
+use crate::scan::{Container, Contents, Image, ScannedFile, Video, read_video_edits};
 use crate::tools::{Tool, ToolError, check_installed, ffmpeg, ffprobe, heif, needed};
 
 /// Plans the same files with different choices, and finds out what each one needs only once.
 pub struct Planner<'a, E> {
+    at_once: usize,
     exec: &'a E,
     files: &'a [ScannedFile],
     /// Whether the installed `heif-dec` can.
@@ -26,6 +28,7 @@ pub struct Planner<'a, E> {
 impl<'a, E: Exec> Planner<'a, E> {
     pub fn new(exec: &'a E, files: &'a [ScannedFile], at_once: usize) -> Self {
         Self {
+            at_once,
             exec,
             files,
             decodes_heic: OnceCell::new(),
@@ -38,6 +41,7 @@ impl<'a, E: Exec> Planner<'a, E> {
 
     /// Plans every file. Videos can be read only once their tools have been checked.
     pub fn plan(&self, choices: Choices, destination: &Destination) -> Plan {
+        self.read_videos(&self.videos(choices, destination));
         let mut left_alone = self.live_photos.clone();
         loop {
             let plan = plan(
@@ -46,16 +50,7 @@ impl<'a, E: Exec> Planner<'a, E> {
                 &left_alone,
                 destination,
                 files_in,
-                |path, container| {
-                    let mut videos = self.videos.borrow_mut();
-                    let read = || {
-                        let video = ffprobe::read(self.exec, container, path).ok()?;
-                        let edits = read_video_edits(path, container).ok()?;
-                        Some(Video { edits, ..video })
-                    };
-                    let video = videos.entry(path.to_owned()).or_insert_with(read);
-                    video.clone()
-                },
+                |path, _| self.videos.borrow().get(path).cloned().flatten(),
             );
             let heics = plan.conversions.iter().filter(|heic| is_heic(heic));
             let heics: Vec<_> = heics
@@ -78,6 +73,29 @@ impl<'a, E: Exec> Planner<'a, E> {
             .filter(|file| !self.live_photos.contains_key(&file.path))
             .filter(|file| would_read_video(file, choices, destination))
             .collect()
+    }
+
+    /// Reads the ones that weren't read yet.
+    fn read_videos(&self, files: &[&ScannedFile]) {
+        let unread: Vec<_> = {
+            let known = self.videos.borrow();
+            let files = files.iter().filter_map(|file| match file.contents {
+                Contents::Video(container) => Some((file.path.clone(), container)),
+                _ => None,
+            });
+            files
+                .filter(|(path, _)| !known.contains_key(path))
+                .collect()
+        };
+        let exec = self.exec;
+        let read = Mutex::new(Vec::new());
+        work_together(unread, self.at_once, |(path, container)| {
+            let video = read_video(exec, container, &path);
+            let mut read = read.lock().expect("adding to a list doesn't panic");
+            read.push((path, video));
+        });
+        let read = read.into_inner().expect("adding to a list doesn't panic");
+        self.videos.borrow_mut().extend(read);
     }
 
     /// Checks every tool that some images need.
@@ -115,6 +133,12 @@ impl<'a, E: Exec> Planner<'a, E> {
         let decodes = heif::can_decode(self.exec)?;
         Ok(*self.decodes_heic.get_or_init(|| decodes))
     }
+}
+
+fn read_video(exec: &impl Exec, container: Container, path: &Path) -> Option<Video> {
+    let video = ffprobe::read(exec, container, path).ok()?;
+    let edits = read_video_edits(path, container).ok()?;
+    Some(Video { edits, ..video })
 }
 
 fn is_heic(conversion: &Conversion) -> bool {

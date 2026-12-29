@@ -262,6 +262,7 @@ fn make_choices<E: Exec>(
     choose.choose(&Offer {
         check_image_tools: &|format| prospects.check_image_tools(format),
         check_video_tools: &|format| planner.check_video_tools(format),
+        count_images: &|format| prospects.count_images(format),
         exec,
         found,
         is_for_one_file: places.is_for_one_file,

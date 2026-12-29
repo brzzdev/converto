@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use super::planner::Planner;
 use crate::cli::{Flags, ImageFormat, Only, Originals, VideoFormat};
 use crate::exec::Exec;
-use crate::offer::{Batch, Found};
+use crate::offer::{Found, Tally};
 use crate::plan::{Conversion, Destination};
 use crate::scan::{Kind, ScannedFile};
 use crate::tools::ToolError;
@@ -92,15 +92,16 @@ impl<'a, E: Exec> Prospects<'a, E> {
     }
 
     pub fn check_image_tools(&self, format: ImageFormat) -> Result<(), ToolError> {
-        let mut images = self.images.iter();
-        match images.find(|(planned, _)| *planned == format) {
-            Some((_, conversions)) => self.planner.check_image_tools(conversions),
-            None => Ok(()),
-        }
+        self.planner.check_image_tools(self.images_for(format))
+    }
+
+    pub fn count_images(&self, format: ImageFormat) -> Tally {
+        let conversions = self.images_for(format).iter();
+        count(&sizes(conversions.map(|conversion| &conversion.original)))
     }
 
     /// Finds the videos that any of these formats would convert. Its tools have to be checked first.
-    pub fn read_videos(&self, formats: &[VideoFormat]) -> Batch {
+    pub fn read_videos(&self, formats: &[VideoFormat]) -> Tally {
         let mut found = Convertible::new();
         for &format in formats {
             let mut videos = self.videos.borrow_mut();
@@ -112,6 +113,13 @@ impl<'a, E: Exec> Prospects<'a, E> {
             );
         }
         count(&found)
+    }
+
+    fn images_for(&self, format: ImageFormat) -> &[Conversion] {
+        let mut images = self.images.iter();
+        images
+            .find(|(planned, _)| *planned == format)
+            .map_or(&[], |(_, conversions)| conversions)
     }
 
     fn convertible_videos(&self, format: VideoFormat) -> Convertible {
@@ -136,8 +144,8 @@ fn sizes<'a>(files: impl IntoIterator<Item = &'a ScannedFile>) -> Convertible {
         .collect()
 }
 
-fn count(files: &Convertible) -> Batch {
-    Batch {
+fn count(files: &Convertible) -> Tally {
+    Tally {
         bytes: files.values().sum(),
         files: files.len(),
     }

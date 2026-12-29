@@ -165,7 +165,11 @@ pub fn next(topic: Topic, so_far: Flags, offer: &Offer) -> Result<Next, RunError
     match topic {
         // Reading the videos can find that there's nothing to convert after all.
         Topic::Mode | Topic::Originals if !converts_something(so_far, offer) => Ok(Next::LeaveOut),
-        Topic::Images => images(so_far, offer),
+        Topic::Images => {
+            // Done first, so that no missing tool or long wait comes after the image question.
+            videos(so_far, offer)?;
+            images(so_far, offer)
+        }
         Topic::Kinds => Ok(kinds(so_far, offer)),
         Topic::Mode => Ok(mode(so_far)),
         Topic::Originals => Ok(originals(so_far, offer)),
@@ -189,7 +193,7 @@ fn kinds(so_far: Flags, offer: &Offer) -> Next {
     if so_far.only.is_some() {
         return given(SUBJECT, Answer::Kinds(so_far.only));
     }
-    let [images, videos] = [Kind::Image, Kind::Video].map(|kind| offer.found.batch(kind));
+    let [images, videos] = [Kind::Image, Kind::Video].map(|kind| offer.found.tally(kind));
     let has_both_formats = so_far.images.is_some() && so_far.videos.is_some();
     if has_both_formats || images.files == 0 || videos.files == 0 {
         return Next::LeaveOut;
@@ -280,9 +284,15 @@ fn videos(so_far: Flags, offer: &Offer) -> Result<Next, RunError> {
     Ok(offered.question(subject, title).settle())
 }
 
+/// Whether finding out about a topic takes as long as reading every video.
+pub fn reads_videos(topic: Topic, so_far: Flags, offer: &Offer) -> bool {
+    topic == Topic::Images && so_far.include(Kind::Video) && offer.found.videos.files > 0
+}
+
 /// Whether the choices so far convert anything, whatever comes after them.
 fn converts_something(so_far: Flags, offer: &Offer) -> bool {
-    let has_images = so_far.include(Kind::Image) && offer.found.images.files > 0;
+    let image_format = so_far.images.filter(|_| so_far.include(Kind::Image));
+    let has_images = image_format.is_some_and(|format| (offer.count_images)(format).files > 0);
     let has_videos = || {
         let format = so_far.videos.filter(|_| so_far.include(Kind::Video));
         format.is_some_and(|format| (offer.read_videos)(&[format]).files > 0)
@@ -458,7 +468,7 @@ mod tests {
 
     use super::*;
     use crate::exec::Installed;
-    use crate::offer::{Batch, Found};
+    use crate::offer::{Found, Tally};
     use crate::replace::WorkFolderError;
     use crate::scan::Subfolders;
     use crate::tools::Tool;
@@ -471,7 +481,7 @@ mod tests {
         subfolders: Subfolders::Included,
         videos: None,
     };
-    const SOME: Batch = Batch {
+    const SOME: Tally = Tally {
         bytes: 5_000_000,
         files: 2,
     };
@@ -484,6 +494,7 @@ mod tests {
         Offer {
             check_image_tools: &|_| Ok(()),
             check_video_tools: &|_| Ok(()),
+            count_images: &|_| SOME,
             exec,
             found,
             is_for_one_file: false,
@@ -565,7 +576,7 @@ mod tests {
             ..offer
         };
         assert!(matches!(images(NONE, &none), Err(RunError::Tool(_))));
-        let error = videos(NONE, &none).unwrap_err();
+        let error = next(Topic::Images, NONE, &none).unwrap_err();
         assert!(error.to_string().contains("--only images"), "{error}");
         let only_images = Flags {
             only: Some(Only::Images),

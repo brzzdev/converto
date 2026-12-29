@@ -82,6 +82,12 @@ impl Page {
             .collect()
     }
 
+    /// Says what takes a while.
+    pub fn wait(&self, text: &str) -> Vec<String> {
+        let mark = self.paint.paint(Style::Grey, "◇");
+        self.node(&mark, text, Some(Style::Grey))
+    }
+
     pub fn answer(&self, subject: &str, answer: &str, notes: &[String]) -> Vec<String> {
         let has_column = self.columns + RAIL_WIDTH >= NARROWEST_WITH_SUBJECTS;
         let (subject, indent) = if has_column {
