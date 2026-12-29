@@ -389,13 +389,13 @@ fn share_new_files_in(folder: &Path) {
     tool("chmod", &["+a", rule], folder);
 }
 
-/// Sets `u::rw-,u:12345:r--,g::r--,m::r--,o::---` as the folder's default ACL.
+/// Sets `u::rwx,u:12345:r--,g::r--,m::r--,o::---` as the folder's default ACL.
 #[cfg(target_os = "linux")]
 fn share_new_files_in(folder: &Path) {
     const NO_ID: u32 = u32::MAX;
     const VERSION: u32 = 2;
     let entries: [(u16, u16, u32); 5] = [
-        (0x01, 6, NO_ID),
+        (0x01, 7, NO_ID),
         (0x02, 4, 12345),
         (0x04, 4, NO_ID),
         (0x10, 4, NO_ID),

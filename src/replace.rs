@@ -13,6 +13,8 @@ use rustix::io::Errno;
 use thiserror::Error;
 
 use crate::check::Checked;
+#[cfg(target_os = "macos")]
+use acl::Acl;
 
 const WORK_FOLDER_NAME: &str = ".converto";
 const PRIVATE_FILE: u32 = 0o600;
@@ -55,7 +57,7 @@ impl WorkFolder {
                 Ok(()) => {
                     let unfinished = Unfinished { path };
                     #[cfg(target_os = "macos")]
-                    acl::clear(unfinished.path())?;
+                    Acl::clear(unfinished.path())?;
                     return Ok(unfinished);
                 }
             }
@@ -101,8 +103,11 @@ pub fn put_in_place(checked: &Checked, _: &Path, destination: &Path) -> io::Resu
 /// The original's ACL is copied only after the move, because it can forbid moving or deleting.
 #[cfg(target_os = "macos")]
 pub fn put_in_place(checked: &Checked, original: &Path, destination: &Path) -> io::Result<()> {
+    let Some(acl) = Acl::read(&File::open(original)?)? else {
+        return rename_without_overwriting(checked.result(), destination);
+    };
     rename_without_overwriting(checked.result(), destination)?;
-    acl::copy(original, destination).inspect_err(|_| {
+    acl.write(destination).inspect_err(|_| {
         let _ = fs::remove_file(destination);
     })
 }
