@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
-use crate::scan::Dimensions;
+use crate::scan::{Animation, Dimensions};
 
 mod video;
 
@@ -65,6 +65,9 @@ impl Candidate {
                 result,
             });
         }
+        if let Some(animations) = facts.animations {
+            animations.check()?;
+        }
         facts
             .attributes_copied
             .map_err(FailedCheck::AttributesNotCopied)?;
@@ -77,6 +80,8 @@ impl Candidate {
 /// What was found out about an original and its result, with a reason for whatever went wrong.
 #[derive(Clone, Debug)]
 pub struct Facts {
+    /// Nothing if the original isn't animated.
+    pub animations: Option<Animations>,
     pub attributes_copied: Result<(), String>,
     pub encoding_failure: Option<String>,
     pub original_dimensions: Dimensions,
@@ -84,6 +89,45 @@ pub struct Facts {
     pub original_is_unchanged: bool,
     /// Nothing if the result decoded without an error but had pixels missing.
     pub result_dimensions: Result<Option<Dimensions>, String>,
+}
+
+/// An original's animation and its result's, or nothing for one that couldn't be read as animated.
+#[derive(Clone, Debug)]
+pub struct Animations {
+    pub original: Option<Animation>,
+    pub result: Option<Animation>,
+}
+
+impl Animations {
+    fn check(self) -> Result<(), FailedCheck> {
+        let (Some(original), Some(result)) = (self.original, self.result) else {
+            return Err(FailedCheck::Frames);
+        };
+        if !keeps_frames(&original.frames, &result.frames) {
+            return Err(FailedCheck::Frames);
+        }
+        if result.plays != original.plays {
+            return Err(FailedCheck::Repeats);
+        }
+        Ok(())
+    }
+}
+
+/// Whether each frame of a result shows for as long as its original did. `gif2webp` joins a frame
+/// that looks the same as the one before it onto that one, so a frame may stand for several.
+fn keeps_frames(original: &[u32], result: &[u32]) -> bool {
+    let mut originals = original.iter().map(|&shown| u64::from(shown));
+    let all_match = result.iter().map(|&shown| u64::from(shown)).all(|shown| {
+        let mut joined = 0;
+        while joined < shown {
+            let Some(next) = originals.next() else {
+                return false;
+            };
+            joined += next;
+        }
+        joined == shown
+    });
+    all_match && originals.next().is_none()
 }
 
 /// A result that passed every check. Only this module can make one.
@@ -117,12 +161,16 @@ pub enum FailedCheck {
     Duration,
     #[error("{0}")]
     Encoding(String),
+    #[error("the result's frames don't match the original's")]
+    Frames,
     #[error("the result has pixels missing")]
     Incomplete,
     #[error("it changed while it was being converted")]
     OriginalChanged,
     #[error("it's damaged: the end of the picture is missing")]
     OriginalCutShort,
+    #[error("the result doesn't repeat as many times as the original")]
+    Repeats,
     #[error("the result has the wrong tracks")]
     Tracks,
     #[error("the result is turned or stretched differently")]
@@ -153,7 +201,15 @@ mod tests {
             height: 2,
             width: 3,
         };
+        let animation = Animation {
+            frames: vec![100, 50, 70],
+            plays: 1,
+        };
         let sound = Facts {
+            animations: Some(Animations {
+                original: Some(animation.clone()),
+                result: Some(animation.clone()),
+            }),
             attributes_copied: Ok(()),
             encoding_failure: None,
             original_dimensions: size,
@@ -166,9 +222,33 @@ mod tests {
             let candidate = Candidate::new(result, 1, 10, Efficiency::Ordinary).unwrap();
             candidate.check(facts).is_ok()
         };
+        let animated = |result| Facts {
+            animations: Some(Animations {
+                original: Some(animation.clone()),
+                result,
+            }),
+            ..sound.clone()
+        };
+        let frames = |frames: &[u32]| {
+            animated(Some(Animation {
+                frames: frames.to_vec(),
+                ..animation.clone()
+            }))
+        };
         assert!(check(sound.clone()));
+        assert!(check(frames(&[150, 70])), "identical frames may be joined");
 
         for doubtful in [
+            animated(None),
+            animated(Some(Animation {
+                plays: 0,
+                ..animation.clone()
+            })),
+            frames(&[]),
+            frames(&[100, 50]),
+            frames(&[100, 50, 70, 70]),
+            frames(&[100, 120, 70]),
+            frames(&[110, 110]),
             Facts {
                 attributes_copied: Err("the disk is full".to_owned()),
                 ..sound.clone()

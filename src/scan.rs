@@ -11,6 +11,7 @@ use thiserror::Error;
 mod closed;
 mod exif;
 mod extra;
+mod gif;
 mod jpeg;
 mod jxl;
 pub(crate) mod mp4;
@@ -120,6 +121,10 @@ pub enum Container {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Image {
+    Gif {
+        dimensions: Dimensions,
+        motion: Motion,
+    },
     Jpeg {
         dimensions: Dimensions,
         features: Features,
@@ -151,7 +156,8 @@ impl Image {
     #[must_use]
     pub const fn dimensions(&self) -> Dimensions {
         match self {
-            Self::Jpeg { dimensions, .. }
+            Self::Gif { dimensions, .. }
+            | Self::Jpeg { dimensions, .. }
             | Self::JpegXl { dimensions, .. }
             | Self::Png { dimensions, .. }
             | Self::WebP { dimensions, .. } => *dimensions,
@@ -164,8 +170,19 @@ impl Image {
             Self::Jpeg { features, .. }
             | Self::JpegXl { features, .. }
             | Self::Png { features, .. } => *features,
-            Self::WebP { .. } => Features::PLAIN,
+            Self::Gif { .. } | Self::WebP { .. } => Features::PLAIN,
         }
+    }
+
+    #[must_use]
+    pub const fn is_animated_gif(&self) -> bool {
+        matches!(
+            self,
+            Self::Gif {
+                motion: Motion::Animated,
+                ..
+            }
+        )
     }
 }
 
@@ -233,6 +250,22 @@ pub enum Ink {
 pub enum Motion {
     Animated,
     Still,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Animation {
+    /// How long each frame shows, in milliseconds.
+    pub frames: Vec<u32>,
+    /// How many times it plays, or 0 if it never stops.
+    pub plays: u16,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AnimatedWebp {
+    pub animation: Animation,
+    pub dimensions: Dimensions,
+    /// Smaller than the whole for a frame that changes only part of the one before.
+    pub frame_sizes: Vec<Dimensions>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -396,6 +429,11 @@ pub fn scan(
         .map_err(unreadable)
 }
 
+/// Gives nothing if the file isn't an animated WebP.
+pub fn animated_webp(path: &Path) -> io::Result<Option<AnimatedWebp>> {
+    webp::read_animation(&mut BufReader::new(File::open(path)?))
+}
+
 /// Fails if a result written to any of these folders would end up in a closed folder.
 pub fn check_results(folders: &BTreeSet<PathBuf>, home: Option<&Path>) -> Result<(), ScanError> {
     let closed_folders = ClosedFolders::new(home);
@@ -413,6 +451,15 @@ pub fn check_results(folders: &BTreeSet<PathBuf>, home: Option<&Path>) -> Result
         }
     }
     Ok(())
+}
+
+/// Gives nothing if the file isn't an undamaged GIF.
+pub fn gif_animation(path: &Path) -> io::Result<Option<Animation>> {
+    gif::read_animation(&mut BufReader::new(File::open(path)?))
+}
+
+pub fn gif_metadata(path: &Path) -> io::Result<Vec<(MetadataKind, Vec<u8>)>> {
+    gif::read_metadata(&mut BufReader::new(File::open(path)?))
 }
 
 /// Reads a whole JPEG for anything besides its main picture and thumbnails, because its header
@@ -470,7 +517,9 @@ fn identify(path: &Path) -> io::Result<Contents> {
         .read_to_end(&mut header)?;
     reader.rewind()?;
 
-    let image = if header.starts_with(&jpeg::SIGNATURE) {
+    let image = if gif::is_signature(&header) {
+        gif::read_header(&mut reader)?
+    } else if header.starts_with(&jpeg::SIGNATURE) {
         jpeg::read_header(&mut reader)?
     } else if jxl::is_signature(&header) {
         jxl::read_header(&mut reader)?

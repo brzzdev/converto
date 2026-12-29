@@ -1,6 +1,9 @@
 use std::io::{self, Read, Seek, SeekFrom};
 
-use super::{Compression, Dimensions, Image, MetadataKind, Motion, Orientation, exif, read_array};
+use super::{
+    AnimatedWebp, Animation, Compression, Dimensions, Image, MetadataKind, Motion, Orientation,
+    exif, read_array,
+};
 
 const LOSSLESS_SIGNATURE: u8 = 0x2F;
 const LOSSY_SIGNATURE: [u8; 3] = [0x9D, 0x01, 0x2A];
@@ -16,15 +19,8 @@ pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>>
     let find = |kind: &[u8; 4]| chunks.iter().find(|chunk| chunk.kind == *kind);
 
     let (stored, compression, motion) = if find(b"ANMF").is_some() {
-        let Some(canvas) = find(b"VP8X") else {
+        let Some(size) = read_canvas_size(reader, &chunks)? else {
             return Ok(None);
-        };
-        let Some([_, _, _, _, w1, w2, w3, h1, h2, h3]) = canvas.read_start(reader)? else {
-            return Ok(None);
-        };
-        let size = Dimensions {
-            height: u32::from_le_bytes([h1, h2, h3, 0]) + 1,
-            width: u32::from_le_bytes([w1, w2, w3, 0]) + 1,
         };
         (size, Compression::PossiblyLossless, Motion::Animated)
     } else if let Some(lossy) = find(b"VP8 ") {
@@ -63,6 +59,58 @@ pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>>
         motion,
         orientation,
     }))
+}
+
+pub fn read_animation(reader: &mut (impl Read + Seek)) -> io::Result<Option<AnimatedWebp>> {
+    let chunks = read_chunks(reader)?;
+    let Some(dimensions) = read_canvas_size(reader, &chunks)? else {
+        return Ok(None);
+    };
+    let Some(settings) = chunks.iter().find(|chunk| chunk.kind == *b"ANIM") else {
+        return Ok(None);
+    };
+    let Some([_, _, _, _, p1, p2]) = settings.read_start(reader)? else {
+        return Ok(None);
+    };
+
+    let mut frames = Vec::new();
+    let mut frame_sizes = Vec::new();
+    for chunk in chunks.iter().filter(|chunk| chunk.kind == *b"ANMF") {
+        let Some(start) = chunk.read_start(reader)? else {
+            return Ok(None);
+        };
+        let [_, _, _, _, _, _, w1, w2, w3, h1, h2, h3, d1, d2, d3] = start;
+        frames.push(u32::from_le_bytes([d1, d2, d3, 0]));
+        frame_sizes.push(size_in_animation([w1, w2, w3], [h1, h2, h3]));
+    }
+    Ok(Some(AnimatedWebp {
+        animation: Animation {
+            frames,
+            plays: u16::from_le_bytes([p1, p2]),
+        },
+        dimensions,
+        frame_sizes,
+    }))
+}
+
+fn read_canvas_size(
+    reader: &mut (impl Read + Seek),
+    chunks: &[Chunk],
+) -> io::Result<Option<Dimensions>> {
+    let Some(canvas) = chunks.iter().find(|chunk| chunk.kind == *b"VP8X") else {
+        return Ok(None);
+    };
+    let start = canvas.read_start(reader)?;
+    Ok(start
+        .map(|[_, _, _, _, w1, w2, w3, h1, h2, h3]| size_in_animation([w1, w2, w3], [h1, h2, h3])))
+}
+
+/// Animations store each side as one less than it is.
+fn size_in_animation([w1, w2, w3]: [u8; 3], [h1, h2, h3]: [u8; 3]) -> Dimensions {
+    Dimensions {
+        height: u32::from_le_bytes([h1, h2, h3, 0]) + 1,
+        width: u32::from_le_bytes([w1, w2, w3, 0]) + 1,
+    }
 }
 
 pub fn read_metadata(reader: &mut (impl Read + Seek)) -> io::Result<Vec<(MetadataKind, Vec<u8>)>> {

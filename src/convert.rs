@@ -4,13 +4,13 @@ use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
-use crate::check::{Candidate, Checked, Efficiency, Facts, FailedCheck};
+use crate::check::{Animations, Candidate, Checked, Efficiency, Facts, FailedCheck};
 use crate::cli::ImageFormat;
 use crate::exec::Exec;
 use crate::plan::{Conversion, SkipReason};
 use crate::replace::{self, Unfinished, WorkFolder};
-use crate::scan::{self, Compression, Image, ScannedFile, Stamp, Unread};
-use crate::tools::{self, ToolFailure, jxl, webp};
+use crate::scan::{self, Compression, Dimensions, Image, ScannedFile, Stamp, Unread};
+use crate::tools::{self, ToolFailure, gif, jxl, webp};
 
 mod source;
 mod tags;
@@ -80,21 +80,28 @@ fn encode_and_check(
         });
     };
 
-    let result_dimensions =
-        tools::decode(exec, format, result).map_err(|failure| failure.to_string());
+    let (animations, result_dimensions) = if image.is_animated_gif() {
+        let (animations, dimensions) =
+            read_back_animation(exec, &original.path, result, work_folder)?;
+        (Some(animations), dimensions)
+    } else {
+        (None, tools::decode(exec, format, result))
+    };
     let original_is_complete = match image {
         Image::Jpeg { .. } => scan::jpeg_reaches_end_marker(&original.path)?,
-        Image::JpegXl { .. } | Image::Png { .. } | Image::WebP { .. } => true,
+        // Reading a GIF's header already takes reading to its end.
+        Image::Gif { .. } | Image::JpegXl { .. } | Image::Png { .. } | Image::WebP { .. } => true,
     };
     let attributes_copied =
         replace::copy_attributes(&original.path, result).map_err(|error| error.to_string());
     let facts = Facts {
+        animations,
         attributes_copied,
         encoding_failure: encoded.other_failure.map(|failure| failure.to_string()),
         original_dimensions: image.dimensions(),
         original_is_complete,
         original_is_unchanged: Stamp::read(&original.path)? == original.stamp,
-        result_dimensions,
+        result_dimensions: result_dimensions.map_err(|failure| failure.to_string()),
     };
     let checked = candidate.check(facts)?;
 
@@ -144,8 +151,35 @@ fn reason_out_of_sight(
                 Ok(()) => Ok(reason_in(jpeg.path())?),
             }
         }
-        Image::JpegXl { .. } | Image::Png { .. } | Image::WebP { .. } => Ok(None),
+        Image::Gif { .. } | Image::JpegXl { .. } | Image::Png { .. } | Image::WebP { .. } => {
+            Ok(None)
+        }
     }
+}
+
+type Decoded = Result<Option<Dimensions>, ToolFailure>;
+
+fn read_back_animation(
+    exec: &impl Exec,
+    original: &Path,
+    result: &Path,
+    work_folder: &WorkFolder,
+) -> Result<(Animations, Decoded), Failure> {
+    let original = scan::gif_animation(original)?;
+    let Some(contents) = scan::animated_webp(result)? else {
+        let animations = Animations {
+            original,
+            result: None,
+        };
+        return Ok((animations, webp::decode(exec, result)));
+    };
+    let frame = work_folder.create_unfinished()?;
+    let decoded = webp::decode_animation(exec, result, &contents, frame.path());
+    let animations = Animations {
+        original,
+        result: Some(contents.animation),
+    };
+    Ok((animations, decoded))
 }
 
 struct Encoded {
@@ -161,8 +195,14 @@ fn encode_smallest(
     work_folder: &WorkFolder,
 ) -> Result<Encoded, Failure> {
     let source = Source::prepare(exec, conversion, work_folder)?;
-    match conversion.format {
-        ImageFormat::Jxl | ImageFormat::JxlLossless => smallest(
+    match (conversion.format, conversion.image) {
+        (format, Image::Gif { .. }) if conversion.becomes_webp() => smallest(
+            gif::Encoding::candidates(format),
+            |_| false,
+            |encoding, result| gif::encode_as_webp(exec, encoding, source.path(), result),
+            work_folder,
+        ),
+        (ImageFormat::Jxl | ImageFormat::JxlLossless, _) => smallest(
             jxl::Encoding::candidates(&conversion.image, conversion.format),
             jxl::Encoding::may_be_refused,
             |encoding, result| {
@@ -170,7 +210,7 @@ fn encode_smallest(
             },
             work_folder,
         ),
-        ImageFormat::Webp => smallest(
+        (ImageFormat::Webp, _) => smallest(
             &webp::Encoding::CANDIDATES,
             |_| false,
             |encoding, result| {
