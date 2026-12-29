@@ -97,7 +97,7 @@ pub fn run(
     }
 
     check_installed(exec, &jxl::TOOLS)?;
-    let work_folder = WorkFolder::open(destination.folder())?;
+    let work_folder = WorkFolder::open(destination.folder(), destination.originals())?;
     found.into_iter().for_each(send);
     let cores = thread::available_parallelism().map_or(1, usize::from);
     convert_together(plan.conversions, images_at_once(cores), |conversion| {

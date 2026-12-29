@@ -209,7 +209,7 @@ fn a_second_run_cannot_use_the_same_work_folder() {
     let folder = Folder::new();
     folder.png(DETAILED, "Holiday/beach.png");
     let holiday = folder.path("Holiday");
-    let first = WorkFolder::open(&folder.path("Holiday (converted)")).unwrap();
+    let first = WorkFolder::open(&folder.path("Holiday (converted)"), &holiday).unwrap();
 
     let second = converto(&holiday);
 
@@ -219,6 +219,19 @@ fn a_second_run_cannot_use_the_same_work_folder() {
     drop(first);
     assert_eq!(tree(folder.0.path()), ["Holiday/beach.png"]);
     assert_eq!(converto(&holiday).status.code(), Some(0));
+}
+
+#[test]
+fn the_results_of_a_private_folder_stay_private() {
+    let folder = Folder::new();
+    folder.png(DETAILED, "Holiday/private/beach.png");
+    set_mode(&folder.path("Holiday/private"), 0o700);
+
+    assert_eq!(converto(&folder.path("Holiday")).status.code(), Some(0));
+
+    let results = folder.path("Holiday (converted)/private");
+    let mode = fs::metadata(results).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700);
 }
 
 /// Runs the real tools, but holds each `cjxl` back until a number of them are running.
@@ -331,7 +344,10 @@ fn a_whole_disk_keeps_its_results_at_its_top_level_and_is_left_out_of_a_folder_a
     assert_eq!(tree(&folder.path("Holiday (converted)")), ["beach.jxl"]);
     assert_eq!(on_stick(), ["sunset.png"]);
 
-    for summary in ["1 converted", "1 because it's already converted"] {
+    for summary in [
+        "1 converted, 0 left as they were, 0 failed, 0 skipped",
+        "Skipped:\n  1 because it's already converted\n\n",
+    ] {
         let output = converto(&stick);
         assert_eq!(output.status.code(), Some(0), "{output:?}");
         assert!(text(&output.stdout).contains(summary), "{output:?}");

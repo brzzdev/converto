@@ -45,6 +45,14 @@ impl Destination {
         }
     }
 
+    #[must_use]
+    pub fn originals(&self) -> &Path {
+        match self {
+            Self::Beside(folder) => folder,
+            Self::Separate { originals, .. } => originals,
+        }
+    }
+
     fn folder_for(&self, original: &Path) -> PathBuf {
         match self {
             Self::Beside(folder) => folder.clone(),

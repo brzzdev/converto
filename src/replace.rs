@@ -3,7 +3,7 @@ mod acl;
 
 use std::fs::{self, DirBuilder, File, FileTimes, TryLockError};
 use std::io::{self, ErrorKind};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -38,29 +38,32 @@ pub struct WorkFolder {
     files_named: AtomicUsize,
     /// Locked for as long as it's open.
     _lock: File,
-    path: PathBuf,
     parent_is_new: bool,
+    path: PathBuf,
 }
 
 impl WorkFolder {
-    /// Creates a work folder, and the folder it goes in if that isn't there.
-    pub fn open(parent: &Path) -> Result<Self, WorkFolderError> {
-        let parent_is_new =
-            create_parent(parent).map_err(|source| WorkFolderError::ParentNotCreated {
+    /// Creates a work folder, and the folder it goes in if that isn't there, with the permissions
+    /// of the folder the originals are in.
+    pub fn open(parent: &Path, originals: &Path) -> Result<Self, WorkFolderError> {
+        let parent_is_new = create_folder_like(originals, parent).map_err(|source| {
+            WorkFolderError::ParentNotCreated {
                 path: parent.to_owned(),
                 source,
-            })?;
+            }
+        })?;
         let path = parent.join(WORK_FOLDER_NAME);
         match lock(parent, &path) {
             Ok(lock) => Ok(Self {
                 files_named: AtomicUsize::new(0),
                 _lock: lock,
-                path,
                 parent_is_new,
+                path,
             }),
             Err(error) => {
                 if parent_is_new {
-                    remove_if_empty(&path, parent_is_new);
+                    remove_if_empty(&path);
+                    remove_if_empty(parent);
                 }
                 Err(error)
             }
@@ -89,7 +92,10 @@ impl WorkFolder {
 impl Drop for WorkFolder {
     fn drop(&mut self) {
         let _ = fs::remove_file(self.path.join(LOCK_NAME));
-        remove_if_empty(&self.path, self.parent_is_new);
+        remove_if_empty(&self.path);
+        if let Some(parent) = self.path.parent().filter(|_| self.parent_is_new) {
+            remove_if_empty(parent);
+        }
     }
 }
 
@@ -116,7 +122,8 @@ impl Drop for Unfinished {
 /// Moves a result to its destination, creating the folders above it. Fails if anything is already
 /// there.
 #[cfg(not(target_os = "macos"))]
-pub fn put_in_place(checked: &Checked, _: &Path, destination: &Path) -> io::Result<()> {
+pub fn put_in_place(checked: &Checked, original: &Path, destination: &Path) -> io::Result<()> {
+    create_folders_above(original, destination)?;
     rename_without_overwriting(checked.result(), destination)
 }
 
@@ -126,19 +133,18 @@ pub fn put_in_place(checked: &Checked, _: &Path, destination: &Path) -> io::Resu
 /// The original's ACL is copied only after the move, because it can forbid moving or deleting.
 #[cfg(target_os = "macos")]
 pub fn put_in_place(checked: &Checked, original: &Path, destination: &Path) -> io::Result<()> {
-    let Some(acl) = Acl::read(&File::open(original)?)? else {
-        return rename_without_overwriting(checked.result(), destination);
-    };
+    let acl = Acl::read(&File::open(original)?)?;
+    create_folders_above(original, destination)?;
     rename_without_overwriting(checked.result(), destination)?;
+    let Some(acl) = acl else {
+        return Ok(());
+    };
     acl.write(destination).inspect_err(|_| {
         let _ = fs::remove_file(destination);
     })
 }
 
 fn rename_without_overwriting(result: &Path, destination: &Path) -> io::Result<()> {
-    if let Some(folder) = destination.parent() {
-        fs::create_dir_all(folder)?;
-    }
     match renameat_with(CWD, result, CWD, destination, RenameFlags::NOREPLACE) {
         Ok(()) => Ok(()),
         Err(error) if is_unsupported(error) => rename_over_placeholder(result, destination),
@@ -164,12 +170,29 @@ fn check_writable(folder: &Path) -> io::Result<()> {
     Ok(access(folder, Access::WRITE_OK | Access::EXEC_OK)?)
 }
 
-/// Creates a folder if there isn't one, and gives whether it did.
-fn create_parent(path: &Path) -> io::Result<bool> {
-    if path.is_dir() {
+/// Creates the folders above a result, each with the permissions of the one above its original.
+fn create_folders_above(original: &Path, result: &Path) -> io::Result<()> {
+    let (Some(originals), Some(results)) = (original.parent(), result.parent()) else {
+        return Ok(());
+    };
+    if results.is_dir() {
+        return Ok(());
+    }
+    create_folders_above(originals, results)?;
+    create_folder_like(originals, results).map(|_| ())
+}
+
+/// Creates a folder that only its original's readers can read, and gives whether it wasn't there.
+fn create_folder_like(original: &Path, folder: &Path) -> io::Result<bool> {
+    if folder.is_dir() {
         return Ok(false);
     }
-    fs::create_dir(path).map(|()| true)
+    let mode = fs::metadata(original)?.permissions().mode() | PRIVATE_FOLDER;
+    match DirBuilder::new().mode(mode).create(folder) {
+        // Another conversion or run got there first.
+        Err(error) if error.kind() == ErrorKind::AlreadyExists && folder.is_dir() => Ok(false),
+        other => other.map(|()| true),
+    }
 }
 
 fn lock(parent: &Path, work_folder: &Path) -> Result<File, WorkFolderError> {
@@ -193,29 +216,30 @@ fn lock(parent: &Path, work_folder: &Path) -> Result<File, WorkFolderError> {
             ErrorKind::NotFound => in_use(),
             _ => unusable(error),
         })?;
+    let locked = lock.metadata().map_err(unusable)?;
+    if locked.len() > 0 {
+        let source = io::Error::other(format!("its file “{LOCK_NAME}” isn't converto's"));
+        return Err(unusable(source));
+    }
     lock.try_lock().map_err(|error| match error {
         TryLockError::Error(error) => {
             // This disk has no locks, so no other run can be using the folder.
             let _ = fs::remove_file(&path);
-            let _ = fs::remove_dir(work_folder);
+            remove_if_empty(work_folder);
             unusable(error)
         }
         TryLockError::WouldBlock => in_use(),
     })?;
 
     // A run deletes the lock as it ends, and holding a deleted one keeps nobody out.
-    let locked = lock.metadata().map_err(unusable)?;
     match fs::metadata(&path) {
         Ok(current) if (current.dev(), current.ino()) == (locked.dev(), locked.ino()) => Ok(lock),
         _ => Err(in_use()),
     }
 }
 
-fn remove_if_empty(work_folder: &Path, parent_is_new: bool) {
-    let _ = fs::remove_dir(work_folder);
-    if let Some(parent) = work_folder.parent().filter(|_| parent_is_new) {
-        let _ = fs::remove_dir(parent);
-    }
+fn remove_if_empty(folder: &Path) {
+    let _ = fs::remove_dir(folder);
 }
 
 fn create_folder(path: &Path) -> io::Result<()> {
