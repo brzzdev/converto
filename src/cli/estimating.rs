@@ -90,6 +90,10 @@ impl Estimating {
             }
             None => "These images take too long to try, so there's no estimate.".to_owned(),
             Some(_) if still.files == 0 => "There's no estimate for animations.".to_owned(),
+            Some(estimates) if estimates.savings.is_empty() => {
+                "The images that were tried save such different amounts that there's no estimate."
+                    .to_owned()
+            }
             Some(estimates) if estimates.are_rough => {
                 let from = if still.files == 1 {
                     "only one image"

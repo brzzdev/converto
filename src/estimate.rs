@@ -12,6 +12,11 @@ const PERCENT: u64 = WHOLE / 100;
 /// How far an estimate may always be out, whatever the savings that were measured say.
 const SMALLEST_MARGIN: u64 = 5 * PERCENT;
 const ROUNDED_TO: u64 = 5 * PERCENT;
+/// The most points between the ends of a range that still says something. One that's wider can't tell
+/// a format that saves a lot from one that saves little.
+const WIDEST: u64 = 40 * PERCENT;
+/// The most that counts as little. A range as narrow as they come reaches no higher if it starts at 0.
+const LITTLE: u64 = 10 * PERCENT;
 /// Fewer measured files than this give only a rough estimate.
 const FEWEST_FOR_CONFIDENCE: usize = 5;
 /// Draws in a row that give no new file, after which the rest hold too few bytes to matter.
@@ -24,7 +29,8 @@ pub struct Estimates {
     pub animations: Tally,
     /// Whether too few files were measured to say more than roughly.
     pub are_rough: bool,
-    /// Nothing if there were only animations.
+    /// Leaves out any format whose saving could be almost anything, and has none at all if there were
+    /// only animations.
     pub savings: Vec<(ImageFormat, Saving)>,
 }
 
@@ -47,20 +53,24 @@ pub enum Saving {
 }
 
 impl Saving {
-    /// Rounds a saving that may be out by a margin, on images of a size in all.
-    fn new(saving: u64, margin: u64, bytes: u64) -> Self {
+    /// Rounds a saving that may be out by a margin, on images of a size in all. Gives nothing if that
+    /// leaves too wide a range to be useful.
+    fn new(saving: u64, margin: u64, bytes: u64) -> Option<Self> {
         let margin = margin.max(SMALLEST_MARGIN);
         let rounded = |share: u64| (share + ROUNDED_TO / 2) / ROUNDED_TO * ROUNDED_TO;
         let least = rounded(saving.saturating_sub(margin));
         let most = rounded(saving + margin).min(WHOLE);
-        if least == 0 {
-            return Self::LittleOrNothing;
+        if most - least > WIDEST {
+            return None;
+        }
+        if least == 0 && most <= LITTLE {
+            return Some(Self::LittleOrNothing);
         }
         let left_after = |saving| bytes_in_share(bytes, WHOLE - saving);
-        Self::Range {
+        Some(Self::Range {
             percent: least / PERCENT..=most / PERCENT,
             size: left_after(most)..=left_after(least),
-        }
+        })
     }
 }
 
@@ -148,7 +158,7 @@ impl Draws {
         if files < 2 && !has_everything {
             return None;
         }
-        let savings = formats.iter().enumerate().map(|(number, &format)| {
+        let savings = formats.iter().enumerate().filter_map(|(number, &format)| {
             let (saving, margin) = if has_everything {
                 let saved = measured.iter().map(|(&file, savings)| {
                     let start = file.checked_sub(1).map_or(0, |before| self.ends[before]);
@@ -159,7 +169,7 @@ impl Draws {
                 let savings = counted.iter().map(|(_, savings)| savings[number]);
                 mean_and_margin(&savings.collect::<Vec<_>>())
             };
-            (format, Saving::new(saving, margin, bytes))
+            Some((format, Saving::new(saving, margin, bytes)?))
         });
         Some(Estimates {
             animations: Tally::default(),
@@ -190,17 +200,20 @@ mod tests {
     }
 
     #[test]
-    fn a_range_is_rounded_to_5_percent_and_reaches_at_least_5_points_either_way() {
+    fn a_range_is_rounded_to_5_percent_and_left_out_if_it_is_too_wide() {
         for (saving, margin, expected) in [
-            (80, 0, range(75..=85, 150..=250)),
-            (78, 1, range(75..=85, 150..=250)),
-            (77, 1, range(70..=80, 200..=300)),
-            (50, 12, range(40..=60, 400..=600)),
-            (96, 0, range(90..=100, 0..=100)),
-            (8, 0, range(5..=15, 850..=950)),
-            (7, 0, Saving::LittleOrNothing),
-            (0, 0, Saving::LittleOrNothing),
-            (30, 29, Saving::LittleOrNothing),
+            (80, 0, Some(range(75..=85, 150..=250))),
+            (78, 1, Some(range(75..=85, 150..=250))),
+            (77, 1, Some(range(70..=80, 200..=300))),
+            (50, 12, Some(range(40..=60, 400..=600))),
+            (96, 0, Some(range(90..=100, 0..=100))),
+            (8, 0, Some(range(5..=15, 850..=950))),
+            (7, 0, Some(Saving::LittleOrNothing)),
+            (0, 0, Some(Saving::LittleOrNothing)),
+            (12, 12, Some(range(0..=25, 750..=1000))),
+            (50, 20, Some(range(30..=70, 300..=700))),
+            (50, 23, None),
+            (30, 29, None),
         ] {
             let range = Saving::new(saving * PERCENT, margin * PERCENT, 1000);
             assert_eq!(range, expected, "{saving} ± {margin}");

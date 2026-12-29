@@ -219,7 +219,10 @@ fn each_original_goes_to_the_trash_and_its_result_takes_its_place() {
     );
     let size: usize = trashed.iter().map(Vec::len).sum();
     let summary = summary(events);
-    let freed = format!("Empty the Trash to free {} kB.", size / 1000);
+    let freed = format!(
+        "Check the results, then empty the Trash to free {} kB.",
+        size / 1000
+    );
     assert!(summary.contains(&freed), "{summary}");
     assert_eq!(fs::read(unrelated).unwrap(), b"someone else's");
 }
@@ -1061,7 +1064,7 @@ fn if_neither_copy_will_go_back_both_stay_and_the_summary_says_where() {
         }
         assert!(!summary.contains("left as it was"), "{summary}");
         assert!(!summary.contains("left as they were"), "{summary}");
-        assert!(!summary.contains("Empty the Trash"), "{summary}");
+        assert!(!summary.contains("then empty the Trash"), "{summary}");
         let warns = summary.contains("take out any originals of the files that failed");
         assert_eq!(warns, summary.contains("1  converted"), "{summary}");
 
@@ -1594,7 +1597,10 @@ fn originals_on_another_disk_go_to_its_own_trash_and_a_locked_one_stays_put() {
     assert_eq!(fs::read(trashed).unwrap(), beach);
     let summary = text(&ended.stdout);
     assert!(summary.contains("  locked.png: it couldn't be moved to the Trash"));
-    assert!(summary.contains("Empty the Trash to free"), "{summary}");
+    assert!(
+        summary.contains("then empty the Trash to free"),
+        "{summary}"
+    );
 }
 
 #[cfg(target_os = "macos")]
