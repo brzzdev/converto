@@ -3,7 +3,7 @@ use std::fs::{File, TryLockError};
 use std::io::{self, ErrorKind};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -13,19 +13,25 @@ use objc2_foundation::{
 };
 
 use super::{Opened, Trash};
+use crate::exec::{Exec, Installed};
 
 /// macOS sometimes can't find the Trash's folder while another file is being moved there.
 const TRIES: usize = 5;
+/// How long to wait for another run that's using the Trash.
+const PATIENCE: Duration = Duration::from_secs(10);
 
 pub struct SystemTrash {
+    commands: Arc<Installed>,
     /// Files of one run wait here for as long as it takes, so that only another run can hold them up.
     queue: Mutex<()>,
 }
 
 impl SystemTrash {
+    /// Waits for its turn no longer than until `commands` are interrupted.
     #[must_use]
-    pub fn new(_: Option<&Path>, _: Option<OsString>) -> Self {
+    pub fn new(commands: Arc<Installed>, _: Option<&Path>, _: Option<OsString>) -> Self {
         Self {
+            commands,
             queue: Mutex::new(()),
         }
     }
@@ -55,7 +61,8 @@ impl Trash for SystemTrash {
             let mut trashed = None;
             let take_turn = || {
                 let queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-                Ok((queue, wait_for_other_runs()?))
+                let shared = File::open(private_folder()?)?;
+                Ok((queue, wait_for_other_runs(shared, &self.commands)?))
             };
             put_in_turn(original, take_turn, || {
                 NSFileManager::defaultManager()
@@ -100,13 +107,14 @@ fn put_in_turn<T>(
 
 /// Waits until no other run is using the Trash. macOS names a trashed file after the time, and
 /// overwrites one that another process trashed under the same name in the same millisecond.
-fn wait_for_other_runs() -> io::Result<File> {
-    const PATIENCE: Duration = Duration::from_secs(10);
+fn wait_for_other_runs(shared: File, commands: &Installed) -> io::Result<File> {
     const PAUSE: Duration = Duration::from_millis(1);
 
-    let shared = File::open(private_folder()?)?;
     let deadline = Instant::now() + PATIENCE;
     loop {
+        if commands.interruption().is_some() {
+            return Err(io::Error::other("the run was interrupted"));
+        }
         match shared.try_lock() {
             Ok(()) => return Ok(shared),
             Err(TryLockError::Error(error)) => return Err(error),
@@ -138,6 +146,23 @@ mod tests {
     use std::fs;
 
     use super::*;
+    use crate::exec::Interruption;
+
+    #[test]
+    fn an_interrupted_run_neither_waits_for_its_turn_nor_takes_it() {
+        let folder = tempfile::tempdir().unwrap();
+        let open = || File::open(folder.path()).unwrap();
+        let commands = Installed::default();
+        commands.interrupt(Interruption::CtrlC);
+        let start = Instant::now();
+
+        assert!(wait_for_other_runs(open(), &commands).is_err());
+
+        let other_run = open();
+        other_run.lock().unwrap();
+        assert!(wait_for_other_runs(open(), &commands).is_err());
+        assert!(start.elapsed() < PATIENCE);
+    }
 
     #[test]
     fn a_version_saved_or_linked_to_while_waiting_or_between_tries_is_never_moved() {

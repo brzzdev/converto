@@ -5,7 +5,7 @@ use std::ops::ControlFlow;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::{Mutex, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 
 use clap::Parser;
 use converto::cli::Cli;
@@ -897,7 +897,7 @@ impl Exec for Watched {
                 .get_args()
                 .last()
                 .is_some_and(|last| Path::new(last).is_absolute());
-        let ending = Installed.run(command, on_output)?;
+        let ending = Installed::default().run(command, on_output)?;
         if writes_a_result {
             self.encodes.lock().unwrap().push(ending.clone());
         }
@@ -946,7 +946,7 @@ fn a_video_that_would_not_shrink_enough_is_given_up_on_early() {
 
         converto::run::run(
             &exec,
-            &SystemTrash::new(None, None),
+            &SystemTrash::new(Arc::default(), None, None),
             &cli.target,
             None,
             cli.choices().unwrap(),
@@ -960,7 +960,7 @@ fn a_video_that_would_not_shrink_enough_is_given_up_on_early() {
         let is_as_expected = match outcome {
             Outcome::Converted { .. } => converts,
             Outcome::Dropped { .. } => !converts,
-            Outcome::Failed(_) | Outcome::Skipped(_) => false,
+            _ => false,
         };
         assert!(is_as_expected, "{name}: {outcome:?}");
         assert_eq!(*exec.encodes.lock().unwrap(), encodes, "{name}");

@@ -4,7 +4,7 @@ use std::ops::ControlFlow;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, SystemTime};
 
 use clap::Parser;
@@ -1492,7 +1492,7 @@ impl<F: Fn(&Path) + Sync> Exec for DamagedAfterEncoding<F> {
                     .iter()
                     .any(|tool| command.get_program() == *tool)
             });
-        let ending = Installed.run(command, on_output)?;
+        let ending = Installed::default().run(command, on_output)?;
         if let Some(result) = result {
             self.0(&result);
         }
@@ -1515,7 +1515,7 @@ impl Exec for LinkedBeforeEncoding<'_> {
         if !self.link.exists() {
             fs::hard_link(self.original, self.link)?;
         }
-        Installed.run(command, on_output)
+        Installed::default().run(command, on_output)
     }
 }
 
@@ -1537,7 +1537,7 @@ impl Exec for Reports {
                 errors: String::new(),
             });
         }
-        Installed.run(command, on_output)
+        Installed::default().run(command, on_output)
     }
 }
 
@@ -1559,7 +1559,7 @@ impl Exec for WithoutHeicDecoder {
                 errors: String::new(),
             });
         }
-        Installed.run(command, on_output)
+        Installed::default().run(command, on_output)
     }
 }
 
@@ -1573,7 +1573,7 @@ fn run_to(format: &str, exec: &impl Exec, original: &Path) -> Result<Outcome, Ru
     let (events, received) = mpsc::channel();
     converto::run::run(
         exec,
-        &SystemTrash::new(None, None),
+        &SystemTrash::new(Arc::default(), None, None),
         &cli.target,
         None,
         cli.choices().unwrap(),
@@ -1581,7 +1581,7 @@ fn run_to(format: &str, exec: &impl Exec, original: &Path) -> Result<Outcome, Ru
     )?;
     match received.recv().unwrap() {
         Event::Ended { outcome, .. } => Ok(outcome),
-        Event::FolderScanned(_) => panic!("the target is a file"),
+        event => panic!("{event:?}"),
     }
 }
 

@@ -32,6 +32,8 @@ pub enum Outcome {
         original_size: u64,
     },
     Failed(Failure),
+    /// Left unfinished by an interruption, even if it also hit an error.
+    NotReached,
     Skipped(SkipReason),
 }
 
@@ -132,12 +134,12 @@ fn encode_and_check(
     let checked = candidate.check(facts)?;
 
     put_in_place(
+        exec,
         trash,
         &checked,
         encoded.file,
         &opened,
         destination,
-        encoded.size,
         SideEffects::default(),
     )
 }
@@ -171,15 +173,20 @@ fn finish_writing(
 }
 
 /// Puts a result in the place its original leaves for the Trash, or else beside or apart from it.
+/// Changes nothing if the run has been interrupted.
 fn put_in_place(
+    exec: &impl Exec,
     trash: Option<&impl Trash>,
     checked: &Checked,
     file: Unfinished,
     original: &Opened,
     destination: PathBuf,
-    result_size: u64,
     side_effects: SideEffects,
 ) -> Result<Outcome, Failure> {
+    if exec.interruption().is_some() {
+        return Ok(Outcome::NotReached);
+    }
+    let result_size = fs::metadata(checked.result())?.len();
     let original_place = if let Some(trash) = trash {
         replace::replace(trash, checked, file, original, &destination)?;
         OriginalPlace::Trash

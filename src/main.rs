@@ -1,12 +1,12 @@
 use std::env;
 use std::io;
 use std::process::ExitCode;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::thread;
 
 use clap::Parser;
 use converto::cli::Cli;
-use converto::exec::Installed;
+use converto::exec::{Exec, Installed, Signals};
 use converto::replace::SystemTrash;
 use converto::report::summarise;
 use converto::run::{RunError, run};
@@ -18,16 +18,27 @@ const WRONG_COMMAND: u8 = 2;
 const SOME_FILES_FAILED: u8 = 3;
 
 fn main() -> ExitCode {
+    let signals = Signals::hold_back();
     let cli = Cli::parse();
     let choices = cli.choices().unwrap_or_else(|error| error.exit());
 
+    let commands = Arc::new(Installed::default());
+    thread::spawn({
+        let commands = Arc::clone(&commands);
+        move || signals.pass_to(&commands)
+    });
+
     let home = env::home_dir();
-    let trash = SystemTrash::new(home.as_deref(), env::var_os("XDG_DATA_HOME"));
+    let trash = SystemTrash::new(
+        Arc::clone(&commands),
+        home.as_deref(),
+        env::var_os("XDG_DATA_HOME"),
+    );
     let (events, received) = mpsc::channel();
     let (ended, summarised) = thread::scope(|scope| {
         let summary = scope.spawn(|| summarise(received, &mut io::stdout()));
         let ended = run(
-            &Installed,
+            &*commands,
             &trash,
             &cli.target,
             home.as_deref(),
@@ -38,6 +49,9 @@ fn main() -> ExitCode {
         (ended, summary.join().expect("reporting doesn't panic"))
     });
 
+    if let Some(interruption) = commands.interruption() {
+        interruption.end_process();
+    }
     if let Err(error) = ended {
         eprintln!("error: {error}");
         return ExitCode::from(match error {

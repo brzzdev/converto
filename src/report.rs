@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 
 use crate::convert::{Failure, OriginalPlace, Outcome, SideEffects};
+use crate::exec::Interruption;
 use crate::plan::SkipReason;
 use crate::replace::{Displaced, ReplaceError};
 use crate::run::{Event, FoundFolder};
@@ -20,10 +21,12 @@ pub struct Totals {
 pub fn summarise(events: Receiver<Event>, output: &mut impl Write) -> io::Result<Totals> {
     let mut folder = None;
     let mut ended = Vec::new();
+    let mut interruption = None;
     for event in events {
         match event {
             Event::Ended { outcome, path } => ended.push((path, outcome)),
             Event::FolderScanned(found) => folder = Some(found),
+            Event::Interrupted(cause) => interruption = Some(cause),
         }
     }
 
@@ -34,11 +37,18 @@ pub fn summarise(events: Receiver<Event>, output: &mut impl Write) -> io::Result
             .count(),
     };
     if let Some(folder) = folder {
-        FolderSummary::new(&folder, ended).write(output)?;
+        let summary = FolderSummary::new(&folder, ended);
+        summary.write(output)?;
+        if summary.not_reached > 0 {
+            writeln!(output, "{}", running_again(interruption, "folder"))?;
+        }
         return Ok(totals);
     }
     for (path, outcome) in ended {
         writeln!(output, "{}", describe(&path, &outcome))?;
+        if matches!(outcome, Outcome::NotReached) {
+            writeln!(output, "{}", running_again(interruption, "file"))?;
+        }
     }
     Ok(totals)
 }
@@ -51,6 +61,7 @@ struct FolderSummary<'a> {
     failed: Vec<(PathBuf, Failure)>,
     folder: &'a FoundFolder,
     lost_hidden_data: usize,
+    not_reached: usize,
     original_size: u64,
     result_size: u64,
     skipped: BTreeMap<SkipReason, usize>,
@@ -67,6 +78,7 @@ impl<'a> FolderSummary<'a> {
             failed: Vec::new(),
             folder,
             lost_hidden_data: 0,
+            not_reached: 0,
             original_size: 0,
             result_size: 0,
             skipped: BTreeMap::new(),
@@ -95,6 +107,7 @@ impl<'a> FolderSummary<'a> {
                     summary.displaced.push((path, displaced));
                 }
                 Outcome::Failed(failure) => summary.failed.push((path, failure)),
+                Outcome::NotReached => summary.not_reached += 1,
                 Outcome::Skipped(reason) => *summary.skipped.entry(reason).or_default() += 1,
             }
         }
@@ -186,7 +199,7 @@ impl<'a> FolderSummary<'a> {
     fn write_totals(&self, output: &mut impl Write) -> io::Result<()> {
         let skipped: usize = self.skipped.values().sum();
         let failed = self.displaced.len() + self.failed.len();
-        let tried = self.converted + self.dropped.len() + failed;
+        let tried = self.converted + self.dropped.len() + failed + self.not_reached;
         if tried + skipped == 0 {
             return writeln!(output, "No {} here.", self.kinds());
         }
@@ -227,12 +240,16 @@ impl<'a> FolderSummary<'a> {
             let videos = videos(self.became_mkv);
             writeln!(output, "{videos} became {MKV}.")?;
         }
-        writeln!(
+        write!(
             output,
-            "{} converted, {} left as they were, {failed} failed, {skipped} skipped.",
+            "{} converted, {} left as they were, {failed} failed, {skipped} skipped",
             self.converted,
             self.dropped.len(),
-        )
+        )?;
+        if self.not_reached > 0 {
+            write!(output, ", {} not reached", self.not_reached)?;
+        }
+        writeln!(output, ".")
     }
 
     fn kinds(&self) -> &'static str {
@@ -249,6 +266,17 @@ impl<'a> FolderSummary<'a> {
             .unwrap_or(path)
             .display()
     }
+}
+
+/// Says how to finish an interrupted run, and what ended it if that wasn't Ctrl+C.
+fn running_again(interruption: Option<Interruption>, target: &str) -> String {
+    let again = format!("Run converto on this {target} again to do the rest.");
+    let cause = match interruption {
+        Some(Interruption::AskedToQuit) => "converto was asked to quit",
+        Some(Interruption::TerminalClosed) => "the terminal was closed",
+        Some(Interruption::CtrlC) | None => return again,
+    };
+    format!("Stopped early, because {cause}. {again}")
 }
 
 fn videos(count: usize) -> String {
@@ -315,6 +343,7 @@ fn describe(path: &Path, outcome: &Outcome) -> String {
         Outcome::Failed(failure) => {
             format!("{name} failed, and was left as it was: {failure}.\nNothing saved.")
         }
+        Outcome::NotReached => format!("{name} wasn't reached, and was left as it was."),
         Outcome::Skipped(reason) => format!("{name} was skipped: {reason}.\nNothing saved."),
     }
 }
