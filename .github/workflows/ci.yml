@@ -10,9 +10,14 @@ on:
 permissions:
   contents: read
 
-# The run ID gives every run outside a pull request a group of its own, so nothing cancels it.
+# A push to a pull request or to `main` replaces its older run. The run ID gives every other run a group
+# of its own, so nothing cancels it. Re-running an old `main` run is one of those, so it can't replace the
+# newest.
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  group: >-
+    ci-${{ github.event.pull_request.number
+    || github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == 1 && 'main'
+    || github.run_id }}
   cancel-in-progress: true
 
 jobs:
