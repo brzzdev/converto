@@ -40,7 +40,7 @@ fn add(command: &mut String, flag: &str, value: Option<impl ValueEnum>) {
 }
 
 /// Quotes a path only if it needs it.
-fn quoted(path: &OsStr) -> String {
+pub fn quoted(path: &OsStr) -> String {
     let is_plain = |byte: &u8| byte.is_ascii_alphanumeric() || b"%+,-./:@_".contains(byte);
     // It would be taken for a flag otherwise.
     let current = if path.as_bytes().starts_with(b"-") {

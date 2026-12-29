@@ -12,6 +12,7 @@ pub(crate) mod estimating;
 mod page;
 mod questions;
 
+pub(crate) use command::quoted;
 pub use conversation::Conversation;
 
 #[derive(Debug, Parser)]

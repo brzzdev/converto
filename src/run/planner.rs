@@ -80,8 +80,8 @@ pub struct Planner<'e, 'f, E> {
     at_once: usize,
     pub exec: &'e E,
     files: &'f [ScannedFile],
-    /// Files that are, or could be, half of a Live Photo.
-    live_photos: BTreeMap<PathBuf, SkipReason>,
+    /// Files that are, or could be, half of a Live Photo, and any that a repair waits for.
+    left_alone: BTreeMap<PathBuf, SkipReason>,
     tools: &'f Toolbox<'e, E>,
     /// What each video holds, or nothing if it can't be read.
     videos: RefCell<HashMap<PathBuf, Option<Video>>>,
@@ -94,17 +94,25 @@ impl<'e, 'f, E: Exec> Planner<'e, 'f, E> {
             at_once,
             exec,
             files,
-            live_photos: live_photos::find(exec, files, at_once),
+            left_alone: live_photos::find(exec, files, at_once),
             tools,
             videos: RefCell::default(),
         }
+    }
+
+    /// Leaves out files that a repair still needs as they are.
+    pub fn without(mut self, awaiting_repair: impl IntoIterator<Item = PathBuf>) -> Self {
+        let files = awaiting_repair.into_iter();
+        self.left_alone
+            .extend(files.map(|file| (file, SkipReason::AwaitsRepair)));
+        self
     }
 
     /// Plans every file around some names. Videos can be read only once their readers have been
     /// checked.
     pub fn plan(&self, choices: Choices, destination: &Destination, taken: &Taken) -> Plan {
         self.read_videos(&self.videos(choices, destination));
-        let mut left_alone = self.live_photos.clone();
+        let mut left_alone = self.left_alone.clone();
         // One may have gone to the cloud since the scan, such as while a question was open.
         let videos = self.videos(choices, destination).into_iter();
         left_alone.extend(videos.filter_map(|video| {
@@ -141,7 +149,7 @@ impl<'e, 'f, E: Exec> Planner<'e, 'f, E> {
     pub fn videos(&self, choices: Choices, destination: &Destination) -> Vec<&'f ScannedFile> {
         self.files
             .iter()
-            .filter(|file| !self.live_photos.contains_key(&file.path))
+            .filter(|file| !self.left_alone.contains_key(&file.path))
             .filter(|file| would_read_video(file, choices, destination))
             .collect()
     }
@@ -151,7 +159,7 @@ impl<'e, 'f, E: Exec> Planner<'e, 'f, E> {
     pub fn videos_in_cloud(&self, choices: Choices) -> impl Iterator<Item = &'f ScannedFile> {
         self.files
             .iter()
-            .filter(|file| !self.live_photos.contains_key(&file.path))
+            .filter(|file| !self.left_alone.contains_key(&file.path))
             .filter(move |file| kind_to_download(file, choices) == Some(Kind::Video))
     }
 

@@ -229,6 +229,8 @@ pub enum SkipReason {
     AlreadyLossy,
     #[error("it's animated, and the animation would be lost")]
     Animated,
+    #[error("an earlier run's repair of it has to wait for a download")]
+    AwaitsRepair,
     #[error("its audio is in a format that converto can't copy")]
     AudioFormat,
     #[error("its audio changes its format partway, which a copy can't follow")]

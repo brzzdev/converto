@@ -3,11 +3,11 @@ use std::path::Path;
 use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
-use crate::cli::Choices;
+use crate::cli::{Choices, quoted};
 use crate::convert::{Failure, Outcome};
 use crate::exec::Interruption;
 use crate::offer::{Found, LowSpace, Tally};
-use crate::replace::{InTrash, LeftBehind, Repair};
+use crate::replace::{InTrash, LeftBehind, Repair, WaitingRepair};
 use crate::run::{Event, FoundFolder};
 use crate::scan::Kind;
 use crate::terminal::Clock;
@@ -81,7 +81,7 @@ pub fn summarise(
                     InTrash::OnlyGoodCopy => trash_risk.may_have_only_copy = true,
                     InTrash::SameFile => trash_risk.may_share_original = true,
                 }
-                notice(&describe_repair(&repair));
+                notice(&on_one_line(describe_repair(&repair), repair.waiting()));
             }
             Event::Found(found) => notice(&format!("{}.", describe_found(&found))),
             Event::SpaceIsLow(low) => notice(&describe_low_space(&low)),
@@ -153,7 +153,7 @@ const fn before_emptying_trash(in_trash: InTrash) -> &'static str {
     }
 }
 
-/// Says what a run would repair first.
+/// Says what a run would repair first. What [`download_command`] gives belongs after it.
 #[must_use]
 pub fn describe_left_behind(left: &LeftBehind) -> String {
     printable(&match left {
@@ -177,6 +177,7 @@ pub fn describe_left_behind(left: &LeftBehind) -> String {
             "An earlier run left something in {}, and a real run couldn't repair that.",
             work_folder.display()
         ),
+        LeftBehind::Waiting(waiting) => describe_waiting(waiting),
         LeftBehind::WorkFolder(work_folder) => format!(
             "An earlier run left something in {}. A real run would clear what it can of that \
              before anything else.",
@@ -259,7 +260,43 @@ pub fn describe_repair(repair: &Repair) -> String {
             original.display(),
             file_name(result)
         ),
+        Repair::Waiting(waiting) => describe_waiting(waiting),
     }
+}
+
+/// Writes a command that downloads the file a repair waits for, if it's in iCloud Drive.
+#[must_use]
+pub fn download_command(waiting: &WaitingRepair) -> String {
+    format!("brctl download {}", quoted(waiting.file.as_os_str()))
+}
+
+fn on_one_line(text: String, waiting: Option<&WaitingRepair>) -> String {
+    match waiting {
+        Some(waiting) => format!("{text} {}", download_command(waiting)),
+        None => text,
+    }
+}
+
+fn describe_waiting(waiting: &WaitingRepair) -> String {
+    let problem = waiting.original().map_or_else(
+        || "An earlier run left something that".to_owned(),
+        |original| {
+            format!(
+                "An earlier run ended while replacing {}, which",
+                original.display()
+            )
+        },
+    );
+    let and_trash = match waiting.in_trash {
+        InTrash::Nothing => "",
+        InTrash::OnlyGoodCopy | InTrash::SameFile => ", and don't empty the Trash",
+    };
+    format!(
+        "{problem} can't be repaired yet, because {} is only in the cloud. Download that file, \
+         then run converto again. Until then, leave the work folder as it is{and_trash}. If the \
+         file is in iCloud Drive, this downloads it:",
+        waiting.file.display()
+    )
 }
 
 fn file_name(path: &Path) -> String {
