@@ -75,7 +75,7 @@ impl Folder {
     }
 
     /// Makes an ICC profile for colours that are named as `cjxl` does.
-    fn profile(&self, colours: &str) -> Vec<u8> {
+    pub fn profile(&self, colours: &str) -> Vec<u8> {
         let grey = colours.starts_with("Gra");
         let format = if grey { "gray" } else { "rgb24" };
         let white = format!("color=white:s=64x64,format={format}");
@@ -169,7 +169,7 @@ impl Decoded {
 }
 
 /// EXIF data with a camera's make and a rotation tag.
-fn exif(orientation: u8) -> Vec<u8> {
+pub fn exif(orientation: u8) -> Vec<u8> {
     let mut tiff = b"MM\0*\0\0\0\x08\0\x02\
         \x01\x0F\0\x02\0\0\0\x04Abc\0\
         \x01\x12\0\x03\0\0\0\x01\0?\0\0\
@@ -206,7 +206,7 @@ fn metadata(result: &Path, kind: &str) -> Vec<u8> {
         .to_vec()
 }
 
-fn jpeg_segment(marker: u8, contents: &[&[u8]]) -> Vec<u8> {
+pub fn jpeg_segment(marker: u8, contents: &[&[u8]]) -> Vec<u8> {
     let contents = contents.concat();
     let length = u16::try_from(contents.len() + 2).unwrap();
     [&[0xFF, marker], &length.to_be_bytes()[..], &contents].concat()
@@ -247,7 +247,7 @@ fn png_chunk(kind: &[u8], contents: &[u8]) -> Vec<u8> {
 }
 
 /// Inserts a chunk just after a PNG's header.
-fn insert_png_chunk(png: &Path, kind: &[u8], contents: &[u8]) {
+pub fn insert_png_chunk(png: &Path, kind: &[u8], contents: &[u8]) {
     const END_OF_HEADER: usize = 33;
     let chunk = png_chunk(kind, contents);
     let mut bytes = fs::read(png).unwrap();
@@ -331,12 +331,12 @@ fn grey_profile_segment() -> Vec<u8> {
 }
 
 /// Holds an ICC profile as a JPEG does.
-fn profile_segment(profile: &[u8]) -> Vec<u8> {
+pub fn profile_segment(profile: &[u8]) -> Vec<u8> {
     jpeg_segment(0xE2, &[b"ICC_PROFILE\0\x01\x01", profile])
 }
 
 /// Holds an ICC profile as a PNG does.
-fn png_profile(profile: &[u8]) -> Vec<u8> {
+pub fn png_profile(profile: &[u8]) -> Vec<u8> {
     [b"profile\0\0", &zlib(profile)[..]].concat()
 }
 
@@ -1673,7 +1673,7 @@ fn write_photos_with_gamma(folder: &Folder) {
 }
 
 /// Hides a profile's numbers for its colours, which would count instead of its curve.
-fn leave_out_numbers(profile: &mut [u8]) {
+pub fn leave_out_numbers(profile: &mut [u8]) {
     let mut parts = profile.windows(4);
     let name = parts.position(|part| part == b"cicp").unwrap();
     profile[name..][..4].copy_from_slice(b"none");

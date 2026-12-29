@@ -281,8 +281,7 @@ fn read_output(exec: &impl Exec, tool: Tool, flag: &str) -> Result<String, ToolE
     }
 }
 
-/// Passes over what a tool prints if it succeeds. That's about metadata that other programs can't read
-/// or don't need either, or about damage that's found when a video's frames or a result are checked.
+/// Passes over what a tool prints if it succeeds. [`run_without_errors`] is for when that means damage.
 fn run(
     exec: &impl Exec,
     tool: Tool,

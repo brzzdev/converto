@@ -42,11 +42,12 @@ fn create(format: &str, image: &Path) {
     /// `EX_USAGE` in `sysexits.h`.
     const USAGE_ERROR: i32 = 64;
 
-    let mut create = Command::new("diskutil");
-    create
-        .args(["image", "create", "blank", "--size", "20m", "--fs", format])
-        .args(["--volumeName", "Photos"]);
-    let output = output_of(create.arg(image));
+    let output = output_of(
+        Command::new("diskutil")
+            .args(["image", "create", "blank", "--size", "20m", "--fs", format])
+            .args(["--volumeName", "Photos"])
+            .arg(image),
+    );
     if output.status.code() == Some(USAGE_ERROR) {
         create_on_macos_15(format, image);
         return;
@@ -59,11 +60,12 @@ fn create(format: &str, image: &Path) {
 fn create_on_macos_15(format: &str, image: &Path) {
     let start = Instant::now();
     loop {
-        let mut create = Command::new("hdiutil");
-        create
-            .args(["create", "-size", "20m", "-fs", format])
-            .args(["-volname", "Photos"]);
-        let output = output_of(create.arg(image));
+        let output = output_of(
+            Command::new("hdiutil")
+                .args(["create", "-size", "20m", "-fs", format])
+                .args(["-volname", "Photos"])
+                .arg(image),
+        );
         if output.status.success() {
             return;
         }
