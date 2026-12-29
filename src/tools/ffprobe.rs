@@ -54,6 +54,11 @@ color_transfer,duration_time,height,interlaced_frame,pix_fmt,width\
 /// The numbers in [`STILL_HDR_DATA`](crate::scan::STILL_HDR_DATA).
 const HDR_DETAILS: &str = "blue_x,blue_y,green_x,green_y,max_average,max_content,max_luminance,\
 min_luminance,red_x,red_y,white_point_x,white_point_y";
+/// How an MP4 stores subtitles that are only text.
+pub(super) const MP4_TEXT: &str = "mov_text";
+/// An MP4 ends a subtitle with one that has no text, only the length of it. Other subtitles don't
+/// have that length, so this can be a whole one.
+pub(super) const EMPTY_TEXT: usize = 2;
 const PACKETS: &str = "packet=dts_time,duration_time,flags,pos,pts_time,size,stream_index\
     :packet_side_data=skip_samples:format=nb_streams";
 const SIDE_DATA_TYPE: &str = "side_data_type";
@@ -153,11 +158,6 @@ pub fn read_timeline(
     file: &Path,
     video: &Video,
 ) -> Result<Timeline, ToolFailure> {
-    /// An MP4 ends a subtitle with one that has no text, only the length of it. Other subtitles don't
-    /// have that length, so this can be a whole one.
-    const EMPTY_TEXT: usize = 2;
-    const MP4_TEXT: &str = "mov_text";
-
     let picture = video.video_tracks.first().map(|track| track.index);
     let texts: BTreeSet<_> = video
         .subtitle_tracks

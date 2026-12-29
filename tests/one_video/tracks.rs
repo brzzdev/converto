@@ -417,6 +417,31 @@ fn streamed_subtitles_are_kept_unless_ffmpeg_cannot_tell_how_long_they_last() {
 }
 
 #[test]
+fn streamed_subtitles_keep_their_times_when_the_picture_starts_later() {
+    let folder = Folder::new();
+    let original = folder.path("clip.mp4");
+    // Without an edit, frames out of order make the picture start late.
+    generate(
+        &format!(
+            "{CLIP} -i {} {H264} -bf 2 -c:s mov_text -movflags frag_keyframe",
+            subtitles(&folder).display()
+        ),
+        &original,
+    );
+
+    let output = converto(&original);
+
+    let result = folder.path("clip (converted).mp4");
+    assert!(result.exists(), "{output:?}");
+    let shown = |video: &Path| {
+        let args = ["-v", "error", "-i", video.to_str().unwrap()];
+        let read = ["-map", "0:s", "-f", "srt"];
+        report("ffmpeg", &[&args[..], &read].concat(), Path::new("-"))
+    };
+    assert_eq!(shown(&result), shown(&original));
+}
+
+#[test]
 fn a_result_whose_last_subtitle_is_lost_or_cut_short_fails() {
     let folder = Folder::new();
     let subtitles = |name: &str, last: &str| {

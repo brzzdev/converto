@@ -3,6 +3,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
+use super::ffprobe::{EMPTY_TEXT, MP4_TEXT};
 use super::{
     Lines, Tool, ToolError, ToolFailure, refuse_errors, run, run_until, run_without_errors,
 };
@@ -381,6 +382,14 @@ fn add_mp4_flags(command: &mut Command, video: &Video, format: VideoFormat) {
     if format == VideoFormat::H265 {
         // Apple's software opens H.265 in an MP4 only with this tag.
         command.args(["-tag:v:0", "hvc1"]);
+    }
+    // `ffmpeg` writes an edit to hide a subtitle from before the start, but then misreads the times
+    // of the rest. This leaves out one that's empty.
+    let drop = format!(r"noise=drop=lt(pts\,0)*lte(size\,{EMPTY_TEXT})");
+    for (position, track) in video.subtitle_tracks.iter().enumerate() {
+        if track.codec.as_deref() == Some(MP4_TEXT) {
+            command.args([&format!("-bsf:s:{position}"), &drop]);
+        }
     }
     command.args(["-f", "mp4"]);
 }
