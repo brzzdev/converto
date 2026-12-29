@@ -54,15 +54,16 @@ pub fn read_xmp(
     packets_in_jxl: Vec<Option<Vec<u8>>>,
 ) -> io::Result<JpegXmp> {
     let mut details = none_if_cut_short(read_details(reader).map(Some))?.unwrap_or_default();
-    match packets_in_jxl[..] {
-        [] => {}
+    let keeps_own = match packets_in_jxl[..] {
+        [] => true,
         // The JPEG got its own from there.
-        [None] if !details.packets.is_empty() => {}
+        [None] => !details.packets.is_empty(),
+        _ => details.packets.len() > 1,
+    };
+    if !keeps_own {
         // An empty packet counts as one that can't be read.
-        _ => {
-            let packets = packets_in_jxl.into_iter().map(Option::unwrap_or_default);
-            details.packets = packets.collect();
-        }
+        let packets = packets_in_jxl.into_iter().map(Option::unwrap_or_default);
+        details.packets = packets.collect();
     }
     Ok(JpegXmp {
         with_iptc: details.xmp_with_iptc(),

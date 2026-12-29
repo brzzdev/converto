@@ -55,7 +55,7 @@ pub fn metadata_size(reader: &mut (impl Read + Seek)) -> io::Result<u64> {
 pub fn read_xmp(reader: &mut (impl Read + Seek)) -> io::Result<Vec<Option<Vec<u8>>>> {
     let boxes = read_boxes(reader)?;
     let mut packets = Vec::new();
-    for place in boxes.xmp.into_iter().take(2) {
+    for place in boxes.xmp {
         let Some(place) = place else {
             packets.push(None);
             continue;
@@ -100,7 +100,7 @@ struct Boxes {
     has_gain_map: bool,
     has_restorable_jpeg: bool,
     metadata_size: u64,
-    /// Where each packet of XMP is, or nothing for one that's compressed.
+    /// Where the first two packets of XMP are, or nothing for one that's compressed.
     xmp: Vec<Option<ops::Range<u64>>>,
 }
 
@@ -146,7 +146,7 @@ fn read_boxes(reader: &mut (impl Read + Seek)) -> io::Result<Boxes> {
         if end < contents {
             break;
         }
-        if kind == *b"xml " {
+        if kind == *b"xml " && boxes.xmp.len() < 2 {
             boxes.xmp.push((!is_compressed).then_some(contents..end));
         }
         match &kind {

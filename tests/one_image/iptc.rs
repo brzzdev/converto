@@ -7,8 +7,8 @@ use converto::convert::{Failure, Outcome};
 
 use crate::files::{Folder, tool};
 use crate::{
-    DamagedAfterEncoding, XMP, assert_skipped, converto_to, insert_at, jpeg_segment, metadata,
-    run_with, xmp_segment,
+    DamagedAfterEncoding, XMP, append, assert_skipped, converto_to, insert_at, jpeg_segment,
+    metadata, run_with, xmp_segment,
 };
 
 const DC: &str = "http://purl.org/dc/elements/1.1/";
@@ -103,6 +103,11 @@ fn repack(jpeg: &Path) -> PathBuf {
     repacked
 }
 
+fn append_box(jxl: &Path, kind: [u8; 4], contents: &[u8]) {
+    let length = u32::try_from(8 + contents.len()).unwrap().to_be_bytes();
+    append(jxl, &[&length, &kind, contents].concat());
+}
+
 fn assert_restores(jxl: &Path, original: &Path) {
     let restored = jxl.with_file_name("restored.jpg");
     tool("djxl", &["--quiet", jxl.to_str().unwrap()], &restored);
@@ -173,8 +178,6 @@ fn details_that_a_jpeg_has_only_as_iptc_are_added_to_its_xmp_even_inside_a_jpeg_
     ]);
 
     // Its XMP isn't in the JPEG inside.
-    let described = repack(&bare);
-    let mut bytes = fs::read(&described).unwrap();
     let packet = [
         b"<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF \
             xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description ",
@@ -182,10 +185,9 @@ fn details_that_a_jpeg_has_only_as_iptc_are_added_to_its_xmp_even_inside_a_jpeg_
         b"</rdf:RDF></x:xmpmeta>",
     ]
     .concat();
-    let length = u32::try_from(8 + packet.len()).unwrap().to_be_bytes();
-    bytes.extend([&length[..], b"xml ", &packet].concat());
     let described = folder.path("described.jxl");
-    fs::write(&described, bytes).unwrap();
+    fs::rename(repack(&bare), &described).unwrap();
+    append_box(&described, *b"xml ", &packet);
     let mut from_described = from_bare.clone();
     from_described.extend(expected(&[(DC, "description", &["Another"])]));
 
@@ -314,6 +316,21 @@ fn a_jpeg_whose_iptc_cannot_be_copied_safely_is_skipped_with_a_reason() {
             insert(&original, segment);
         }
         assert_skipped(&folder, name, "jxl", UNREADABLE);
+    }
+
+    let captioned = folder.jpeg("2", "captioned.jpg");
+    insert(&captioned, &caption);
+    let hidden = repack(&captioned);
+    // An empty Brotli stream.
+    append_box(&hidden, *b"brob", b"xml \x06");
+    let rated = folder.jpeg("2", "rated.jpg");
+    insert(&rated, &caption);
+    insert(&rated, &xmp_segment(RATING));
+    let doubled = repack(&rated);
+    append_box(&doubled, *b"xml ", XMP);
+    for repacked in [hidden, doubled] {
+        let name = repacked.file_name().unwrap().to_str().unwrap();
+        assert_skipped(&folder, name, "webp", UNREADABLE);
     }
 
     for (name, details) in [
