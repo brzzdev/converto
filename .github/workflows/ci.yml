@@ -65,7 +65,24 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: brew install ffmpeg jpeg-xl libheif webp
+      - id: homebrew
+        run: |
+          key="$(.github/scripts/homebrew.sh key)"
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+      - id: packages
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/homebrew.tar.zst
+          key: ${{ steps.homebrew.outputs.key }}
+      - run: .github/scripts/homebrew.sh install ~/homebrew.tar.zst
+      # Pull requests can use what `main` keeps, so only `main` fills the cache.
+      - if: github.ref == 'refs/heads/main' && steps.packages.outputs.cache-hit != 'true'
+        run: .github/scripts/homebrew.sh keep ~/homebrew.tar.zst
+      - if: github.ref == 'refs/heads/main' && steps.packages.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/homebrew.tar.zst
+          key: ${{ steps.homebrew.outputs.key }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test --locked
 
