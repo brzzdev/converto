@@ -587,7 +587,6 @@ const fn describe_skipped(reason: SkipReason) -> &'static str {
         SkipReason::DynamicHdr => "in HDR10+ or a similar kind of HDR that would be lost",
         SkipReason::Edited => "with edits to speed, length, or sound that would be lost",
         SkipReason::Encrypted => "encrypted",
-        SkipReason::ExtendedXmp => "with more XMP metadata than converto can keep in this format",
         SkipReason::ExtraPicture => {
             "with an extra picture, such as an HDR gain map, that would be lost"
         }
@@ -605,6 +604,7 @@ const fn describe_skipped(reason: SkipReason) -> &'static str {
             "with an IPTC caption or other details that can't be read or copied safely"
         }
         SkipReason::LivePhoto => "in a Live Photo, whose two files belong together",
+        SkipReason::LostXmp => "with XMP metadata that converto can't keep in this format",
         SkipReason::MissingExtension => "with no extension",
         SkipReason::MotionPhoto => "with a motion photo's video, which would be lost",
         SkipReason::NamesTaken => "with no free name for a result",
@@ -646,7 +646,7 @@ const fn describe_skipped(reason: SkipReason) -> &'static str {
         SkipReason::TooDeepForWebP => "with more than the 8 bits a channel that a WebP can store",
         SkipReason::TooLargeForWebP => "over 16,383 pixels a side, the most a WebP can store",
         SkipReason::TooPrecise => "with colours more precise than converto can keep",
-        SkipReason::UnclearRotation => "with different rotations in the EXIF and XMP metadata",
+        SkipReason::UnclearRotation => "with metadata that isn't clear about their rotation",
         SkipReason::UndecodableVideo => "that the installed ffmpeg can't decode",
         SkipReason::UnfamiliarExtension => "with an unfamiliar extension",
         SkipReason::UnidentifiedTrack => "with a track that ffmpeg can't identify",

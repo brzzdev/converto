@@ -1,6 +1,6 @@
 use std::fmt::Write as _;
 use std::fs::{self, FileTimes, Permissions};
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::ops::{self, ControlFlow};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -18,6 +18,7 @@ use converto::plan::SkipReason;
 use converto::replace::SystemTrash;
 use converto::run::{Event, RunError};
 use flate2::Compression;
+use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 
 use crate::files::{DETAILED, FLAT, Folder, cut_short, text};
@@ -206,6 +207,27 @@ fn metadata(result: &Path, kind: &str) -> Vec<u8> {
         .to_vec()
 }
 
+/// Reads the XMP of a JPEG XL when it's too long for `cwebp`, from the lines of hexadecimal digits that
+/// `djxl` writes in a PNG.
+fn long_xmp(jxl: &Path) -> Vec<u8> {
+    const KEYWORD: &[u8] = b"Raw profile type xmp\0\0";
+    let png = jxl.with_extension("png");
+    tool("djxl", &["--quiet", jxl.to_str().unwrap()], &png);
+    let bytes = fs::read(&png).unwrap();
+    fs::remove_file(png).unwrap();
+    let mut chunk = bytes.windows(KEYWORD.len());
+    let start = chunk.position(|bytes| bytes == KEYWORD).unwrap() + KEYWORD.len();
+    let mut profile = String::new();
+    let mut decoder = ZlibDecoder::new(&bytes[start..]);
+    decoder.read_to_string(&mut profile).unwrap();
+    let digits = profile.splitn(4, '\n').last().unwrap().replace('\n', "");
+    let (digits, _) = digits.as_bytes().as_chunks::<2>();
+    let bytes = digits
+        .iter()
+        .map(|digits| u8::from_str_radix(text(digits), 16));
+    bytes.collect::<Result<_, _>>().unwrap()
+}
+
 pub fn jpeg_segment(marker: u8, contents: &[&[u8]]) -> Vec<u8> {
     let contents = contents.concat();
     let length = u16::try_from(contents.len() + 2).unwrap();
@@ -256,8 +278,8 @@ pub fn insert_png_chunk(png: &Path, kind: &[u8], contents: &[u8]) {
 }
 
 /// Adds XMP after the pixels, where macOS doesn't let it change how a rotation in EXIF data counts.
-fn append_xmp(png: &Path) {
-    let itxt = [b"XML:com.adobe.xmp\0\0\0\0\0", XMP].concat();
+fn append_xmp(png: &Path, xmp: &[u8]) {
+    let itxt = [b"XML:com.adobe.xmp\0\0\0\0\0", xmp].concat();
     let mut bytes = fs::read(png).unwrap();
     let end = bytes.len() - png_chunk(b"IEND", &[]).len();
     bytes.splice(end..end, png_chunk(b"iTXt", &itxt));
@@ -667,6 +689,8 @@ fn a_still_gif_with_a_transparent_margin_becomes_a_webp() {
 #[test]
 fn every_route_keeps_metadata_and_turns_a_rotated_picture_upright() {
     const QUARTER_TURN: u8 = 6;
+    const TURNED: &str = "xmlns:tiff=\"http://ns.adobe.com/tiff/1.0/\" tiff:Orientation=\"6\"/>";
+    const UPRIGHT: &str = "xmlns:tiff=\"http://ns.adobe.com/tiff/1.0/\" tiff:Orientation=\"1\"/>";
 
     let folder = Folder::new();
     let path = |name: &str| folder.path(name).to_str().unwrap().to_owned();
@@ -693,13 +717,13 @@ fn every_route_keeps_metadata_and_turns_a_rotated_picture_upright() {
     insert_png_chunk(&png, b"eXIf", &exif(QUARTER_TURN));
     let (kind, text) = exif_text_chunk(&exif_as_text(&exif(QUARTER_TURN)));
     insert_png_chunk(&png_with_text, kind, &text);
-    append_xmp(&png);
-    append_xmp(&png_with_text);
+    append_xmp(&png, &xmp(TURNED));
+    append_xmp(&png_with_text, &xmp(TURNED));
 
     let jpeg = folder.generate(MARKED, &["-frames:v", "1", "-q:v", "2"], "jpeg.jpg");
     for segment in [
         profile_segment(&profile),
-        jpeg_segment(0xE1, &[b"http://ns.adobe.com/xap/1.0/\0", XMP]),
+        xmp_segment(TURNED),
         jpeg_segment(0xE1, &[b"Exif\0\0", &exif(QUARTER_TURN)]),
     ] {
         insert_after_start(&jpeg, &segment);
@@ -754,7 +778,10 @@ fn every_route_keeps_metadata_and_turns_a_rotated_picture_upright() {
         assert_eq!(decoded.red_corners(), ["top right"], "{route}");
         assert_eq!(metadata(&result, "exif"), exif(1), "{route}");
         assert_eq!(metadata(&result, "icc"), profile, "{route}");
-        assert_eq!(metadata(&result, "xmp"), XMP, "{route}");
+        // The JPEG couldn't be restored exactly if its XMP changed.
+        let is_exact_repack = route == "jpeg.jpg to jxl-lossless";
+        let expected = xmp(if is_exact_repack { TURNED } else { UPRIGHT });
+        assert_eq!(metadata(&result, "xmp"), expected, "{route}");
         fs::remove_file(result).unwrap();
     }
 }
@@ -975,7 +1002,10 @@ fn a_picture_with_different_rotations_in_exif_and_xmp_converts_only_if_no_app_fo
 
         assert_eq!(output.status.code(), Some(0), "{output:?}");
         let summary = text(&output.stdout);
-        assert!(summary.contains("5 with different rotations"), "{summary}");
+        assert!(
+            summary.contains("5 with metadata that isn't clear"),
+            "{summary}"
+        );
         let extension = if format == "webp" { "webp" } else { "jxl" };
         let results = folder.path("originals (converted)");
         assert_eq!(
@@ -1563,7 +1593,7 @@ fn a_png_with_a_gamma_that_macos_misreads_looks_the_same_as_a_jpeg_xl() {
         let mut chunks = vec![(&b"eXIf"[..], &exif_data[..]), (b"gAMA", &gamma)];
         chunks.extend(more);
         let png = patches.png(&folder, &chunks);
-        append_xmp(&png);
+        append_xmp(&png, XMP);
 
         let output = converto(&png);
         assert_eq!(output.status.code(), Some(0), "{name}: {output:?}");
@@ -1640,7 +1670,7 @@ fn write_photos_with_gamma(folder: &Folder) {
             (&b"eXIf"[..], &exif_data[..]),
             (b"iCCP", &png_profile(profile)),
         ];
-        append_xmp(&patches.png(folder, &chunks));
+        append_xmp(&patches.png(folder, &chunks), XMP);
     }
     let bare = Patches {
         channels: 3,
@@ -2517,7 +2547,12 @@ fn a_jpeg_with_more_xmp_than_one_segment_holds_converts_only_if_all_of_it_is_kep
     insert_after_start(&original, &xmp_segment("dc:title=\"Kite\"/>"));
 
     for format in ["jxl", "webp"] {
-        assert_skipped(&folder, "described.jpg", format, "more XMP metadata");
+        assert_skipped(
+            &folder,
+            "described.jpg",
+            format,
+            "XMP metadata that converto can't keep",
+        );
     }
 
     let output = converto_to("jxl-lossless", &original);
@@ -2532,8 +2567,93 @@ fn a_jpeg_with_more_xmp_than_one_segment_holds_converts_only_if_all_of_it_is_kep
             &folder,
             "described (converted).jxl",
             format,
-            "more XMP metadata",
+            "XMP metadata that converto can't keep",
         );
+    }
+}
+
+#[test]
+fn details_in_unusual_places_are_kept_or_the_photo_is_skipped() {
+    /// More than macOS and the encoders read of XMP by themselves.
+    const LONG: usize = 8_500_000;
+    const LOST: &str = "XMP metadata that converto can't keep";
+    const TOO_LONG: usize = 32_000_000;
+    const UPRIGHT: u8 = 1;
+
+    let folder = Folder::new();
+    let caption = xmp("dc:description=\"Kite\"/>");
+    let late = folder.jpeg("2", "late.jpg");
+    let before_end = fs::read(&late).unwrap().len() - 2;
+    insert_at(before_end, &late, &xmp_segment("dc:description=\"Kite\"/>"));
+    let late_exif = jpeg_segment(0xE1, &[b"Exif\0\0", &exif(UPRIGHT)]);
+    insert_at(before_end, &late, &late_exif);
+    let compressed = |name: &str, length: usize| {
+        let png = folder.png(DETAILED, name);
+        let padded = [&vec![b' '; length], &caption[..]].concat();
+        let itxt = [b"XML:com.adobe.xmp\0\x01\0\0\0", &zlib(&padded)[..]].concat();
+        insert_png_chunk(&png, b"iTXt", &itxt);
+    };
+    compressed("long.png", LONG);
+    compressed("too-long.png", TOO_LONG);
+    let uncompressed = folder.png(DETAILED, "too-long-uncompressed.png");
+    append_xmp(
+        &uncompressed,
+        &[&vec![b' '; TOO_LONG], &caption[..]].concat(),
+    );
+    let on_one_line = folder.png(DETAILED, "one-line.png");
+    let mut text = format!("\nxmp\n{:8}\n", caption.len());
+    for byte in &caption {
+        write!(text, "{byte:02x}").unwrap();
+    }
+    let ztxt = [b"Raw profile type xmp\0\0", &zlib(text.as_bytes())[..]].concat();
+    insert_png_chunk(&on_one_line, b"zTXt", &ztxt);
+    let turned = folder.jpeg("2", "turned-late.jpg");
+    let late_exif = jpeg_segment(0xE1, &[b"Exif\0\0", &exif(3)]);
+    insert_at(before_end, &turned, &late_exif);
+    let two_packets = folder.jpeg("2", "two-packets.jpg");
+    insert_after_start(&two_packets, &xmp_segment("dc:description=\"Kite\"/>"));
+    insert_after_start(&two_packets, &xmp_segment("xmp:Rating=\"3\"/>"));
+
+    for (name, format) in [
+        ("late.jpg", "jxl"),
+        ("late.jpg", "webp"),
+        // Any WebP would be larger than this PNG, because it can't compress XMP.
+        ("long.png", "jxl"),
+        ("long.png", "jxl-lossless"),
+        ("one-line.png", "jxl"),
+        ("one-line.png", "jxl-lossless"),
+        ("one-line.png", "webp"),
+    ] {
+        let output = converto_to(format, &folder.path(name));
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let (stem, _) = name.split_once('.').unwrap();
+        let extension = format.trim_end_matches("-lossless");
+        let result = folder.path(&format!("{stem} (converted).{extension}"));
+        assert!(result.exists(), "{name} to {format}: {output:?}");
+        let xmp = if name == "long.png" {
+            long_xmp(&result)
+        } else {
+            metadata(&result, "xmp")
+        };
+        assert!(xmp.trim_ascii_start() == caption, "{name} to {format}");
+        if name == "late.jpg" {
+            assert_eq!(metadata(&result, "exif"), exif(UPRIGHT), "{format}");
+        }
+        fs::remove_file(result).unwrap();
+    }
+    for (name, formats, reason) in [
+        ("too-long.png", &["jxl", "jxl-lossless", "webp"][..], LOST),
+        ("too-long-uncompressed.png", &["jxl"], LOST),
+        (
+            "turned-late.jpg",
+            &["jxl", "jxl-lossless", "webp"],
+            "isn't clear about its rotation",
+        ),
+        ("two-packets.jpg", &["jxl", "webp"], LOST),
+    ] {
+        for format in formats {
+            assert_skipped(&folder, name, format, reason);
+        }
     }
 }
 

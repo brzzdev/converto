@@ -618,14 +618,16 @@ impl Features {
 /// more last.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Extra {
-    /// The XMP that doesn't fit in a JPEG's main packet.
+    /// XMP that isn't in a JPEG's main packet.
     ExtendedXmp,
     /// IPTC text that isn't known to be ASCII or UTF-8, and isn't in the XMP.
     IptcEncoding,
     /// IPTC that can't be read, or can't be added to the XMP.
     IptcUnreadable,
+    /// See [`LostXmp`].
+    LostXmp,
     Picture,
-    /// XMP that apps can turn the picture by, in another way than its EXIF data says.
+    /// Metadata that only some apps would turn the picture by.
     UnclearRotation,
     Video,
 }
@@ -800,13 +802,26 @@ pub enum MetadataKind {
     Xmp,
 }
 
-/// A JPEG's XMP, before and after its IPTC is added.
-pub struct JpegXmp {
-    pub original: Option<Vec<u8>>,
-    /// The same with the fields that only the JPEG's IPTC has, if there are any, or what stops them
-    /// from being added.
-    pub with_iptc: Result<Option<Vec<u8>>, Extra>,
+/// What an encoder could pass over in a JPEG.
+pub struct JpegMetadata {
+    /// The EXIF data and XMP, if they come after the start of the pixels.
+    pub late: Vec<(MetadataKind, Vec<u8>)>,
+    pub xmp: Option<Vec<u8>>,
+    /// The same XMP with the fields that only the JPEG's IPTC has, if there are any, or what stops
+    /// them from being added.
+    pub xmp_with_iptc: Result<Option<Vec<u8>>, Extra>,
 }
+
+/// What an encoder could pass over in a PNG.
+pub struct PngMetadata {
+    pub exif: Option<Vec<u8>>,
+    pub xmp: Result<Option<Vec<u8>>, LostXmp>,
+}
+
+/// XMP in a PNG that's too long, can't be read, or differs from that in another chunk.
+#[derive(Clone, Copy, Debug, Error)]
+#[error("it has XMP metadata that converto can't keep")]
+pub struct LostXmp;
 
 /// What changes when a file is written to.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1041,15 +1056,14 @@ pub fn jpeg_reaches_end_marker(path: &Path) -> io::Result<bool> {
     jpeg::reaches_end_marker(&mut BufReader::new(File::open(path)?))
 }
 
-pub fn jpeg_xmp(path: &Path) -> io::Result<JpegXmp> {
-    jpeg::read_xmp(&mut BufReader::new(File::open(path)?), Vec::new())
+pub fn jpeg_metadata(path: &Path) -> io::Result<JpegMetadata> {
+    jpeg::read_metadata(&mut BufReader::new(File::open(path)?), Vec::new())
 }
 
-/// Reads the XMP of a JPEG XL, and what it becomes with the IPTC of the JPEG that was restored from
-/// it.
-pub fn repacked_jpeg_xmp(jpeg: &Path, jxl: &Path) -> io::Result<JpegXmp> {
+/// Reads the metadata of the JPEG that was restored from a JPEG XL, but the XMP of the JPEG XL itself.
+pub fn repacked_jpeg_metadata(jpeg: &Path, jxl: &Path) -> io::Result<JpegMetadata> {
     let packets = jxl::read_xmp(&mut BufReader::new(File::open(jxl)?))?;
-    jpeg::read_xmp(&mut BufReader::new(File::open(jpeg)?), packets)
+    jpeg::read_metadata(&mut BufReader::new(File::open(jpeg)?), packets)
 }
 
 /// Reads how a JPEG XL describes its colours. Gives nothing if converto doesn't know.
@@ -1073,14 +1087,21 @@ pub fn jxl_with_xmp(path: &Path, xmp: &[u8]) -> io::Result<Option<Vec<u8>>> {
     Ok(jxl::with_xmp(fs::read(path)?, xmp))
 }
 
-pub fn png_exif(path: &Path) -> io::Result<Option<Vec<u8>>> {
-    png::read_details(&mut BufReader::new(File::open(path)?)).map(|details| details.exif)
+pub fn png_metadata(path: &Path) -> io::Result<PngMetadata> {
+    png::read_details(&mut BufReader::new(File::open(path)?)).map(|details| details.metadata)
 }
 
-/// Changes the rotation that apps follow in a WebP, if there is one, to say that the picture is
-/// upright.
+/// Changes every rotation in a WebP to say that the picture is upright.
 pub fn reset_webp_orientation(path: &Path) -> io::Result<()> {
     webp::reset_orientation(&mut File::options().read(true).write(true).open(path)?)
+}
+
+/// Changes every rotation in some XMP to say that the picture is upright. Fails if there's one that
+/// can't be read.
+#[must_use]
+pub fn reset_xmp_orientation(xmp: &mut [u8]) -> bool {
+    xmp::reset_orientation(xmp);
+    !xmp::makes_rotation_unclear(xmp, None)
 }
 
 /// How many bytes hold metadata that every result keeps, in an original or in the PNG that a HEIC was

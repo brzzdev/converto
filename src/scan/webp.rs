@@ -56,11 +56,9 @@ pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>>
         orientation = exif::has_orientation(tiff).then(|| exif::orientation(tiff));
     }
     let mut extra = None;
-    if orientation.is_none() {
-        for chunk in chunks.iter().filter(|chunk| chunk.kind == *b"XMP ") {
-            if xmp::orientation(&chunk.read(reader)?) != Some(Orientation::UPRIGHT) {
-                extra = Some(Extra::UnclearRotation);
-            }
+    for chunk in chunks.iter().filter(|chunk| chunk.kind == *b"XMP ") {
+        if xmp::makes_rotation_unclear(&chunk.read(reader)?, orientation) {
+            extra = Some(Extra::UnclearRotation);
         }
     }
     let orientation = orientation.unwrap_or(Orientation::UPRIGHT);
@@ -149,18 +147,15 @@ pub fn read_metadata(reader: &mut (impl Read + Seek)) -> io::Result<Vec<(Metadat
 }
 
 pub fn reset_orientation(file: &mut (impl Read + Seek + Write)) -> io::Result<()> {
-    let mut is_in_exif = false;
-    let mut chunks = read_chunks(file)?;
-    chunks.retain(|chunk| [*b"EXIF", *b"XMP "].contains(&chunk.kind));
-    chunks.sort_by_key(|chunk| chunk.kind);
-    for chunk in chunks {
+    for chunk in read_chunks(file)? {
+        if ![*b"EXIF", *b"XMP "].contains(&chunk.kind) {
+            continue;
+        }
         let mut contents = chunk.read(file)?;
         if chunk.kind == *b"EXIF" {
             let tiff = contents.len() - without_prefix(&contents).len();
-            let tiff = &mut contents[tiff..];
-            exif::reset_orientation(tiff);
-            is_in_exif |= exif::has_orientation(tiff);
-        } else if !is_in_exif {
+            exif::reset_orientation(&mut contents[tiff..]);
+        } else {
             xmp::reset_orientation(&mut contents);
         }
         file.seek(SeekFrom::Start(chunk.start))?;

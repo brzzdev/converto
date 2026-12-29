@@ -12,8 +12,8 @@ use crate::exec::Exec;
 use crate::plan::{Conversion, SkipReason};
 use crate::replace::{self, Opened, Removal, ReplaceError, Trash, Unfinished, WorkFolder};
 use crate::scan::{
-    self, Compression, Contents, Dimensions, Image, JpegXmp, JxlReading, MetadataKind,
-    MisreadCurve, ProfileReading, ScannedFile, Unread,
+    self, Compression, Contents, Dimensions, Image, JpegMetadata, JxlReading, LostXmp,
+    MetadataKind, MisreadCurve, ProfileReading, ScannedFile, Unread,
 };
 use crate::tools::download::NotDownloaded;
 use crate::tools::{self, ToolError, ToolFailure, gif, jxl, pam, webp};
@@ -97,6 +97,8 @@ pub enum Failure {
     #[error("its colour profile for grey can't become one for RGB, which its transparency needs")]
     GreyProfile,
     #[error(transparent)]
+    LostXmp(#[from] LostXmp),
+    #[error(transparent)]
     NotDownloaded(#[from] NotDownloaded),
     #[error("the result couldn't be put in place: {0}")]
     NotPutInPlace(io::Error),
@@ -156,13 +158,13 @@ fn encode_and_check(
         Err(unread) => return Ok(Outcome::Skipped(unread.into())),
         Ok(opened) => opened,
     };
-    let xmp = match read_jpeg(exec, &conversion, work_folder)? {
+    let jpeg_metadata = match read_jpeg(exec, &conversion, work_folder)? {
         Err(reason) => return Ok(Outcome::Skipped(reason)),
-        Ok(xmp) => xmp,
+        Ok(metadata) => metadata,
     };
     find_damage(conversion.image, &conversion.original.path)?;
     let original_checksum = removal.map(|_| opened.checksum()).transpose()?;
-    let source = Source::prepare(exec, &conversion, xmp, work_folder)?;
+    let source = Source::prepare(exec, &conversion, jpeg_metadata, work_folder)?;
     let encoded = encode_smallest(exec, &conversion, &source, work_folder, patch_searches)?;
     let is_gif_to_webp = conversion.is_gif_to_webp();
     let Conversion {
@@ -353,16 +355,16 @@ fn put_in_place(
     })
 }
 
-/// Reads all of a JPEG, or of the one that a JPEG XL was repacked from. Gives its XMP, or a reason to
-/// skip the original that its header didn't show.
+/// Reads all of a JPEG, or of the one that a JPEG XL was repacked from. Gives its metadata, or a reason
+/// to skip the original that its header didn't show.
 fn read_jpeg(
     exec: &impl Exec,
     conversion: &Conversion,
     work_folder: &WorkFolder,
-) -> Result<Result<Option<JpegXmp>, SkipReason>, Failure> {
+) -> Result<Result<Option<JpegMetadata>, SkipReason>, Failure> {
     let original = &conversion.original.path;
-    let (extra, xmp) = match conversion.image {
-        Image::Jpeg { .. } => (scan::jpeg_extra(original)?, scan::jpeg_xmp(original)?),
+    let (extra, metadata) = match conversion.image {
+        Image::Jpeg { .. } => (scan::jpeg_extra(original)?, scan::jpeg_metadata(original)?),
         Image::JpegXl {
             compression: Compression::RepackedJpeg,
             ..
@@ -384,7 +386,7 @@ fn read_jpeg(
             }
             (
                 scan::jpeg_extra(jpeg.path())?,
-                scan::repacked_jpeg_xmp(jpeg.path(), original)?,
+                scan::repacked_jpeg_metadata(jpeg.path(), original)?,
             )
         }
         Image::Gif { .. }
@@ -393,9 +395,9 @@ fn read_jpeg(
         | Image::Png { .. }
         | Image::WebP { .. } => return Ok(Ok(None)),
     };
-    let extra = extra.max(xmp.with_iptc.as_ref().err().copied());
+    let extra = extra.max(metadata.xmp_with_iptc.as_ref().err().copied());
     let reason = extra.and_then(|extra| SkipReason::for_extra(extra, conversion.format));
-    Ok(reason.map_or(Ok(Some(xmp)), Err))
+    Ok(reason.map_or(Ok(Some(metadata)), Err))
 }
 
 /// Whether a result has the XMP that was made for it. An exact repack can do without, because the

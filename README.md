@@ -102,7 +102,7 @@ converto also leaves a file alone if converting it would lose something that mat
 
 - **Photos that hold more than one picture**, such as brightness data for HDR screens or depth data from portrait mode. Many photos from recent phones do.
 - **Motion photos**, which have a short video hidden inside, as some Android phones save.
-- **Photos that converto can't be sure of getting right**, because of unusual colours, details that disagree about which way up they go, or captions with accents that it can't read safely.
+- **Photos that converto can't be sure of getting right**, because of unusual colours, details that disagree about which way up they go, or captions that are split up, extremely long, or have accents that it can't read safely.
 - **Animated pictures** other than GIFs, and **HDR photos** if you choose WebP.
 - **WebP and most JPEG XL photos** that have already lost some detail to save space.
 - **Some unusual videos**, such as ProRes, HDR10+, 3D, and interlaced ones, which older camcorders and TV recordings use. Ordinary HDR, and the kind of Dolby Vision that iPhones record, are kept.
