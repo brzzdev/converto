@@ -216,7 +216,6 @@ pub fn run(
         ..
     } = prepared;
     let has_conversions = plan.has_conversions();
-    let removal = removal(choices.originals, trash);
     let taken = mem::take(&mut plan.taken);
     let skipped = mem::take(&mut plan.skipped);
     let (images, videos) = turns(plan);
@@ -257,7 +256,7 @@ pub fn run(
         &arrivals,
         &location,
         (images, videos),
-        removal.as_ref(),
+        removal(choices.originals, trash).as_ref(),
         &space,
         &work_folder,
         send,
