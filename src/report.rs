@@ -101,6 +101,7 @@ pub fn summarise(
         ended,
         folder,
         interruption,
+        not_repaired,
         time_taken: started.map(|started| started.elapsed()),
     };
     for line in run.summary(look()) {

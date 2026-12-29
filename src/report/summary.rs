@@ -1,5 +1,6 @@
 use std::cmp::{Ordering, Reverse};
 use std::collections::BTreeMap;
+use std::fmt::Display;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -29,6 +30,8 @@ pub struct FinishedRun {
     /// Nothing if the target is a file.
     pub folder: Option<FoundFolder>,
     pub interruption: Option<Interruption>,
+    /// How many files an earlier run left that couldn't be repaired.
+    pub not_repaired: usize,
     /// Nothing if it didn't get as far as converting.
     pub time_taken: Option<Duration>,
 }
@@ -37,15 +40,82 @@ impl FinishedRun {
     pub fn summary(self, look: Look) -> Vec<String> {
         let mut page = Page::new(look);
         if let Some(folder) = &self.folder {
-            let summary = FolderSummary::new(folder, self.ended);
+            let summary = FolderSummary::new(folder, self.ended, self.not_repaired);
             summary.write(&mut page, self.interruption, self.time_taken);
         } else if let Some((path, outcome)) = self.ended.first() {
-            write_file(&mut page, path, outcome, self.interruption, self.time_taken);
+            self.write_file(&mut page, path, outcome);
         } else {
             return Vec::new();
         }
         page.end_rail();
         page.lines
+    }
+
+    fn write_file(&self, page: &mut Page, path: &Path, outcome: &Outcome) {
+        let name = file_name(path);
+        let is_unfinished = matches!(
+            outcome,
+            Outcome::NotReached | Outcome::Failed(Failure::NotReplaced(ReplaceError::Displaced(_)))
+        );
+        let cut_short = cut_short(self.interruption, is_unfinished);
+        if let Some(cause) = cut_short {
+            write_stopped(page, cause, path);
+        }
+        let reason = match outcome {
+            Outcome::Converted {
+                original_place,
+                original_size,
+                result,
+                result_size,
+            } => {
+                let converted = Converted {
+                    files: 1,
+                    original_place: *original_place,
+                    original_size: *original_size,
+                    result_size: *result_size,
+                };
+                converted.write_saving(page, self.time_taken);
+                let place = match original_place {
+                    OriginalPlace::Deleted | OriginalPlace::Trash => "",
+                    OriginalPlace::Kept => " beside it",
+                };
+                let became = format!(
+                    "{name} became “{}”{place}, which takes up {}. {}",
+                    file_name(result),
+                    bytes(*result_size),
+                    converted.describe_space(self.not_repaired)
+                );
+                page.say_wrapped(0, None, &became);
+                return;
+            }
+            Outcome::NotReached => format!("{name} wasn't converted."),
+            Outcome::Dropped {
+                result_size: None, ..
+            } => format!(
+                "{name} was left as it was, because its result wouldn't have been enough smaller."
+            ),
+            Outcome::Dropped {
+                original_size,
+                result_size,
+            } => format!(
+                "{name} was left as it was, because its result was {}.",
+                compare(*original_size, *result_size)
+            ),
+            Outcome::Failed(Failure::NotReplaced(ReplaceError::Displaced(displaced))) => {
+                format!("{name} failed: {displaced}.")
+            }
+            Outcome::Failed(failure) => {
+                format!("{name} failed, and was left as it was: {failure}.")
+            }
+            Outcome::Skipped(reason) => format!("{name} was skipped, because {reason}."),
+        };
+        if let Some(cause) = cut_short {
+            let again = running_again(cause, "this file again");
+            page.say_wrapped(0, None, &format!("{NOTHING_SAVED}. {reason} {again}"));
+            return;
+        }
+        page.say_at(NOTHING, Some(Style::Bold), NOTHING_SAVED);
+        page.say_wrapped(0, None, &reason);
     }
 }
 
@@ -58,6 +128,7 @@ struct FolderSummary<'a> {
     folder: &'a FoundFolder,
     no_room: Vec<PathBuf>,
     not_reached: usize,
+    not_repaired: usize,
     /// Includes those there was no room for.
     skipped: BTreeMap<SkipReason, usize>,
 }
@@ -76,7 +147,11 @@ struct DroppedFile {
 }
 
 impl<'a> FolderSummary<'a> {
-    fn new(folder: &'a FoundFolder, mut ended: Vec<(PathBuf, Outcome)>) -> Self {
+    fn new(
+        folder: &'a FoundFolder,
+        mut ended: Vec<(PathBuf, Outcome)>,
+        not_repaired: usize,
+    ) -> Self {
         ended.sort_by(|(one, _), (other, _)| one.cmp(other));
         let mut summary = Self {
             converted: None,
@@ -86,6 +161,7 @@ impl<'a> FolderSummary<'a> {
             folder,
             no_room: Vec::new(),
             not_reached: 0,
+            not_repaired,
             skipped: BTreeMap::new(),
         };
         for (path, outcome) in ended {
@@ -170,18 +246,14 @@ impl<'a> FolderSummary<'a> {
             "Failed, and left as it was",
             "Failed, and left as they were",
         );
-        let rows = self.failed.iter();
-        let rows = rows.map(|(path, failure)| (self.name(path), failure.to_string()));
-        write_list(page, Some(Style::Red), title, rows);
+        write_list(page, Some(Style::Red), title, self.explain(&self.failed));
 
         let title = one_or_many(
             self.displaced.len(),
             "Failed, and may not be where it was",
             "Failed, and may not be where they were",
         );
-        let rows = self.displaced.iter();
-        let rows = rows.map(|(path, displaced)| (self.name(path), displaced.to_string()));
-        write_list(page, Some(Style::Red), title, rows);
+        write_list(page, Some(Style::Red), title, self.explain(&self.displaced));
 
         let rows = self.no_room.iter();
         let rows = rows.map(|path| (self.name(path), String::new()));
@@ -203,7 +275,7 @@ impl<'a> FolderSummary<'a> {
         if let Some(converted) = &self.converted {
             converted.write_saving(page, time_taken);
             let sizes = converted.describe_sizes(&self.folder.results);
-            let space = converted.describe_space();
+            let space = converted.describe_space(self.displaced.len() + self.not_repaired);
             page.say_wrapped(0, None, &format!("{sizes} {space}"));
             return;
         }
@@ -239,7 +311,7 @@ impl<'a> FolderSummary<'a> {
         write_count(page, (Style::Yellow, "−"), self.dropped.len(), left);
         let failed = self.displaced.len() + self.failed.len();
         write_count(page, (Style::Red, "✗"), failed, "failed, listed above");
-        write_count(page, (Style::Yellow, "■"), self.not_reached, "not reached");
+        write_count(page, STOPPED, self.not_reached, "not reached");
 
         let skipped = self.skipped.values().sum();
         write_count(page, (Style::Grey, "○"), skipped, "skipped");
@@ -265,6 +337,14 @@ impl<'a> FolderSummary<'a> {
         write_detail(page, self.folder.repositories, repositories);
         let unreadable = self.folder.unreadable_folders.len();
         write_detail(page, unreadable, "couldn't be read, listed above");
+    }
+
+    fn explain(
+        &self,
+        failed: &[(PathBuf, impl Display)],
+    ) -> impl ExactSizeIterator<Item = (String, String)> {
+        let failed = failed.iter();
+        failed.map(|(path, error)| (self.name(path), error.to_string()))
     }
 
     fn considered(&self) -> usize {
@@ -326,9 +406,9 @@ impl Converted {
         format!("{subject} up {result_size}, in “{}”.", file_name(results))
     }
 
-    /// Says what became of the space that the originals took up.
-    fn describe_space(&self) -> String {
-        let original_size = bytes(self.original_size);
+    /// Says what became of the space that the originals took up. The Trash may also hold the only
+    /// copy of a stranded original.
+    fn describe_space(&self, stranded: usize) -> String {
         let text = match (self.original_place, self.files) {
             (OriginalPlace::Deleted, 1) => "The original was deleted, so its space is free now.",
             (OriginalPlace::Deleted, _) => {
@@ -337,84 +417,18 @@ impl Converted {
             (OriginalPlace::Kept, 1) => "The original was kept, so nothing is freed yet.",
             (OriginalPlace::Kept, _) => "The originals were kept, so nothing is freed yet.",
             (OriginalPlace::Trash, _) => {
+                let original_size = bytes(self.original_size);
+                if stranded > 0 {
+                    return format!(
+                        "Before you empty the Trash to free {original_size}, take out any \
+                         original that an unfinished replacement left there."
+                    );
+                }
                 return format!("Empty the Trash to free {original_size}.");
             }
         };
         text.to_owned()
     }
-}
-
-fn write_file(
-    page: &mut Page,
-    path: &Path,
-    outcome: &Outcome,
-    interruption: Option<Interruption>,
-    time_taken: Option<Duration>,
-) {
-    let name = file_name(path);
-    let is_unfinished = matches!(
-        outcome,
-        Outcome::NotReached | Outcome::Failed(Failure::NotReplaced(ReplaceError::Displaced(_)))
-    );
-    let cut_short = cut_short(interruption, is_unfinished);
-    if let Some(cause) = cut_short {
-        write_stopped(page, cause, path);
-    }
-    let reason = match outcome {
-        Outcome::Converted {
-            original_place,
-            original_size,
-            result,
-            result_size,
-        } => {
-            let converted = Converted {
-                files: 1,
-                original_place: *original_place,
-                original_size: *original_size,
-                result_size: *result_size,
-            };
-            converted.write_saving(page, time_taken);
-            let place = match original_place {
-                OriginalPlace::Deleted | OriginalPlace::Trash => "",
-                OriginalPlace::Kept => " beside it",
-            };
-            let became = format!(
-                "{name} became “{}”{place}, which takes up {}. {}",
-                file_name(result),
-                bytes(*result_size),
-                converted.describe_space()
-            );
-            page.say_wrapped(0, None, &became);
-            return;
-        }
-        Outcome::NotReached => format!("{name} wasn't converted."),
-        Outcome::Dropped {
-            result_size: None, ..
-        } => format!(
-            "{name} was left as it was, because its result wouldn't have been enough smaller."
-        ),
-        Outcome::Dropped {
-            original_size,
-            result_size,
-        } => format!(
-            "{name} was left as it was, because its result was {}.",
-            compare(*original_size, *result_size)
-        ),
-        Outcome::Failed(Failure::NotReplaced(ReplaceError::Displaced(displaced))) => {
-            format!("{name} failed: {displaced}.")
-        }
-        Outcome::Failed(failure) => {
-            format!("{name} failed, and was left as it was: {failure}.")
-        }
-        Outcome::Skipped(reason) => format!("{name} was skipped, because {reason}."),
-    };
-    if let Some(cause) = cut_short {
-        let again = running_again(cause, "this file again");
-        page.say_wrapped(0, None, &format!("{NOTHING_SAVED}. {reason} {again}"));
-        return;
-    }
-    page.say_at(NOTHING, Some(Style::Bold), NOTHING_SAVED);
-    page.say_wrapped(0, None, &reason);
 }
 
 /// Gives what ended a run early, unless every file had ended by then and the target is still there.
@@ -458,7 +472,7 @@ fn compare(original_size: u64, result_size: Option<u64>) -> String {
 const fn describe_skipped(reason: SkipReason) -> &'static str {
     match reason {
         SkipReason::AlreadyConverted => "already converted",
-        SkipReason::Animated => "animated, which would be lost",
+        SkipReason::Animated => "animated, and the animation would be lost",
         SkipReason::Cmyk => "in CMYK, which cjxl can't read",
         SkipReason::Damaged => "damaged",
         SkipReason::ImagesLeftOut => "left out of this run, which only converts videos",
@@ -592,6 +606,7 @@ mod tests {
                 unreadable_folders: Vec::new(),
             }),
             interruption: None,
+            not_repaired: 0,
             time_taken: Some(Duration::from_mins(123)),
         }
     }
@@ -665,7 +680,8 @@ mod tests {
 │  private                                         permission denied
 │
 ◆  Saved 6.0 MB (75%) in 2 h 3 min
-│  8.0 MB is now 2.0 MB. Empty the Trash to free 8.0 MB.
+│  8.0 MB is now 2.0 MB. Before you empty the Trash to free 8.0 MB, take out any original that an
+│  unfinished replacement left there.
 │
 │  ✓      2  converted
 │  −      2  left as they were, listed above
@@ -714,8 +730,10 @@ mod tests {
 │    permission denied
 │
 ◆  Saved 6.0 MB (75%) in 2 h 3 min
-│  8.0 MB is now 2.0 MB. Empty the
-│  Trash to free 8.0 MB.
+│  8.0 MB is now 2.0 MB. Before you
+│  empty the Trash to free 8.0 MB,
+│  take out any original that an
+│  unfinished replacement left there.
 │
 │  ✓      2  converted
 │  −      2  left as they were,
@@ -763,16 +781,26 @@ The results are 6.0 kB smaller (75%) in 2 h 3 min
 
     #[test]
     fn a_single_file_gets_a_line_or_two() {
-        for (outcome, interruption, summary) in [
+        for (outcome, not_repaired, interruption, summary) in [
             (
                 converted(OriginalPlace::Trash, 3000, 1000),
+                0,
                 None,
                 "\
 Saved 2.0 kB (66%) in 12 s
   beach.png became “beach.jxl”, which takes up 1.0 kB. Empty the Trash to free 3.0 kB.",
             ),
             (
+                converted(OriginalPlace::Trash, 3000, 1000),
+                1,
+                None,
+                "\
+Saved 2.0 kB (66%) in 12 s
+  beach.png became “beach.jxl”, which takes up 1.0 kB. Before you empty the Trash to free 3.0 kB, take out any original that an unfinished replacement left there.",
+            ),
+            (
                 dropped(1000, 1030),
+                0,
                 None,
                 "\
 Nothing saved
@@ -780,6 +808,7 @@ Nothing saved
             ),
             (
                 Outcome::NotReached,
+                0,
                 Some(Interruption::TerminalClosed),
                 "\
 Stopped early, because the terminal was closed
@@ -787,6 +816,7 @@ Stopped early, because the terminal was closed
             ),
             (
                 Outcome::Failed(Failure::NotReplaced(ReplaceError::Displaced(not_in_trash()))),
+                0,
                 Some(Interruption::AskedToQuit),
                 "\
 Stopped early, because converto was asked to quit
@@ -797,6 +827,7 @@ Stopped early, because converto was asked to quit
                 ended: vec![("/Holiday/beach.png".into(), outcome)],
                 folder: None,
                 interruption,
+                not_repaired,
                 time_taken: Some(Duration::from_secs(12)),
             };
             assert_eq!(run.summary(Look::Plain).join("\n"), summary);
