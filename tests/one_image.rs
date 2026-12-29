@@ -26,9 +26,6 @@ const CHOICES: [&str; 6] = ["--only", "images", "--originals", "keep", "--mode",
 
 /// Five different pictures.
 const CLIP: &str = "testsrc2=duration=1:rate=5:size=64x64";
-/// A picture with a transparent margin, which `gif2webp` can turn into an animation of one frame.
-const FRAMED: &str = "mandelbrot=size=210x140:start_scale=0.3,format=rgba,\
-    pad=260:200:25:30:color=black@0,split[a][b];[a]trim=end_frame=1,palettegen[p];[b][p]paletteuse";
 /// A picture with a red corner at its top left.
 const MARKED: &str = "mandelbrot=size=320x240:start_scale=0.3,drawbox=0:0:64:48:red:fill";
 
@@ -469,6 +466,10 @@ fn a_still_gif_becomes_the_chosen_format_with_its_metadata() {
 
 #[test]
 fn a_still_gif_with_a_transparent_margin_becomes_a_webp() {
+    const FRAMED: &str = "mandelbrot=size=210x140:start_scale=0.3,format=rgba,\
+        pad=260:200:25:30:color=black@0,split[a][b];\
+        [a]trim=end_frame=1,palettegen[p];[b][p]paletteuse";
+
     let folder = Folder::new();
     let original = folder.generate(FRAMED, &["-frames:v", "1"], "framed.gif");
 
@@ -1284,13 +1285,14 @@ fn a_result_cut_short_by_a_tool_that_reports_success_fails() {
 
 #[test]
 fn a_result_cut_short_before_its_only_frame_fails() {
+    /// An animated WebP of 64 × 64 pixels, up to where its first frame would start.
+    const START_OF_ANIMATION: &[u8] = b"RIFF\0\x10\0\0WEBP\
+        VP8X\x0A\0\0\0\x02\0\0\0\x3F\0\0\x3F\0\0\
+        ANIM\x06\0\0\0\0\0\0\0\0\0";
+
     let folder = Folder::new();
-    let gif = folder.generate(FRAMED, &["-frames:v", "1"], "framed.gif");
-    let cut_before_frame = |result: &Path| {
-        let bytes = fs::read(result).unwrap();
-        let frame = bytes.windows(4).position(|kind| kind == b"ANMF").unwrap();
-        fs::write(result, &bytes[..frame]).unwrap();
-    };
+    let gif = folder.generate("mandelbrot=size=64x64", &["-frames:v", "1"], "still.gif");
+    let cut_before_frame = |result: &Path| fs::write(result, START_OF_ANIMATION).unwrap();
 
     let outcome = run_to("webp", &DamagedAfterEncoding(cut_before_frame), &gif).unwrap();
 
@@ -1301,7 +1303,7 @@ fn a_result_cut_short_before_its_only_frame_fails() {
         ),
         "{outcome:?}"
     );
-    assert_eq!(folder.names(), ["framed.gif"]);
+    assert_eq!(folder.names(), ["still.gif"]);
 }
 
 #[test]
