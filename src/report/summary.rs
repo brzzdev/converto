@@ -280,8 +280,15 @@ impl<'a> FolderSummary<'a> {
         }
         self.write_saving(page, time_taken);
         self.write_counts(page);
-        let again = "this folder again to do the rest";
-        let next = next_steps(cut_short, self.lost_folder, again);
+        // “This folder” would mean the last one named, which can be the one for results.
+        let folder = match self.lost_folder {
+            Some(lost) if lost != self.folder.path => {
+                format!("“{}”", file_name(&self.folder.path))
+            }
+            _ => "this folder".to_owned(),
+        };
+        let again = format!("{folder} again to do the rest");
+        let next = next_steps(cut_short, self.lost_folder, &again);
         if !next.is_empty() {
             page.leave_a_line();
             page.say_wrapped(0, Some(Style::Yellow), &next.join(" "));
