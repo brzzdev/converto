@@ -9,7 +9,8 @@ use super::Flags;
 use crate::offer::Found;
 use crate::scan::{Kind, Subfolders};
 
-/// Writes a run as a command that a shell can take, which asks nothing on the same target.
+/// Writes a run as a command that a shell can take, which asks only for what its flags leave
+/// open on the same target.
 pub fn command(target: &Path, flags: Flags, found: &Found) -> String {
     // A format can be left open if none of what was found is converted, but it's asked for again
     // unless it's given.

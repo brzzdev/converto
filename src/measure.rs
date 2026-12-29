@@ -42,6 +42,7 @@ pub struct Sampling {
 /// Estimates how much formats save on the images of one run, and measures them only once unless that
 /// was cut short.
 pub struct Estimator<'a, E> {
+    candidates: Vec<Candidate>,
     exec: &'a E,
     files_at_once: usize,
     kept: Mutex<Option<Kept>>,
@@ -54,22 +55,22 @@ struct Kept {
 
 impl<'a, E: Exec> Estimator<'a, E> {
     #[must_use]
-    pub const fn new(exec: &'a E, files_at_once: usize) -> Self {
+    pub const fn new(exec: &'a E, files_at_once: usize, candidates: Vec<Candidate>) -> Self {
         Self {
+            candidates,
             exec,
             files_at_once,
             kept: Mutex::new(None),
         }
     }
 
+    #[must_use]
+    pub fn candidates(&self) -> &[Candidate] {
+        &self.candidates
+    }
+
     /// Gives nothing if too little could be measured.
-    pub fn estimate(
-        &self,
-        candidates: &[Candidate],
-        formats: &[ImageFormat],
-        seed: u64,
-        stop: &Stop,
-    ) -> Option<Estimates> {
+    pub fn estimate(&self, formats: &[ImageFormat], seed: u64, stop: &Stop) -> Option<Estimates> {
         let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(kept) = &*kept
             && formats.iter().all(|format| kept.formats.contains(format))
@@ -81,7 +82,7 @@ impl<'a, E: Exec> Estimator<'a, E> {
             limit: LONGEST,
             seed,
         };
-        let estimates = measure(self.exec, candidates, formats, sampling, stop);
+        let estimates = measure(self.exec, &self.candidates, formats, sampling, stop);
         if !stop.was_cut_short() {
             *kept = Some(Kept {
                 estimates: estimates.clone(),

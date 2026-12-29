@@ -1,0 +1,198 @@
+use std::path::{Path, PathBuf};
+
+use super::prospects::{candidates_among, count_candidates};
+use super::{
+    FoundFolder, Prepared, RunError, Setting, cores, find_after_repairs, find_removing,
+    find_work_folder_places, images_at_once, may_need_repairs, prepare, target_file, unless_lost,
+};
+use crate::cli::Choices;
+use crate::convert::Failure;
+use crate::estimate::Estimates;
+use crate::exec::{Exec, Stop};
+use crate::known_folder::KnownFolder;
+use crate::measure::Estimator;
+use crate::offer::{Choose, Found, LowSpace, Purpose, Tally};
+use crate::plan::{Plan, SkipReason};
+use crate::replace::{Claim, FindTrash, LeftBehind, WorkFolder, find_left_in};
+use crate::scan::Location;
+use crate::space::{Disk, Room};
+
+/// What a run would do, and what it takes to estimate how much that saves.
+pub struct Preview<'a, E> {
+    estimator: Estimator<'a, E>,
+    pub listing: Listing,
+    location: Location,
+}
+
+/// What a run would do with every file it considers, by name.
+#[derive(Debug)]
+pub struct Listing {
+    pub choices: Choices,
+    pub files: Vec<(PathBuf, Fate)>,
+    /// Nothing if the target is a file.
+    pub folder: Option<FoundFolder>,
+    /// The images that would be converted.
+    pub images: Tally,
+    /// How many videos would be converted.
+    pub videos: usize,
+}
+
+/// What a run would do with a file, before it has tried to convert it.
+#[derive(Debug)]
+pub enum Fate {
+    /// Its result would have this path.
+    Become(PathBuf),
+    Fail(Failure),
+    Skip(SkipReason),
+}
+
+/// Something to say before the files are known.
+#[derive(Clone, Debug)]
+pub enum Notice {
+    Found(Found),
+    LeftBehind(LeftBehind),
+    SpaceIsLow(LowSpace),
+}
+
+impl<E: Exec> Preview<'_, E> {
+    /// Estimates how much the images would shrink, unless that's known from making the choices. The
+    /// number decides which of them it tries.
+    pub fn estimate_images(&self, seed: u64) -> Result<Option<Estimates>, RunError> {
+        let format = self.listing.choices.images;
+        let estimates =
+            format.and_then(|format| self.estimator.estimate(&[format], seed, &Stop::default()));
+        unless_lost(&self.location, Ok::<_, RunError>(estimates))
+    }
+}
+
+/// Finds what [`super::run`] would do, and stops for the same reasons, but changes nothing. Gives
+/// nothing if it was interrupted, or a repair would have to settle where the target is first.
+pub fn preview<'a, E: Exec>(
+    exec: &'a E,
+    trash: &impl FindTrash,
+    target: &Path,
+    home: Option<&Path>,
+    mut choose: impl Choose,
+    mut on_notice: impl FnMut(Notice),
+) -> Result<Option<Preview<'a, E>>, RunError> {
+    let flags = choose.flags();
+    exec.set_mode(flags.settle().mode);
+    let (target_folder, results) = find_work_folder_places(target, home)?;
+    let known_folder = KnownFolder::new(&target_folder);
+    Claim::check(&target_folder)?;
+    let has_trash = |folder: &Path| trash.could_be_available(folder);
+    let removing = find_removing(flags.originals, has_trash, &target_folder)?;
+
+    let mut work_folder_places = vec![target_folder.as_path(), &results];
+    work_folder_places.dedup();
+    if work_folder_places
+        .iter()
+        .any(|folder| may_need_repairs(folder))
+    {
+        choose.show_repairing();
+    }
+    let left_behind = find_left_in(&work_folder_places)?;
+    let target_file = target_file(target, &target_folder);
+    let mut originals = left_behind.iter().filter_map(LeftBehind::original);
+    let is_target_reported = originals.any(|original| Some(original) == target_file.as_deref());
+    for left in left_behind {
+        choose.show_left_behind(&left);
+        on_notice(Notice::LeftBehind(left));
+    }
+    let found = find_after_repairs(target, home, &known_folder, is_target_reported)?;
+    let Some(target) = found else {
+        return Ok(None);
+    };
+
+    let setting = Setting {
+        home,
+        known_folder,
+        purpose: Purpose::Preview,
+        removing,
+        results,
+    };
+    let on_found = |found, low_space: Option<LowSpace>| {
+        on_notice(Notice::Found(found));
+        low_space.map(Notice::SpaceIsLow).map(&mut on_notice);
+    };
+    let Some(prepared) = prepare(exec, target, &mut choose, setting, on_found)? else {
+        return Ok(None);
+    };
+    if prepared.plan.has_conversions() {
+        if exec.interruption().is_some() {
+            return Err(RunError::Stopped);
+        }
+        let checked = WorkFolder::check(prepared.destination.folder());
+        unless_lost(&prepared.location, checked)?;
+    }
+    Ok(Some(settle(exec, prepared)))
+}
+
+/// Settles what becomes of each file, from what was planned and how much space is free.
+fn settle<'a, E: Exec>(exec: &'a E, prepared: Prepared<'a, E>) -> Preview<'a, E> {
+    let Prepared {
+        choices,
+        destination,
+        estimator,
+        folder,
+        location,
+        plan,
+        unreadable_files,
+    } = prepared;
+    // The folder for results may not be there yet, but would be on the same disk.
+    let disk = Disk::around(destination.folder()).or_else(|| Disk::around(destination.originals()));
+    let fits = |needed| disk.is_none_or(|disk| disk.room_for(needed, 0) == Room::Enough);
+    let fate = |needed, result| {
+        if fits(needed) {
+            Fate::Become(result)
+        } else {
+            Fate::Skip(SkipReason::NoRoom)
+        }
+    };
+    let Plan {
+        mut conversions,
+        skipped,
+        mut video_conversions,
+    } = plan;
+    let images = conversions.iter().map(|image| {
+        let fate = fate(image.space_needed(), image.result.clone());
+        (image.original.path.clone(), fate)
+    });
+    let videos = video_conversions.iter().map(|video| {
+        let fate = fate(video.space_needed(), video.result.clone());
+        (video.original.path.clone(), fate)
+    });
+    let skipped = skipped.into_iter();
+    let skipped = skipped.map(|(path, reason)| (path, Fate::Skip(reason)));
+    let unreadable = unreadable_files.into_iter();
+    let unreadable = unreadable.map(|file| (file.path, Fate::Fail(Failure::File(file.error))));
+    let mut files: Vec<_> = images
+        .chain(videos)
+        .chain(skipped)
+        .chain(unreadable)
+        .collect();
+    files.sort_by(|(one, _), (other, _)| one.cmp(other));
+
+    conversions.retain(|image| fits(image.space_needed()));
+    video_conversions.retain(|video| fits(video.space_needed()));
+    let converted = candidates_among(&conversions);
+    // Those that were tried while asking may include some that the chosen format leaves alone.
+    let tried = estimator.candidates().iter().map(|image| &image.path);
+    let was_asked_about = converted.iter().map(|image| &image.path).eq(tried);
+    let estimator = if was_asked_about {
+        estimator
+    } else {
+        Estimator::new(exec, images_at_once(cores()), converted)
+    };
+    Preview {
+        listing: Listing {
+            choices,
+            files,
+            folder,
+            images: count_candidates(estimator.candidates()),
+            videos: video_conversions.len(),
+        },
+        location,
+        estimator,
+    }
+}

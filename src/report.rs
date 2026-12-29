@@ -3,13 +3,19 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 
+use crate::cli::Choices;
 use crate::convert::{Failure, OriginalPlace, Outcome, SideEffects};
 use crate::exec::Interruption;
 use crate::offer::{Found, LowSpace};
 use crate::plan::SkipReason;
-use crate::replace::{Displaced, Repair, ReplaceError};
+use crate::replace::{Displaced, LeftBehind, Repair, ReplaceError};
 use crate::run::{Event, FoundFolder};
 use crate::scan::{Kind, UnreadableFolder};
+use crate::terminal::text::printable;
+
+mod listing;
+
+pub use listing::{conclude, describe_notice, list};
 
 const HIDDEN_DATA: &str = "a hidden data track, such as motion data";
 const LOST_AT_THE_END: &str = "Its disk may have been disconnected just after that. Once it's back, check that nothing is missing.";
@@ -217,47 +223,9 @@ impl<'a> FolderSummary<'a> {
             }
             writeln!(output)?;
         }
-        self.write_not_opened(output)?;
-        if !self.folder.unreadable_folders.is_empty() {
-            for UnreadableFolder { error, path } in &self.folder.unreadable_folders {
-                writeln!(
-                    output,
-                    "The folder {} couldn't be read: {error}",
-                    self.name(path)
-                )?;
-            }
-            writeln!(output)?;
-        }
+        write_not_opened(self.folder, output)?;
+        write_unreadable_folders(self.folder, output)?;
         self.write_totals(output)
-    }
-
-    fn write_not_opened(&self, output: &mut impl Write) -> io::Result<()> {
-        let FoundFolder {
-            closed_folders,
-            repositories,
-            ..
-        } = self.folder;
-        if closed_folders + repositories == 0 {
-            return Ok(());
-        }
-        writeln!(output, "Not opened:")?;
-        match closed_folders {
-            0 => {}
-            1 => writeln!(
-                output,
-                "  1 folder that belongs to an app, a disc, or a camcorder"
-            )?,
-            count => writeln!(
-                output,
-                "  {count} folders that belong to an app, a disc, or a camcorder"
-            )?,
-        }
-        match repositories {
-            0 => {}
-            1 => writeln!(output, "  1 Git repository")?,
-            count => writeln!(output, "  {count} Git repositories")?,
-        }
-        writeln!(output)
     }
 
     fn write_totals(&self, output: &mut impl Write) -> io::Result<()> {
@@ -265,7 +233,7 @@ impl<'a> FolderSummary<'a> {
         let failed = self.displaced.len() + self.failed.len();
         let tried = self.converted + self.dropped.len() + failed + self.not_reached;
         if tried + skipped == 0 {
-            return writeln!(output, "No {} here.", self.kinds());
+            return writeln!(output, "No {} here.", kinds(self.folder.choices));
         }
         if tried + self.no_room.len() == 0 {
             return writeln!(output, "There was nothing to convert. Nothing saved.");
@@ -310,20 +278,62 @@ impl<'a> FolderSummary<'a> {
         writeln!(output, ".")
     }
 
-    fn kinds(&self) -> &'static str {
-        let choices = self.folder.choices;
-        match (choices.include(Kind::Image), choices.include(Kind::Video)) {
-            (true, false) => "images",
-            (false, true) => "videos",
-            _ => "images or videos",
-        }
-    }
-
     fn name<'p>(&self, path: &'p Path) -> std::path::Display<'p> {
-        path.strip_prefix(&self.folder.path)
-            .unwrap_or(path)
-            .display()
+        name_in(&self.folder.path, path)
     }
+}
+
+/// Counts what a run left alone on purpose.
+fn write_not_opened(folder: &FoundFolder, output: &mut impl Write) -> io::Result<()> {
+    let FoundFolder {
+        closed_folders,
+        repositories,
+        ..
+    } = folder;
+    if closed_folders + repositories == 0 {
+        return Ok(());
+    }
+    writeln!(output, "Not opened:")?;
+    match closed_folders {
+        0 => {}
+        1 => writeln!(
+            output,
+            "  1 folder that belongs to an app, a disc, or a camcorder"
+        )?,
+        count => writeln!(
+            output,
+            "  {count} folders that belong to an app, a disc, or a camcorder"
+        )?,
+    }
+    match repositories {
+        0 => {}
+        1 => writeln!(output, "  1 Git repository")?,
+        count => writeln!(output, "  {count} Git repositories")?,
+    }
+    writeln!(output)
+}
+
+fn write_unreadable_folders(folder: &FoundFolder, output: &mut impl Write) -> io::Result<()> {
+    if folder.unreadable_folders.is_empty() {
+        return Ok(());
+    }
+    for UnreadableFolder { error, path } in &folder.unreadable_folders {
+        let name = printable(&name_in(&folder.path, path).to_string());
+        writeln!(output, "The folder {name} couldn't be read: {error}")?;
+    }
+    writeln!(output)
+}
+
+fn kinds(choices: Choices) -> &'static str {
+    match (choices.include(Kind::Image), choices.include(Kind::Video)) {
+        (true, false) => "images",
+        (false, true) => "videos",
+        _ => "images or videos",
+    }
+}
+
+fn name_in<'p>(folder: &Path, path: &'p Path) -> std::path::Display<'p> {
+    path.strip_prefix(folder).unwrap_or(path).display()
 }
 
 const DELETED: &str = "That space is free now.";
@@ -423,6 +433,38 @@ const fn looking_in_trash(may_be_in_trash: bool) -> &'static str {
     } else {
         ""
     }
+}
+
+/// Says what a run would repair first.
+#[must_use]
+pub fn describe_left_behind(left: &LeftBehind) -> String {
+    printable(&match left {
+        LeftBehind::Original {
+            can_be_repaired: true,
+            path,
+        } => format!(
+            "An earlier run ended while replacing {}. A real run would try to repair that before \
+             anything else, which could change what it finds.",
+            path.display()
+        ),
+        LeftBehind::Original {
+            can_be_repaired: false,
+            path,
+        } => format!(
+            "An earlier run ended while replacing {}, and a real run may not be able to repair \
+             that.",
+            path.display()
+        ),
+        LeftBehind::UnusableWorkFolder(work_folder) => format!(
+            "An earlier run left something in {}, and a real run couldn't repair that.",
+            work_folder.display()
+        ),
+        LeftBehind::WorkFolder(work_folder) => format!(
+            "An earlier run left something in {}. A real run would clear what it can of that \
+             before anything else.",
+            work_folder.display()
+        ),
+    })
 }
 
 pub fn describe_repair(repair: &Repair) -> String {

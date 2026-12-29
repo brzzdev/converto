@@ -1,6 +1,7 @@
 use std::env;
 use std::hash::{BuildHasher, RandomState};
 use std::io::{self, IsTerminal, Write};
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::{Arc, mpsc};
 use std::thread;
@@ -10,11 +11,11 @@ use converto::cli::{Cli, Conversation};
 use converto::exec::{Exec, Installed, Signals};
 use converto::offer::Choose;
 use converto::replace::SystemTrash;
-use converto::report::summarise;
-use converto::run::{RunError, run};
+use converto::report::{Totals, conclude, describe_notice, list, summarise};
+use converto::run::{RunError, preview, run};
 use converto::scan::ScanError;
-use converto::terminal::text::Paint;
-use converto::terminal::{can_draw_on, release_on_panic, say};
+use converto::terminal::text::{Paint, printable};
+use converto::terminal::{Region, Size, can_draw_on, release_on_panic, say};
 use converto::tools::ToolError;
 
 const NEEDS_FIXING: u8 = 1;
@@ -27,12 +28,12 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let home = env::home_dir();
     let can_draw = can_draw_on(&io::stderr(), env::var_os("TERM").as_deref());
-    let (choose, mut notices): (Box<dyn Choose>, Box<dyn Write + Send>) = if can_draw
+    // The standard library draws new keys for each run.
+    let seed = RandomState::new().hash_one(());
+    let (choose, notices): (Box<dyn Choose>, Box<dyn Write + Send>) = if can_draw
         && io::stdin().is_terminal()
     {
         let flags = cli.flags().unwrap_or_else(|error| error.exit());
-        // The standard library draws new keys for each run.
-        let seed = RandomState::new().hash_one(());
         let paint = Paint::new(env::var_os("NO_COLOR").as_deref());
         let conversation = Conversation::new(cli.target.clone(), flags, home.clone(), paint, seed);
         // The conversation shows them itself.
@@ -48,25 +49,23 @@ fn main() -> ExitCode {
         move || signals.pass_to(&commands)
     });
 
-    let trash = SystemTrash::new(
-        Arc::clone(&commands),
-        home.as_deref(),
-        env::var_os("XDG_DATA_HOME"),
-    );
-    let (events, received) = mpsc::channel();
-    let (ended, summarised) = thread::scope(|scope| {
-        let summary = scope.spawn(|| summarise(received, &mut io::stdout(), &mut notices));
-        let ended = run(
-            &*commands,
-            &trash,
-            &cli.target,
+    let start = Start {
+        choose,
+        commands: &commands,
+        home: home.as_deref(),
+        notices,
+        target: &cli.target,
+        trash: SystemTrash::new(
+            Arc::clone(&commands),
             home.as_deref(),
-            choose,
-            &events,
-        );
-        drop(events);
-        (ended, summary.join().expect("reporting doesn't panic"))
-    });
+            env::var_os("XDG_DATA_HOME"),
+        ),
+    };
+    let (ended, reported) = if cli.dry_run {
+        start.preview(can_draw, seed)
+    } else {
+        start.run()
+    };
 
     if let Some(interruption) = commands.interruption() {
         if let Err(stopped @ RunError::Stopped) = ended {
@@ -76,7 +75,7 @@ fn main() -> ExitCode {
         return ExitCode::from(NEEDS_FIXING);
     }
     if let Err(error) = ended {
-        eprintln!("error: {error}");
+        eprintln!("error: {}", printable(&error.to_string()));
         return ExitCode::from(match error {
             RunError::NoImageFormat(_)
             | RunError::NoVideoFormat
@@ -94,12 +93,81 @@ fn main() -> ExitCode {
             | RunError::Tool(ToolError::NoEncoder { .. }) => WRONG_COMMAND,
         });
     }
-    match summarised {
+    match reported {
         Ok(totals) if totals.failed == 0 => ExitCode::SUCCESS,
         Ok(_) => ExitCode::from(SOME_FILES_FAILED),
         Err(error) => {
             eprintln!("error: the summary couldn't be written: {error}");
             ExitCode::from(NEEDS_FIXING)
         }
+    }
+}
+
+struct Start<'a> {
+    choose: Box<dyn Choose>,
+    commands: &'a Installed,
+    home: Option<&'a Path>,
+    notices: Box<dyn Write + Send>,
+    target: &'a Path,
+    trash: SystemTrash,
+}
+
+type Ended = (Result<(), RunError>, io::Result<Totals>);
+
+impl Start<'_> {
+    fn run(mut self) -> Ended {
+        let (events, received) = mpsc::channel();
+        thread::scope(|scope| {
+            let summary = scope.spawn(|| summarise(received, &mut io::stdout(), &mut self.notices));
+            let ended = run(
+                self.commands,
+                &self.trash,
+                self.target,
+                self.home,
+                self.choose,
+                &events,
+            );
+            drop(events);
+            (ended, summary.join().expect("reporting doesn't panic"))
+        })
+    }
+
+    /// Counts no file as failed, because none was tried.
+    fn preview(mut self, can_draw: bool, seed: u64) -> Ended {
+        let previewed = preview(
+            self.commands,
+            &self.trash,
+            self.target,
+            self.home,
+            self.choose,
+            // Losing one is better than losing the list.
+            |notice| drop(writeln!(self.notices, "{}", describe_notice(&notice))),
+        );
+        let preview = match previewed {
+            Ok(Some(preview)) => preview,
+            Ok(None) => return (Ok(()), Ok(Totals::default())),
+            Err(error) => return (Err(error), Ok(Totals::default())),
+        };
+        let listed = list(&preview.listing, &mut io::stdout());
+
+        let mut screen = io::stderr();
+        let mut waiting = Region::default();
+        if can_draw && preview.listing.images.files > 0 {
+            let lines = ["Trying a few images to see how much converting them saves".to_owned()];
+            let _ = waiting.draw(&mut screen, &lines, Size::of(io::stderr()));
+        }
+        let estimates = preview.estimate_images(seed);
+        if can_draw {
+            let _ = waiting.erase(&mut screen, Size::of(io::stderr()));
+        }
+        let estimates = match estimates {
+            Ok(estimates) => estimates,
+            Err(error) => return (Err(error), Ok(Totals::default())),
+        };
+        if self.commands.interruption().is_none() {
+            // The list matters more than what it adds up to.
+            let _ = conclude(&preview.listing, estimates, &mut screen);
+        }
+        (Ok(()), listed.map(|()| Totals::default()))
     }
 }

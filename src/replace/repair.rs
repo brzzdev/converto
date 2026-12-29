@@ -10,11 +10,12 @@ use std::path::{Path, PathBuf};
 use super::acl::Acl;
 use super::slot::{Record, Slot, aside, is_at, is_there};
 use super::{
-    LOCK_NAME, Opened, Placement, WORK_FOLDER_NAME, WorkFolder, WorkFolderError, damaged_result,
-    delete_original, remove_placeholder, rename_without_overwriting, write_folder_above_to_disk,
-    write_folder_to_disk,
+    LOCK_NAME, Opened, Placement, WORK_FOLDER_NAME, WorkFolder, WorkFolderError, check_writable,
+    damaged_result, delete_original, is_empty_file, remove_placeholder, rename_without_overwriting,
+    write_folder_above_to_disk, write_folder_to_disk,
 };
 use crate::exec::Exec;
+use crate::scan::is_only_in_cloud;
 
 /// What was done about something that an earlier run left in its work folder.
 #[derive(Debug)]
@@ -97,6 +98,30 @@ impl Repair {
     }
 }
 
+/// What an earlier run left in its work folder, for the next one to repair or clear.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LeftBehind {
+    /// An original that may be out of its place, or have an unused result.
+    Original {
+        can_be_repaired: bool,
+        path: PathBuf,
+    },
+    /// A work folder that a run couldn't use, so that nothing in it could be repaired.
+    UnusableWorkFolder(PathBuf),
+    /// Anything else in a work folder.
+    WorkFolder(PathBuf),
+}
+
+impl LeftBehind {
+    #[must_use]
+    pub fn original(&self) -> Option<&Path> {
+        match self {
+            Self::Original { path, .. } => Some(path),
+            Self::UnusableWorkFolder(_) | Self::WorkFolder(_) => None,
+        }
+    }
+}
+
 pub fn has_work_folder(folder: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(folder.join(WORK_FOLDER_NAME)) {
         Ok(metadata) => Ok(metadata.is_dir()),
@@ -158,6 +183,57 @@ pub fn repair_left_in(
     }
     exec.end_changes();
     Ok(())
+}
+
+/// Finds what [`repair_left_in`] would repair or clear, and changes nothing. Fails only if another
+/// run is using any of the work folders.
+pub fn find_left_in(folders: &[&Path]) -> Result<Vec<LeftBehind>, WorkFolderError> {
+    let mut left = Vec::new();
+    for folder in folders {
+        if matches!(has_work_folder(folder), Ok(false)) {
+            continue;
+        }
+        let is_usable = match WorkFolder::check_existing(folder) {
+            Err(error @ WorkFolderError::InUse(_)) => return Err(error),
+            checked => checked.is_ok(),
+        };
+        let path = folder.join(WORK_FOLDER_NAME);
+        let entries = match entries(&path) {
+            Ok(entries) if is_usable || entries.is_empty() => entries,
+            _ => {
+                left.push(LeftBehind::UnusableWorkFolder(path));
+                continue;
+            }
+        };
+        let mut has_others = false;
+        for entry in entries {
+            if !matches!(is_slot(&entry), Ok(true)) {
+                has_others = true;
+                continue;
+            }
+            let slot = Slot::at(folder, entry);
+            if !slot.has_record_on_disk() {
+                has_others = true;
+                continue;
+            }
+            let Ok(Some(record)) = slot.read_record() else {
+                has_others = true;
+                continue;
+            };
+            let foreseen = foresee(&slot, &record);
+            if matches!(foreseen, Ok(false)) {
+                continue;
+            }
+            left.push(LeftBehind::Original {
+                can_be_repaired: foreseen.is_ok(),
+                path: record.original,
+            });
+        }
+        if has_others {
+            left.push(LeftBehind::WorkFolder(path));
+        }
+    }
+    Ok(left)
 }
 
 fn repair_all(exec: &impl Exec, work_folder: &WorkFolder, on_repair: &mut impl FnMut(Repair)) {
@@ -419,6 +495,91 @@ fn put_right(slot: &Slot, record: &Record) -> io::Result<Option<Repair>> {
         original: record.original.clone(),
         result: record.destination.clone(),
     }))
+}
+
+/// Whether [`repair`] would have more to do than clear the slot. Fails if the repair would, as far as
+/// that shows without changing anything. An empty file in either place counts as someone's, though it
+/// only claims a name on a disk that needs those.
+fn foresee(slot: &Slot, record: &Record) -> io::Result<bool> {
+    let Record {
+        destination,
+        original,
+        original_stamp,
+        result_stamp,
+        ..
+    } = record;
+    let has_whole_original = |path: &Path| {
+        Ok::<_, io::Error>(
+            is_at(*original_stamp, path)?
+                && (is_only_in_cloud(path)? || record.has_original_at(path)?),
+        )
+    };
+    let has_whole_result = |path: &Path| {
+        Ok::<_, io::Error>(
+            is_at(*result_stamp, path)?
+                && (is_only_in_cloud(path)? || record.has_result_at(path)?),
+        )
+    };
+    let can_go_to = |place: &Path| {
+        let folder = place.parent();
+        matches!(is_there(place), Ok(false))
+            && folder.is_some_and(|folder| check_writable(folder).is_ok())
+    };
+
+    if listed_twice(slot, record)?.is_some() {
+        return Err(unfamiliar_contents());
+    }
+    let waiting = slot.original();
+    let aside = aside(slot.result());
+    if [&waiting, slot.result(), &aside]
+        .into_iter()
+        .any(is_empty_file)
+    {
+        check_writable(slot.path())?;
+    }
+    let has_original = slot.has_original()? && !is_empty_file(&waiting);
+    let has_aside = slot.has_aside()? && !is_empty_file(&aside);
+    let has_result = slot.has_result()? && !is_empty_file(slot.result());
+    let is_result_aside = !has_result && has_whole_result(&aside)?;
+    let result = if is_result_aside {
+        &aside
+    } else {
+        slot.result()
+    };
+    if !has_original && !has_result && !is_result_aside {
+        if !has_aside && (has_whole_result(destination)? || has_whole_original(original)?) {
+            return Ok(false);
+        }
+        return Err(unfamiliar_contents());
+    }
+    check_writable(slot.path())?;
+    if ![original, destination]
+        .into_iter()
+        .all(|place| slot.is_inside_root(place))
+    {
+        return Err(unfamiliar_contents());
+    }
+
+    let is_result_unedited = !has_result || is_at(*result_stamp, result)?;
+    let can_place_result = matches!(has_whole_result(result), Ok(true)) && can_go_to(destination);
+    let is_possible = if !has_original {
+        if has_whole_original(original)? {
+            is_result_unedited
+        } else {
+            !is_there(original)? && can_place_result
+        }
+    } else if !has_whole_original(&waiting)? {
+        false
+    } else if is_at(*result_stamp, destination)? {
+        !has_result && !has_aside && has_whole_result(destination)?
+    } else {
+        can_place_result || (can_go_to(original) && is_result_unedited)
+    };
+    if is_possible {
+        Ok(true)
+    } else {
+        Err(unfamiliar_contents())
+    }
 }
 
 /// Fails if another program has edited a result that's about to be deleted, which it can do through a

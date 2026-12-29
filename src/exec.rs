@@ -156,6 +156,8 @@ impl Installed {
         stop: &Stop,
         on_output: &mut dyn FnMut(&[u8]) -> ControlFlow<()>,
     ) -> io::Result<Ending> {
+        // It would have `ffmpeg` and `ffprobe` write a report, over any file that's already there.
+        command.env_remove("FFREPORT");
         if mode == Mode::Gentle {
             gentle::give_way(&mut command);
         }

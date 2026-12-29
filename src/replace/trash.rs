@@ -9,6 +9,12 @@ mod system;
 
 pub use system::SystemTrash;
 
+/// Finds a Trash, and changes nothing.
+pub trait FindTrash {
+    /// Whether [`Trash::is_available`] would find or create one.
+    fn could_be_available(&self, folder: &Path) -> bool;
+}
+
 pub trait Trash: Sync {
     /// Whether the disk a folder is on has a Trash that this user's files can go to.
     fn is_available(&self, folder: &Path) -> bool;

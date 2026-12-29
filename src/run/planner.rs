@@ -7,14 +7,14 @@ use super::{files_in, live_photos, work_together};
 use crate::cli::{Choices, VideoFormat};
 use crate::exec::Exec;
 use crate::plan::{Conversion, Destination, Plan, SkipReason, plan, would_read_video};
-use crate::scan::{Container, Contents, Image, ScannedFile, Video, read_video_edits};
+use crate::scan::{Container, Contents, Image, ScannedFile, Unread, Video, read_video_edits};
 use crate::tools::{Tool, ToolError, check_installed, ffmpeg, ffprobe, heif, needed};
 
 /// Plans the same files with different choices, and finds out what each one needs only once.
-pub struct Planner<'a, E> {
+pub struct Planner<'e, 'f, E> {
     at_once: usize,
-    pub exec: &'a E,
-    files: &'a [ScannedFile],
+    pub exec: &'e E,
+    files: &'f [ScannedFile],
     /// Whether the installed `heif-dec` can.
     decodes_heic: OnceCell<bool>,
     installed: RefCell<HashSet<Tool>>,
@@ -25,8 +25,8 @@ pub struct Planner<'a, E> {
     writable: RefCell<HashSet<VideoFormat>>,
 }
 
-impl<'a, E: Exec> Planner<'a, E> {
-    pub fn new(exec: &'a E, files: &'a [ScannedFile], at_once: usize) -> Self {
+impl<'e, 'f, E: Exec> Planner<'e, 'f, E> {
+    pub fn new(exec: &'e E, files: &'f [ScannedFile], at_once: usize) -> Self {
         Self {
             at_once,
             exec,
@@ -67,7 +67,7 @@ impl<'a, E: Exec> Planner<'a, E> {
     }
 
     /// The files that a run would read as videos.
-    pub fn videos(&self, choices: Choices, destination: &Destination) -> Vec<&'a ScannedFile> {
+    pub fn videos(&self, choices: Choices, destination: &Destination) -> Vec<&'f ScannedFile> {
         self.files
             .iter()
             .filter(|file| !self.live_photos.contains_key(&file.path))
@@ -141,6 +141,10 @@ impl<'a, E: Exec> Planner<'a, E> {
 }
 
 fn read_video(exec: &impl Exec, container: Container, path: &Path) -> Option<Video> {
+    // It can have moved to the cloud while the questions were being answered.
+    if !matches!(Unread::check(path), Ok(None)) {
+        return None;
+    }
     let video = ffprobe::read(exec, container, path).ok()?;
     let edits = read_video_edits(path, container).ok()?;
     Some(Video { edits, ..video })

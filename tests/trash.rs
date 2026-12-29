@@ -252,15 +252,33 @@ fn the_next_run_repairs_what_a_crash_left_whichever_target_left_it() {
         unreachable!("the Trash ends the process");
     }
 
-    for (next, results) in [
-        ("Holiday/beach.png", &[][..]),
-        ("Holiday/sunset.png", &["Holiday/sunset (converted).jxl"]),
-        ("Holiday", &["Holiday (converted)/sunset.jxl"]),
+    for (next, listed, results) in [
+        // The crash left it with neither copy in its place.
+        ("Holiday/beach.png", "", &[][..]),
+        (
+            "Holiday/sunset.png",
+            "would convert  sunset.png → sunset (converted).jxl\n",
+            &["Holiday/sunset (converted).jxl"],
+        ),
+        (
+            "Holiday",
+            "would convert  sunset.png → sunset.jxl\n",
+            &["Holiday (converted)/sunset.jxl"],
+        ),
     ] {
         let folder = Folder::new();
         let beach = folder.png(DETAILED, "Holiday/beach.png");
         folder.png(DETAILED, "Holiday/sunset.png");
         crash_between_the_two_steps(&beach);
+        let before = contents(folder.0.path());
+
+        let previewed = output(converto(&folder.path(next), &format!("{KEEP} --dry-run")));
+
+        assert_eq!(previewed.status.code(), Some(0), "{next}: {previewed:?}");
+        assert_eq!(text(&previewed.stdout), listed, "{next}");
+        let notice = "beach.png. A real run would try to repair that before anything else";
+        assert!(text(&previewed.stderr).contains(notice), "{previewed:?}");
+        assert_eq!(contents(folder.0.path()), before, "{next}");
 
         let ended = output(converto(&folder.path(next), KEEP));
 
@@ -331,6 +349,17 @@ impl Crashed {
         output(converto(&self.folder.path("Holiday/notes.txt"), KEEP))
     }
 
+    /// Gives what a dry run says of the crash.
+    fn dry_run(&self) -> String {
+        let holiday = self.folder.path("Holiday");
+        let before = contents(&holiday);
+        let flags = format!("{KEEP} --dry-run");
+        let ended = output(converto(&holiday.join("notes.txt"), &flags));
+        assert_eq!(ended.status.code(), Some(0), "{ended:?}");
+        assert_eq!(contents(&holiday), before);
+        text(&ended.stderr).to_owned()
+    }
+
     fn assert_only_survivor(&self, survivor: usize, case: &str) {
         let place = &self.places[survivor];
         let now = fs::read(place).unwrap_or_else(|error| panic!("{error}: {case}"));
@@ -384,9 +413,16 @@ fn check_repairs(new_folder: impl Fn() -> Folder, placeholders: Placeholders) {
                 }
             }
 
+            let previewed = crashed.dry_run();
             let ended = crashed.next_run();
 
-            let case = format!("{name} {at:?}: {ended:?}");
+            let case = format!("{name} {at:?}: {previewed} {ended:?}");
+            let notice = match placeholders {
+                // An empty file could be someone's, so a dry run may promise less.
+                Placeholders::Everywhere => "An earlier run ended while replacing",
+                Placeholders::Nowhere => "would try to repair",
+            };
+            assert!(previewed.contains(notice), "{case}");
             assert_eq!(ended.status.code(), Some(0), "{case}");
             assert!(text(&ended.stderr).contains(name), "{case}");
             crashed.assert_only_survivor(survivor, &case);
@@ -425,14 +461,17 @@ fn an_original_is_never_deleted_for_a_damaged_result() {
                 .unwrap();
             blank(result);
 
+            let previewed = crashed.dry_run();
             let ended = crashed.next_run();
 
-            let case = format!("{name} {at:?}: {ended:?}");
+            let case = format!("{name} {at:?}: {previewed} {ended:?}");
             if let WorkFolder = at[RESULT] {
+                assert!(previewed.contains("would try to repair"), "{case}");
                 assert_eq!(ended.status.code(), Some(0), "{case}");
                 crashed.assert_only_survivor(ORIGINAL, &case);
                 continue;
             }
+            assert!(previewed.contains("may not be able"), "{case}");
             // Only the user can tell whether it's damaged, or a file of their own.
             assert_eq!(ended.status.code(), Some(3), "{case}");
             let original = fs::read(&crashed.waiting[ORIGINAL]).unwrap();
@@ -500,6 +539,13 @@ fn a_repair_that_cannot_be_made_leaves_every_copy_where_it_is_and_says_where() {
         let before = contents(&holiday);
 
         for target in [&holiday.join("notes.txt"), &crashed.places[ORIGINAL]] {
+            let unchanged = contents(&holiday);
+            let previewed = output(converto(target, &format!("{KEEP} --dry-run")));
+            assert_eq!(previewed.status.code(), Some(0), "{previewed:?}");
+            let said = text(&previewed.stderr);
+            assert!(said.contains("may not be able"), "{name} {at:?}: {said}");
+            assert_eq!(contents(&holiday), unchanged);
+
             let ended = output(converto(target, KEEP));
 
             let case = format!("{name} {at:?} {taken}: {ended:?}");
@@ -563,6 +609,7 @@ fn neither_name_is_deleted_if_a_disk_lists_a_file_twice() {
         let crashed = Crashed::leaving(Folder::new(), "photo.jpg", [WorkFolder, WorkFolder]);
         // As a power cut during a move can leave FAT and exFAT.
         fs::hard_link(&crashed.waiting[twice], &crashed.places[twice]).unwrap();
+        assert!(crashed.dry_run().contains("may not be able"));
 
         let ended = crashed.next_run();
 
@@ -1493,6 +1540,12 @@ fn originals_on_another_disk_go_to_its_own_trash_and_a_locked_one_stays_put() {
     tool("chflags", &["uchg"], &locked);
     let holiday = folder.path("Stick/Holiday");
 
+    let previewed = output(converto(&holiday, &format!("{TRASH} --dry-run")));
+
+    assert_eq!(previewed.status.code(), Some(0), "{previewed:?}");
+    // macOS creates it as soon as it's asked whether the disk has a Trash.
+    assert!(!stick.join(".Trashes").exists());
+
     let ended = output(converto(&holiday, TRASH));
 
     assert_eq!(ended.status.code(), Some(3), "{ended:?}");
@@ -1580,11 +1633,13 @@ fn a_disk_with_no_trash_is_refused_unless_its_originals_can_be_deleted() {
         folder.png(DETAILED, "Stick/Holiday/beach.png");
         let holiday = stick.join("Holiday");
 
-        let refused = output(converto(&holiday, TRASH));
+        for choices in [&format!("{TRASH} --dry-run"), TRASH] {
+            let refused = output(converto(&holiday, choices));
 
-        assert_eq!(refused.status.code(), Some(2), "{refused:?}");
-        assert!(text(&refused.stderr).contains("has no Trash"));
-        assert!(holiday.join("beach.png").exists());
+            assert_eq!(refused.status.code(), Some(2), "{refused:?}");
+            assert!(text(&refused.stderr).contains("has no Trash"));
+            assert!(holiday.join("beach.png").exists());
+        }
 
         let deleted = output(converto(&holiday, DELETE));
 

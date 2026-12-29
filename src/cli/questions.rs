@@ -3,7 +3,7 @@ use std::path::Path;
 
 use super::estimating::{Estimating, Shown};
 use super::{Flags, ImageFormat, Mode, Only, Originals, VideoFormat};
-use crate::offer::{Offer, Tally};
+use crate::offer::{Offer, Purpose, Tally};
 use crate::report::{bytes, files};
 use crate::run::RunError;
 use crate::scan::Kind;
@@ -209,7 +209,7 @@ pub fn next(topic: Topic, so_far: Flags, offer: &Offer) -> Result<Next, RunError
             Ok(images)
         }
         Topic::Kinds => Ok(kinds(so_far, offer)),
-        Topic::Mode => Ok(mode(so_far)),
+        Topic::Mode => Ok(mode(so_far, offer)),
         Topic::Originals => Ok(originals(so_far, offer)),
         Topic::Videos => videos(so_far, offer),
     }
@@ -485,10 +485,13 @@ const fn once_checked(offer: &Offer) -> &'static str {
     }
 }
 
-fn mode(so_far: Flags) -> Next {
+fn mode(so_far: Flags, offer: &Offer) -> Next {
     const SUBJECT: &str = "Mode";
     if let Some(mode) = so_far.mode {
         return given(SUBJECT, Answer::Mode(mode));
+    }
+    if offer.purpose == Purpose::Preview {
+        return Next::LeaveOut;
     }
     Question {
         about_estimates: None,
@@ -551,6 +554,7 @@ mod tests {
             is_for_one_file: false,
             keeping: Ok(()),
             low_space: None,
+            purpose: Purpose::Convert,
             read_videos: &|_| Ok(SOME),
             removing: Some(Ok(Originals::Trash)),
             results: Path::new("/Holiday (converted)"),

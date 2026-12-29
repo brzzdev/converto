@@ -15,7 +15,7 @@ use super::{
     write_folder_to_disk, write_to_disk,
 };
 use crate::known_folder::KnownFolder;
-use crate::scan::Stamp;
+use crate::scan::{Stamp, is_only_in_cloud};
 
 const ASIDE_NAME: &str = "result.aside";
 const ORIGINAL_NAME: &str = "original";
@@ -155,6 +155,13 @@ impl Slot {
             }
         }
         Ok(())
+    }
+
+    /// Whether there's a record that can be read without downloading it.
+    pub fn has_record_on_disk(&self) -> bool {
+        let record = self.path.join(RECORD_NAME);
+        fs::symlink_metadata(&record).is_ok_and(|metadata| metadata.is_file())
+            && matches!(is_only_in_cloud(&record), Ok(false))
     }
 
     /// Gives nothing if neither the original nor the result had moved yet.
