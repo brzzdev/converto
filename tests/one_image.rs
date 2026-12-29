@@ -755,6 +755,7 @@ fn a_jpeg_xl_that_would_lose_another_picture_or_a_video_is_skipped() {
         (&motion_photo, "motion.jxl"),
         (&depth, "depth.jxl"),
         (&png, "gain-map.jxl"),
+        (&png, "gain-map-compressed.jxl"),
     ] {
         let source = source.to_str().unwrap();
         let args = [
@@ -773,10 +774,15 @@ fn a_jpeg_xl_that_would_lose_another_picture_or_a_video_is_skipped() {
     edited[xmp..xmp + 4].copy_from_slice(b"free");
     fs::write(folder.path("motion-edited.jxl"), edited).unwrap();
     append(&folder.path("gain-map.jxl"), b"\0\0\0\x0Cjhgmdata");
+    append(
+        &folder.path("gain-map-compressed.jxl"),
+        b"\0\0\0\x10brobjhgmdata",
+    );
     let names = folder.names();
 
     for (name, reason) in [
         ("depth.jxl", "more than its main picture"),
+        ("gain-map-compressed.jxl", "more than its main picture"),
         ("gain-map.jxl", "more than its main picture"),
         ("motion-edited.jxl", "can't be restored"),
         ("motion.jxl", "motion photo"),

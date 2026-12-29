@@ -249,16 +249,18 @@ impl<'a> Bits<'a> {
     }
 
     fn colours(&mut self) -> Option<Colours> {
-        let mut bits_per_channel = self.bit_depth()?;
+        let bits_per_channel = self.bit_depth()?;
         let _fits_16_bit_buffers = self.flag()?;
         let extra_channels = self.one_of([(0, 0), (1, 0), (2, 4), (1, 12)])?;
-        let mut alphas = 0;
-        for _ in 0..extra_channels {
-            let channel = self.extra_channel()?;
-            bits_per_channel = bits_per_channel.max(channel.bits);
-            alphas += u32::from(channel.kind == ALPHA);
+        let mut extra = None;
+        for index in 0..extra_channels {
+            let ExtraChannel { bits, kind } = self.extra_channel()?;
+            // Other formats hold one alpha channel, no deeper than the colours.
+            let is_usual_alpha = index == 0 && kind == ALPHA && bits <= bits_per_channel;
+            if !is_usual_alpha {
+                extra = Some(Extra::Picture);
+            }
         }
-        let has_only_alpha = extra_channels == alphas && alphas <= 1;
         // Only lossy encoding turns the colours into XYB.
         let is_xyb = self.flag()?;
         Some(Colours {
@@ -269,7 +271,7 @@ impl<'a> Bits<'a> {
             },
             features: Features {
                 bits_per_channel,
-                extra: (!has_only_alpha).then_some(Extra::Picture),
+                extra,
                 range: self.range()?,
             },
         })
