@@ -1,17 +1,20 @@
-use std::ffi::OsString;
+use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use thiserror::Error;
 
 use crate::cli::Choices;
-use crate::scan::{Contents, Extension, Image, Ink, Motion, ScannedFile};
+use crate::scan::{Contents, Extension, Image, Ink, Kind, Motion, RESULTS_SUFFIX, ScannedFile};
 
 const JPEG_XL_EXTENSION: &str = "jxl";
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum Step {
-    Convert(Conversion),
-    Skip(SkipReason),
+/// What a run does with every file it considers, by name.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Plan {
+    pub conversions: Vec<Conversion>,
+    pub skipped: Vec<(PathBuf, SkipReason)>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -21,8 +24,73 @@ pub struct Conversion {
     pub result: PathBuf,
 }
 
-#[derive(Clone, Debug, Eq, Error, PartialEq)]
+/// Where results go when originals are kept.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Destination {
+    Beside(PathBuf),
+    /// A folder with the same layout as the originals' own.
+    Separate {
+        originals: PathBuf,
+        results: PathBuf,
+    },
+}
+
+impl Destination {
+    #[must_use]
+    pub fn folder(&self) -> &Path {
+        match self {
+            Self::Beside(folder) => folder,
+            Self::Separate { results, .. } => results,
+        }
+    }
+
+    #[must_use]
+    pub fn originals(&self) -> &Path {
+        match self {
+            Self::Beside(folder) => folder,
+            Self::Separate { originals, .. } => originals,
+        }
+    }
+
+    fn folder_for(&self, original: &Path) -> PathBuf {
+        match self {
+            Self::Beside(folder) => folder.clone(),
+            Self::Separate { originals, results } => {
+                let folder = original.parent().unwrap_or(originals);
+                results.join(folder.strip_prefix(originals).unwrap_or(folder))
+            }
+        }
+    }
+
+    /// The names a result may have, in order of preference and without an extension.
+    fn names_for(&self, original: &Path) -> Vec<OsString> {
+        let stem = original.file_stem().unwrap_or_default();
+        match self {
+            Self::Beside(_) => {
+                let mut name = stem.to_owned();
+                name.push(RESULTS_SUFFIX);
+                vec![name]
+            }
+            Self::Separate { .. } => {
+                vec![
+                    stem.to_owned(),
+                    original.file_name().unwrap_or_default().to_owned(),
+                ]
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EarlierFile {
+    pub modified: SystemTime,
+    pub name: OsString,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Error, Ord, PartialEq, PartialOrd)]
 pub enum SkipReason {
+    #[error("it's already converted")]
+    AlreadyConverted,
     #[error("it's animated, and the animation would be lost")]
     Animated,
     #[error("it's a CMYK JPEG, which cjxl can't read")]
@@ -31,30 +99,116 @@ pub enum SkipReason {
     Damaged,
     #[error("it's an image, and this run only converts videos")]
     ImagesLeftOut,
-    #[error("“{}” is already there", .0.display())]
-    ResultExists(PathBuf),
+    #[error("it has no extension")]
+    MissingExtension,
+    #[error("other results already have the names its own could have")]
+    NamesTaken,
+    #[error("a result with a different modification date is already there")]
+    ResultDiffers,
     #[error("its extension isn't a common one for images or videos")]
     UnfamiliarExtension,
     #[error("converto can't convert this kind of file")]
     Unsupported,
 }
 
-pub fn plan(file: ScannedFile, choices: Choices, exists: impl Fn(&Path) -> bool) -> Step {
-    let image = match convertible_image(&file, choices) {
-        Ok(image) => image,
-        Err(reason) => return Step::Skip(reason),
+/// Plans every file, where `list` gives the files already in a folder of results.
+pub fn plan(
+    mut files: Vec<ScannedFile>,
+    choices: Choices,
+    destination: &Destination,
+    list: impl FnMut(&Path) -> Vec<EarlierFile>,
+) -> Plan {
+    files.sort_by(|one, other| one.path.cmp(&other.path));
+    let mut names = Names {
+        destination,
+        earlier: HashMap::new(),
+        list,
+        taken: HashSet::new(),
     };
-
-    let result = kept_beside(&file.path, JPEG_XL_EXTENSION);
-    if exists(&result) {
-        let name = result.file_name().unwrap_or_default().into();
-        return Step::Skip(SkipReason::ResultExists(name));
+    let mut plan = Plan::default();
+    for file in files {
+        if matches!(destination, Destination::Separate { .. }) {
+            if !is_considered(&file, choices) {
+                continue;
+            }
+            if file.extension == Extension::Missing {
+                plan.skipped.push((file.path, SkipReason::MissingExtension));
+                continue;
+            }
+        }
+        let planned = convertible_image(&file, choices)
+            .and_then(|image| Ok((image, names.assign(&file, JPEG_XL_EXTENSION)?)));
+        match planned {
+            Ok((image, result)) => plan.conversions.push(Conversion {
+                image,
+                original: file,
+                result,
+            }),
+            Err(reason) => plan.skipped.push((file.path, reason)),
+        }
     }
-    Step::Convert(Conversion {
-        image,
-        original: file,
-        result,
-    })
+    plan
+}
+
+/// Whether a file found in a folder is of a kind that the run converts.
+fn is_considered(file: &ScannedFile, choices: Choices) -> bool {
+    match (file.contents, file.extension) {
+        (Contents::Damaged | Contents::Image(_), _) => choices.include(Kind::Image),
+        (Contents::Unsupported, Extension::Common(kind)) => choices.include(kind),
+        (Contents::Unsupported, _) => false,
+    }
+}
+
+struct Names<'a, List> {
+    destination: &'a Destination,
+    earlier: HashMap<PathBuf, HashMap<OsString, Vec<SystemTime>>>,
+    list: List,
+    taken: HashSet<(PathBuf, OsString)>,
+}
+
+impl<List: FnMut(&Path) -> Vec<EarlierFile>> Names<'_, List> {
+    fn assign(&mut self, original: &ScannedFile, extension: &str) -> Result<PathBuf, SkipReason> {
+        let folder = self.destination.folder_for(&original.path);
+        let mut name = self
+            .destination
+            .names_for(&original.path)
+            .into_iter()
+            .find(|name| self.taken.insert((folder.clone(), ignoring_case(name))))
+            .ok_or(SkipReason::NamesTaken)?;
+
+        let dates = self.earlier_dates(&folder, &name);
+        if dates.contains(&original.stamp.modified) {
+            return Err(SkipReason::AlreadyConverted);
+        }
+        if !dates.is_empty() {
+            return Err(SkipReason::ResultDiffers);
+        }
+        name.push(".");
+        name.push(extension);
+        Ok(folder.join(name))
+    }
+
+    /// The modification dates of the files already there with this name and any extension.
+    fn earlier_dates(&mut self, folder: &Path, name: &OsStr) -> &[SystemTime] {
+        let earlier = self.earlier.entry(folder.to_owned()).or_insert_with(|| {
+            let mut dates: HashMap<_, Vec<_>> = HashMap::new();
+            for file in (self.list)(folder) {
+                let name = Path::new(&file.name).file_stem().unwrap_or_default();
+                dates
+                    .entry(ignoring_case(name))
+                    .or_default()
+                    .push(file.modified);
+            }
+            dates
+        });
+        earlier.get(&ignoring_case(name)).map_or(&[], Vec::as_slice)
+    }
+}
+
+/// Many disks take names that differ only in case as the same.
+fn ignoring_case(name: &OsStr) -> OsString {
+    name.to_str()
+        .map_or_else(|| name.to_owned(), |name| name.to_lowercase().into())
 }
 
 fn convertible_image(file: &ScannedFile, choices: Choices) -> Result<Image, SkipReason> {
@@ -72,10 +226,124 @@ fn convertible_image(file: &ScannedFile, choices: Choices) -> Result<Image, Skip
     }
 }
 
-/// Where a single file's result goes when its original is kept: `clip (converted).mp4`.
-fn kept_beside(original: &Path, extension: &str) -> PathBuf {
-    let mut name = OsString::from(original.file_stem().unwrap_or_default());
-    name.push(" (converted).");
-    name.push(extension);
-    original.with_file_name(name)
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::ImageFormat;
+    use crate::scan::{Dimensions, Stamp, Subfolders};
+
+    const CHOICES: Choices = Choices {
+        images: Some(ImageFormat::Jxl),
+        subfolders: Subfolders::Included,
+        videos: None,
+    };
+    const PNG: Contents = Contents::Image(Image::Png {
+        dimensions: Dimensions {
+            height: 1,
+            width: 1,
+        },
+        motion: Motion::Still,
+    });
+
+    fn file(name: &str, contents: Contents, extension: Extension) -> ScannedFile {
+        ScannedFile {
+            contents,
+            extension,
+            path: Path::new("/Holiday").join(name),
+            stamp: Stamp {
+                modified: SystemTime::UNIX_EPOCH,
+                size: 1,
+            },
+        }
+    }
+
+    fn plan_folder(files: Vec<ScannedFile>) -> Plan {
+        let destination = Destination::Separate {
+            originals: "/Holiday".into(),
+            results: "/Holiday (converted)".into(),
+        };
+        plan(files, CHOICES, &destination, |_| Vec::new())
+    }
+
+    #[test]
+    fn originals_that_want_the_same_name_get_different_ones_in_order_of_name() {
+        let image = |name| file(name, PNG, Extension::Common(Kind::Image));
+
+        let plan = plan_folder(vec![
+            image("IMG_1.png"),
+            image("Party/IMG_1.png"),
+            image("IMG_1.jpg"),
+            image("IMG_1.PNG"),
+        ]);
+
+        let results: Vec<_> = plan
+            .conversions
+            .iter()
+            .map(|conversion| {
+                (
+                    conversion.original.path.to_str().unwrap(),
+                    conversion.result.to_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            results,
+            [
+                ("/Holiday/IMG_1.PNG", "/Holiday (converted)/IMG_1.jxl"),
+                ("/Holiday/IMG_1.jpg", "/Holiday (converted)/IMG_1.jpg.jxl"),
+                ("/Holiday/IMG_1.png", "/Holiday (converted)/IMG_1.png.jxl"),
+                (
+                    "/Holiday/Party/IMG_1.png",
+                    "/Holiday (converted)/Party/IMG_1.jxl"
+                ),
+            ]
+        );
+        assert_eq!(plan.skipped, []);
+    }
+
+    #[test]
+    fn an_original_is_skipped_if_both_its_names_are_taken() {
+        let image = |name| file(name, PNG, Extension::Common(Kind::Image));
+
+        let plan = plan_folder(vec![
+            image("IMG_1.JPG"),
+            image("IMG_1.PNG"),
+            image("IMG_1.png"),
+        ]);
+
+        assert_eq!(plan.conversions.len(), 2);
+        assert_eq!(
+            plan.skipped,
+            [("/Holiday/IMG_1.png".into(), SkipReason::NamesTaken)]
+        );
+    }
+
+    #[test]
+    fn only_files_of_a_chosen_kind_are_considered_in_a_folder() {
+        let plan = plan_folder(vec![
+            file("a.bak", PNG, Extension::Unfamiliar),
+            file("b", PNG, Extension::Missing),
+            file(
+                "c.gif",
+                Contents::Unsupported,
+                Extension::Common(Kind::Image),
+            ),
+            file(
+                "d.mp4",
+                Contents::Unsupported,
+                Extension::Common(Kind::Video),
+            ),
+            file("e.txt", Contents::Unsupported, Extension::Unfamiliar),
+        ]);
+
+        assert_eq!(
+            plan.skipped,
+            [
+                ("/Holiday/a.bak".into(), SkipReason::UnfamiliarExtension),
+                ("/Holiday/b".into(), SkipReason::MissingExtension),
+                ("/Holiday/c.gif".into(), SkipReason::Unsupported),
+            ]
+        );
+        assert_eq!(plan.conversions, []);
+    }
 }

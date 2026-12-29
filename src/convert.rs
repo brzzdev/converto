@@ -19,7 +19,9 @@ pub enum Outcome {
         result: PathBuf,
         result_size: u64,
     },
-    Dropped,
+    Dropped {
+        original_size: u64,
+    },
     Failed(Failure),
     Skipped(SkipReason),
 }
@@ -53,7 +55,9 @@ fn encode_and_check(
     let encoded = encode_smallest(exec, &image, &original.path, work_folder)?;
     let result = encoded.file.path();
     let Some(candidate) = Candidate::new(result, encoded.size, original.stamp.size) else {
-        return Ok(Outcome::Dropped);
+        return Ok(Outcome::Dropped {
+            original_size: original.stamp.size,
+        });
     };
 
     let result_dimensions = jxl::decode(exec, result).map_err(|failure| failure.to_string());
