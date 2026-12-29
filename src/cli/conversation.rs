@@ -43,7 +43,7 @@ impl Choose for Conversation {
     }
 
     fn show_repair(&mut self, repair: &Repair) {
-        self.has_repairs = true;
+        self.has_repairs |= repair.is_made();
         let page = Page::new(Size::of(&self.screen), self.paint);
         let mark = self.paint.paint(Style::Yellow, "◇");
         self.repairs

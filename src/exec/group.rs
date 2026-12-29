@@ -56,7 +56,7 @@ impl Group {
         let _ = kill_process_group(self.id(), Signal::CONT);
     }
 
-    /// Keeps the Mac from sleeping through inactivity until converto ends.
+    /// Keeps the Mac from sleeping through inactivity until `let_sleep`, or until converto ends.
     #[cfg(target_os = "macos")]
     pub fn keep_awake(&mut self) {
         if self.keep_awake.is_some() {
@@ -70,6 +70,14 @@ impl Group {
         self.keep_awake = self.spawn(&mut command).ok();
     }
 
+    #[cfg(target_os = "macos")]
+    pub fn let_sleep(&mut self) {
+        if let Some(mut keep_awake) = self.keep_awake.take() {
+            let _ = keep_awake.kill();
+            let _ = keep_awake.wait();
+        }
+    }
+
     fn id(&self) -> Pid {
         Pid::from_child(&self.watcher)
     }
@@ -79,9 +87,7 @@ impl Drop for Group {
     fn drop(&mut self) {
         self.kill();
         #[cfg(target_os = "macos")]
-        if let Some(keep_awake) = &mut self.keep_awake {
-            let _ = keep_awake.wait();
-        }
+        self.let_sleep();
         let _ = self.watcher.wait();
     }
 }

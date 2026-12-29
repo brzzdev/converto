@@ -29,12 +29,12 @@ pub trait Exec: Sync {
     /// Chooses how the commands that start from then on share the computer with other work.
     fn set_mode(&self, _: Mode) {}
 
-    /// Called before a run first changes a file, once it won't wait for the user any more. From then
-    /// on, an interruption waits for the run to tidy up, rather than end the process at once.
+    /// Called before a run changes files, which it does without waiting for the user. From then on,
+    /// an interruption waits for the run to tidy up, rather than end the process at once.
     fn begin_changes(&self) {}
 
-    /// Called if a run will read for a while before it changes files again. Until then, an
-    /// interruption ends the process at once, unless it's left to the run anyway.
+    /// Called if a run will read for a while, or wait for the user, before it changes files again.
+    /// Until then, an interruption ends the process at once, unless it's left to the run anyway.
     fn end_changes(&self) {}
 
     /// Called before a run waits for the user. From then on, an interruption waits for the run,
@@ -210,7 +210,12 @@ impl Exec for Installed {
     }
 
     fn end_changes(&self) {
-        self.state().is_changing_files = false;
+        let mut state = self.state();
+        state.is_changing_files = false;
+        #[cfg(target_os = "macos")]
+        if let Some(group) = &mut state.group {
+            group.let_sleep();
+        }
     }
 
     fn leave_interruptions_to_run(&self) {
