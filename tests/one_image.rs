@@ -301,7 +301,9 @@ fn an_image_becomes_the_smaller_of_lossy_and_lossless_beside_an_untouched_origin
         assert_eq!(Decoded::new(&result).size(), (320, 240));
         assert_eq!(fs::read(&original).unwrap(), before);
         assert!(text(&output.stdout).contains(&format!("{stem} (converted).jxl")));
-        assert_eq!(text(&output.stderr), "");
+        let notices = text(&output.stderr);
+        assert!(notices.starts_with("Found 1 image ("), "{notices}");
+        assert_eq!(notices.lines().count(), 1, "{notices}");
 
         let encoded_size = |settings: &str| {
             let encoded = folder.path("expected.jxl");
@@ -1576,10 +1578,12 @@ fn run_to(format: &str, exec: &impl Exec, original: &Path) -> Result<Outcome, Ru
         cli.choices().unwrap(),
         &events,
     )?;
-    match received.recv().unwrap() {
-        Event::Ended { outcome, .. } => Ok(outcome),
-        event => panic!("{event:?}"),
-    }
+    drop(events);
+    let ended = received.into_iter().find_map(|event| match event {
+        Event::Ended { outcome, .. } => Some(outcome),
+        _ => None,
+    });
+    Ok(ended.unwrap())
 }
 
 #[test]

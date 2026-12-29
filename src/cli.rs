@@ -5,6 +5,14 @@ use clap::{CommandFactory, Error, Parser, ValueEnum};
 
 use crate::scan::{Kind, Subfolders};
 
+mod asking;
+mod command;
+mod conversation;
+mod page;
+mod questions;
+
+pub use conversation::Conversation;
+
 #[derive(Debug, Parser)]
 #[command(about, arg_required_else_help = true, version)]
 pub struct Cli {
@@ -57,11 +65,21 @@ pub enum ImageFormat {
     Webp,
 }
 
+impl ImageFormat {
+    /// In the order they're offered.
+    pub const OFFERED: [Self; 3] = [Self::Jxl, Self::Webp, Self::JxlLossless];
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
 pub enum Mode {
     #[default]
     Fast,
     Gentle,
+}
+
+impl Mode {
+    /// In the order they're offered.
+    pub const OFFERED: [Self; 2] = [Self::Fast, Self::Gentle];
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -77,10 +95,15 @@ pub enum Originals {
     Trash,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, ValueEnum)]
 pub enum VideoFormat {
     Av1,
     H265,
+}
+
+impl VideoFormat {
+    /// In the order they're offered.
+    pub const OFFERED: [Self; 2] = [Self::H265, Self::Av1];
 }
 
 /// The choices a run is made with. A kind of file with no format is left out of the run.
@@ -103,30 +126,75 @@ impl Choices {
     }
 }
 
+/// The choices made so far, by flags and then by answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Flags {
+    pub images: Option<ImageFormat>,
+    pub mode: Option<Mode>,
+    pub only: Option<Only>,
+    pub originals: Option<Originals>,
+    pub subfolders: Subfolders,
+    pub videos: Option<VideoFormat>,
+}
+
+impl Flags {
+    #[must_use]
+    pub fn include(&self, kind: Kind) -> bool {
+        match kind {
+            Kind::Image => self.only != Some(Only::Videos),
+            Kind::Video => self.only != Some(Only::Images),
+        }
+    }
+
+    /// Fills in whatever is still open, which is only what makes no difference to the run.
+    #[must_use]
+    pub fn settle(self) -> Choices {
+        let has_images = self.include(Kind::Image);
+        let has_videos = self.include(Kind::Video);
+        Choices {
+            images: has_images.then(|| self.images.unwrap_or(ImageFormat::Jxl)),
+            mode: self.mode.unwrap_or_default(),
+            originals: self.originals.unwrap_or(Originals::Keep),
+            subfolders: self.subfolders,
+            videos: has_videos.then(|| self.videos.unwrap_or(VideoFormat::H265)),
+        }
+    }
+}
+
+impl From<Choices> for Flags {
+    fn from(choices: Choices) -> Self {
+        Self {
+            images: choices.images,
+            mode: Some(choices.mode),
+            only: match (choices.images, choices.videos) {
+                (None, _) => Some(Only::Videos),
+                (_, None) => Some(Only::Images),
+                _ => None,
+            },
+            originals: Some(choices.originals),
+            subfolders: choices.subfolders,
+            videos: choices.videos,
+        }
+    }
+}
+
 impl Cli {
-    /// Reads the choices from the flags, without looking at the target.
-    pub fn choices(&self) -> Result<Choices, Error> {
+    /// Reads the choices that the flags make, without looking at the target.
+    pub fn flags(&self) -> Result<Flags, Error> {
         if let Some(conflict) = self.conflict() {
             return Err(usage_error(ErrorKind::ArgumentConflict, conflict));
         }
-        let missing = self.missing_flags();
-        let (Some(originals), []) = (self.originals, missing.as_slice()) else {
-            return Err(usage_error(
-                ErrorKind::MissingRequiredArgument,
-                format!("these flags are needed too: {}", missing.join(", ")),
-            ));
-        };
         if let Some(choice) = self.choice_not_built() {
             return Err(usage_error(
                 ErrorKind::InvalidValue,
                 format!("`{choice}` isn't built yet"),
             ));
         }
-        Ok(Choices {
+        Ok(Flags {
             images: self.images,
-            // Only a dry run may leave it out, and that encodes nothing.
-            mode: self.mode.unwrap_or_default(),
-            originals,
+            mode: self.mode,
+            only: self.only,
+            originals: self.originals,
             subfolders: if self.no_subfolders {
                 Subfolders::LeftOut
             } else {
@@ -134,6 +202,18 @@ impl Cli {
             },
             videos: self.videos,
         })
+    }
+
+    /// Reads the choices from the flags if they leave none open.
+    pub fn choices(&self) -> Result<Choices, Error> {
+        let missing = self.missing_flags();
+        if self.conflict().is_none() && !missing.is_empty() {
+            return Err(usage_error(
+                ErrorKind::MissingRequiredArgument,
+                format!("these flags are needed too: {}", missing.join(", ")),
+            ));
+        }
+        self.flags().map(Flags::settle)
     }
 
     fn conflict(&self) -> Option<&'static str> {

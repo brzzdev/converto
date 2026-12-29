@@ -1,0 +1,122 @@
+use std::path::Path;
+
+use crate::cli::{Choices, Flags, ImageFormat, Originals, VideoFormat};
+use crate::exec::Exec;
+use crate::replace::{Repair, WorkFolderError};
+use crate::run::RunError;
+use crate::scan::Kind;
+use crate::tools::ToolError;
+
+/// Makes the choices of a run, some of which can depend on what was found.
+pub trait Choose {
+    /// The choices that are made already.
+    fn flags(&self) -> Flags;
+
+    /// Called before anything else, if an earlier run left something. Checking it can take a while.
+    fn show_repairing(&mut self) {}
+
+    /// Called before looking for files, which can take a while too.
+    fn show_searching(&mut self) {}
+
+    /// Called as each repair is made.
+    fn show_repair(&mut self, _: &Repair) {}
+
+    /// Makes the rest of the choices. Called only if there's something to convert. Gives nothing if
+    /// the run was interrupted.
+    fn choose(&mut self, offer: &Offer) -> Result<Option<Choices>, RunError>;
+}
+
+impl Choose for Choices {
+    fn flags(&self) -> Flags {
+        (*self).into()
+    }
+
+    fn choose(&mut self, _: &Offer) -> Result<Option<Choices>, RunError> {
+        Ok(Some(*self))
+    }
+}
+
+impl<T: Choose + ?Sized> Choose for Box<T> {
+    fn flags(&self) -> Flags {
+        (**self).flags()
+    }
+
+    fn show_repairing(&mut self) {
+        (**self).show_repairing();
+    }
+
+    fn show_searching(&mut self) {
+        (**self).show_searching();
+    }
+
+    fn show_repair(&mut self, repair: &Repair) {
+        (**self).show_repair(repair);
+    }
+
+    fn choose(&mut self, offer: &Offer) -> Result<Option<Choices>, RunError> {
+        (**self).choose(offer)
+    }
+}
+
+/// What a run can do with its target.
+pub struct Offer<'a> {
+    /// Finds whether every tool that a format needs for these images is installed.
+    pub check_image_tools: &'a dyn Fn(ImageFormat) -> Result<(), ToolError>,
+    /// Finds whether `ffmpeg` is installed and can write a format.
+    pub check_video_tools: &'a dyn Fn(VideoFormat) -> Result<(), ToolError>,
+    /// Counts the images that a format would convert.
+    pub count_images: &'a dyn Fn(ImageFormat) -> Tally,
+    pub exec: &'a dyn Exec,
+    pub found: Found,
+    pub is_for_one_file: bool,
+    pub keeping: Result<(), RunError>,
+    pub low_space: Option<LowSpace>,
+    /// Reads the videos, and counts those that any of these formats would convert, whether or not
+    /// `ffmpeg` can write them.
+    pub read_videos: &'a dyn Fn(&[VideoFormat]) -> Result<Tally, ToolError>,
+    /// How originals can give up their places. Not looked into if they're kept anyway.
+    pub removing: Option<Result<Originals, WorkFolderError>>,
+    /// Where the results go if originals are kept.
+    pub results: &'a Path,
+    pub target: &'a Path,
+}
+
+/// The images that at least one choice would convert, and every video.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Found {
+    pub images: Tally,
+    pub videos: Tally,
+}
+
+impl Found {
+    #[must_use]
+    pub const fn tally(&self, kind: Kind) -> Tally {
+        match kind {
+            Kind::Image => self.images,
+            Kind::Video => self.videos,
+        }
+    }
+
+    #[must_use]
+    pub const fn bytes(&self) -> u64 {
+        self.images.bytes + self.videos.bytes
+    }
+
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.images.files + self.videos.files == 0
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Tally {
+    pub bytes: u64,
+    pub files: usize,
+}
+
+/// Less space is free than the originals take up.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LowSpace {
+    pub free: u64,
+    pub originals: u64,
+}

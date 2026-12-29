@@ -1,0 +1,69 @@
+use std::ffi::OsStr;
+use std::fmt::Write;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+
+use clap::ValueEnum;
+
+use super::Flags;
+use crate::offer::Found;
+use crate::scan::{Kind, Subfolders};
+
+/// Writes a run as a command that a shell can take, which asks nothing on the same target.
+pub fn command(target: &Path, flags: Flags, found: &Found) -> String {
+    // A format can be left open if none of what was found is converted, but it's asked for again
+    // unless it's given.
+    let settled = flags.settle();
+    let needs = |kind| found.tally(kind).files > 0;
+    let mut command = format!("converto {}", quoted(target.as_os_str()));
+    if flags.subfolders == Subfolders::LeftOut {
+        command += " --no-subfolders";
+    }
+    add(&mut command, "only", flags.only);
+    let images = settled.images;
+    let images = images.filter(|_| flags.images.is_some() || needs(Kind::Image));
+    add(&mut command, "images", images);
+    let videos = settled.videos;
+    let videos = videos.filter(|_| flags.videos.is_some() || needs(Kind::Video));
+    add(&mut command, "videos", videos);
+    add(&mut command, "originals", flags.originals);
+    add(&mut command, "mode", flags.mode);
+    command
+}
+
+fn add(command: &mut String, flag: &str, value: Option<impl ValueEnum>) {
+    if let Some(value) = value.and_then(|value| value.to_possible_value()) {
+        let _ = write!(command, " --{flag} {}", value.get_name());
+    }
+}
+
+/// Quotes a path only if it needs it.
+fn quoted(path: &OsStr) -> String {
+    let is_plain = |byte: &u8| byte.is_ascii_alphanumeric() || b"%+,-./:@_".contains(byte);
+    // It would be taken for a flag otherwise.
+    let current = if path.as_bytes().starts_with(b"-") {
+        "./"
+    } else {
+        ""
+    };
+    match path.to_str() {
+        Some(text) if !text.is_empty() && text.bytes().all(|byte| is_plain(&byte)) => {
+            format!("{current}{text}")
+        }
+        Some(text) if !text.contains(char::is_control) => {
+            format!("'{current}{}'", text.replace('\'', r"'\''"))
+        }
+        // Writing these as they are could change the terminal.
+        _ => {
+            let mut quoted = format!("$'{current}");
+            for &byte in path.as_bytes() {
+                if is_plain(&byte) || byte == b' ' {
+                    quoted.push(byte.into());
+                } else {
+                    let _ = write!(quoted, "\\{byte:03o}");
+                }
+            }
+            quoted + "'"
+        }
+    }
+}

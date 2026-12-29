@@ -49,7 +49,7 @@ fn files_that_do_not_fit_on_the_disk_are_skipped_by_name_and_the_rest_convert() 
         warning.contains("the originals take up 20.0 TB"),
         "{warning}"
     );
-    assert_eq!(warning.lines().count(), 1, "{warning}");
+    assert_eq!(warning.lines().count(), 2, "{warning}");
     let summary = text(&output.stdout);
     assert!(
         summary

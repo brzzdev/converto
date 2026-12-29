@@ -30,7 +30,7 @@ const HARMLESS_ERRORS: [&str; 2] = [
     "Referenced QT chapter track not found",
 ];
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Tool {
     Cjxl,
     Cwebp,
@@ -228,17 +228,12 @@ pub fn decode(
     }
 }
 
-pub fn check_installed(exec: &impl Exec, tools: &[Tool]) -> Result<(), ToolError> {
-    for &tool in tools {
-        match Version::find(&read_output(exec, tool, tool.version_flag())?) {
-            Some(found) if found < tool.minimum() => {
-                return Err(ToolError::TooOld { found, tool });
-            }
-            // A development build may have no readable version.
-            _ => {}
-        }
+pub fn check_installed(exec: &impl Exec, tool: Tool) -> Result<(), ToolError> {
+    match Version::find(&read_output(exec, tool, tool.version_flag())?) {
+        Some(found) if found < tool.minimum() => Err(ToolError::TooOld { found, tool }),
+        // A development build may have no readable version.
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 /// Runs a tool with a flag that makes it describe itself.

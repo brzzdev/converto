@@ -1,8 +1,7 @@
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::mpsc::Sender;
-use std::thread;
+use std::{fs, io, iter, mem, thread};
 
 use thiserror::Error;
 
@@ -10,19 +9,25 @@ use crate::cli::{Choices, Originals};
 use crate::convert::{Failure, Outcome, convert, convert_video};
 use crate::exec::{Exec, Interruption};
 use crate::known_folder::KnownFolder;
-use crate::plan::{Destination, EarlierFile, Plan, SkipReason, plan, would_read_video};
+use crate::offer::{Choose, Found, LowSpace, Offer};
+use crate::plan::{Destination, EarlierFile, Plan, SkipReason};
 use crate::replace::{
     Claim, Removal, Repair, ReplaceError, Trash, WorkFolder, WorkFolderError, check_replaceable,
-    has_work_folder, repair_left_in,
+    check_results_can_go_in, has_work_folder, repair_left_in,
 };
 use crate::scan::{
-    Image, Location, ScanError, Scanned, ScannedFile, Target, UnreadableFolder, Video,
-    check_results, read_video_edits,
+    Location, ScanError, Scanned, ScannedFile, ScannedFolder, Target, UnreadableFolder,
+    check_results,
 };
 use crate::space::{Disk, Space};
-use crate::tools::{Tool, ToolError, check_installed, ffmpeg, ffprobe, heif, needed};
+use crate::tools::ToolError;
 
 mod live_photos;
+mod planner;
+mod prospects;
+
+use planner::Planner;
+use prospects::{Places, Prospects};
 
 const THREADS_PER_IMAGE: usize = 2;
 
@@ -34,6 +39,8 @@ pub enum Event {
     },
     /// Sent before any file ends, and only if the target is a folder.
     FolderScanned(FoundFolder),
+    /// Sent after any repairs, if there may be something to convert.
+    Found(Found),
     /// Sent last.
     Interrupted {
         cause: Interruption,
@@ -42,11 +49,8 @@ pub enum Event {
     },
     /// Sent before anything else, as each repair is made.
     Repaired(Repair),
-    /// Sent before any file ends, if the originals take up more space than is free.
-    SpaceIsLow {
-        free: u64,
-        originals: u64,
-    },
+    /// Sent just after what was found.
+    SpaceIsLow(LowSpace),
 }
 
 #[derive(Debug)]
@@ -68,90 +72,106 @@ pub enum RunError {
     )]
     HasTrash(PathBuf),
     #[error(
+        "none of the image formats can be used here. {}",
+        .0.iter().map(ToString::to_string).collect::<Vec<_>>().join(" ")
+    )]
+    NoImageFormat(Vec<ToolError>),
+    #[error(
         "the disk that {} is on has no Trash. Use `--originals keep` to leave the originals where \
          they are, or `--originals delete` to delete them for good",
         .0.display()
     )]
     NoTrash(PathBuf),
+    #[error(
+        "the installed `ffmpeg` was built without an encoder for H.265 or AV1. Install another \
+         build, or leave videos out with `--only images`"
+    )]
+    NoVideoFormat,
     #[error(transparent)]
     Scan(#[from] ScanError),
+    #[error("Stopped before anything was converted")]
+    Stopped,
     #[error("{} disappeared before anything was converted", .0.display())]
     TargetLost(PathBuf),
+    #[error("the terminal couldn't be used: {0}")]
+    Terminal(io::Error),
     #[error(transparent)]
     Tool(#[from] ToolError),
     #[error(transparent)]
     WorkFolder(#[from] WorkFolderError),
 }
 
-/// Repairs what a crash left, then converts the target, given the user's home folder. Sends an event
-/// as each repair is made and each file ends, or only the repairs and a warning if it stops before
-/// converting.
+/// Repairs what a crash left, makes whatever choices are left, then converts the target, given the
+/// user's home folder. Sends an event as each repair is made and each file ends, or none about files
+/// if it stops before converting.
 pub fn run(
     exec: &impl Exec,
     trash: &impl Trash,
     target: &Path,
     home: Option<&Path>,
-    choices: Choices,
+    mut choose: impl Choose,
     events: &Sender<Event>,
 ) -> Result<(), RunError> {
     // Nobody is listening only if reporting has already failed.
     let send = |event| {
         let _ = events.send(event);
     };
+    let flags = choose.flags();
+    exec.set_mode(flags.settle().mode);
     let (target_folder, results) = find_work_folder_places(target, home)?;
     let known_folder = KnownFolder::new(&target_folder);
     let _claim = Claim::take(&target_folder)?;
-    let removal = choose_removal(choices.originals, trash, &target_folder)?;
-    let Some(target) = repair_and_find(exec, target, home, &known_folder, &results, send)? else {
+    let removing = find_removing(flags.originals, trash, &target_folder)?;
+    if may_need_repairs(&target_folder) || may_need_repairs(&results) {
+        choose.show_repairing();
+    }
+    let repaired = repair_and_find(exec, target, home, &known_folder, &results, |repair| {
+        choose.show_repair(&repair);
+        send(Event::Repaired(repair));
+    });
+    let Some(target) = repaired? else {
         return Ok(());
     };
     let location = target.location(known_folder);
-    let mut found = Vec::new();
-    let scanned = unless_lost(&location, target.scan(choices.subfolders))?;
-    let is_for_one_file = matches!(scanned, Scanned::File(_));
-    let destination = match (&removal, is_for_one_file) {
-        (Some(_), _) => Destination::InPlace {
-            folder: target_folder,
-            is_for_one_file,
-        },
-        (None, true) => Destination::Beside(target_folder),
-        (None, false) => Destination::Separate {
-            originals: target_folder,
-            results: results.clone(),
-        },
+    choose.show_searching();
+    let scanned = unless_lost(&location, target.scan(flags.subfolders))?;
+    let (files, folder) = match scanned {
+        Scanned::File(file) => (vec![file], None),
+        Scanned::Folder(mut folder) => (mem::take(&mut folder.files), Some(folder)),
     };
-    let files = match scanned {
-        Scanned::File(file) => vec![file],
-        Scanned::Folder(folder) => {
-            found.push(Event::FolderScanned(FoundFolder {
-                choices,
-                closed_folders: folder.closed_folders,
-                path: folder.path,
-                repositories: folder.repositories,
-                results,
-                unreadable_folders: folder.unreadable_folders,
-            }));
-            let unreadable_files = folder.unreadable_files.into_iter();
-            found.extend(
-                unreadable_files
-                    .filter(|file| choices.include(file.kind))
-                    .map(|file| Event::Ended {
-                        outcome: Outcome::Failed(Failure::File(file.error)),
-                        path: file.path,
-                    }),
-            );
-            folder.files
-        }
+    let places = Places {
+        folder: target_folder,
+        is_for_one_file: folder.is_none(),
+        results,
     };
-
-    let results = files.iter().map(|file| destination.folder_for(&file.path));
-    let folders = results.chain([destination.folder().to_owned()]).collect();
-    check_results(&folders, home)?;
-
     let cores = thread::available_parallelism().map_or(1, usize::from);
-    let plan = plan_around_tools(exec, &files, choices, &destination, cores);
+    let planner = Planner::new(exec, &files, cores);
+    let check_results = |originals| {
+        let destination = places.destination(originals);
+        let results = files.iter().map(|file| destination.folder_for(&file.path));
+        let folders = results.chain([destination.folder().to_owned()]).collect();
+        check_results(&folders, home)
+    };
+    let keeping = match flags.originals {
+        None | Some(Originals::Keep) => check_results(Originals::Keep)
+            .map_err(RunError::from)
+            .and_then(|()| Ok(check_results_can_go_in(&places.results)?)),
+        Some(_) => Ok(()),
+    };
+
+    let ways = Ways { keeping, removing };
+    let choices = make_choices(exec, &mut choose, &planner, &places, &location, ways, send);
+    let Some(choices) = unless_lost(&location, choices)? else {
+        return Ok(());
+    };
+    exec.set_mode(choices.mode);
+    let destination = places.destination(choices.originals);
+    let removal = removal(choices.originals, trash);
+    let mut found = folder.map_or_else(Vec::new, |folder| {
+        describe_folder(folder, choices, &places.results)
+    });
+    let plan = plan_with_tools(exec, &planner, choices, &destination);
     let plan = unless_lost(&location, plan)?;
-    let low_space = low_space(&plan, &destination);
     found.extend(plan.skipped.into_iter().map(|(path, reason)| Event::Ended {
         outcome: Outcome::Skipped(reason),
         path,
@@ -160,13 +180,12 @@ pub fn run(
         found.into_iter().for_each(send);
         return Ok(());
     }
+    check_results(choices.originals)?;
 
-    check_installed(exec, &needed(&plan.conversions))?;
     exec.begin_changes();
     if exec.interruption().is_some() {
-        return Ok(());
+        return Err(RunError::Stopped);
     }
-    low_space.map(send);
     let work_folder = WorkFolder::open(destination.folder(), destination.originals());
     let work_folder = unless_lost(&location, work_folder)?;
     found.into_iter().for_each(send);
@@ -205,6 +224,100 @@ fn interrupted(cause: Interruption, location: &Location) -> Event {
     }
 }
 
+/// How originals can be kept, or give up their places.
+struct Ways {
+    keeping: Result<(), RunError>,
+    /// Not looked into if originals are kept anyway.
+    removing: Option<Result<Originals, WorkFolderError>>,
+}
+
+/// Shows what was found and makes the choices that are left, if there may be something to convert.
+/// Gives nothing if the run was interrupted.
+fn make_choices<E: Exec>(
+    exec: &E,
+    choose: &mut impl Choose,
+    planner: &Planner<E>,
+    places: &Places,
+    location: &Location,
+    Ways { keeping, removing }: Ways,
+    send: impl Fn(Event),
+) -> Result<Option<Choices>, RunError> {
+    let flags = choose.flags();
+    let can_remove = matches!(removing, Some(Ok(_)));
+    let ways = match (flags.originals, &removing) {
+        (Some(chosen), _) => vec![chosen],
+        (None, Some(Ok(removing))) => vec![Originals::Keep, *removing],
+        (None, _) => vec![Originals::Keep],
+    };
+    let destinations = ways.into_iter().map(|way| places.destination(way));
+    let prospects = Prospects::find(planner, flags, destinations.collect());
+    let found = prospects.found();
+    if found.is_empty() {
+        return Ok(Some(flags.settle()));
+    }
+    send(Event::Found(found));
+    let low_space = low_space(found.bytes(), places);
+    low_space.map(Event::SpaceIsLow).map(send);
+
+    choose.choose(&Offer {
+        check_image_tools: &|format| prospects.check_image_tools(format),
+        check_video_tools: &|format| planner.check_video_tools(format),
+        count_images: &|format| prospects.count_images(format),
+        exec,
+        found,
+        is_for_one_file: places.is_for_one_file,
+        keeping: if can_remove { keeping } else { Ok(keeping?) },
+        low_space,
+        read_videos: &|formats| prospects.read_videos(formats),
+        removing,
+        results: &places.results,
+        target: &location.path,
+    })
+}
+
+/// Plans every file, once the tools it takes have been checked.
+fn plan_with_tools<E: Exec>(
+    exec: &E,
+    planner: &Planner<E>,
+    choices: Choices,
+    destination: &Destination,
+) -> Result<Plan, RunError> {
+    if !planner.videos(choices, destination).is_empty() {
+        planner.check_video_readers()?;
+    }
+    let plan = planner.plan(choices, destination);
+    let checked = match choices.videos {
+        Some(format) if !plan.video_conversions.is_empty() => planner.check_video_tools(format),
+        _ => Ok(()),
+    };
+    let checked = checked.and_then(|()| planner.check_image_tools(&plan.conversions));
+    if exec.interruption().is_some() {
+        return Err(RunError::Stopped);
+    }
+    checked?;
+    Ok(plan)
+}
+
+/// Gives what there is to report about a folder before any of its files.
+fn describe_folder(folder: ScannedFolder, choices: Choices, results: &Path) -> Vec<Event> {
+    let found = Event::FolderScanned(FoundFolder {
+        choices,
+        closed_folders: folder.closed_folders,
+        path: folder.path,
+        repositories: folder.repositories,
+        results: results.to_owned(),
+        unreadable_folders: folder.unreadable_folders,
+    });
+    let unreadable_files = folder.unreadable_files.into_iter();
+    let failed = unreadable_files
+        .filter(|file| choices.include(file.kind))
+        .map(|file| Event::Ended {
+            outcome: Outcome::Failed(Failure::File(file.error)),
+            path: file.path,
+        });
+    iter::once(found).chain(failed).collect()
+}
+
 /// Finds the target's folder and the one for its results. A missing file has them too if there's a
 /// work folder where it would be, because a crash may have left it in there.
 fn find_work_folder_places(
@@ -223,22 +336,27 @@ fn find_work_folder_places(
         _ => Path::new("."),
     };
     match Target::find(folder, home) {
-        Ok(found) if !matches!(has_work_folder(found.folder()), Ok(false)) => {
+        Ok(found) if may_need_repairs(found.folder()) => {
             Ok((found.folder().to_owned(), found.folder().to_owned()))
         }
         _ => Err(ScanError::Missing(missing)),
     }
 }
 
+/// Whether a folder has a work folder, or can't be looked up to tell.
+fn may_need_repairs(folder: &Path) -> bool {
+    !matches!(has_work_folder(folder), Ok(false))
+}
+
 /// Repairs what a crash left in the target's folder and the one for its results, then finds the
-/// target. Gives nothing if the run was interrupted, or the target is missing but was reported.
+/// target. Gives nothing if the target is missing but was reported.
 fn repair_and_find(
     exec: &impl Exec,
     target: &Path,
     home: Option<&Path>,
     known_folder: &KnownFolder,
     results: &Path,
-    send: impl Fn(Event),
+    mut on_repair: impl FnMut(Repair),
 ) -> Result<Option<Target>, RunError> {
     let target_folder = known_folder.path();
     let mut places = vec![target_folder, results];
@@ -248,10 +366,10 @@ fn repair_and_find(
     repair_left_in(exec, &places, |repair| {
         is_target_reported |=
             repair.original().is_some() && repair.original() == target_file.as_deref();
-        send(Event::Repaired(repair));
+        on_repair(repair);
     })?;
     if exec.interruption().is_some() {
-        return Ok(None);
+        return Err(RunError::Stopped);
     }
     if !known_folder.is_there() {
         return Err(RunError::TargetLost(target_folder.to_owned()));
@@ -262,22 +380,38 @@ fn repair_and_find(
     }
 }
 
-/// Finds how originals give up their places, if they do.
-fn choose_removal<'a, T: Trash>(
-    originals: Originals,
-    trash: &'a T,
+/// Finds how originals can give up their places, unless they're kept anyway. Refuses a choice that
+/// can't work.
+fn find_removing(
+    chosen: Option<Originals>,
+    trash: &impl Trash,
     target_folder: &Path,
-) -> Result<Option<Removal<'a, T>>, RunError> {
-    let removal = match originals {
-        Originals::Delete => Removal::Delete,
-        Originals::Keep => return Ok(None),
-        Originals::Trash => Removal::Trash(trash),
+) -> Result<Option<Result<Originals, WorkFolderError>>, RunError> {
+    if chosen == Some(Originals::Keep) {
+        return Ok(None);
+    }
+    let removing = check_replaceable(target_folder).map(|()| {
+        if trash.is_available(target_folder) {
+            Originals::Trash
+        } else {
+            Originals::Delete
+        }
+    });
+    let Some(chosen) = chosen else {
+        return Ok(Some(removing));
     };
-    check_replaceable(target_folder)?;
-    match (&removal, trash.is_available(target_folder)) {
-        (Removal::Delete, true) => Err(RunError::HasTrash(target_folder.to_owned())),
-        (Removal::Trash(_), false) => Err(RunError::NoTrash(target_folder.to_owned())),
-        _ => Ok(Some(removal)),
+    match (chosen, removing?) {
+        (Originals::Delete, Originals::Trash) => Err(RunError::HasTrash(target_folder.to_owned())),
+        (Originals::Trash, Originals::Delete) => Err(RunError::NoTrash(target_folder.to_owned())),
+        (_, only) => Ok(Some(Ok(only))),
+    }
+}
+
+const fn removal<T: Trash>(originals: Originals, trash: &T) -> Option<Removal<'_, T>> {
+    match originals {
+        Originals::Delete => Some(Removal::Delete),
+        Originals::Keep => None,
+        Originals::Trash => Some(Removal::Trash(trash)),
     }
 }
 
@@ -292,15 +426,12 @@ fn unless_lost<T, E: Into<RunError>>(
     result.map_err(Into::into)
 }
 
-/// Gives a warning if the originals take up more space than is free where the results go.
-fn low_space(plan: &Plan, destination: &Destination) -> Option<Event> {
-    let images = plan.conversions.iter().map(|image| &image.original);
-    let videos = plan.video_conversions.iter().map(|video| &video.original);
-    let originals = images.chain(videos).map(|file| file.stamp.size).sum();
-    let Disk { free, .. } = Disk::around(destination.folder())
+/// Gives a warning if some originals take up more space than is free where their results go.
+fn low_space(originals: u64, places: &Places) -> Option<LowSpace> {
+    let Disk { free, .. } = Disk::around(&places.results)
         // The folder for the results may not be there yet, but it will be beside the originals.
-        .or_else(|| Disk::around(destination.originals()))?;
-    (free < originals).then_some(Event::SpaceIsLow { free, originals })
+        .or_else(|| Disk::around(&places.folder))?;
+    (free < originals).then_some(LowSpace { free, originals })
 }
 
 /// Converts a file if it fits, unless the run has been interrupted, which losing the target does
@@ -346,56 +477,6 @@ fn convert_if_possible(
             ),
         ) if cause != Interruption::TargetLost => outcome,
         _ => Outcome::NotReached,
-    }
-}
-
-/// Plans every file, leaving out Live Photos and whatever the installed tools can't read.
-fn plan_around_tools(
-    exec: &impl Exec,
-    files: &[ScannedFile],
-    choices: Choices,
-    destination: &Destination,
-    cores: usize,
-) -> Result<Plan, RunError> {
-    let mut left_alone = live_photos::find(exec, files, cores);
-    let mut others = files
-        .iter()
-        .filter(|file| !left_alone.contains_key(&file.path));
-    let has_videos = others.any(|file| would_read_video(file, choices, destination));
-    if let Some(format) = choices.videos.filter(|_| has_videos) {
-        check_installed(exec, &ffmpeg::TOOLS)?;
-        ffmpeg::check_encoder(exec, format)?;
-    }
-
-    loop {
-        let read_video = |path: &Path, container| {
-            let video = ffprobe::read(exec, container, path).ok()?;
-            let edits = read_video_edits(path, container).ok()?;
-            Some(Video { edits, ..video })
-        };
-        let plan = plan(
-            files.to_vec(),
-            choices,
-            &left_alone,
-            destination,
-            files_in,
-            read_video,
-        );
-        let heics: Vec<_> = plan
-            .conversions
-            .iter()
-            .filter(|conversion| matches!(conversion.image, Image::Heic { .. }))
-            .map(|conversion| (conversion.original.path.clone(), SkipReason::NoHeicDecoder))
-            .collect();
-        if heics.is_empty() {
-            return Ok(plan);
-        }
-        check_installed(exec, &[Tool::HeifDec])?;
-        if heif::can_decode(exec)? {
-            return Ok(plan);
-        }
-        // Another file, even another HEIC, may now have the name that one of these would have had.
-        left_alone.extend(heics);
     }
 }
 
