@@ -202,8 +202,12 @@ pub enum Encoding {
 }
 
 /// Encodes the picture and copies everything else but hidden data, stopping if the result passes its
-/// largest size.
-pub fn encode(exec: &impl Exec, request: &Request) -> Result<Encoding, ToolFailure> {
+/// largest size. Says how far through the video it is, from the start and then now and then.
+pub fn encode(
+    exec: &impl Exec,
+    request: &Request,
+    on_position: impl Fn(Duration),
+) -> Result<Encoding, ToolFailure> {
     let Request {
         container,
         cover_art,
@@ -244,11 +248,15 @@ pub fn encode(exec: &impl Exec, request: &Request) -> Result<Encoding, ToolFailu
     }
     command.arg(result);
 
+    on_position(Duration::ZERO);
     let mut lines = Lines::default();
     let mut is_too_large = false;
     let ending = run_until(exec, Tool::Ffmpeg, command, &mut |bytes| {
         lines.read(bytes, |line| {
             is_too_large |= size_so_far(line).is_some_and(|size| size > largest_size);
+            if let Some(position) = position(line) {
+                on_position(position);
+            }
         });
         if is_too_large {
             ControlFlow::Break(())
@@ -439,10 +447,19 @@ pub fn has_dolby_vision_throughout(
             .all(|(kept, stripped)| kept.size > stripped.size))
 }
 
-/// Reads a line of `ffmpeg`'s progress, which gives the size as `total_size=1234`.
 fn size_so_far(line: &[u8]) -> Option<u64> {
-    let size = line.strip_prefix(b"total_size=")?;
-    str::from_utf8(size).ok()?.trim().parse().ok()
+    progress(line, b"total_size=")
+}
+
+fn position(line: &[u8]) -> Option<Duration> {
+    progress(line, b"out_time_us=").map(Duration::from_micros)
+}
+
+/// Reads a line of `ffmpeg`'s progress, such as `total_size=1234`. A number that it doesn't know yet
+/// is `N/A`.
+fn progress(line: &[u8], name: &[u8]) -> Option<u64> {
+    let number = line.strip_prefix(name)?;
+    str::from_utf8(number).ok()?.trim().parse().ok()
 }
 
 /// Adds up a list of packets, with the encoded ones as stream 0 and the original's as stream 1.

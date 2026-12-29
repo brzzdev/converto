@@ -170,7 +170,7 @@ fn summary(events: Vec<Event>) -> String {
     }
     drop(sender);
     let mut summary = Vec::new();
-    summarise(received, &mut summary, &mut Vec::new()).unwrap();
+    summarise(&received, &mut summary, &mut Vec::new(), None).unwrap();
     text(&summary).to_owned()
 }
 
@@ -827,7 +827,7 @@ fn an_original_that_cannot_be_trashed_stays_put_and_fails() {
         matches!(
             events[..],
             [
-                Event::Found(_),
+                ..,
                 Event::Ended {
                     outcome: Outcome::Failed(Failure::NotReplaced(ReplaceError::NotTrashed(_))),
                     ..
@@ -963,7 +963,7 @@ fn an_original_is_put_back_if_its_result_will_not_go_in() {
         matches!(
             events[..],
             [
-                Event::Found(_),
+                ..,
                 Event::Ended {
                     outcome: Outcome::Failed(Failure::NotReplaced(ReplaceError::ResultNotMoved(_))),
                     ..

@@ -1,11 +1,12 @@
 use std::collections::BTreeSet;
 use std::fs;
+use std::ops::Range;
 use std::path::Path;
 use std::time::Duration;
 
 use super::tags::add_details;
 use super::{
-    Failure, Outcome, SideEffects, finish_writing, open_original, put_in_place,
+    Failure, Outcome, SideEffects, Stage, finish_writing, open_original, put_in_place,
     skipped_unless_interrupted,
 };
 use crate::check::{Candidate, Efficiency, FailedCheck, SampleSizes, VideoFacts};
@@ -32,9 +33,17 @@ pub fn convert_video(
     work_folder: &WorkFolder,
     removal: Option<&Removal<'_, impl Trash>>,
     reason_since: impl Fn(&ScannedFile) -> Option<SkipReason>,
+    move_on: &impl Fn(Stage),
 ) -> Outcome {
-    encode_and_check(exec, conversion, work_folder, removal, reason_since)
-        .unwrap_or_else(Outcome::Failed)
+    encode_and_check(
+        exec,
+        conversion,
+        work_folder,
+        removal,
+        reason_since,
+        move_on,
+    )
+    .unwrap_or_else(Outcome::Failed)
 }
 
 fn encode_and_check(
@@ -43,6 +52,7 @@ fn encode_and_check(
     work_folder: &WorkFolder,
     removal: Option<&Removal<'_, impl Trash>>,
     reason_since: impl Fn(&ScannedFile) -> Option<SkipReason>,
+    move_on: &impl Fn(Stage),
 ) -> Result<Outcome, Failure> {
     let Contents {
         colours,
@@ -69,8 +79,7 @@ fn encode_and_check(
         is_dolby_vision: track.is_some_and(|track| track.dolby_vision.is_some()),
     };
     let efficiency = efficiency_of(track.and_then(|track| track.codec.as_deref()));
-    let frame_times = timeline.frame_times;
-    let picture_start = frame_times.first.abs_diff(timeline.start(&video));
+    let length = timeline.frame_times.first_to_last;
     let original_checksum = removal.map(|_| opened.checksum()).transpose()?;
     let samples = encode_samples(
         exec,
@@ -78,8 +87,8 @@ fn encode_and_check(
         picture,
         container,
         &original.path,
-        Duration::from_micros(picture_start),
-        frame_times.first_to_last,
+        when_shown(&video, &timeline),
+        move_on,
     )?;
     if samples.is_some_and(|sizes| sizes.rule_out(efficiency)) {
         return Ok(Outcome::Dropped { original_size });
@@ -105,10 +114,12 @@ fn encode_and_check(
             result_container,
             video: &video,
         },
+        |position| move_on(Stage::Encoding { length, position }),
     )?;
     if let Encoding::TooLarge = encoding {
         return Ok(Outcome::Dropped { original_size });
     }
+    move_on(Stage::Checking);
     if result_container == ResultContainer::Mp4 {
         add_details(&original.path, container, result, &video.tags)?;
     }
@@ -123,9 +134,8 @@ fn encode_and_check(
     let side_effects = side_effects(container, result_container, &video, read_back_video);
     let keeps_dolby_vision = !picture.is_dolby_vision
         || ffmpeg::has_dolby_vision_throughout(exec, result_container.into(), result)?;
-    let attributes_copied = finish_writing(&original.path, result)?;
     let checked = candidate.check_video(VideoFacts {
-        attributes_copied,
+        attributes_copied: finish_writing(&original.path, result)?,
         codec: format.codec(),
         colours,
         hdr_data,
@@ -172,6 +182,13 @@ fn read_back(
     let video = ffprobe::read(exec, container, result)?;
     let timeline = ffprobe::read_timeline(exec, container, result, &video)?;
     Ok((video, timeline))
+}
+
+/// When the picture is shown, from when a video starts.
+fn when_shown(video: &Video, timeline: &Timeline) -> Range<Duration> {
+    let frame_times = timeline.frame_times;
+    let start = Duration::from_micros(frame_times.first.abs_diff(timeline.start(video)));
+    start..start + frame_times.first_to_last
 }
 
 fn efficiency_of(codec: Option<&str>) -> Efficiency {
@@ -286,15 +303,17 @@ fn encode_samples(
     picture: Picture,
     container: Container,
     original: &Path,
-    picture_start: Duration,
-    duration: Duration,
+    shown: Range<Duration>,
+    move_on: &impl Fn(Stage),
 ) -> Result<Option<SampleSizes>, ToolFailure> {
-    if duration < SHORTEST_SAMPLED {
+    let length = shown.end.saturating_sub(shown.start);
+    if length < SHORTEST_SAMPLED {
         return Ok(None);
     }
+    move_on(Stage::Sampling);
     let mut total = SampleSizes::default();
     for percentage in SAMPLE_PERCENTAGES {
-        let start = picture_start + duration * percentage / 100;
+        let start = shown.start + length * percentage / 100;
         let sample = ffmpeg::encode_sample(
             exec,
             format,

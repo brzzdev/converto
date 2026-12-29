@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, mpsc};
 
 use clap::Parser;
 use converto::cli::Cli;
-use converto::convert::Outcome;
+use converto::convert::{Outcome, Stage};
 use converto::exec::{Ending, Exec, Installed};
 use converto::replace::SystemTrash;
 use converto::run::Event;
@@ -957,11 +957,22 @@ fn a_video_that_would_not_shrink_enough_is_given_up_on_early() {
         .unwrap();
 
         drop(events);
-        let ended = received.into_iter().find_map(|event| match event {
-            Event::Ended { outcome, .. } => Some(outcome),
-            _ => None,
+        let mut outcome = None;
+        let mut stages = Vec::new();
+        for event in received {
+            match event {
+                Event::Ended { outcome: ended, .. } => outcome = Some(ended),
+                Event::Progressed { stage, .. } => stages.push(stage),
+                _ => {}
+            }
+        }
+        let outcome = outcome.expect("the target is a file");
+        assert_eq!(stages.contains(&Stage::Sampling), seconds == "21", "{name}");
+        assert_eq!(stages.contains(&Stage::Checking), converts, "{name}");
+        let is_nearly_encoded = stages.iter().any(|stage| {
+            matches!(stage, Stage::Encoding { length, position } if *position > *length / 2)
         });
-        let outcome = ended.unwrap();
+        assert_eq!(is_nearly_encoded, converts, "{name}: {stages:?}");
         let is_as_expected = match outcome {
             Outcome::Converted { .. } => converts,
             Outcome::Dropped { .. } => !converts,

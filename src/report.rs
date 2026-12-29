@@ -13,13 +13,18 @@ use crate::run::{Event, FoundFolder};
 use crate::scan::{Kind, UnreadableFolder};
 use crate::terminal::text::printable;
 
+mod drawing;
 mod listing;
+mod progress;
 
+pub use drawing::Canvas;
+use drawing::Drawing;
 pub use listing::{conclude, describe_notice, list};
 
 const HIDDEN_DATA: &str = "a hidden data track, such as motion data";
 const LOST_AT_THE_END: &str = "Its disk may have been disconnected just after that. Once it's back, check that nothing is missing.";
 const MKV: &str = "MKV, which QuickTime can't open";
+pub const REPAIRING: &str = "Checking what an earlier run left unfinished";
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Totals {
@@ -28,13 +33,16 @@ pub struct Totals {
 }
 
 /// Writes each repair and warning to `notices` as it comes, then the summary of the run to
-/// `output`.
+/// `output`. Shows how far the run has got on a canvas, or writes each failure to `notices` if
+/// there's none.
 pub fn summarise(
-    events: Receiver<Event>,
+    events: &Receiver<Event>,
     output: &mut impl Write,
     notices: &mut impl Write,
+    canvas: Option<Canvas>,
 ) -> io::Result<Totals> {
-    let mut folder = None;
+    let mut drawing = canvas.map(Drawing::new);
+    let mut folder: Option<FoundFolder> = None;
     let mut ended = Vec::new();
     let mut interruption = None;
     let mut is_target_lost = false;
@@ -44,9 +52,21 @@ pub fn summarise(
         // Losing it is better than losing the summary.
         let _ = writeln!(notices, "{text}");
     };
-    for event in events {
+    while let Some(event) = match &mut drawing {
+        Some(drawing) => drawing.wait_for_event(events),
+        None => events.recv().ok(),
+    } {
+        if let Some(drawing) = &mut drawing {
+            drawing.follow(&event);
+        }
         match event {
-            Event::Ended { outcome, path } => ended.push((path, outcome)),
+            Event::Ended { outcome, path } => {
+                if let (None, Outcome::Failed(failure)) = (&drawing, &outcome) {
+                    let folder = folder.as_ref().map(|folder| folder.path.as_path());
+                    notice(&describe_failure(&path, folder, failure));
+                }
+                ended.push((path, outcome));
+            }
             Event::FolderScanned(found) => folder = Some(found),
             Event::Interrupted {
                 cause,
@@ -55,6 +75,7 @@ pub fn summarise(
                 interruption = Some(cause);
                 is_target_lost = is_lost;
             }
+            Event::Planned { .. } | Event::Progressed { .. } | Event::Started { .. } => {}
             Event::Repaired(repair) => {
                 not_repaired += usize::from(!repair.is_made());
                 if repair.may_need_trash() {
@@ -63,8 +84,13 @@ pub fn summarise(
                 notice(&describe_repair(&repair));
             }
             Event::Found(found) => notice(&format!("{}.", describe_found(&found))),
+            Event::Repairing => notice(&format!("{REPAIRING}.")),
             Event::SpaceIsLow(low) => notice(&describe_low_space(&low)),
         }
+    }
+
+    if let Some(drawing) = &mut drawing {
+        drawing.finish();
     }
 
     let totals = Totals {
@@ -334,6 +360,14 @@ fn kinds(choices: Choices) -> &'static str {
 
 fn name_in<'p>(folder: &Path, path: &'p Path) -> std::path::Display<'p> {
     path.strip_prefix(folder).unwrap_or(path).display()
+}
+
+fn describe_failure(path: &Path, folder: Option<&Path>, failure: &Failure) -> String {
+    let name = match folder {
+        Some(folder) => name_in(folder, path).to_string(),
+        None => file_name(path),
+    };
+    printable(&format!("{name} failed: {failure}"))
 }
 
 const DELETED: &str = "That space is free now.";
@@ -668,7 +702,7 @@ mod tests {
         drop(events);
 
         let mut output = Vec::new();
-        let totals = summarise(received, &mut output, &mut Vec::new()).unwrap();
+        let totals = summarise(&received, &mut output, &mut Vec::new(), None).unwrap();
 
         assert_eq!(totals.failed, 1);
         assert_eq!(
@@ -725,7 +759,7 @@ The originals are still there, so nothing is freed yet.
         drop(events);
 
         let mut output = Vec::new();
-        summarise(received, &mut output, &mut Vec::new()).unwrap();
+        summarise(&received, &mut output, &mut Vec::new(), None).unwrap();
 
         let output = str::from_utf8(&output).unwrap();
         assert!(

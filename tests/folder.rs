@@ -38,10 +38,14 @@ mod interruption;
 mod live_photos;
 #[path = "support/missing.rs"]
 mod missing;
+#[path = "folder/progress.rs"]
+mod progress;
 #[path = "support/screen.rs"]
 mod screen;
 #[path = "folder/space.rs"]
 mod space;
+#[path = "support/terminal.rs"]
+mod terminal;
 #[path = "support/videos.rs"]
 mod videos;
 
@@ -241,6 +245,10 @@ fn a_failed_file_or_an_unreadable_folder_does_not_stop_the_run() {
     let summary = text(&output.stdout);
     assert!(summary.contains("  broken.jpg: "), "{summary}");
     assert!(summary.contains("  locked.png: "), "{summary}");
+    let notices = text(&output.stderr);
+    assert!(notices.contains("broken.jpg failed: "), "{notices}");
+    assert!(notices.contains("locked.png failed: "), "{notices}");
+    assert_eq!(notices.lines().count(), 2, "{notices}");
     assert!(summary.contains("The folder private couldn't be read"));
     assert_eq!(tree(&folder.path("Holiday (converted)")), ["beach.jxl"]);
 }
