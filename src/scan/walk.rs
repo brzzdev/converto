@@ -121,11 +121,14 @@ pub fn holds_results(folder: &Path) -> io::Result<bool> {
     if folder.with_file_name(OsStr::from_bytes(originals)).is_dir() {
         return Ok(true);
     }
-    let Some(parent) = folder.parent() else {
+    let Some(disk) = folder.parent() else {
         return Ok(false);
     };
+    if !is_whole_disk(disk)? {
+        return Ok(false);
+    }
     // Compared as files, because a disk can store a name in another Unicode form.
-    match fs::symlink_metadata(results_folder(parent)?) {
+    match fs::symlink_metadata(results_folder(disk)?) {
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
         Ok(results) => {
