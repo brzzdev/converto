@@ -1,9 +1,17 @@
 use std::env;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{self, Write};
+use std::ops::ControlFlow;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::{Mutex, mpsc};
+
+use clap::Parser;
+use converto::cli::Cli;
+use converto::convert::Outcome;
+use converto::exec::{Ending, Exec, Installed};
+use converto::run::Event;
 
 use files::{FLAT, Folder, cut_short, text, tool};
 use videos::{CLIP, H264};
@@ -565,6 +573,87 @@ fn a_video_that_already_compresses_well_has_to_halve() {
 
         assert_eq!(output.status.code(), Some(0), "{output:?}");
         assert!(text(&output.stdout).contains(summary), "{output:?}");
+    }
+}
+
+/// Runs the real tools, and notes how each encode of a whole video ended.
+#[derive(Default)]
+struct Watched {
+    encodes: Mutex<Vec<Ending>>,
+}
+
+impl Exec for Watched {
+    fn run(
+        &self,
+        command: Command,
+        on_output: &mut dyn FnMut(&[u8]) -> ControlFlow<()>,
+    ) -> io::Result<Ending> {
+        let writes_a_result = command.get_program() == "ffmpeg"
+            && command
+                .get_args()
+                .last()
+                .is_some_and(|last| Path::new(last).is_absolute());
+        let ending = Installed.run(command, on_output)?;
+        if writes_a_result {
+            self.encodes.lock().unwrap().push(ending.clone());
+        }
+        Ok(ending)
+    }
+}
+
+#[test]
+fn a_video_that_would_not_shrink_enough_is_given_up_on_early() {
+    let finished = Ending::Finished {
+        errors: String::new(),
+    };
+    let folder = Folder::new();
+    let moving = "testsrc2=rate=5:size=64x64";
+    // As in a screen recording, whose key frames are most of its size, and far apart.
+    let still = "mandelbrot=rate=5:size=320x240:start_scale=0.3:end_scale=0.3";
+
+    for (name, picture, seconds, quality, converts, encodes) in [
+        ("long-and-hopeless", moving, "21", "34", false, vec![]),
+        (
+            "short-and-hopeless",
+            moving,
+            "1",
+            "34",
+            false,
+            vec![Ending::Stopped],
+        ),
+        ("long", moving, "21", "1", true, vec![finished.clone()]),
+        ("long-and-still", still, "21", "1", true, vec![finished]),
+    ] {
+        let original = folder.generate(
+            picture,
+            &[
+                "-t", seconds, "-c:v", "libx264", "-crf", quality, "-pix_fmt", "yuv420p",
+            ],
+            &format!("{name}.mp4"),
+        );
+        let before = fs::read(&original).unwrap();
+        let flags = "--only videos --videos h265 --originals keep --mode fast";
+        let args = ["converto", original.to_str().unwrap()];
+        let cli = Cli::try_parse_from(args.into_iter().chain(flags.split(' '))).unwrap();
+        let exec = Watched::default();
+        let (events, received) = mpsc::channel();
+
+        converto::run::run(&exec, &cli.target, None, cli.choices().unwrap(), &events).unwrap();
+
+        let Event::Ended { outcome, .. } = received.recv().unwrap() else {
+            panic!("the target is a file");
+        };
+        assert_eq!(
+            matches!(outcome, Outcome::Converted { .. }),
+            converts,
+            "{name}: {outcome:?}"
+        );
+        assert!(converts || matches!(outcome, Outcome::Dropped { .. }));
+        assert_eq!(*exec.encodes.lock().unwrap(), encodes, "{name}");
+        let result = folder.path(&format!("{name} (converted).mp4"));
+        assert_eq!(result.exists(), converts);
+        assert!(!folder.path(".converto").exists());
+        assert_eq!(fs::read(&original).unwrap(), before);
     }
 }
 

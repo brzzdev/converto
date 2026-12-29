@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use super::{Candidate, Checked, FailedCheck};
+use super::{Candidate, Checked, Efficiency, FailedCheck};
 use crate::scan::{AudioTrack, FrameTimes, Video, VideoTrack};
 
 /// How far apart the last frames may be shown. They matched exactly in both formats, at constant and
@@ -12,6 +12,27 @@ const LONGEST_GAPS_TOLERANCE: u32 = 2;
 /// How many samples the length of audio may be off by. Copied tracks matched exactly, apart from the
 /// 1,024 that an encoder adds before the sound, which some files count and others don't.
 const AUDIO_TOLERANCE: f64 = 4096.0;
+
+/// How far over the limit a prediction must be to rule out a video. Predictions for moving pictures
+/// ran up to 15% high.
+const PREDICTION_TOLERANCE_PERCENTAGE: u128 = 15;
+
+/// The size of parts of a video's picture, before and after encoding them.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SampleSizes {
+    pub encoded: u64,
+    pub original: u64,
+}
+
+impl SampleSizes {
+    /// Whether the whole video would shrink too little if it shrank as much as these did.
+    #[must_use]
+    pub fn rule_out(self, original: Efficiency) -> bool {
+        let limit = original.largest_percentage_of_original();
+        u128::from(self.encoded) * 100 * 100
+            > u128::from(self.original) * limit * (100 + PREDICTION_TOLERANCE_PERCENTAGE)
+    }
+}
 
 /// What was found out about a video and its result, with a reason for whatever went wrong.
 #[derive(Clone, Debug)]
@@ -110,7 +131,6 @@ mod tests {
     use std::path::Path;
 
     use super::*;
-    use crate::check::Efficiency;
     use crate::scan::Dimensions;
 
     const TIMES: FrameTimes = FrameTimes {
@@ -157,6 +177,22 @@ mod tests {
             original_is_unchanged: true,
             result: Ok((video("hevc"), TIMES)),
         }
+    }
+
+    #[test]
+    fn samples_rule_out_a_video_only_if_they_miss_its_limit_by_more_than_15_percent() {
+        let are_too_large = |encoded, original| {
+            let sizes = SampleSizes {
+                encoded,
+                original: 1000,
+            };
+            sizes.rule_out(original)
+        };
+
+        assert!(!are_too_large(1035, Efficiency::Ordinary));
+        assert!(are_too_large(1036, Efficiency::Ordinary));
+        assert!(!are_too_large(575, Efficiency::Efficient));
+        assert!(are_too_large(576, Efficiency::Efficient));
     }
 
     #[test]

@@ -1,7 +1,10 @@
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
 
-use super::{Tool, ToolError, ToolFailure, run, run_without_errors};
+use super::{Lines, Tool, ToolError, ToolFailure, refuse_errors, run, run_until};
+use crate::check::SampleSizes;
 use crate::cli::VideoFormat;
 use crate::exec::Exec;
 use crate::scan::{Container, Video};
@@ -77,7 +80,14 @@ pub fn check_encoder(exec: &impl Exec, format: VideoFormat) -> Result<(), ToolEr
     Ok(())
 }
 
-/// Encodes the picture and copies the audio.
+#[derive(Debug)]
+pub enum Encoding {
+    Finished,
+    /// Stopped early, leaving an incomplete result.
+    TooLarge,
+}
+
+/// Encodes the picture and copies the audio, stopping if the result passes its largest size.
 pub fn encode(
     exec: &impl Exec,
     format: VideoFormat,
@@ -85,24 +95,18 @@ pub fn encode(
     original: &Path,
     video: &Video,
     result: &Path,
-) -> Result<(), ToolFailure> {
-    let mut command = Command::new(Tool::Ffmpeg.command());
+    largest_size: u64,
+) -> Result<Encoding, ToolFailure> {
+    let mut command = command();
     command
-        // Otherwise SVT-AV1 prints ordinary information as errors.
-        .env("SVT_LOG", "1")
-        .args(["-nostdin", "-v", "error", "-y"])
+        .args(["-y", "-progress", "pipe:1"])
         // Otherwise damage is let through without an error if it's only a wrong checksum in H.265,
         // or a frame that the decoder calls corrupt.
-        .args(["-err_detect", "crccheck", "-xerror"])
-        .args(["-noautorotate", "-f", container.format(), "-i"])
-        .arg(original)
-        .args(["-map", "0:V:0", "-map", "0:a?", "-c:a", "copy"])
-        .args(["-c:v", format.encoder()])
-        .args(format.flags())
-        .args(["-pix_fmt", "yuv420p10le"])
-        // Keeps the time of every frame, for a variable frame rate.
-        .args(["-fps_mode", "passthrough", "-enc_time_base", "demux"])
-        .args(["-map_metadata", "0"]);
+        .args(["-err_detect", "crccheck", "-xerror"]);
+    read_from(&mut command, container, original);
+    command.args(["-map", "0:V:0", "-map", "0:a?", "-c:a", "copy"]);
+    encode_picture(&mut command, format);
+    command.args(["-map_metadata", "0"]);
     if let Some(created) = video.tags.get(CREATION_TIME) {
         // A file can have the date twice, which `ffmpeg` joins into one that it can't read.
         let created = created.split(';').next().unwrap_or_default();
@@ -122,5 +126,151 @@ pub fn encode(
         command.args(["-metadata:s:v:0", &format!("title={name}")]);
     }
     command.args(["-f", "mp4"]).arg(result);
-    run_without_errors(exec, Tool::Ffmpeg, command, &mut |_| {})
+
+    let mut lines = Lines::default();
+    let mut is_too_large = false;
+    let ending = run_until(exec, Tool::Ffmpeg, command, &mut |bytes| {
+        lines.read(bytes, |line| {
+            is_too_large |= size_so_far(line).is_some_and(|size| size > largest_size);
+        });
+        if is_too_large {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    });
+    match ending {
+        Err(ToolFailure::Stopped { .. }) if is_too_large => Ok(Encoding::TooLarge),
+        other => refuse_errors(Tool::Ffmpeg, other?).map(|()| Encoding::Finished),
+    }
+}
+
+/// Encodes part of the picture without keeping it, and measures that part before and after. Gives
+/// nothing if there's nothing to compare, such as where no frame starts.
+pub fn encode_sample(
+    exec: &impl Exec,
+    format: VideoFormat,
+    container: Container,
+    original: &Path,
+    start: Duration,
+    length: Duration,
+) -> Result<Option<SampleSizes>, ToolFailure> {
+    let mut command = command();
+    command.args(["-ss", &start.as_secs_f64().to_string()]);
+    read_from(&mut command, container, original);
+    // Once to encode, and once to list the original's own packets.
+    command.args(["-map", "0:v:0", "-map", "0:v:0"]);
+    encode_picture(&mut command, format);
+    command
+        .args(["-c:v:1", "copy"])
+        // Keeps the encoder's description of itself out of the picture, as in an MP4.
+        .args(["-flags", "+global_header"])
+        .args(["-t", &length.as_secs_f64().to_string()])
+        .args(["-f", "framecrc", "pipe:1"]);
+
+    let mut report = Vec::new();
+    run(exec, Tool::Ffmpeg, command, &mut |bytes| {
+        report.extend_from_slice(bytes);
+    })?;
+    Ok(sample_sizes(&String::from_utf8_lossy(&report)))
+}
+
+fn command() -> Command {
+    let mut command = Command::new(Tool::Ffmpeg.command());
+    command
+        // Otherwise SVT-AV1 prints ordinary information as errors.
+        .env("SVT_LOG", "1")
+        .args(["-nostdin", "-v", "error"]);
+    command
+}
+
+fn read_from(command: &mut Command, container: Container, original: &Path) {
+    command
+        .args(["-noautorotate", "-f", container.format(), "-i"])
+        .arg(original);
+}
+
+fn encode_picture(command: &mut Command, format: VideoFormat) {
+    command
+        .args(["-c:v", format.encoder()])
+        .args(format.flags())
+        .args(["-pix_fmt", "yuv420p10le"])
+        // Keeps the time of every frame, for a variable frame rate.
+        .args(["-fps_mode", "passthrough", "-enc_time_base", "demux"]);
+}
+
+/// Reads a line of `ffmpeg`'s progress, which gives the size as `total_size=1234`.
+fn size_so_far(line: &[u8]) -> Option<u64> {
+    let size = line.strip_prefix(b"total_size=")?;
+    str::from_utf8(size).ok()?.trim().parse().ok()
+}
+
+/// Adds up a list of packets, with the encoded ones as stream 0 and the original's as stream 1.
+/// Gives nothing if either has none in the sample.
+fn sample_sizes(report: &str) -> Option<SampleSizes> {
+    let (encoded, original): (Vec<_>, Vec<_>) = report
+        .lines()
+        .filter_map(Packet::read)
+        .partition(|packet| packet.stream == 0);
+    let times = encoded.iter().map(|packet| packet.time);
+    let (first, last) = (times.clone().min()?, times.max()?);
+
+    // The original's packets start at an earlier key frame.
+    let shown: Vec<_> = original
+        .iter()
+        .filter(|packet| (first..=last).contains(&packet.time))
+        .collect();
+    if shown.is_empty() {
+        return None;
+    }
+    let mut original_size = shown.iter().map(|packet| packet.size).sum();
+    // The encoded sample always has a key frame, which in a still picture is most of its size.
+    if !shown.iter().any(|packet| packet.is_key) {
+        original_size += original
+            .iter()
+            .filter(|packet| packet.is_key && packet.time < first)
+            .max_by_key(|packet| packet.time)?
+            .size;
+    }
+    Some(SampleSizes {
+        encoded: encoded.iter().map(|packet| packet.size).sum(),
+        original: original_size,
+    })
+}
+
+struct Packet {
+    is_key: bool,
+    size: u64,
+    stream: usize,
+    /// When it's shown, or decoded if the container doesn't say, as for some in an AVI.
+    time: i64,
+}
+
+impl Packet {
+    /// Reads a line such as `1, 1024, 2048, 1024, 190, 0x99b65aac, F=0x0`: the stream, when it's
+    /// decoded and shown, its duration, its size, a checksum, and its flags. A key frame with no
+    /// other flag leaves them out.
+    fn read(line: &str) -> Option<Self> {
+        const KEY: u32 = 1;
+        const UNKNOWN_TIME: i64 = i64::MIN;
+
+        let mut fields = line.split(',').map(str::trim);
+        let stream = fields.next()?.parse().ok()?;
+        let decoded = fields.next()?.parse().ok()?;
+        let shown = fields.next()?.parse().ok()?;
+        let size = fields.nth(1)?.parse().ok()?;
+        let flags = fields
+            .find_map(|field| u32::from_str_radix(field.strip_prefix("F=0x")?, 16).ok())
+            .unwrap_or(KEY);
+        Some(Self {
+            is_key: flags & KEY != 0,
+            size,
+            stream,
+            time: if shown == UNKNOWN_TIME {
+                decoded
+            } else {
+                shown
+            },
+        })
+    }
 }

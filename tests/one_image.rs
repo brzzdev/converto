@@ -1,5 +1,6 @@
 use std::fs::{self, FileTimes, Permissions};
 use std::io;
+use std::ops::ControlFlow;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -1059,7 +1060,11 @@ fn a_target_that_does_not_exist_is_a_mistake_in_the_command() {
 struct DamagedAfterEncoding<F>(F);
 
 impl<F: Fn(&Path) + Sync> Exec for DamagedAfterEncoding<F> {
-    fn run(&self, command: Command, on_output: &mut dyn FnMut(&[u8])) -> io::Result<Ending> {
+    fn run(
+        &self,
+        command: Command,
+        on_output: &mut dyn FnMut(&[u8]) -> ControlFlow<()>,
+    ) -> io::Result<Ending> {
         let result = command
             .get_args()
             .map(PathBuf::from)
@@ -1087,7 +1092,11 @@ struct LinkedBeforeEncoding<'a> {
 }
 
 impl Exec for LinkedBeforeEncoding<'_> {
-    fn run(&self, command: Command, on_output: &mut dyn FnMut(&[u8])) -> io::Result<Ending> {
+    fn run(
+        &self,
+        command: Command,
+        on_output: &mut dyn FnMut(&[u8]) -> ControlFlow<()>,
+    ) -> io::Result<Ending> {
         if !self.link.exists() {
             fs::hard_link(self.original, self.link)?;
         }
@@ -1099,12 +1108,16 @@ impl Exec for LinkedBeforeEncoding<'_> {
 struct Reports(&'static str);
 
 impl Exec for Reports {
-    fn run(&self, command: Command, on_output: &mut dyn FnMut(&[u8])) -> io::Result<Ending> {
+    fn run(
+        &self,
+        command: Command,
+        on_output: &mut dyn FnMut(&[u8]) -> ControlFlow<()>,
+    ) -> io::Result<Ending> {
         if command
             .get_args()
             .any(|arg| arg == "--version" || arg == "-version")
         {
-            on_output(self.0.as_bytes());
+            let _ = on_output(self.0.as_bytes());
             return Ok(Ending::Finished {
                 errors: String::new(),
             });

@@ -1,5 +1,6 @@
 use std::fmt::{self, Display, Formatter};
 use std::io::{self, ErrorKind};
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::process::Command;
 
@@ -166,6 +167,8 @@ pub enum ToolFailure {
     Failed { errors: String, tool: Tool },
     #[error("`{tool}` couldn't be run: {source}")]
     NotRun { source: io::Error, tool: Tool },
+    #[error("`{tool}` was stopped")]
+    Stopped { tool: Tool },
     #[error("`{tool}` gave a report that converto can't read: {reason}")]
     Unreadable { reason: String, tool: Tool },
 }
@@ -203,12 +206,17 @@ pub fn check_installed(exec: &impl Exec, tools: &[Tool]) -> Result<(), ToolError
         command.arg(tool.version_flag());
         let unusable = |reason| ToolError::Unusable { reason, tool };
 
-        match exec.run(command, &mut |bytes| output.extend_from_slice(bytes)) {
+        let ending = exec.run(command, &mut |bytes| {
+            output.extend_from_slice(bytes);
+            ControlFlow::Continue(())
+        });
+        match ending {
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 return Err(ToolError::Missing { tool });
             }
             Err(error) => return Err(unusable(error.to_string())),
             Ok(Ending::Failed { errors }) => return Err(unusable(errors)),
+            Ok(Ending::Stopped) => return Err(unusable("it was stopped".to_owned())),
             Ok(Ending::Finished { .. }) => {}
         }
         match Version::find(&String::from_utf8_lossy(&output)) {
@@ -238,6 +246,19 @@ fn run_and_read_errors(
     command: Command,
     on_output: &mut dyn FnMut(&[u8]),
 ) -> Result<String, ToolFailure> {
+    run_until(exec, tool, command, &mut |bytes| {
+        on_output(bytes);
+        ControlFlow::Continue(())
+    })
+}
+
+/// As [`run_and_read_errors`], but stops the tool if `on_output` breaks off.
+fn run_until(
+    exec: &impl Exec,
+    tool: Tool,
+    command: Command,
+    on_output: &mut dyn FnMut(&[u8]) -> ControlFlow<()>,
+) -> Result<String, ToolFailure> {
     match exec.run(command, on_output) {
         Err(source) => Err(ToolFailure::NotRun { source, tool }),
         Ok(Ending::Failed { errors }) => Err(ToolFailure::Failed {
@@ -251,6 +272,25 @@ fn run_and_read_errors(
                 .collect();
             Ok(in_one_line(&errors))
         }
+        Ok(Ending::Stopped) => Err(ToolFailure::Stopped { tool }),
+    }
+}
+
+#[derive(Default)]
+struct Lines {
+    unfinished: Vec<u8>,
+}
+
+impl Lines {
+    fn read(&mut self, bytes: &[u8], mut on_line: impl FnMut(&[u8])) {
+        for &byte in bytes {
+            if byte != b'\n' {
+                self.unfinished.push(byte);
+                continue;
+            }
+            on_line(&self.unfinished);
+            self.unfinished.clear();
+        }
     }
 }
 
@@ -261,7 +301,10 @@ fn run_without_errors(
     command: Command,
     on_output: &mut dyn FnMut(&[u8]),
 ) -> Result<(), ToolFailure> {
-    let errors = run_and_read_errors(exec, tool, command, on_output)?;
+    refuse_errors(tool, run_and_read_errors(exec, tool, command, on_output)?)
+}
+
+fn refuse_errors(tool: Tool, errors: String) -> Result<(), ToolFailure> {
     if !errors.is_empty() {
         return Err(ToolFailure::Failed { errors, tool });
     }
