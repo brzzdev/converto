@@ -548,7 +548,8 @@ fn put_back(
                 result_error,
             });
         }
-        file.is_needed = flushed.is_err();
+        let is_result_here = matches!(placement.opened.is_only_in_cloud(), Ok(false));
+        file.is_needed = flushed.is_err() || !is_result_here;
         return ReplaceError::ResultNotMoved(result_error);
     }
     if let Err(source) = folder.check() {

@@ -116,6 +116,20 @@ impl WaitingRepair {
         }
     }
 
+    /// Finds whether a work folder can't be used because its lock has to be downloaded first.
+    fn of_lock(root: &Path, error: &WorkFolderError) -> Option<Self> {
+        let WorkFolderError::Unusable { source, .. } = error else {
+            return None;
+        };
+        let lock = file_to_download(source)?;
+        Some(Self {
+            files: vec![lock.to_owned()],
+            in_trash: InTrash::OnlyGoodCopy,
+            places: None,
+            root: root.to_owned(),
+        })
+    }
+
     /// Whether it may need a file to stay as it is until it's made.
     #[must_use]
     pub fn may_need(&self, file: &Path) -> bool {
@@ -256,13 +270,17 @@ pub fn repair_left_in(
         match opened {
             Ok(work_folder) => left.push(work_folder),
             Err(error @ WorkFolderError::InUse(_)) => return Err(error),
-            Err(error) => unusable.push((path, error)),
+            Err(error) => unusable.push((folder, path, error)),
         }
     }
 
-    for (path, error) in unusable {
+    for (folder, path, error) in unusable {
         // An empty one has nothing to repair.
         if entries(&path).is_ok_and(|entries| entries.is_empty()) {
+            continue;
+        }
+        if let Some(waiting) = WaitingRepair::of_lock(folder, &error) {
+            on_repair(Repair::Waiting(waiting));
             continue;
         }
         on_repair(Repair::NotMade {
@@ -288,15 +306,20 @@ pub fn find_left_in(folders: &[&Path]) -> Result<Vec<LeftBehind>, WorkFolderErro
         if matches!(has_work_folder(folder), Ok(false)) {
             continue;
         }
-        let is_usable = match WorkFolder::check_existing(folder) {
+        let checked = match WorkFolder::check_existing(folder) {
             Err(error @ WorkFolderError::InUse(_)) => return Err(error),
-            checked => checked.is_ok(),
+            checked => checked,
         };
         let path = folder.join(WORK_FOLDER_NAME);
         let entries = match entries(&path) {
-            Ok(entries) if is_usable || entries.is_empty() => entries,
+            Ok(entries) if checked.is_ok() || entries.is_empty() => entries,
             _ => {
-                left.push(LeftBehind::UnusableWorkFolder(path));
+                let waiting = checked
+                    .err()
+                    .and_then(|error| WaitingRepair::of_lock(folder, &error));
+                left.push(
+                    waiting.map_or(LeftBehind::UnusableWorkFolder(path), LeftBehind::Waiting),
+                );
                 continue;
             }
         };
@@ -843,6 +866,7 @@ mod tests {
     }
 
     const ASIDE: &str = ".converto/1-0/result.aside";
+    const LOCK: &str = ".converto/lock";
     const ORIGINAL: &str = ".converto/1-0/original";
     const PHOTO: &str = "photo.jpg";
     const RECORD: &str = ".converto/1-0/record";
@@ -858,6 +882,7 @@ mod tests {
             (Some(PHOTO), RESULT, &[RESULT], PHOTO),
             (Some(PHOTO), RESULT, &[RESULT, PHOTO], PHOTO),
             (Some(ORIGINAL), RESULT, &[ORIGINAL], RESULT_IN_PLACE),
+            (Some(ORIGINAL), RESULT, &[LOCK], RESULT_IN_PLACE),
             (Some(ORIGINAL), RESULT, &[RECORD], RESULT_IN_PLACE),
             (
                 Some(ORIGINAL),
@@ -885,6 +910,9 @@ mod tests {
             let folder = tempfile::tempdir().unwrap();
             let root = fs::canonicalize(folder.path()).unwrap();
             leave(&root, original, result);
+            if in_cloud == [LOCK] {
+                fs::write(root.join(LOCK), "").unwrap();
+            }
             let in_cloud: Vec<_> = in_cloud.iter().map(|name| root.join(name)).collect();
             for file in &in_cloud {
                 evict(file);

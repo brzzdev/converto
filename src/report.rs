@@ -295,13 +295,19 @@ fn describe_waiting(waiting: &WaitingRepair) -> String {
         1 => ("is", "it"),
         _ => ("are", "them"),
     };
+    // Only its record says which files in place it needs.
+    let then_more = if waiting.places.is_none() {
+        " There may be more to download after that."
+    } else {
+        ""
+    };
     let and_trash = match waiting.in_trash {
         InTrash::Nothing => "",
         InTrash::OnlyGoodCopy | InTrash::SameFile => ", and don't empty the Trash",
     };
     format!(
         "{problem} can't be repaired yet, because {files} {are} only in the cloud. Download \
-         {them}, then run converto again. Until then, leave the work folder as it \
+         {them}, then run converto again.{then_more} Until then, leave the work folder as it \
          is{and_trash}. This downloads {them}:"
     )
 }

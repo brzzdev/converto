@@ -45,13 +45,14 @@ pub struct Taken(HashMap<Name, PathBuf>);
 type Name = (PathBuf, Kind, OsString);
 
 impl Taken {
-    /// Keeps the name of a file from every result in the same folder.
+    /// Keeps the name of a file from every result in the same folder, wherever results go.
     pub fn reserve(&mut self, file: &Path) {
         let folder = file.parent().unwrap_or(file);
-        let name = comparable(file.file_name().unwrap_or_default());
-        for kind in [Kind::Image, Kind::Video] {
-            let taken = (folder.to_owned(), kind, name.clone());
-            self.0.insert(taken, file.to_owned());
+        for name in [file.file_name(), file.file_stem()].into_iter().flatten() {
+            for kind in [Kind::Image, Kind::Video] {
+                let taken = (folder.to_owned(), kind, comparable(name));
+                self.0.insert(taken, file.to_owned());
+            }
         }
     }
 
