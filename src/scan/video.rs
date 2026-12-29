@@ -48,6 +48,8 @@ pub struct AudioTrack {
     /// Which speaker each channel is for, such as `5.1`.
     pub layout: Option<String>,
     pub name: Option<String>,
+    /// An MP4's own number for it.
+    pub number: Option<u32>,
     pub sample_rate: Option<String>,
 }
 
@@ -99,6 +101,8 @@ pub struct VideoTrack {
     /// Whether the container says so. Some leave it to the picture.
     pub is_transparent: bool,
     pub name: Option<String>,
+    /// An MP4's own number for it.
+    pub number: Option<u32>,
     /// The width of a pixel against its height, unless they're the same.
     pub pixel_shape: Option<String>,
     /// How a player turns or flips the picture.
@@ -212,6 +216,14 @@ impl Timeline {
             .filter_map(|track| self.spans.get(&track.index))
             .fold(self.frame_times.first, |first, span| first.min(span.start))
     }
+}
+
+/// When an MP4's edits play a track, in microseconds.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct EditTimes {
+    pub start: i64,
+    /// At the end and before each wait, unless a part goes on for as long as it can.
+    pub stops: Vec<i64>,
 }
 
 /// A subtitle, with its times in microseconds.

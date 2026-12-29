@@ -169,6 +169,13 @@ struct CopiedTimes {
     without_length: usize,
 }
 
+/// How far apart two of the same sound can start or end, unless its details are missing.
+#[must_use]
+pub fn sound_tolerance(track: &AudioTrack) -> Option<Duration> {
+    let samples_a_second: f64 = track.sample_rate.as_ref()?.parse().ok()?;
+    Duration::try_from_secs_f64(AUDIO_TOLERANCE / samples_a_second).ok()
+}
+
 impl Times {
     fn of(video: &Video, timeline: &Timeline) -> Option<Self> {
         let start = timeline.start(video);
@@ -198,8 +205,7 @@ impl Times {
         };
         let mut all_copied = Vec::new();
         for track in &video.audio_tracks {
-            let samples_a_second: f64 = track.sample_rate.as_ref()?.parse().ok()?;
-            let tolerance = Duration::try_from_secs_f64(AUDIO_TOLERANCE / samples_a_second).ok()?;
+            let tolerance = sound_tolerance(track)?;
             all_copied.push(copied(track.index, tolerance, CopiedKind::Sound));
         }
         for track in &video.subtitle_tracks {

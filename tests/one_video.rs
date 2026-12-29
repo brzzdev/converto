@@ -791,10 +791,27 @@ fn a_video_is_skipped_if_its_edits_would_be_lost() {
     let waits_at_end = late("waits-at-end.mp4");
     change_last_edit(&waits_at_end, 0, 20, &[0; 4]);
     change_last_edit(&waits_at_end, 0, 8, &(-1_i32).to_be_bytes());
+    // `ffmpeg` ignores where the edits of a streamed video start and stop.
+    let streamed = |name: &str| {
+        let format = "-movflags empty_moov+delay_moov+frag_keyframe -movie_timescale 1000";
+        folder.clip(&format!("{sound} {format}"), name)
+    };
+    let streamed_without_start = streamed("streamed-without-start.mp4");
+    change_last_edit(&streamed_without_start, 1, 8, &8192_i32.to_be_bytes());
+    let streamed_without_end = streamed("streamed-without-end.mp4");
+    change_last_edit(&streamed_without_end, 1, 12, &500_u32.to_be_bytes());
     let only_late = late("only-late.mp4");
 
     assert!(text(&converto(&only_late, "h265").stdout).contains("became"));
-    for original in [slowed, commentary, joined, delayed_and_cut, waits_at_end] {
+    for original in [
+        slowed,
+        commentary,
+        joined,
+        delayed_and_cut,
+        waits_at_end,
+        streamed_without_start,
+        streamed_without_end,
+    ] {
         let output = converto(&original, "h265");
         assert!(
             text(&output.stdout).contains("skipped, because an editing app changed its speed"),

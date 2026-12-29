@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
 use std::ops::Range;
 
-use super::Description;
+use super::{Description, EditTimes};
 
 const HEADER_LENGTH: u64 = 8;
 /// The most that a file can take to describe its tracks. A whole day of video needs less.
@@ -84,20 +84,17 @@ fn describe(file: &mut (impl Read + Seek)) -> io::Result<Description> {
     let mut is_encrypted = false;
     let mut is_in_fragments = false;
     let mut has_samples = false;
-    let mut are_edits_read = true;
+    let mut are_edits_followed = true;
     for movie in movies {
         let children = boxes_in(file, *movie)?;
-        let ticks_a_second = ticks_a_second(file, *movie, &[b"mvhd"])?;
         is_compressed |= children.iter().any(|child| child.kind == *b"cmov");
         is_in_fragments |= children.iter().any(|child| child.kind == *b"mvex");
         for track in all_of(b"trak", children) {
-            let has_own_samples = has_own_samples(file, track)?;
-            has_samples |= has_own_samples;
-            // `ffmpeg` takes one without any for a sign of fragments, whose edits it can't follow.
-            are_edits_read &= has_own_samples;
+            are_edits_followed &= has_times(file, track)?;
             is_edited |= would_lose_edits(file, track)?
-                || (!are_edits_read && has_unread_edits(file, track, ticks_a_second)?);
+                || (!are_edits_followed && has_several_edits(file, track)?);
             is_encrypted |= check_formats(file, track)?;
+            has_samples |= has_own_samples(file, track)?;
         }
     }
     if is_in_fragments {
@@ -324,34 +321,29 @@ fn would_lose_edits(file: &mut (impl Read + Seek), track: Mp4Box) -> io::Result<
     Ok(parts.len() > 1 || (is_delayed && is_cut))
 }
 
-/// Whether a track's edits do more than wait once, and then start partway through it. That's all that
-/// `ffmpeg` reads after a track without samples.
-fn has_unread_edits(
-    file: &mut (impl Read + Seek),
-    track: Mp4Box,
-    movie_ticks_a_second: i64,
-) -> io::Result<bool> {
-    let edits = read_track_edits(file, track)?;
-    let part = match &edits[..] {
-        [] => return Ok(false),
-        [part] => part,
-        [wait, part] if wait.is_wait() => part,
-        _ => return Ok(true),
-    };
-    if part.length == 0 {
-        return Ok(false);
+/// Whether `ffmpeg` can follow all of a track's edits. It takes a track that doesn't say when anything
+/// plays for a sign of fragments, and follows few edits of it and any after it.
+fn has_times(file: &mut (impl Read + Seek), track: Mp4Box) -> io::Result<bool> {
+    let lists = at_path(file, track, &[b"mdia", b"minf", b"stbl", b"stts"])?;
+    let mut has_times = !lists.is_empty();
+    for list in lists {
+        has_times &= number(&read_start(file, list, 8)?, 4..8)? > 0;
     }
-    let ticks_a_second = i128::from(ticks_a_second(file, track, &[b"mdia", b"mdhd"])?);
-    let length = i128::from(part.length) * ticks_a_second / i128::from(movie_ticks_a_second.max(1));
-    let hidden = i128::from(track_length(file, track)?) - i128::from(part.start) - length;
-    // Sound often has a little left over at the end, which an edit hides.
-    Ok(hidden > ticks_a_second / 10)
+    Ok(has_times)
 }
 
-/// Finds when the edits of each track stop showing it, in microseconds, by the track's number. That's
-/// at the end and before each wait, but a part without a length goes on for as long as it can.
-pub fn read_stops(file: &mut (impl Read + Seek)) -> io::Result<BTreeMap<u32, Vec<i64>>> {
-    let mut stops: BTreeMap<_, Vec<_>> = BTreeMap::new();
+/// Whether a track's edits do more than wait once and show one part.
+fn has_several_edits(file: &mut (impl Read + Seek), track: Mp4Box) -> io::Result<bool> {
+    Ok(match &read_track_edits(file, track)?[..] {
+        [] | [_] => false,
+        [first, _] => !first.is_wait(),
+        _ => true,
+    })
+}
+
+/// Finds when each track with edits plays, by a number that tracks can share.
+pub fn read_edit_times(file: &mut (impl Read + Seek)) -> io::Result<BTreeMap<u32, Vec<EditTimes>>> {
+    let mut times: BTreeMap<_, Vec<_>> = BTreeMap::new();
     for movie in all_of(b"moov", boxes(file)?) {
         let ticks_a_second = i128::from(ticks_a_second(file, movie, &[b"mvhd"])?.max(1));
         for track in all_of(b"trak", boxes_in(file, movie)?) {
@@ -359,7 +351,14 @@ pub fn read_stops(file: &mut (impl Read + Seek)) -> io::Result<BTreeMap<u32, Vec
             let Some(number) = track_id(file, track)? else {
                 continue;
             };
-            let stops = stops.entry(u32::from_be_bytes(number)).or_default();
+            if edits.is_empty() {
+                continue;
+            }
+            let microseconds =
+                |ticks: i128| i64::try_from(ticks * 1_000_000 / ticks_a_second).unwrap_or(i64::MAX);
+            let waits = edits.iter().take_while(|edit| edit.is_wait());
+            let start = microseconds(waits.map(|edit| i128::from(edit.length)).sum());
+            let mut stops = Vec::new();
             let mut ticks = 0;
             for (place, edit) in edits.iter().enumerate() {
                 if edit.length == 0 && !edit.is_wait() {
@@ -367,13 +366,14 @@ pub fn read_stops(file: &mut (impl Read + Seek)) -> io::Result<BTreeMap<u32, Vec
                 }
                 ticks += i128::from(edit.length);
                 if !edit.is_wait() && edits.get(place + 1).is_none_or(Edit::is_wait) {
-                    let stop = ticks * 1_000_000 / ticks_a_second;
-                    stops.push(stop.try_into().unwrap_or(i64::MAX));
+                    stops.push(microseconds(ticks));
                 }
             }
+            let times = times.entry(u32::from_be_bytes(number)).or_default();
+            times.push(EditTimes { start, stops });
         }
     }
-    Ok(stops)
+    Ok(times)
 }
 
 struct Edit {
@@ -443,20 +443,6 @@ pub fn track_id(file: &mut (impl Read + Seek), track: Mp4Box) -> io::Result<Opti
     Ok(contents
         .get(start..start + 4)
         .and_then(|id| id.try_into().ok()))
-}
-
-/// How long everything outside fragments in a track lasts, in ticks of its own clock.
-fn track_length(file: &mut (impl Read + Seek), track: Mp4Box) -> io::Result<u64> {
-    let Some(header) = at_path(file, track, &[b"mdia", b"mdhd"])?.pop() else {
-        return Ok(0);
-    };
-    let contents = read_contents(file, header)?;
-    let place = if contents.first() == Some(&1) {
-        24..32
-    } else {
-        16..20
-    };
-    number(&contents, place)
 }
 
 /// How many ticks are in a second of the clock that a header describes.
@@ -765,10 +751,8 @@ mod tests {
 
     #[test]
     fn edits_that_ffmpeg_would_ignore_are_lost() {
-        const TICKS_A_SECOND: [u8; 4] = 1000_u32.to_be_bytes();
-        const LENGTH: u32 = 3000;
         const WAIT: (u32, i32) = (500, -1);
-        const WHOLE: (u32, i32) = (LENGTH, 0);
+        const WHOLE: (u32, i32) = (3000, 0);
 
         let track = |sample_count: u8, edits: &[(u32, i32)]| {
             let mut list = vec![0; 4];
@@ -776,26 +760,23 @@ mod tests {
             for (length, start) in edits {
                 list.extend([length.to_be_bytes(), start.to_be_bytes(), [0, 1, 0, 0]].concat());
             }
-            let header = [&[0; 12], &TICKS_A_SECOND[..], &LENGTH.to_be_bytes()].concat();
             let sizes = [&[0; 11][..], &[sample_count]].concat();
-            let samples = whole(*b"minf", &whole(*b"stbl", &whole(*b"stsz", &sizes)));
-            let media = [whole(*b"mdhd", &header), samples].concat();
+            let times = whole(*b"stts", &[&[0; 7][..], &[sample_count]].concat());
+            let samples = [whole(*b"stsz", &sizes), times].concat();
+            let media = whole(*b"minf", &whole(*b"stbl", &samples));
             let edits = whole(*b"edts", &whole(*b"elst", &list));
             whole(*b"trak", &[edits, whole(*b"mdia", &media)].concat())
         };
-        let header = whole(*b"mvhd", &[&[0; 12], &TICKS_A_SECOND[..]].concat());
         let empty = track(0, &[WHOLE]);
 
         for (is_lost, tracks) in [
             (false, vec![track(9, &[WHOLE, WHOLE]), empty.clone()]),
             (false, vec![empty.clone(), track(9, &[WAIT, WHOLE])]),
-            (false, vec![empty.clone(), track(9, &[(LENGTH - 50, 0)])]),
             (true, vec![empty.clone(), track(9, &[WHOLE, WHOLE])]),
             (true, vec![empty.clone(), track(9, &[WAIT, WAIT, WHOLE])]),
-            (true, vec![empty.clone(), track(9, &[(1000, 0)])]),
             (true, vec![track(9, &[(0, 0), WHOLE])]),
         ] {
-            let movie = whole(*b"moov", &[header.clone(), tracks.concat()].concat());
+            let movie = whole(*b"moov", &tracks.concat());
             let description = read_description(&mut Cursor::new(movie)).unwrap();
             assert_eq!(description == Description::Edited, is_lost, "{tracks:?}");
         }

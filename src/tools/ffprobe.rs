@@ -553,6 +553,7 @@ impl Stream {
             index: self.index,
             layout: known(self.channel_layout),
             name: self.tags.track_name(),
+            number: track_number(self.id.as_deref()),
             sample_rate: self.sample_rate,
         }
     }
@@ -572,9 +573,7 @@ impl Stream {
             codec: self.codec_name,
             index: self.index,
             name: self.tags.track_name(),
-            number: self
-                .id
-                .and_then(|id| u32::from_str_radix(id.strip_prefix("0x")?, 16).ok()),
+            number: track_number(self.id.as_deref()),
         }
     }
 
@@ -606,6 +605,7 @@ impl Stream {
             is_transparent,
             index: self.index,
             name: self.tags.track_name(),
+            number: track_number(self.id.as_deref()),
             pixel_shape: self
                 .sample_aspect_ratio
                 .filter(|shape| !ORDINARY_PIXEL_SHAPES.contains(&shape.as_str())),
@@ -632,6 +632,11 @@ impl Stream {
             },
         }
     }
+}
+
+/// An MP4's own number for a track.
+fn track_number(id: Option<&str>) -> Option<u32> {
+    u32::from_str_radix(id?.strip_prefix("0x")?, 16).ok()
 }
 
 fn known(name: Option<String>) -> Option<String> {

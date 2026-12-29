@@ -39,9 +39,9 @@ mod xmp;
 use closed::ClosedFolders;
 pub use exif::{is_exif, reset_orientation};
 pub use video::{
-    AudioTrack, Colours, CoverArt, Description, DolbyVision, FrameKind, FrameTimes, Frames, Hidden,
-    MASTERING_DISPLAY, Rotation, STILL_HDR_DATA, Span, Storage, SubtitleTrack, Text, Timeline,
-    Video, VideoTrack,
+    AudioTrack, Colours, CoverArt, Description, DolbyVision, EditTimes, FrameKind, FrameTimes,
+    Frames, Hidden, MASTERING_DISPLAY, Rotation, STILL_HDR_DATA, Span, Storage, SubtitleTrack,
+    Text, Timeline, Video, VideoTrack,
 };
 pub use walk::{RESULTS_SUFFIX, ScannedFolder, UnreadableFile, UnreadableFolder};
 
@@ -1032,10 +1032,13 @@ pub fn read_video_description(path: &Path, container: Container) -> io::Result<D
     }
 }
 
-/// Finds when an MP4's edits stop showing each of its tracks, in microseconds, by the track's number.
-pub fn read_stops(path: &Path, container: Container) -> io::Result<BTreeMap<u32, Vec<i64>>> {
+/// Finds when each of an MP4's tracks with edits plays, by the track's number.
+pub fn read_edit_times(
+    path: &Path,
+    container: Container,
+) -> io::Result<BTreeMap<u32, Vec<EditTimes>>> {
     match container {
-        Container::Mp4 => mp4::read_stops(&mut BufReader::new(File::open(path)?)),
+        Container::Mp4 => mp4::read_edit_times(&mut BufReader::new(File::open(path)?)),
         _ => Ok(BTreeMap::new()),
     }
 }

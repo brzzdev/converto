@@ -240,8 +240,8 @@ fn read_original(
     {
         return Ok(Err(reason));
     }
-    let stops = scan::read_stops(&original.path, *container)?;
-    if let Err(reason) = plan::video::accept_stops(video, &timeline, &stops) {
+    let edit_times = scan::read_edit_times(&original.path, *container)?;
+    if let Err(reason) = plan::video::accept_edits(video, &timeline, &edit_times) {
         return Ok(Err(reason));
     }
     let track = video
