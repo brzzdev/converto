@@ -2,6 +2,7 @@ use std::path::Path;
 use std::process::Command;
 
 use super::pam::{Measure, Picture};
+use super::sample::{Sample, Sampler};
 use super::{Tool, ToolFailure, run};
 use crate::exec::Exec;
 use crate::scan::{AnimatedWebp, Dimensions, MetadataKind};
@@ -126,9 +127,50 @@ fn decode_to_pam(
     source: &Path,
     on_output: &mut dyn FnMut(&[u8]),
 ) -> Result<(), ToolFailure> {
+    run(exec, Tool::Dwebp, decoding_to_pam(source), on_output)
+}
+
+/// Encodes a JPEG or PNG without losing any pixels, for `dwebp` to decode.
+pub fn encode_quickly(
+    sampler: &Sampler<'_, impl Exec>,
+    pixels: Sample<'_>,
+) -> Result<Vec<u8>, ToolFailure> {
+    let mut encoded = Vec::new();
+    encode_sample(sampler, Encoding::Intermediate, pixels, &mut |bytes| {
+        encoded.extend_from_slice(bytes);
+    })?;
+    Ok(encoded)
+}
+
+pub fn encode_sample(
+    sampler: &Sampler<'_, impl Exec>,
+    encoding: Encoding,
+    sample: Sample<'_>,
+    on_output: &mut dyn FnMut(&[u8]),
+) -> Result<(), ToolFailure> {
+    let (name, input) = sample.name_and_input();
+    let mut command = Command::new(Tool::Cwebp.command());
+    command
+        .args(encoding.flags())
+        // Only after `--` does it read its standard input.
+        .args(["-mt", "-quiet", "-o", "-", "--"])
+        .arg(name);
+    sampler.run(Tool::Cwebp, command, input, on_output)
+}
+
+pub fn decode_sample(
+    sampler: &Sampler<'_, impl Exec>,
+    sample: Sample<'_>,
+    on_pam: &mut dyn FnMut(&[u8]),
+) -> Result<(), ToolFailure> {
+    let (name, input) = sample.name_and_input();
+    sampler.run(Tool::Dwebp, decoding_to_pam(name), input, on_pam)
+}
+
+fn decoding_to_pam(source: &Path) -> Command {
     let mut command = Command::new(Tool::Dwebp.command());
     command
-        .arg(source)
-        .args(["-pam", "-mt", "-quiet", "-o", "-"]);
-    run(exec, Tool::Dwebp, command, on_output)
+        .args(["-pam", "-mt", "-quiet", "-o", "-", "--"])
+        .arg(source);
+    command
 }

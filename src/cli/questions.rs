@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use super::estimating::{Estimating, Shown};
 use super::{Flags, ImageFormat, Mode, Only, Originals, VideoFormat};
-use crate::offer::Offer;
+use crate::offer::{Offer, Tally};
 use crate::report::{bytes, files};
 use crate::run::RunError;
 use crate::scan::Kind;
@@ -39,6 +40,13 @@ pub enum Answer {
 }
 
 impl Answer {
+    const fn image_format(self) -> Option<ImageFormat> {
+        match self {
+            Self::Images(format) => Some(format),
+            _ => None,
+        }
+    }
+
     pub fn apply_to(self, flags: Flags) -> Flags {
         match self {
             Self::Images(format) => Flags {
@@ -86,6 +94,7 @@ pub struct Choice {
     /// Nothing if it stops the run.
     pub answer: Option<Answer>,
     pub detail: String,
+    pub estimate: Option<Shown>,
     pub label: String,
 }
 
@@ -94,6 +103,7 @@ impl Choice {
         Self {
             answer: Some(answer),
             detail: detail.into(),
+            estimate: None,
             label: answer.name().to_owned(),
         }
     }
@@ -102,6 +112,7 @@ impl Choice {
         Self {
             answer: None,
             detail: "Nothing is converted or deleted".to_owned(),
+            estimate: None,
             label: "Stop, and leave everything as it is".to_owned(),
         }
     }
@@ -115,6 +126,8 @@ impl Choice {
 /// A question with at least one choice, whose first is highlighted.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Question {
+    /// What to say about the estimates beside the choices.
+    pub about_estimates: Option<String>,
     pub choices: Vec<Choice>,
     /// Why any choice was left out.
     pub notes: Vec<String>,
@@ -127,6 +140,8 @@ pub struct Question {
 pub struct Answered {
     pub answer: Answer,
     pub notes: Vec<String>,
+    /// How much it was said to save.
+    pub saving: Option<String>,
     pub subject: &'static str,
 }
 
@@ -140,6 +155,22 @@ pub enum Next {
 }
 
 impl Question {
+    /// The formats to choose between, if it's about images.
+    pub fn image_formats(&self) -> Vec<ImageFormat> {
+        let choices = self.choices.iter();
+        choices
+            .filter_map(|choice| choice.answer?.image_format())
+            .collect()
+    }
+
+    pub fn show_estimates(&mut self, estimating: &Estimating, images: Tally) {
+        self.about_estimates = Some(estimating.describe(images));
+        for choice in &mut self.choices {
+            let format = choice.answer.and_then(Answer::image_format);
+            choice.estimate = format.and_then(|format| estimating.beside(format));
+        }
+    }
+
     /// Answers itself if there's nothing to choose between.
     fn settle(self) -> Next {
         match self.choices.as_slice() {
@@ -154,9 +185,13 @@ impl Question {
     }
 
     pub fn answered(self, answer: Answer) -> Answered {
+        let mut choices = self.choices.iter();
+        let chosen = choices.find(|choice| choice.answer == Some(answer));
+        let estimate = chosen.and_then(|choice| choice.estimate.as_ref());
         Answered {
             answer,
             notes: self.notes,
+            saving: estimate.and_then(Shown::saving),
             subject: self.subject,
         }
     }
@@ -184,6 +219,7 @@ fn given(subject: &'static str, answer: Answer) -> Next {
     Next::Answered(Answered {
         answer,
         notes: Vec::new(),
+        saving: None,
         subject,
     })
 }
@@ -202,6 +238,7 @@ fn kinds(so_far: Flags, offer: &Offer) -> Next {
         return Next::LeaveOut;
     }
     Next::Ask(Question {
+        about_estimates: None,
         choices: vec![
             Choice::new(
                 Answer::Kinds(None),
@@ -351,6 +388,7 @@ impl Offered {
 
     fn question(self, subject: &'static str, title: &'static str) -> Question {
         Question {
+            about_estimates: None,
             choices: self.choices,
             notes: self.notes,
             subject,
@@ -387,6 +425,7 @@ fn originals(so_far: Flags, offer: &Offer) -> Next {
         Some(Err(error)) => notes.push(error.to_string()),
     }
     Question {
+        about_estimates: None,
         choices,
         notes,
         subject,
@@ -452,6 +491,7 @@ fn mode(so_far: Flags) -> Next {
         return given(SUBJECT, Answer::Mode(mode));
     }
     Question {
+        about_estimates: None,
         choices: Mode::OFFERED
             .map(|mode| {
                 Choice::new(
@@ -505,6 +545,7 @@ mod tests {
             check_image_tools: &|_| Ok(()),
             check_video_tools: &|_| Ok(()),
             count_images: &|_| SOME,
+            estimate_images: &|_, _, _| None,
             exec,
             found,
             is_for_one_file: false,

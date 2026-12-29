@@ -37,7 +37,6 @@ impl Group {
     pub fn spawn(&self, command: &mut Command) -> io::Result<Child> {
         command
             .process_group(self.id().as_raw_nonzero().get())
-            .stdin(Stdio::null())
             .spawn()
     }
 
@@ -65,6 +64,7 @@ impl Group {
         let mut command = Command::new("/usr/bin/caffeinate");
         command
             .args(["-i", "-w", &std::process::id().to_string()])
+            .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         self.keep_awake = self.spawn(&mut command).ok();

@@ -21,7 +21,7 @@ const CHOICES: &str = "--images jxl --videos h265 --originals keep";
 const ENCODERS: [&str; 2] = ["cjxl", "ffmpeg"];
 #[cfg(target_os = "macos")]
 const UTILITY: i32 = 20;
-const LONGEST_WAIT: Duration = Duration::from_secs(60);
+pub const LONGEST_WAIT: Duration = Duration::from_secs(60);
 const PHOTOS: [&str; 3] = ["1.png", "2.png", "3.png"];
 
 /// A run of the finished program on photos and a video, killed with its encoders if a test ends
@@ -210,7 +210,7 @@ pub fn wait_until(event: &str, mut happened: impl FnMut() -> bool) {
     }
 }
 
-fn wait_until_ended(processes: &[Pid]) {
+pub fn wait_until_ended(processes: &[Pid]) {
     wait_until("every process ends", || {
         processes
             .iter()

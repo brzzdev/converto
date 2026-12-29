@@ -44,6 +44,11 @@ pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>>
         .and_then(|header| Bits::new(header).image(&boxes)))
 }
 
+/// Adds up the boxes that hold metadata every result keeps.
+pub fn metadata_size(reader: &mut (impl Read + Seek)) -> io::Result<u64> {
+    Ok(read_boxes(reader)?.metadata_size)
+}
+
 /// What a container holds. A file can also be a codestream with no container around it.
 #[derive(Default)]
 struct Boxes {
@@ -51,6 +56,7 @@ struct Boxes {
     codestream: Vec<u8>,
     has_gain_map: bool,
     has_restorable_jpeg: bool,
+    metadata_size: u64,
 }
 
 fn read_boxes(reader: &mut (impl Read + Seek)) -> io::Result<Boxes> {
@@ -95,6 +101,7 @@ fn read_boxes(reader: &mut (impl Read + Seek)) -> io::Result<Boxes> {
             break;
         }
         match &kind {
+            b"Exif" | b"xml " => boxes.metadata_size += end - contents,
             b"jbrd" => boxes.has_restorable_jpeg = true,
             b"jhgm" => boxes.has_gain_map = true,
             b"jxlc" | b"jxlp" => {

@@ -102,10 +102,7 @@ fn encode_and_check(
         result: destination,
     } = conversion;
     let result = encoded.file.path();
-    let efficiency = match image {
-        Image::Heic { .. } => Efficiency::Efficient,
-        _ => Efficiency::Ordinary,
-    };
+    let efficiency = Efficiency::of(&image);
     let Some(candidate) = Candidate::new(result, encoded.size, original.stamp.size, efficiency)
     else {
         return Ok(Outcome::Dropped {

@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
-use crate::scan::{Animation, Dimensions};
+use crate::scan::{Animation, Dimensions, Image};
 
 mod video;
 
@@ -16,6 +16,14 @@ pub enum Efficiency {
 }
 
 impl Efficiency {
+    #[must_use]
+    pub const fn of(image: &Image) -> Self {
+        match image {
+            Image::Heic { .. } => Self::Efficient,
+            _ => Self::Ordinary,
+        }
+    }
+
     const fn largest_percentage_of_original(self) -> u128 {
         match self {
             Self::Efficient => 50,

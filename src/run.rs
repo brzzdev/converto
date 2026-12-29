@@ -9,6 +9,7 @@ use crate::cli::{Choices, Originals};
 use crate::convert::{Failure, Outcome, convert, convert_video};
 use crate::exec::{Exec, Interruption};
 use crate::known_folder::KnownFolder;
+use crate::measure::Estimator;
 use crate::offer::{Choose, Found, LowSpace, Offer};
 use crate::plan::{Destination, EarlierFile, Plan, SkipReason};
 use crate::replace::{
@@ -146,21 +147,20 @@ pub fn run(
     };
     let cores = thread::available_parallelism().map_or(1, usize::from);
     let planner = Planner::new(exec, &files, cores);
-    let check_results = |originals| {
-        let destination = places.destination(originals);
-        let results = files.iter().map(|file| destination.folder_for(&file.path));
-        let folders = results.chain([destination.folder().to_owned()]).collect();
-        check_results(&folders, home)
+    let ways = Ways {
+        keeping: check_keeping(flags.originals, &files, &places, home),
+        removing,
     };
-    let keeping = match flags.originals {
-        None | Some(Originals::Keep) => check_results(Originals::Keep)
-            .map_err(RunError::from)
-            .and_then(|()| Ok(check_results_can_go_in(&places.results)?)),
-        Some(_) => Ok(()),
-    };
-
-    let ways = Ways { keeping, removing };
-    let choices = make_choices(exec, &mut choose, &planner, &places, &location, ways, send);
+    let estimator = Estimator::new(exec, images_at_once(cores));
+    let choices = make_choices(
+        &estimator,
+        &mut choose,
+        &planner,
+        &places,
+        &location,
+        ways,
+        send,
+    );
     let Some(choices) = unless_lost(&location, choices)? else {
         return Ok(());
     };
@@ -180,7 +180,7 @@ pub fn run(
         found.into_iter().for_each(send);
         return Ok(());
     }
-    check_results(choices.originals)?;
+    check_destination(&destination, &files, home)?;
 
     exec.begin_changes();
     if exec.interruption().is_some() {
@@ -234,7 +234,7 @@ struct Ways {
 /// Shows what was found and makes the choices that are left, if there may be something to convert.
 /// Gives nothing if the run was interrupted.
 fn make_choices<E: Exec>(
-    exec: &E,
+    estimator: &Estimator<E>,
     choose: &mut impl Choose,
     planner: &Planner<E>,
     places: &Places,
@@ -259,11 +259,15 @@ fn make_choices<E: Exec>(
     let low_space = low_space(found.bytes(), places);
     low_space.map(Event::SpaceIsLow).map(send);
 
+    let candidates = prospects.candidates();
     choose.choose(&Offer {
         check_image_tools: &|format| prospects.check_image_tools(format),
         check_video_tools: &|format| planner.check_video_tools(format),
         count_images: &|format| prospects.count_images(format),
-        exec,
+        estimate_images: &|formats, seed, stop| {
+            estimator.estimate(&candidates, formats, seed, stop)
+        },
+        exec: planner.exec,
         found,
         is_for_one_file: places.is_for_one_file,
         keeping: if can_remove { keeping } else { Ok(keeping?) },
@@ -273,6 +277,30 @@ fn make_choices<E: Exec>(
         results: &places.results,
         target: &location.path,
     })
+}
+
+/// Finds whether originals can be kept, unless something else was chosen.
+fn check_keeping(
+    chosen: Option<Originals>,
+    files: &[ScannedFile],
+    places: &Places,
+    home: Option<&Path>,
+) -> Result<(), RunError> {
+    if !matches!(chosen, None | Some(Originals::Keep)) {
+        return Ok(());
+    }
+    check_destination(&places.destination(Originals::Keep), files, home)?;
+    Ok(check_results_can_go_in(&places.results)?)
+}
+
+fn check_destination(
+    destination: &Destination,
+    files: &[ScannedFile],
+    home: Option<&Path>,
+) -> Result<(), ScanError> {
+    let results = files.iter().map(|file| destination.folder_for(&file.path));
+    let folders = results.chain([destination.folder().to_owned()]).collect();
+    check_results(&folders, home)
 }
 
 /// Plans every file, once the tools it takes have been checked.

@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use super::planner::Planner;
 use crate::cli::{Flags, ImageFormat, Only, Originals, VideoFormat};
 use crate::exec::Exec;
+use crate::measure::Candidate;
 use crate::offer::{Found, Tally};
 use crate::plan::{Conversion, Destination};
 use crate::scan::{Kind, ScannedFile};
@@ -74,6 +75,31 @@ impl<'a, E: Exec> Prospects<'a, E> {
             planner,
             videos: RefCell::default(),
         }
+    }
+
+    /// Every image that at least one format would convert.
+    pub fn candidates(&self) -> Vec<Candidate> {
+        let mut candidates: BTreeMap<_, Candidate> = BTreeMap::new();
+        for (format, conversions) in &self.images {
+            for Conversion {
+                image, original, ..
+            } in conversions
+            {
+                let candidate = candidates
+                    .entry(&original.path)
+                    .or_insert_with(|| Candidate {
+                        formats: Vec::new(),
+                        image: *image,
+                        path: original.path.clone(),
+                        size: original.stamp.size,
+                    });
+                // It can be planned once for each place that its result could go.
+                if !candidate.formats.contains(format) {
+                    candidate.formats.push(*format);
+                }
+            }
+        }
+        candidates.into_values().collect()
     }
 
     /// Counts every video, because telling which of them would be converted takes tools.

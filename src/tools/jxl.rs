@@ -3,6 +3,7 @@ use std::path::Path;
 use std::process::Command;
 
 use super::pam::Measure;
+use super::sample::{Sample, Sampler};
 use super::{Tool, ToolFailure, run};
 use crate::cli::ImageFormat;
 use crate::exec::Exec;
@@ -108,12 +109,10 @@ pub fn encode<'a>(
 
 /// Decodes a whole file, and gives its size as displayed if every pixel came out.
 pub fn decode(exec: &impl Exec, result: &Path) -> Result<Option<Dimensions>, ToolFailure> {
-    let mut command = Command::new(Tool::Djxl.command());
-    command
-        .arg(result)
-        .args(["-", "--output_format", "pam", THREADS, "--quiet"]);
     let mut measure = Measure::default();
-    run(exec, Tool::Djxl, command, &mut |bytes| measure.add(bytes))?;
+    run(exec, Tool::Djxl, decoding_to_pam(result), &mut |bytes| {
+        measure.add(bytes);
+    })?;
     Ok(measure.dimensions())
 }
 
@@ -136,4 +135,59 @@ pub fn decode_to_png(exec: &impl Exec, source: &Path, png: &Path) -> Result<(), 
         .args([source, png])
         .args(["--output_format", "png", THREADS, "--quiet"]);
     run(exec, Tool::Djxl, command, &mut |_| {})
+}
+
+/// Encodes a GIF, JPEG, or PNG without losing any pixels, for `djxl` to decode. Nothing else reads all
+/// of those.
+pub fn encode_quickly(
+    sampler: &Sampler<'_, impl Exec>,
+    pixels: Sample<'_>,
+) -> Result<Vec<u8>, ToolFailure> {
+    let mut encoded = Vec::new();
+    let flags = &["-j", "0", "-d", "0", "-e", "1"];
+    run_cjxl(sampler, flags, pixels, &mut |bytes| {
+        encoded.extend_from_slice(bytes);
+    })?;
+    Ok(encoded)
+}
+
+pub fn encode_sample(
+    sampler: &Sampler<'_, impl Exec>,
+    encoding: Encoding,
+    sample: Sample<'_>,
+    on_output: &mut dyn FnMut(&[u8]),
+) -> Result<(), ToolFailure> {
+    run_cjxl(sampler, encoding.flags(), sample, on_output)
+}
+
+fn run_cjxl(
+    sampler: &Sampler<'_, impl Exec>,
+    flags: &[&str],
+    sample: Sample<'_>,
+    on_output: &mut dyn FnMut(&[u8]),
+) -> Result<(), ToolFailure> {
+    let (name, input) = sample.name_and_input();
+    let mut command = Command::new(Tool::Cjxl.command());
+    command
+        .args([name, Path::new("-")])
+        .args(flags)
+        .args([THREADS, "--quiet"]);
+    sampler.run(Tool::Cjxl, command, input, on_output)
+}
+
+pub fn decode_sample(
+    sampler: &Sampler<'_, impl Exec>,
+    sample: Sample<'_>,
+    on_pam: &mut dyn FnMut(&[u8]),
+) -> Result<(), ToolFailure> {
+    let (name, input) = sample.name_and_input();
+    sampler.run(Tool::Djxl, decoding_to_pam(name), input, on_pam)
+}
+
+fn decoding_to_pam(source: &Path) -> Command {
+    let mut command = Command::new(Tool::Djxl.command());
+    command
+        .arg(source)
+        .args(["-", "--output_format", "pam", THREADS, "--quiet"]);
+    command
 }

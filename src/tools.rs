@@ -18,6 +18,7 @@ pub mod heif;
 pub mod jxl;
 pub mod live_photo;
 mod pam;
+pub mod sample;
 pub mod webp;
 
 #[cfg(not(target_os = "macos"))]
@@ -285,7 +286,11 @@ fn run_until(
     command: Command,
     on_output: &mut dyn FnMut(&[u8]) -> ControlFlow<()>,
 ) -> Result<String, ToolFailure> {
-    match exec.run(command, on_output) {
+    conclude(tool, exec.run(command, on_output))
+}
+
+fn conclude(tool: Tool, ending: io::Result<Ending>) -> Result<String, ToolFailure> {
+    match ending {
         Err(source) => Err(ToolFailure::NotRun { source, tool }),
         Ok(Ending::Failed { errors }) => Err(ToolFailure::Failed {
             errors: in_one_line(&errors),

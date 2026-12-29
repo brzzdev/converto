@@ -9,6 +9,13 @@ const CHECKSUM_LENGTH: i64 = 4;
 const HEADER_END: usize = 33;
 /// Set in the kind of pixels that a PNG has, unless they're grey.
 const HAS_COLOURS: u8 = 1 << 1;
+/// What the text chunks start with that every result keeps.
+const KEPT_KEYWORDS: [&[u8]; 3] = [
+    b"Raw profile type exif\0",
+    b"Raw profile type xmp\0",
+    b"XML:com.adobe.xmp\0",
+];
+const LONGEST_KEYWORD: u32 = 80;
 
 /// Every value that a PNG gives, even where a decoder would ignore a repeated or misplaced one. The
 /// coordinates and gammas are in hundred-thousandths.
@@ -75,6 +82,34 @@ pub fn mark_as_srgb(png: &mut Vec<u8>) {
     const CHUNK: [u8; 13] = *b"\0\0\0\x01sRGB\0\xAE\xCE\x1C\xE9";
     let end = HEADER_END.min(png.len());
     png.splice(end..end, CHUNK);
+}
+
+/// Adds up the chunks that hold metadata every result keeps.
+pub fn metadata_size(reader: &mut (impl Read + Seek)) -> io::Result<u64> {
+    let mut size = 0;
+    reader.seek(SeekFrom::Start(SIGNATURE.len() as u64))?;
+    while let Some([l1, l2, l3, l4, kind @ ..]) = read_array::<8>(reader)? {
+        let length = u32::from_be_bytes([l1, l2, l3, l4]);
+        let mut read = 0;
+        let is_kept = match &kind {
+            b"IEND" => break,
+            b"eXIf" | b"iCCP" => true,
+            b"iTXt" | b"tEXt" | b"zTXt" => {
+                read = length.min(LONGEST_KEYWORD);
+                let mut text = Vec::new();
+                reader.take(read.into()).read_to_end(&mut text)?;
+                KEPT_KEYWORDS
+                    .iter()
+                    .any(|keyword| text.starts_with(keyword))
+            }
+            _ => false,
+        };
+        if is_kept {
+            size += u64::from(length);
+        }
+        reader.seek_relative(i64::from(length - read) + CHECKSUM_LENGTH)?;
+    }
+    Ok(size)
 }
 
 pub fn read_exif(reader: &mut (impl Read + Seek)) -> io::Result<Option<Vec<u8>>> {

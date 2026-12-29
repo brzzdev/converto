@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs::{self, File, Metadata};
-use std::io::{self, BufReader, ErrorKind, Read, Seek};
+use std::io::{self, BufRead, BufReader, ErrorKind, Read, Seek};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -399,6 +399,11 @@ pub struct Dimensions {
 }
 
 impl Dimensions {
+    #[must_use]
+    pub const fn pixels(self) -> u64 {
+        self.height as u64 * self.width as u64
+    }
+
     /// The size once stored pixels are turned upright.
     #[must_use]
     pub const fn displayed(self, orientation: Orientation) -> Self {
@@ -619,6 +624,22 @@ pub fn jpeg_xmp(path: &Path) -> io::Result<Option<Vec<u8>>> {
 
 pub fn png_exif(path: &Path) -> io::Result<Option<Vec<u8>>> {
     png::read_exif(&mut BufReader::new(File::open(path)?))
+}
+
+/// How many bytes hold metadata that every result keeps, in an original or in the PNG that a HEIC was
+/// decoded to.
+pub fn metadata_size(file: &mut (impl BufRead + Seek), original: &Image) -> io::Result<u64> {
+    let total = |metadata: Vec<(MetadataKind, Vec<u8>)>| {
+        let sizes = metadata.iter().map(|(_, contents)| contents.len() as u64);
+        sizes.sum()
+    };
+    match original {
+        Image::Gif { .. } => gif::read_metadata(file).map(total),
+        Image::Heic { .. } | Image::Png { .. } => png::metadata_size(file),
+        Image::Jpeg { .. } => jpeg::metadata_size(file),
+        Image::JpegXl { .. } => jxl::metadata_size(file),
+        Image::WebP { .. } => webp::read_metadata(file).map(total),
+    }
 }
 
 /// Lists the kinds of chunk in a PNG, in order.

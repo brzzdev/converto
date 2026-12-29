@@ -7,12 +7,21 @@ use crate::exec::Exec;
 /// Decodes the main picture to an upright PNG, with its metadata, and its colours only if they're in
 /// a profile.
 pub fn decode_to_png(exec: &impl Exec, source: &Path, png: &Path) -> Result<(), ToolFailure> {
+    run(
+        exec,
+        Tool::HeifDec,
+        decoding_to_png(source, png),
+        &mut |_| {},
+    )
+}
+
+pub(super) fn decoding_to_png(source: &Path, png: &Path) -> Command {
     let mut command = Command::new(Tool::HeifDec.command());
     // Without `--strict`, it leaves gaps where tiles are damaged, and still succeeds.
     command
         .args(["--strict", "--quiet", "--png-compression-level", "1"])
         .args([source, png]);
-    run(exec, Tool::HeifDec, command, &mut |_| {})
+    command
 }
 
 /// Whether `heif-dec` has a decoder for HEIC, which some systems package separately.

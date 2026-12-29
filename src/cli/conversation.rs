@@ -24,6 +24,8 @@ pub struct Conversation {
     /// nothing can end converto partway through a repair.
     repairs: Vec<String>,
     screen: Stderr,
+    /// Decides which images are tried for the estimates.
+    seed: u64,
     target: PathBuf,
     /// Says what takes a while, until something else is printed.
     waiting: Region,
@@ -76,7 +78,7 @@ impl Choose for Conversation {
             };
             vec![page.end(end)]
         };
-        let asking = Asking::new(offer, self.paint).map_err(RunError::Terminal)?;
+        let asking = Asking::new(offer, self.paint, self.seed).map_err(RunError::Terminal)?;
         let ended = asking.ask_all(self.flags, last_lines)?;
         let Ended::Answered { flags, was_asked } = ended else {
             return Ok(None);
@@ -92,7 +94,13 @@ impl Choose for Conversation {
 
 impl Conversation {
     #[must_use]
-    pub fn new(target: PathBuf, flags: Flags, home: Option<PathBuf>, paint: Paint) -> Self {
+    pub fn new(
+        target: PathBuf,
+        flags: Flags,
+        home: Option<PathBuf>,
+        paint: Paint,
+        seed: u64,
+    ) -> Self {
         Self {
             flags,
             has_repairs: false,
@@ -101,6 +109,7 @@ impl Conversation {
             paint,
             repairs: Vec::new(),
             screen: io::stderr(),
+            seed,
             target,
             waiting: Region::default(),
         }

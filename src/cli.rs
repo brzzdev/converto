@@ -8,6 +8,7 @@ use crate::scan::{Kind, Subfolders};
 mod asking;
 mod command;
 mod conversation;
+mod estimating;
 mod page;
 mod questions;
 

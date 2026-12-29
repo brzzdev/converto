@@ -48,6 +48,10 @@ _Avoid_: Output, replacement
 How much smaller than its **Original** a **Result** must be. It's higher for some **Original** formats that are already efficient.
 _Avoid_: Threshold, minimum
 
+**Estimate**:
+How much an image format would save on a **Batch**, worked out before a **Run** from part of its **Originals** and given as a range.
+_Avoid_: Prediction, forecast
+
 **Replace**:
 To put a **Result** in its **Original**'s place and move the **Original** to the Trash, or delete it where there is no Trash. When originals are kept, nothing is replaced.
 _Avoid_: Overwrite, swap

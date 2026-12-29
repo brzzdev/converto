@@ -52,6 +52,7 @@ fn the_answers_start_a_run_that_can_be_pasted_to_repeat_it_without_questions() {
     screen.wait_for("● JPEG XL");
     screen.press(DOWN);
     screen.wait_for("● WebP");
+    screen.wait_for("A rough estimate, from only one image");
     screen.press(ENTER);
     // Files must never reach the real Trash, so nothing else may be highlighted on Enter.
     screen.wait_for("● Move to the Trash");
@@ -66,7 +67,7 @@ fn the_answers_start_a_run_that_can_be_pasted_to_repeat_it_without_questions() {
     assert!(screen.end().success(), "{}", screen.text());
     let text = screen.text();
     assert!(text.contains("◇  Found 1 image ("), "{text}");
-    assert!(text.contains("◇  Image             WebP\n"), "{text}");
+    assert!(text.contains("◇  Image             WebP, saves"), "{text}");
     assert!(text.contains("◇  Originals         Keep\n"), "{text}");
     assert!(text.contains("◇  Mode              Gentle\n"), "{text}");
     assert!(text.contains("1 converted"), "{text}");
@@ -164,7 +165,7 @@ fn enter_deletes_nothing_where_originals_can_neither_be_kept_nor_trashed() {
     if let Some(holiday) = env::var_os(HOLIDAY) {
         let cli = Cli::parse_from(["converto".into(), holiday.clone()]);
         let flags = cli.flags().unwrap();
-        let conversation = Conversation::new(holiday.into(), flags, None, Paint::new(None));
+        let conversation = Conversation::new(holiday.into(), flags, None, Paint::new(None), 0);
         let exec = Installed::default();
         let (events, _received) = mpsc::channel();
         run(&exec, &Absent, &cli.target, None, conversation, &events).unwrap();
