@@ -167,8 +167,8 @@ fn an_image_becomes_the_smaller_of_lossy_and_lossless_beside_an_untouched_origin
 #[test]
 fn a_jpeg_that_cannot_be_encoded_as_lossy_is_repacked_exactly() {
     let folder = Folder::new();
-    let original = folder.jpeg("2", "photo.jpg");
-    // `cjxl` reads the pixels of a JPEG only if it starts with one of a few segments.
+    let original = folder.jpeg("16", "photo.jpg");
+    // `cjxl` 0.13 refuses this start. 0.11 accepts it, but at this quality the repack is smaller.
     insert_after_start(&original, b"\xFF\xFE\x00\x05abc");
 
     assert_eq!(converto(&original).status.code(), Some(0));
