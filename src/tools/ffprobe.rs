@@ -176,19 +176,22 @@ pub fn read_timeline(
             if picture == Some(packet.track) && !packet.is_hidden {
                 frame_times.push((packet.start, packet.duration));
             }
-            let is_empty = packet.size <= EMPTY_TEXT && texts.contains(&packet.track);
-            add_packet(&mut timeline, &packet, is_empty);
-            if !texts.contains(&packet.track) || packet.is_hidden {
-                return;
-            }
-            let shown = timeline.texts.entry(packet.track).or_default();
+            let is_text = texts.contains(&packet.track);
             // Where edits join two parts, one can start before the length of the last one is over.
-            if let Some(last) = shown.last_mut() {
+            if !packet.is_hidden
+                && let Some(shown) = timeline.texts.get_mut(&packet.track)
+                && let Some(last) = shown.last_mut()
+            {
                 last.end = last.end.min(packet.start);
             }
-            if !is_empty {
+            // One that's hidden still counts, since `ffmpeg` shows the text after it too early.
+            if is_text && packet.size <= EMPTY_TEXT && !packet.is_hidden {
+                return;
+            }
+            add_packet(&mut timeline, &packet);
+            if is_text && !packet.is_hidden {
                 text_lengths.insert((packet.track, packet.position), packet.duration);
-                shown.push(Text {
+                timeline.texts.entry(packet.track).or_default().push(Text {
                     end: packet.end(),
                     size: packet.size,
                     start: packet.start,
@@ -205,16 +208,30 @@ pub fn read_timeline(
         }
     }
 
-    let is_delayed = |index| timeline.spans[index].start > 0;
-    if !timeline.texts.keys().any(is_delayed) {
+    if texts.is_empty() {
         return Ok(timeline);
     }
-    // `ffmpeg` 7.1 takes the delay off the length of the last one, unless it ignores all edits.
+    let without_texts: BTreeSet<_> = texts
+        .into_iter()
+        .filter(|index| !timeline.texts.contains_key(index))
+        .collect();
+    // `ffmpeg` hides an empty subtitle in a track that was never filled, which loses nothing.
+    timeline
+        .hidden
+        .retain(|track, _| !without_texts.contains(track));
+    // With its edits ignored, a track shows any text that they hide, and how long each one lasts.
+    // `ffmpeg` can give one the wrong length after an edit.
     let mut command = command(container);
     command.args(["-ignore_editlist", "1", "-select_streams", "s"]);
     read_lines(exec, command, PACKETS, file, |line| {
-        if let Some(packet) = packet(line)
-            && let Some(&length) = text_lengths.get(&(packet.track, packet.position))
+        let Some(packet) = packet(line) else {
+            return;
+        };
+        if packet.size > EMPTY_TEXT && without_texts.contains(&packet.track) {
+            let hidden = timeline.hidden.entry(packet.track).or_default();
+            hidden.packets_before_start += 1;
+        }
+        if let Some(&length) = text_lengths.get(&(packet.track, packet.position))
             && Duration::from_micros(length.abs_diff(packet.duration)) > SUBTITLE_TOLERANCE
         {
             *timeline.without_length.entry(packet.track).or_default() += 1;
@@ -286,8 +303,8 @@ fn microseconds(line: &str, name: &str) -> Option<i64> {
     field(line, name)?.replace('.', "").parse().ok()
 }
 
-fn add_packet(timeline: &mut Timeline, packet: &Packet, is_empty: bool) {
-    if packet.duration == 0 && !is_empty {
+fn add_packet(timeline: &mut Timeline, packet: &Packet) {
+    if packet.duration == 0 && !packet.is_hidden {
         *timeline.without_length.entry(packet.track).or_default() += 1;
     }
     let span = timeline.spans.get_mut(&packet.track);
@@ -314,9 +331,7 @@ fn add_packet(timeline: &mut Timeline, packet: &Packet, is_empty: bool) {
             .insert(packet.track, Span { end, last, start });
         return;
     };
-    if !is_empty {
-        span.end = span.end.max(end);
-    }
+    span.end = span.end.max(end);
     span.last = span.last.max(start);
     span.start = span.start.min(start);
 }

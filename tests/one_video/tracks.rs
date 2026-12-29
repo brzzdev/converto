@@ -487,6 +487,76 @@ fn a_result_whose_last_subtitle_is_lost_or_cut_short_fails() {
     }
 }
 
+/// Gives it a second before the start, and then the 900 ms that `subtitles` last.
+fn delay_first_track(video: &Path) {
+    let edits = [
+        2_u32.to_be_bytes(),
+        1000_u32.to_be_bytes(),
+        (-1_i32).to_be_bytes(),
+        [0, 1, 0, 0],
+        900_u32.to_be_bytes(),
+        [0; 4],
+        [0, 1, 0, 0],
+    ]
+    .concat();
+    insert(video, &["moov", "trak", "edts", "elst"], &[0; 12]);
+    change_last_edit(video, 0, edits.len(), &edits);
+}
+
+#[test]
+fn an_mp4_converts_with_an_empty_text_track_unless_an_edit_spoils_its_text() {
+    let folder = Folder::new();
+    let unused = folder.path("unused.vtt");
+    fs::write(&unused, "WEBVTT\n").unwrap();
+    let clip = |name: &str, maps: &str| {
+        let path = folder.path(&format!("Clips/{name}.mp4"));
+        let inputs = format!(
+            "-i {} -i {}",
+            unused.display(),
+            subtitles(&folder).display()
+        );
+        let format = format!("{H264} -c:s mov_text -movie_timescale 1000");
+        generate(&format!("{CLIP} {inputs} {maps} {format}"), &path);
+        path
+    };
+    clip("beside", "-map 0 -map 1 -map 2");
+    delay_first_track(&clip("delayed", "-map 1 -map 0"));
+    clip("unused", "-map 0 -map 1");
+    // How many milliseconds it lasts, and where it starts in the track, in microseconds.
+    let edits = [
+        // Hidden like the one empty subtitle in the others.
+        ("hidden", 0_u32, 0_u32),
+        ("ends before any text", 200, 0),
+        // `ffmpeg` would show the first text too early.
+        ("starts before the text", 800, 100_000),
+        // Some versions of `ffmpeg` give the text the length of the gap before it.
+        ("has only one text", 300, 200_000),
+    ];
+    for (name, length, start) in edits {
+        let clip = clip(name, "-map 2 -map 0");
+        let edit = [length.to_be_bytes(), start.to_be_bytes()].concat();
+        change_last_edit(&clip, 0, 12, &edit);
+    }
+
+    let output = converto(&folder.path("Clips"));
+
+    let result = |name| folder.path(&format!("Clips (converted)/{name}.mp4"));
+    for name in ["beside", "delayed", "unused"] {
+        assert!(result(name).exists(), "{name}: {output:?}");
+    }
+    for name in ["hidden", "ends before any text", "starts before the text"] {
+        assert!(!result(name).exists(), "{name}: {output:?}");
+    }
+    let one = result("has only one text");
+    if one.exists() {
+        let times = probe_tracks("s", "packet=pts_time,duration_time", &one);
+        assert!(
+            times.contains("pts_time=0.000000\nduration_time=0.300000"),
+            "{times}"
+        );
+    }
+}
+
 #[test]
 fn delayed_subtitles_keep_their_times_or_the_video_is_skipped() {
     let folder = Folder::new();
@@ -498,19 +568,7 @@ fn delayed_subtitles_keep_their_times_or_the_video_is_skipped() {
         ),
         &original,
     );
-    // A second before the start, and then everything up to the end of the last subtitle.
-    let edits = [
-        2_u32.to_be_bytes(),
-        1000_u32.to_be_bytes(),
-        (-1_i32).to_be_bytes(),
-        [0, 1, 0, 0],
-        900_u32.to_be_bytes(),
-        [0; 4],
-        [0, 1, 0, 0],
-    ]
-    .concat();
-    insert(&original, &["moov", "trak", "edts", "elst"], &[0; 12]);
-    change_last_edit(&original, 0, edits.len(), &edits);
+    delay_first_track(&original);
     let cut = folder.path("cut.mp4");
     fs::copy(&original, &cut).unwrap();
     // Ends partway through the last subtitle, but `ffmpeg` would show the whole of it.

@@ -192,13 +192,13 @@ pub struct Timeline {
     pub frame_times: FrameTimes,
     /// What an edit hides of each track, by its index.
     pub hidden: BTreeMap<usize, Hidden>,
-    /// Those of each track that has any packets, by its index.
+    /// Those of each track that plays anything other than an empty subtitle, by its index.
     pub spans: BTreeMap<usize, Span>,
     /// The subtitles with any text in each track of an MP4's own kind, by its index.
     pub texts: BTreeMap<usize, Vec<Text>>,
     /// This includes any tracks that only came to light partway through.
     pub track_count: usize,
-    /// How many packets in each track aren't empty but have no known length, by its index.
+    /// How many packets in each track aren't empty or hidden but have no known length, by its index.
     pub without_length: BTreeMap<usize, usize>,
 }
 

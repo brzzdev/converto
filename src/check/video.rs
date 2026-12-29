@@ -161,7 +161,7 @@ enum CopiedKind {
 
 struct CopiedTimes {
     kind: CopiedKind,
-    /// Nothing for a track without any packets.
+    /// Nothing for a track that plays nothing.
     span: Option<Span>,
     texts: Vec<Text>,
     tolerance: Duration,
@@ -245,10 +245,7 @@ impl CopiedTimes {
         };
         let is_close = |original, result| between(original, result) <= self.tolerance;
         // Containers can divide sound into other packets, or not say how long the last one lasts.
-        let has_same_start = is_close(original.start, result.start)
-            // An empty subtitle can come or go before the first one with any text.
-            || !self.texts.is_empty();
-        has_same_start
+        is_close(original.start, result.start)
             && (is_close(original.end, result.end)
                 || (self.kind == CopiedKind::Sound && is_close(original.last, result.last)))
     }
