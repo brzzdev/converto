@@ -82,6 +82,7 @@ fn describe(file: &mut (impl Read + Seek)) -> io::Result<Description> {
     let mut is_edited = false;
     let mut is_encrypted = false;
     let mut is_in_fragments = false;
+    let mut has_samples = false;
     for movie in movies {
         let children = boxes_in(file, *movie)?;
         is_compressed |= children.iter().any(|child| child.kind == *b"cmov");
@@ -89,10 +90,11 @@ fn describe(file: &mut (impl Read + Seek)) -> io::Result<Description> {
         for track in all_of(b"trak", children) {
             is_edited |= would_lose_edits(file, track)?;
             is_encrypted |= check_formats(file, track)?;
+            has_samples |= has_own_samples(file, track)?;
         }
     }
     if is_in_fragments {
-        check_fragments(file, &found)?;
+        check_fragments(file, &found, has_samples)?;
     }
     check_boxes(file, found)?;
 
@@ -108,17 +110,21 @@ fn describe(file: &mut (impl Read + Seek)) -> io::Result<Description> {
 }
 
 /// Fails if any of the fragments are missing. `ffmpeg` leaves them out without an error.
-fn check_fragments(file: &mut (impl Read + Seek), found: &[Mp4Box]) -> io::Result<()> {
+fn check_fragments(
+    file: &mut (impl Read + Seek),
+    found: &[Mp4Box],
+    has_samples_before: bool,
+) -> io::Result<()> {
     let length = file.seek(SeekFrom::End(0))?;
     let last = found.last().ok_or_else(malformed)?;
     // Each has a description and what it describes, and either can come first.
     let count = |kind: &[u8; 4]| found.iter().filter(|found| found.kind == *kind).count();
-    if last.end != length || count(b"mdat") < count(b"moof").max(1) {
+    let described = count(b"moof") + usize::from(has_samples_before);
+    if last.end != length || count(b"mdat") < described.max(1) {
         return Err(malformed());
     }
-    file.seek(SeekFrom::End(-16))?;
-    let [_, _, _, _, end @ .., _, _, _, _, _, _, _, _] = read_array::<16>(file)?;
-    if end == *b"mfro" && last.kind != *b"mfra" {
+    file.seek(SeekFrom::End(-12))?;
+    if read_array(file)? == *b"mfro" && last.kind != *b"mfra" {
         return Err(malformed());
     }
 
@@ -148,6 +154,18 @@ fn check_fragments(file: &mut (impl Read + Seek), found: &[Mp4Box]) -> io::Resul
         }
     }
     Ok(())
+}
+
+/// Whether a track has any picture or sound outside fragments.
+fn has_own_samples(file: &mut (impl Read + Seek), track: Mp4Box) -> io::Result<bool> {
+    for kind in [b"stsz", b"stz2"] {
+        for sizes in at_path(file, track, &[b"mdia", b"minf", b"stbl", kind])? {
+            if number(&read_start(file, sizes, 12)?, 8..12)? > 0 {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn read_index(file: &mut (impl Read + Seek), index: Mp4Box) -> io::Result<Vec<u8>> {
@@ -382,6 +400,9 @@ pub fn at_path(
         let mut children = Vec::new();
         for parent in found {
             children.extend(all_of(kind, boxes_in(file, parent)?));
+            if children.len() > MOST_BOXES {
+                return Err(malformed());
+            }
         }
         found = children;
     }
@@ -423,7 +444,16 @@ pub fn boxes_in(file: &mut (impl Read + Seek), parent: Mp4Box) -> io::Result<Vec
         return Err(malformed());
     }
     let boxes = boxes_between(file, parent.contents, parent.end)?;
-    if boxes.last().is_some_and(|last| last.end > parent.end) {
+    let end = boxes.last().map_or(parent.contents, |last| last.end);
+    if end > parent.end {
+        return Err(malformed());
+    }
+    // Some MOVs end a list with zeros, but anything else is part of a header.
+    let rest = Mp4Box {
+        contents: end,
+        ..parent
+    };
+    if read_contents(file, rest)?.iter().any(|&byte| byte != 0) {
         return Err(malformed());
     }
     Ok(boxes)
@@ -540,6 +570,7 @@ mod tests {
                 sized(29, *b"free", &[0; 20]),
                 sized(u32::MAX, *b"free", &[0; 20]),
                 sized(1, *b"free", &[]),
+                vec![0, 0, 0, 28, b'f'],
                 long(0),
                 long(15),
                 long(33),
@@ -613,6 +644,13 @@ mod tests {
             let end = whole(*b"mfro", &[0, 0, 0, 0, 0, 0, 0, 59]);
             whole(*b"mfra", &[fragments, end].concat())
         };
+        let with_samples = {
+            let mut contents = whole(*b"stsz", &[0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1]);
+            for kind in [b"stbl", b"minf", b"mdia", b"trak", b"moov"] {
+                contents = whole(*kind, &contents);
+            }
+            contents
+        };
         let hiding = |hidden: &[&[u8]]| whole(*b"mdat", &hidden.concat());
 
         for (is_damaged, parts) in [
@@ -624,6 +662,8 @@ mod tests {
             (true, vec![&moof, &mdat, &moof]),
             (true, vec![&moof, &mdat, &moof[..4].to_vec()]),
             (true, vec![&sidx, &moof, &mdat]),
+            (true, vec![&with_samples, &mdat, &moof, &mdat, &moof]),
+            (false, vec![&with_samples, &mdat, &moof, &mdat]),
             (true, vec![&mdat, &moof, &mfra]),
             (true, vec![&moof, &hiding(&[&mfra])]),
         ] {
