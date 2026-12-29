@@ -77,6 +77,7 @@ impl Candidate {
             .map_err(FailedCheck::AttributesNotCopied)?;
         Ok(Checked {
             result: self.result,
+            result_checksum: facts.result_checksum,
         })
     }
 }
@@ -91,6 +92,8 @@ pub struct Facts {
     pub original_dimensions: Dimensions,
     pub original_is_complete: bool,
     pub original_is_unchanged: bool,
+    /// Found before the result was read back.
+    pub result_checksum: u64,
     /// Nothing if the result decoded without an error but had pixels missing.
     pub result_dimensions: Result<Option<Dimensions>, String>,
 }
@@ -139,12 +142,18 @@ fn keeps_frames(original: &[u32], result: &[u32]) -> bool {
 #[derive(Debug)]
 pub struct Checked {
     result: PathBuf,
+    result_checksum: u64,
 }
 
 impl Checked {
     #[must_use]
     pub fn result(&self) -> &Path {
         &self.result
+    }
+
+    #[must_use]
+    pub const fn result_checksum(&self) -> u64 {
+        self.result_checksum
     }
 }
 
@@ -230,6 +239,7 @@ mod tests {
             original_dimensions: size,
             original_is_complete: true,
             original_is_unchanged: true,
+            result_checksum: 0,
             result_dimensions: Ok(Some(size)),
         };
         let check = |facts| {

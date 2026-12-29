@@ -12,12 +12,16 @@ use std::process::{self, Command, Output};
 use std::sync::{Mutex, mpsc};
 
 use clap::Parser;
+use converto::check::{Candidate, Checked, Efficiency, Facts};
 use converto::cli::Cli;
 use converto::convert::{Failure, Outcome};
 use converto::exec::{Ending, Exec, Installed, Interruption};
-use converto::replace::{Displaced, Opened, ReplaceError, Trash, WorkFolderError};
+use converto::replace::{
+    Displaced, Opened, Removal, ReplaceError, Trash, WorkFolder, WorkFolderError, checksum, replace,
+};
 use converto::report::summarise;
 use converto::run::{Event, RunError, run};
+use converto::scan::Dimensions;
 
 #[cfg(target_os = "macos")]
 use disk::Disk;
@@ -35,6 +39,7 @@ mod live_photos;
 #[path = "support/videos.rs"]
 mod videos;
 
+const DELETE: &str = "--images jxl --videos h265 --originals delete --mode fast";
 const KEEP: &str = "--only images --images jxl --originals keep --mode fast";
 const TRASH: &str = "--images jxl --videos h265 --originals trash --mode fast";
 
@@ -133,8 +138,17 @@ impl Trash for Absent {
 }
 
 fn run_with(exec: &impl Exec, trash: &impl Trash, target: &Path) -> Result<Vec<Event>, RunError> {
+    run_choosing(TRASH, exec, trash, target)
+}
+
+fn run_choosing(
+    choices: &str,
+    exec: &impl Exec,
+    trash: &impl Trash,
+    target: &Path,
+) -> Result<Vec<Event>, RunError> {
     let args = ["converto", target.to_str().unwrap()];
-    let cli = Cli::try_parse_from(args.into_iter().chain(TRASH.split(' '))).unwrap();
+    let cli = Cli::try_parse_from(args.into_iter().chain(choices.split(' '))).unwrap();
     let (events, received) = mpsc::channel();
     run(
         exec,
@@ -155,7 +169,7 @@ fn summary(events: Vec<Event>) -> String {
     }
     drop(sender);
     let mut summary = Vec::new();
-    summarise(received, &mut summary).unwrap();
+    summarise(received, &mut summary, &mut Vec::new()).unwrap();
     text(&summary).to_owned()
 }
 
@@ -208,54 +222,548 @@ fn each_original_goes_to_the_trash_and_its_result_takes_its_place() {
 
 const CRASH_ON: &str = "CONVERTO_TEST_CRASH_ON";
 
-#[test]
-fn a_crash_between_the_two_steps_leaves_a_result_that_nothing_clears() {
-    if let Some(target) = env::var_os(CRASH_ON) {
-        let target = PathBuf::from(target);
-        let trash = target.with_file_name("Trash");
-        // Leaves without cleaning up, as a crash does.
-        let trash = StandIn::new(trash, |_| process::exit(0));
-        run_with(&Installed::default(), &trash, &target).unwrap();
-        unreachable!("the Trash ends the process");
-    }
-    let folder = Folder::new();
-    let holiday = folder.path("Holiday");
-    let original = fs::read(folder.png(DETAILED, "Holiday/beach.png")).unwrap();
-
+/// Runs on a file until its original is in a folder named `Trash` beside its own, and crashes
+/// there. Gives the folder that the work folder has for the file.
+fn crash_between_the_two_steps(file: &Path) -> PathBuf {
     let crashed = Command::new(env::current_exe().unwrap())
         .args([
             "--exact",
-            "a_crash_between_the_two_steps_leaves_a_result_that_nothing_clears",
+            "the_next_run_repairs_what_a_crash_left_whichever_target_left_it",
         ])
-        .env(CRASH_ON, &holiday)
+        .env(CRASH_ON, file)
         .output()
         .unwrap();
-
     assert!(crashed.status.success(), "{crashed:?}");
-    assert_eq!(fs::read(folder.path("Trash/beach.png")).unwrap(), original);
-    let left = contents(&holiday);
+    let left = contents(&file.with_file_name(".converto"));
     let results: Vec<_> = left.iter().filter(|(path, _)| decodes(path)).collect();
-    assert_eq!(results.len(), 1, "{:?}", names(&holiday));
-    assert!(results[0].0.starts_with(holiday.join(".converto")));
+    assert_eq!(results.len(), 1, "{left:?}");
+    results[0].0.parent().unwrap().to_owned()
+}
 
-    folder.png(DETAILED, "Holiday/sunset.png");
-    let left = contents(&holiday);
-    let trash = StandIn::new(folder.path("Trash"), |_| {});
-    let trashing = run_with(&Installed::default(), &trash, &holiday).unwrap_err();
-    assert!(
-        matches!(
-            &trashing,
-            RunError::WorkFolder(WorkFolderError::LeftOver(_))
-        ),
-        "{trashing}"
-    );
-    for target in [holiday.clone(), holiday.join("sunset.png")] {
-        let keeping = output(converto(&target, KEEP));
-        assert_eq!(keeping.status.code(), Some(1), "{keeping:?}");
-        let work_folder = holiday.join(".converto");
-        assert!(text(&keeping.stderr).contains(work_folder.to_str().unwrap()));
+#[test]
+fn the_next_run_repairs_what_a_crash_left_whichever_target_left_it() {
+    if let Some(file) = env::var_os(CRASH_ON) {
+        let file = PathBuf::from(file);
+        let trash = file.parent().unwrap().with_file_name("Trash");
+        // Leaves without cleaning up, as a crash does.
+        let trash = StandIn::new(trash, |_| process::exit(0));
+        run_with(&Installed::default(), &trash, &file).unwrap();
+        unreachable!("the Trash ends the process");
     }
-    assert_eq!(contents(&holiday), left);
+
+    for (next, results) in [
+        ("Holiday/beach.png", &[][..]),
+        ("Holiday/sunset.png", &["Holiday/sunset (converted).jxl"]),
+        ("Holiday", &["Holiday (converted)/sunset.jxl"]),
+    ] {
+        let folder = Folder::new();
+        let beach = folder.png(DETAILED, "Holiday/beach.png");
+        folder.png(DETAILED, "Holiday/sunset.png");
+        crash_between_the_two_steps(&beach);
+
+        let ended = output(converto(&folder.path(next), KEEP));
+
+        assert_eq!(ended.status.code(), Some(0), "{next}: {ended:?}");
+        let repairs = text(&ended.stderr);
+        assert!(repairs.contains("beach.png: its result was put in place"));
+        let mut expected = ["Holiday/beach.jxl", "Holiday/sunset.png", "Trash/beach.png"].to_vec();
+        expected.extend(results);
+        expected.sort_by(|one, other| Path::new(one).cmp(Path::new(other)));
+        assert_eq!(names(folder.0.path()), expected, "{next}");
+        assert!(decodes(&folder.path("Holiday/beach.jxl")));
+        assert!(!folder.path("Holiday/.converto").exists());
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Place {
+    /// Where a result goes for a moment as it's taken back out.
+    Aside,
+    /// The original's own, or the one its result is given.
+    Final,
+    Nowhere,
+    WorkFolder,
+}
+
+/// An original whose conversion was cut short by a crash.
+struct Crashed {
+    /// The contents of the original and its result.
+    contents: [Vec<u8>; 2],
+    folder: Folder,
+    /// Where the original and its result belong, which may be the same place.
+    places: [PathBuf; 2],
+    /// Where the two wait in the work folder.
+    waiting: [PathBuf; 2],
+}
+
+impl Crashed {
+    /// Leaves the original and its result where a crash could have left them.
+    fn leaving(folder: Folder, name: &str, at: [Place; 2]) -> Self {
+        let original = folder.jpeg("2", &format!("Holiday/{name}"));
+        fs::write(folder.path("Holiday/notes.txt"), "not a picture").unwrap();
+        let slot = crash_between_the_two_steps(&original);
+        let trashed = folder.path("Trash").join(name);
+        let waiting = [slot.join("original"), slot.join("result")];
+        let crashed = Self {
+            contents: [&trashed, &waiting[1]].map(|path| fs::read(path).unwrap()),
+            places: [original.clone(), original.with_extension("jxl")],
+            folder,
+            waiting,
+        };
+        let now = [&trashed, &crashed.waiting[1]];
+        for index in 0..2 {
+            match at[index] {
+                Place::Aside => {
+                    let aside = crashed.waiting[index].with_extension("aside");
+                    fs::rename(now[index], aside).unwrap();
+                }
+                Place::Final => fs::rename(now[index], &crashed.places[index]).unwrap(),
+                Place::Nowhere => fs::remove_file(now[index]).unwrap(),
+                Place::WorkFolder => fs::rename(now[index], &crashed.waiting[index]).unwrap(),
+            }
+        }
+        crashed
+    }
+
+    /// Runs on another file in the same folder, with nothing to convert.
+    fn next_run(&self) -> Output {
+        output(converto(&self.folder.path("Holiday/notes.txt"), KEEP))
+    }
+
+    fn assert_only_survivor(&self, survivor: usize, case: &str) {
+        let place = &self.places[survivor];
+        assert_eq!(fs::read(place).unwrap(), self.contents[survivor], "{case}");
+        let mut left = ["notes.txt", place.file_name().unwrap().to_str().unwrap()];
+        left.sort_unstable();
+        let holiday = self.folder.path("Holiday");
+        let names: Vec<_> = names(&holiday)
+            .into_iter()
+            .filter(|name| !name.starts_with("._"))
+            .collect();
+        assert_eq!(names, left, "{case}");
+        assert!(!holiday.join(".converto").exists(), "{case}");
+    }
+}
+
+const ORIGINAL: usize = 0;
+const RESULT: usize = 1;
+
+/// Whether every name that a crashed run could have claimed has an empty file.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Placeholders {
+    Everywhere,
+    Nowhere,
+}
+
+/// Checks every state that a crash can leave, each in a new folder.
+fn check_repairs(new_folder: impl Fn() -> Folder, placeholders: Placeholders) {
+    use Place::{Aside, Final, Nowhere, WorkFolder};
+
+    for name in ["photo.jpg", "photo.jxl"] {
+        for (at, survivor) in [
+            ([Nowhere, Aside], RESULT),
+            ([WorkFolder, Aside], RESULT),
+            ([Nowhere, WorkFolder], RESULT),
+            ([WorkFolder, WorkFolder], RESULT),
+            ([Final, WorkFolder], ORIGINAL),
+            ([WorkFolder, Nowhere], ORIGINAL),
+            ([WorkFolder, Final], RESULT),
+        ] {
+            let crashed = Crashed::leaving(new_folder(), name, at);
+            if placeholders == Placeholders::Everywhere {
+                let aside = crashed.waiting[RESULT].with_extension("aside");
+                for path in crashed
+                    .places
+                    .iter()
+                    .chain(&crashed.waiting)
+                    .chain([&aside])
+                {
+                    let _ = fs::File::create_new(path);
+                }
+            }
+
+            let ended = crashed.next_run();
+
+            let case = format!("{name} {at:?}: {ended:?}");
+            assert_eq!(ended.status.code(), Some(0), "{case}");
+            assert!(text(&ended.stderr).contains(name), "{case}");
+            crashed.assert_only_survivor(survivor, &case);
+        }
+    }
+}
+
+#[test]
+fn every_state_that_a_crash_can_leave_is_repaired_without_losing_a_file() {
+    check_repairs(Folder::new, Placeholders::Nowhere);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn repairs_clear_the_empty_files_that_claim_names_on_a_disk_that_overwrites() {
+    let folder = Folder::new();
+    let stick = folder.path("Stick");
+    let _disk = Disk::mount("ExFAT", &folder.path("stick.dmg"), &stick);
+
+    check_repairs(
+        || Folder(tempfile::tempdir_in(&stick).unwrap()),
+        Placeholders::Everywhere,
+    );
+}
+
+#[test]
+fn an_original_is_never_deleted_for_a_damaged_result() {
+    use Place::{Final, WorkFolder};
+
+    for name in ["photo.jpg", "photo.jxl"] {
+        for at in [[WorkFolder, WorkFolder], [WorkFolder, Final]] {
+            let crashed = Crashed::leaving(Folder::new(), name, at);
+            let result = [&crashed.waiting[RESULT], &crashed.places[RESULT]]
+                .into_iter()
+                .find(|path| path.exists())
+                .unwrap();
+            blank(result);
+
+            let ended = crashed.next_run();
+
+            let case = format!("{name} {at:?}: {ended:?}");
+            if let WorkFolder = at[RESULT] {
+                assert_eq!(ended.status.code(), Some(0), "{case}");
+                crashed.assert_only_survivor(ORIGINAL, &case);
+                continue;
+            }
+            // Only the user can tell whether it's damaged, or a file of their own.
+            assert_eq!(ended.status.code(), Some(3), "{case}");
+            let original = fs::read(&crashed.waiting[ORIGINAL]).unwrap();
+            assert_eq!(original, crashed.contents[ORIGINAL]);
+            assert!(result.exists());
+            for path in [&crashed.waiting[ORIGINAL], result] {
+                assert!(text(&ended.stderr).contains(path.to_str().unwrap()));
+            }
+        }
+    }
+}
+
+/// Leaves what a power cut can: the right size and date, but no contents.
+fn blank(file: &Path) {
+    let metadata = fs::metadata(file).unwrap();
+    fs::write(file, vec![0; metadata.len().try_into().unwrap()]).unwrap();
+    let file = fs::File::options().write(true).open(file).unwrap();
+    file.set_modified(metadata.modified().unwrap()).unwrap();
+}
+
+#[test]
+fn a_result_outlives_a_damaged_original() {
+    use Place::{Final, WorkFolder};
+
+    for (at, damage) in [
+        ([Final, WorkFolder], blank as fn(&Path)),
+        ([WorkFolder, WorkFolder], blank),
+        ([WorkFolder, WorkFolder], cut_short),
+        ([WorkFolder, Final], blank),
+        ([WorkFolder, Final], cut_short),
+    ] {
+        let crashed = Crashed::leaving(Folder::new(), "photo.jpg", at);
+        damage(match at[ORIGINAL] {
+            Final => &crashed.places[ORIGINAL],
+            _ => &crashed.waiting[ORIGINAL],
+        });
+
+        let ended = crashed.next_run();
+
+        assert_eq!(ended.status.code(), Some(3), "{at:?}: {ended:?}");
+        let results = [&crashed.waiting[RESULT], &crashed.places[RESULT]];
+        assert!(results.into_iter().any(|path| decodes(path)), "{at:?}");
+    }
+}
+
+#[test]
+fn a_repair_that_cannot_be_made_leaves_every_copy_where_it_is_and_says_where() {
+    use Place::{Final, Nowhere, WorkFolder};
+
+    const OTHER: &str = "someone else's";
+    for (name, at, taken, contents_there) in [
+        // Someone else's file has the result's place, the original's place, or both.
+        ("photo.jpg", [Nowhere, WorkFolder], "photo.jxl", OTHER),
+        ("photo.jpg", [Nowhere, WorkFolder], "photo.jpg", OTHER),
+        ("photo.jxl", [WorkFolder, WorkFolder], "photo.jxl", OTHER),
+        ("photo.jxl", [WorkFolder, Nowhere], "photo.jxl", OTHER),
+        ("photo.jxl", [WorkFolder, WorkFolder], "photo.jxl", ""),
+        // The original or the result was edited after the crash.
+        ("photo.jpg", [Final, WorkFolder], "photo.jpg", OTHER),
+        ("photo.jxl", [WorkFolder, Final], "photo.jxl", OTHER),
+    ] {
+        let crashed = Crashed::leaving(Folder::new(), name, at);
+        let holiday = crashed.folder.path("Holiday");
+        fs::write(holiday.join(taken), contents_there).unwrap();
+        let before = contents(&holiday);
+
+        for target in [&holiday.join("notes.txt"), &crashed.places[ORIGINAL]] {
+            let ended = output(converto(target, KEEP));
+
+            let case = format!("{name} {at:?} {taken}: {ended:?}");
+            assert_eq!(ended.status.code(), Some(3), "{case}");
+            for path in crashed.waiting.iter().filter(|path| path.exists()) {
+                assert!(text(&ended.stderr).contains(path.to_str().unwrap()));
+            }
+            // Whatever has its place now, the original itself went to the Trash or was edited.
+            assert_eq!(
+                text(&ended.stderr).contains("may be in the Trash"),
+                !crashed.waiting[ORIGINAL].exists(),
+                "{case}"
+            );
+            let lock = holiday.join(".converto/lock");
+            let after: Vec<_> = contents(&holiday)
+                .into_iter()
+                .filter(|(path, _)| *path != lock)
+                .collect();
+            let before: Vec<_> = before.iter().filter(|(path, _)| *path != lock).collect();
+            assert!(after.iter().eq(before), "{case}");
+        }
+    }
+}
+
+#[test]
+fn the_trash_is_not_to_be_emptied_while_it_may_have_an_original_that_was_not_repaired() {
+    use Place::{Final, Nowhere, WorkFolder};
+
+    let taken = Crashed::leaving(Folder::new(), "photo.jpg", [Nowhere, WorkFolder]);
+    fs::write(&taken.places[RESULT], "someone else's").unwrap();
+    let damaged = Crashed::leaving(Folder::new(), "photo.jpg", [Nowhere, Final]);
+    blank(&damaged.places[RESULT]);
+    let replaced = Crashed::leaving(Folder::new(), "photo.jpg", [Nowhere, WorkFolder]);
+    fs::write(&replaced.waiting[ORIGINAL], "someone else's").unwrap();
+
+    for (crashed, target, mode) in [
+        (&taken, "Holiday/beach.png", 0o700),
+        (&taken, "Holiday", 0o700),
+        (&taken, "Holiday", 0o000),
+        (&damaged, "Holiday", 0o700),
+        (&replaced, "Holiday", 0o700),
+    ] {
+        let trash = StandIn::new(crashed.folder.path("Trash"), |_| {});
+        let slot = crashed.waiting[RESULT].parent().unwrap();
+        crashed.folder.png(DETAILED, "Holiday/beach.png");
+        let target = crashed.folder.path(target);
+        fs::set_permissions(slot, Permissions::from_mode(mode)).unwrap();
+        let summary = summary(run_with(&Installed::default(), &trash, &target).unwrap());
+        fs::set_permissions(slot, Permissions::from_mode(0o700)).unwrap();
+
+        assert!(summary.contains("Before you empty the Trash"), "{summary}");
+        fs::remove_file(crashed.folder.path("Holiday/beach.jxl")).unwrap();
+    }
+}
+
+#[test]
+fn neither_name_is_deleted_if_a_disk_lists_a_file_twice() {
+    use Place::WorkFolder;
+
+    for twice in [ORIGINAL, RESULT] {
+        let crashed = Crashed::leaving(Folder::new(), "photo.jpg", [WorkFolder, WorkFolder]);
+        // As a power cut during a move can leave FAT and exFAT.
+        fs::hard_link(&crashed.waiting[twice], &crashed.places[twice]).unwrap();
+
+        let ended = crashed.next_run();
+
+        assert_eq!(ended.status.code(), Some(3), "{ended:?}");
+        for path in [&crashed.waiting[twice], &crashed.places[twice]] {
+            assert!(path.exists());
+            assert!(text(&ended.stderr).contains(path.to_str().unwrap()));
+        }
+        assert!(crashed.waiting.iter().all(|path| path.exists()));
+    }
+}
+
+#[test]
+fn an_interrupted_run_keeps_what_it_has_yet_to_repair() {
+    use Place::{Nowhere, WorkFolder};
+
+    for at in [[WorkFolder, WorkFolder], [Nowhere, WorkFolder]] {
+        let crashed = Crashed::leaving(Folder::new(), "photo.jpg", at);
+        let waiting = crashed.waiting.each_ref().map(|path| path.exists());
+        let commands = Installed::default();
+        commands.interrupt(Interruption::CtrlC);
+
+        let target = crashed.folder.path("Holiday/notes.txt");
+        let events = run_choosing(KEEP, &commands, &Absent, &target);
+
+        assert!(matches!(events.as_deref(), Ok([])), "{events:?}");
+        assert_eq!(
+            crashed.waiting.each_ref().map(|path| path.exists()),
+            waiting
+        );
+        let ended = crashed.next_run();
+        crashed.assert_only_survivor(RESULT, &format!("{at:?}: {ended:?}"));
+    }
+}
+
+#[test]
+fn originals_are_deleted_only_where_there_is_no_trash() {
+    let folder = Folder::new();
+    folder.png(DETAILED, "Holiday/beach.png");
+    // A result that needs its original's own name, and one that would save too little.
+    folder.jpeg("2", "Holiday/June/photo.jxl");
+    folder.generate(FLAT, &["-frames:v", "1", "-q:v", "31"], "Holiday/tiny.jpg");
+    let h264: Vec<_> = H264.split(' ').collect();
+    folder.generate(CLIP, &h264, "Holiday/video.mov");
+    let holiday = folder.path("Holiday");
+    let before = contents(&holiday);
+    let trash = StandIn::new(folder.path("Trash"), |_| {});
+
+    let refused = run_choosing(DELETE, &Installed::default(), &trash, &holiday).unwrap_err();
+    assert!(matches!(&refused, RunError::HasTrash(_)), "{refused}");
+    assert_eq!(contents(&holiday), before);
+
+    let events = run_choosing(DELETE, &Installed::default(), &Absent, &holiday).unwrap();
+    assert_eq!(
+        names(&holiday),
+        ["June/photo.jxl", "beach.jxl", "tiny.jpg", "video.mp4"]
+    );
+    for result in ["June/photo.jxl", "beach.jxl"] {
+        assert!(decodes(&holiday.join(result)), "{result}");
+    }
+    assert!(!holiday.join(".converto").exists());
+    let summary = summary(events);
+    assert!(summary.contains("That space is free now."), "{summary}");
+}
+
+/// Damages each result once it has been read back, without changing its size.
+struct DamagesAfterChecking;
+
+impl Exec for DamagesAfterChecking {
+    fn run(
+        &self,
+        command: Command,
+        on_output: &mut dyn FnMut(&[u8]) -> ControlFlow<()>,
+    ) -> io::Result<Ending> {
+        let result = command
+            .get_args()
+            .map(PathBuf::from)
+            .find(|arg| command.get_program() == "djxl" && arg.is_file());
+        let ending = Installed::default().run(command, on_output)?;
+        if let Some(result) = result {
+            blank(&result);
+        }
+        Ok(ending)
+    }
+}
+
+#[test]
+fn an_original_is_not_deleted_if_it_or_its_result_changed_without_a_new_date() {
+    let folder = Folder::new();
+    let photo = folder.png(DETAILED, "photo.png");
+    let original = fs::read(&photo).unwrap();
+
+    for choices in [DELETE, KEEP] {
+        run_choosing(choices, &DamagesAfterChecking, &Absent, &photo).unwrap();
+
+        assert_eq!(names(folder.0.path()), ["photo.png"]);
+        assert_eq!(fs::read(&photo).unwrap(), original);
+    }
+
+    let edit = MeanwhileOnce::new(|| blank(&photo));
+    run_choosing(DELETE, &edit, &Absent, &photo).unwrap();
+
+    assert_eq!(fs::read(&photo).unwrap(), vec![0; original.len()]);
+}
+
+#[test]
+fn an_edited_result_is_not_deleted_with_its_work_folder() {
+    use Place::{Final, WorkFolder};
+
+    for at in [[Final, WorkFolder], [WorkFolder, WorkFolder]] {
+        let crashed = Crashed::leaving(Folder::new(), "photo.jpg", at);
+        fs::write(&crashed.waiting[RESULT], "an edit").unwrap();
+
+        let ended = crashed.next_run();
+
+        assert_eq!(ended.status.code(), Some(3), "{at:?}: {ended:?}");
+        let original = fs::read(&crashed.places[ORIGINAL]).unwrap();
+        assert_eq!(original, crashed.contents[ORIGINAL]);
+        assert_eq!(fs::read(&crashed.waiting[RESULT]).unwrap(), b"an edit");
+    }
+}
+
+#[test]
+fn a_repair_waits_until_what_it_moved_is_on_the_disk() {
+    use Place::{Nowhere, WorkFolder};
+
+    const NOT_READABLE: u32 = 0o300;
+    let crashed = Crashed::leaving(Folder::new(), "photo.jpg", [Nowhere, WorkFolder]);
+    let holiday = crashed.folder.path("Holiday");
+    let set_mode = |mode| fs::set_permissions(&holiday, Permissions::from_mode(mode)).unwrap();
+
+    // A folder has to be opened to be flushed.
+    set_mode(NOT_READABLE);
+    let codes = [(); 2].map(|()| crashed.next_run().status.code());
+    set_mode(0o700);
+
+    assert_eq!(codes, [Some(3); 2]);
+    let ended = crashed.next_run();
+    assert_eq!(ended.status.code(), Some(0), "{ended:?}");
+    crashed.assert_only_survivor(RESULT, "photo.jpg");
+}
+
+fn checked(result: &Path) -> Checked {
+    let size = Dimensions {
+        height: 1,
+        width: 1,
+    };
+    let facts = Facts {
+        animations: None,
+        attributes_copied: Ok(()),
+        encoding_failure: None,
+        original_dimensions: size,
+        original_is_complete: true,
+        original_is_unchanged: true,
+        result_checksum: checksum(result).unwrap(),
+        result_dimensions: Ok(Some(size)),
+    };
+    let size = fs::metadata(result).unwrap().len();
+    Candidate::new(result, size, 100, Efficiency::Ordinary)
+        .unwrap()
+        .check(facts)
+        .unwrap()
+}
+
+#[test]
+fn an_original_about_to_be_deleted_stays_if_its_result_will_not_go_in_or_it_was_edited() {
+    let folder = Folder::new();
+    let original = folder.path("photo.jpg");
+
+    for (last_version, destination) in [("original", "gone/photo.jxl"), ("edit", "photo.jxl")] {
+        fs::write(&original, "original").unwrap();
+        let opened = Opened::new(&original).unwrap();
+        let work_folder = WorkFolder::open(folder.0.path(), folder.0.path()).unwrap();
+        let unfinished = work_folder.create_unfinished().unwrap();
+        fs::write(unfinished.path(), "result").unwrap();
+        let checked = checked(unfinished.path());
+        let original_checksum = opened.checksum().unwrap();
+        if last_version == "edit" {
+            fs::write(&original, last_version).unwrap();
+        }
+
+        let replaced = replace(
+            &Removal::<Absent>::Delete,
+            &checked,
+            unfinished,
+            opened,
+            original_checksum,
+            &folder.path(destination),
+        );
+        drop(work_folder);
+
+        assert_eq!(fs::read(&original).unwrap(), last_version.as_bytes());
+        if last_version == "original" {
+            assert!(replaced.is_err());
+            assert_eq!(names(folder.0.path()), ["photo.jpg"]);
+            continue;
+        }
+        // The edit may have been cut short, so the result could be the only whole copy.
+        let Err(ReplaceError::Displaced(Displaced::Edited { result, .. })) = replaced else {
+            panic!("{replaced:?}");
+        };
+        assert_eq!(fs::read(result).unwrap(), b"result");
+    }
 }
 
 #[test]
@@ -356,20 +864,27 @@ fn an_original_stays_if_the_other_half_of_its_live_photo_arrives_as_it_is_conver
     let half = live_photo_video(&folder, "half.mov", Some(IDENTIFIER));
     let ordinary = live_photo_video(&folder, "ordinary.mov", None);
 
-    // The first look finds an ordinary video here, and then the half takes its place.
-    fs::copy(&ordinary, photo.with_extension("mov")).unwrap();
+    for originals_are_deleted in [false, true] {
+        // The first look finds an ordinary video here, and then the half takes its place.
+        fs::copy(&ordinary, photo.with_extension("mov")).unwrap();
 
-    for (original, other, extension) in [(&photo, &half, "mov"), (&video, &photo, "png")] {
-        let arrived = original.with_extension(extension);
-        let arrive = MeanwhileOnce::new(|| {
-            fs::copy(other, &arrived).unwrap();
-        });
+        for (original, other, extension) in [(&photo, &half, "mov"), (&video, &photo, "png")] {
+            let arrived = original.with_extension(extension);
+            let arrive = MeanwhileOnce::new(|| {
+                fs::copy(other, &arrived).unwrap();
+            });
 
-        let left_alone = summary(run_with(&arrive, &trash, original).unwrap());
+            let events = if originals_are_deleted {
+                run_choosing(DELETE, &arrive, &Absent, original)
+            } else {
+                run_with(&arrive, &trash, original)
+            };
 
-        assert!(left_alone.contains("half of a Live Photo"), "{left_alone}");
-        assert!(original.exists());
-        fs::remove_file(arrived).unwrap();
+            let left_alone = summary(events.unwrap());
+            assert!(left_alone.contains("half of a Live Photo"), "{left_alone}");
+            assert!(original.exists());
+            fs::remove_file(arrived).unwrap();
+        }
     }
     assert_eq!(names(&folder.path("Trash")), [""; 0]);
 
@@ -406,6 +921,20 @@ fn an_original_is_put_back_if_its_result_will_not_go_in() {
     assert_eq!(fs::read(&taken).unwrap(), b"someone else's");
     assert_eq!(names(&folder.path("Holiday")), ["photo.jxl", "photo.png"]);
     assert_eq!(names(&trash.folder), [""; 0]);
+
+    fs::remove_file(&taken).unwrap();
+    let damages_the_result = StandIn::new(folder.path("Trash"), |_| {
+        let left = contents(&folder.path("Holiday/.converto"));
+        blank(&left.iter().find(|(path, _)| decodes(path)).unwrap().0);
+    });
+
+    let events = run_with(&Installed::default(), &damages_the_result, &photo).unwrap();
+
+    assert_eq!(fs::read(&photo).unwrap(), original);
+    // It could have someone's edits by now.
+    let left_there = summary(events);
+    assert!(left_there.contains(taken.to_str().unwrap()), "{left_there}");
+    assert!(taken.exists());
 }
 
 /// Gives where the original and the result of a failed file are now.
@@ -416,7 +945,7 @@ fn displaced(events: &[Event]) -> (PathBuf, PathBuf) {
             Event::Ended {
                 outcome:
                     Outcome::Failed(Failure::NotReplaced(ReplaceError::Displaced(
-                        Displaced::InTrash {
+                        Displaced::NotPutBack {
                             original, result, ..
                         },
                     ))),
@@ -551,11 +1080,16 @@ fn another_file_with_the_originals_name_is_never_taken_for_it() {
 }
 
 fn only_result(work_folder: &Path) -> PathBuf {
-    let mut left = contents(work_folder);
-    let (result, _) = left.pop().unwrap();
-    assert_eq!(left, []);
-    assert!(decodes(&result));
-    result
+    let left: Vec<_> = contents(work_folder)
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect();
+    let [record, result] = left.as_slice() else {
+        panic!("{left:?}");
+    };
+    assert!(record.ends_with("record"));
+    assert!(decodes(result));
+    result.clone()
 }
 
 #[test]
@@ -570,7 +1104,8 @@ fn an_edit_made_as_the_original_moves_is_put_back_in_its_place() {
     let events = run_with(&Installed::default(), &trash, &photo).unwrap();
 
     assert_eq!(fs::read(&photo).unwrap(), b"an edit");
-    assert_eq!(names(&folder.path("Holiday")), ["photo.png"]);
+    // The edit may have been cut short, so the result could be the only whole copy.
+    only_result(&folder.path("Holiday/.converto"));
     let put_back = summary(events);
     assert!(put_back.contains("the original changed"), "{put_back}");
 
@@ -755,17 +1290,22 @@ fn nothing_is_encoded_if_the_target_cannot_be_written_to_or_has_no_trash() {
     let trash = StandIn::new(folder.path("Trash"), |_| {});
 
     fs::set_permissions(&holiday, Permissions::from_mode(0o555)).unwrap();
-    let not_writable = run_with(&Installed::default(), &trash, &holiday).unwrap_err();
+    let not_writable = [
+        run_with(&Installed::default(), &trash, &holiday).unwrap_err(),
+        run_choosing(DELETE, &Installed::default(), &Absent, &holiday).unwrap_err(),
+    ];
     fs::set_permissions(&holiday, Permissions::from_mode(0o755)).unwrap();
     let no_trash = run_with(&Installed::default(), &Absent, &holiday).unwrap_err();
 
-    assert!(
-        matches!(
-            &not_writable,
-            RunError::WorkFolder(WorkFolderError::NotWritable { .. })
-        ),
-        "{not_writable}"
-    );
+    for error in not_writable {
+        assert!(
+            matches!(
+                &error,
+                RunError::WorkFolder(WorkFolderError::NotWritable { .. })
+            ),
+            "{error}"
+        );
+    }
     assert!(matches!(&no_trash, RunError::NoTrash(_)), "{no_trash}");
     assert_eq!(contents(&holiday), before);
 }
@@ -775,7 +1315,7 @@ fn nothing_is_encoded_if_the_target_cannot_be_written_to_or_has_no_trash() {
 fn originals_on_another_disk_go_to_its_own_trash_and_a_locked_one_stays_put() {
     let folder = Folder::new();
     let stick = folder.path("Stick");
-    let _disk = Disk::mount(&folder.path("stick.dmg"), &stick);
+    let _disk = Disk::mount("APFS", &folder.path("stick.dmg"), &stick);
     let beach = fs::read(folder.png(DETAILED, "Stick/Holiday/beach.png")).unwrap();
     let locked = folder.png(DETAILED, "Stick/Holiday/locked.png");
     tool("chflags", &["uchg"], &locked);
@@ -817,7 +1357,7 @@ fn runs_that_trash_files_with_the_same_name_at_once_overwrite_none_in_the_trash(
     }
     let folder = Folder::new();
     let stick = folder.path("Stick");
-    let _disk = Disk::mount(&folder.path("stick.dmg"), &stick);
+    let _disk = Disk::mount("APFS", &folder.path("stick.dmg"), &stick);
     let originals = (0..RUNS).map(|run| {
         let originals = stick.join(run.to_string());
         for number in 0..FILES {
@@ -857,19 +1397,30 @@ fn runs_that_trash_files_with_the_same_name_at_once_overwrite_none_in_the_trash(
 
 #[cfg(target_os = "macos")]
 #[test]
-fn a_disk_with_no_trash_is_refused_before_anything_changes() {
-    let folder = Folder::new();
-    let stick = folder.path("Stick");
-    let _disk = Disk::mount(&folder.path("stick.dmg"), &stick);
-    // Where macOS would create the disk's Trash.
-    fs::write(stick.join(".Trashes"), "").unwrap();
-    folder.png(DETAILED, "Stick/Holiday/beach.png");
+fn a_disk_with_no_trash_is_refused_unless_its_originals_can_be_deleted() {
+    // exFAT can't refuse to overwrite a file.
+    for format in ["APFS", "ExFAT"] {
+        let folder = Folder::new();
+        let stick = folder.path("Stick");
+        let _disk = Disk::mount(format, &folder.path("stick.dmg"), &stick);
+        // Where macOS would create the disk's Trash.
+        fs::write(stick.join(".Trashes"), "").unwrap();
+        folder.png(DETAILED, "Stick/Holiday/beach.png");
+        let holiday = stick.join("Holiday");
 
-    let refused = output(converto(&stick.join("Holiday"), TRASH));
+        let refused = output(converto(&holiday, TRASH));
 
-    assert_eq!(refused.status.code(), Some(2), "{refused:?}");
-    assert!(text(&refused.stderr).contains("has no Trash"));
-    assert_eq!(names(&stick.join("Holiday")), ["beach.png"]);
+        assert_eq!(refused.status.code(), Some(2), "{refused:?}");
+        assert!(text(&refused.stderr).contains("has no Trash"));
+        assert!(holiday.join("beach.png").exists());
+
+        let deleted = output(converto(&holiday, DELETE));
+
+        assert_eq!(deleted.status.code(), Some(0), "{format}: {deleted:?}");
+        assert!(!holiday.join("beach.png").exists());
+        assert!(!holiday.join(".converto").exists());
+        assert!(decodes(&holiday.join("beach.jxl")));
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -918,6 +1469,14 @@ fn originals_on_a_disk_with_no_trash_are_never_copied_to_the_home_one() {
     assert_eq!(refused.status.code(), Some(2), "{refused:?}");
     assert!(text(&refused.stderr).contains("has no Trash"));
     assert_eq!(names(folder.0.path()), ["photo.png"]);
+    assert_eq!(names(data_home.path()), [""; 0]);
+
+    let mut command = converto(&photo, DELETE);
+    command.env("XDG_DATA_HOME", data_home.path());
+    let deleted = output(command);
+
+    assert_eq!(deleted.status.code(), Some(0), "{deleted:?}");
+    assert_eq!(names(folder.0.path()), ["photo.jxl"]);
     assert_eq!(names(data_home.path()), [""; 0]);
 }
 

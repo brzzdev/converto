@@ -8,7 +8,7 @@ use crate::check::{Animations, Candidate, Checked, Efficiency, Facts, FailedChec
 use crate::cli::ImageFormat;
 use crate::exec::Exec;
 use crate::plan::{Conversion, SkipReason};
-use crate::replace::{self, Opened, ReplaceError, Trash, Unfinished, WorkFolder};
+use crate::replace::{self, Opened, Removal, ReplaceError, Trash, Unfinished, WorkFolder};
 use crate::scan::{self, Compression, Dimensions, Image, ScannedFile, Unread};
 use crate::tools::{self, ToolFailure, gif, jxl, webp};
 
@@ -39,6 +39,7 @@ pub enum Outcome {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OriginalPlace {
+    Deleted,
     Kept,
     Trash,
 }
@@ -64,16 +65,16 @@ pub enum Failure {
     Tool(#[from] ToolFailure),
 }
 
-/// Converts one original, and moves it to the Trash if there's one given, unless there's a new reason
-/// to skip it by then.
+/// Converts one original, and replaces it if there's a way given to remove it, unless there's a new
+/// reason to skip it by then.
 pub fn convert(
     exec: &impl Exec,
     conversion: Conversion,
     work_folder: &WorkFolder,
-    trash: Option<&impl Trash>,
+    removal: Option<&Removal<'_, impl Trash>>,
     reason_since: impl Fn(&ScannedFile) -> Option<SkipReason>,
 ) -> Outcome {
-    encode_and_check(exec, conversion, work_folder, trash, reason_since)
+    encode_and_check(exec, conversion, work_folder, removal, reason_since)
         .unwrap_or_else(Outcome::Failed)
 }
 
@@ -81,7 +82,7 @@ fn encode_and_check(
     exec: &impl Exec,
     conversion: Conversion,
     work_folder: &WorkFolder,
-    trash: Option<&impl Trash>,
+    removal: Option<&Removal<'_, impl Trash>>,
     reason_since: impl Fn(&ScannedFile) -> Option<SkipReason>,
 ) -> Result<Outcome, Failure> {
     let opened = match open_original(&conversion.original)? {
@@ -91,6 +92,7 @@ fn encode_and_check(
     if let Some(reason) = reason_out_of_sight(exec, &conversion, work_folder)? {
         return Ok(Outcome::Skipped(reason));
     }
+    let original_checksum = removal.map(|_| opened.checksum()).transpose()?;
     let encoded = encode_smallest(exec, &conversion, work_folder)?;
     let is_gif_to_webp = conversion.is_gif_to_webp();
     let Conversion {
@@ -111,6 +113,7 @@ fn encode_and_check(
         });
     };
 
+    let result_checksum = replace::checksum(result)?;
     let (animations, result_dimensions) = if is_gif_to_webp {
         read_back_from_gif(exec, image, &original.path, result, work_folder)?
     } else {
@@ -125,7 +128,7 @@ fn encode_and_check(
         | Image::Png { .. }
         | Image::WebP { .. } => true,
     };
-    let attributes_copied = finish_writing(trash, &original.path, result)?;
+    let attributes_copied = finish_writing(removal, &original.path, result)?;
     let facts = Facts {
         animations,
         attributes_copied,
@@ -133,19 +136,20 @@ fn encode_and_check(
         original_dimensions: image.dimensions(),
         original_is_complete,
         original_is_unchanged: opened.is_unchanged()?,
+        result_checksum,
         result_dimensions: result_dimensions.map_err(|failure| failure.to_string()),
     };
     let checked = candidate.check(facts)?;
 
-    if let Some(reason) = trash.and_then(|_| reason_since(&original)) {
+    if let Some(reason) = removal.and_then(|_| reason_since(&original)) {
         return Ok(skipped_unless_interrupted(exec, reason));
     }
     put_in_place(
         exec,
-        trash,
+        removal.zip(original_checksum),
         &checked,
         encoded.file,
-        &opened,
+        opened,
         destination,
         SideEffects::default(),
     )
@@ -164,16 +168,16 @@ fn open_original(original: &ScannedFile) -> Result<Result<Opened, Unread>, Failu
     Ok(Ok(opened))
 }
 
-/// Copies the original's attributes, and says why if that failed. A result whose original will go to
-/// the Trash is then also written to disk.
+/// Copies the original's attributes, and says why if that failed. A result whose original will give
+/// up its place is then also written to disk.
 fn finish_writing(
-    trash: Option<&impl Trash>,
+    removal: Option<&Removal<'_, impl Trash>>,
     original: &Path,
     result: &Path,
 ) -> io::Result<Result<(), String>> {
     let attributes_copied =
         replace::copy_attributes(original, result).map_err(|error| error.to_string());
-    if trash.is_some() {
+    if removal.is_some() {
         replace::write_to_disk(result)?;
     }
     Ok(attributes_copied)
@@ -187,24 +191,35 @@ fn skipped_unless_interrupted(exec: &impl Exec, reason: SkipReason) -> Outcome {
     Outcome::Skipped(reason)
 }
 
-/// Puts a result in the place its original leaves for the Trash, or else beside or apart from it.
+/// Puts a result in its original's place if that's to be given up, or else beside or apart from it.
 /// Changes nothing if the run has been interrupted.
 fn put_in_place(
     exec: &impl Exec,
-    trash: Option<&impl Trash>,
+    removal: Option<(&Removal<'_, impl Trash>, u64)>,
     checked: &Checked,
     file: Unfinished,
-    original: &Opened,
+    original: Opened,
     destination: PathBuf,
     side_effects: SideEffects,
 ) -> Result<Outcome, Failure> {
     if exec.interruption().is_some() {
         return Ok(Outcome::NotReached);
     }
+    let original_size = original.stamp().size;
     let result_size = fs::metadata(checked.result())?.len();
-    let original_place = if let Some(trash) = trash {
-        replace::replace(trash, checked, file, original, &destination)?;
-        OriginalPlace::Trash
+    let original_place = if let Some((removal, original_checksum)) = removal {
+        replace::replace(
+            removal,
+            checked,
+            file,
+            original,
+            original_checksum,
+            &destination,
+        )?;
+        match removal {
+            Removal::Delete => OriginalPlace::Deleted,
+            Removal::Trash(_) => OriginalPlace::Trash,
+        }
     } else {
         replace::put_in_place(checked, original.path(), &destination)
             .map_err(Failure::NotPutInPlace)?;
@@ -212,7 +227,7 @@ fn put_in_place(
     };
     Ok(Outcome::Converted {
         original_place,
-        original_size: original.stamp().size,
+        original_size,
         result: destination,
         result_size,
         side_effects,

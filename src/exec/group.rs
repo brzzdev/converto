@@ -59,6 +59,9 @@ impl Group {
     /// Keeps the Mac from sleeping through inactivity until converto ends.
     #[cfg(target_os = "macos")]
     pub fn keep_awake(&mut self) {
+        if self.keep_awake.is_some() {
+            return;
+        }
         let mut command = Command::new("/usr/bin/caffeinate");
         command
             .args(["-i", "-w", &std::process::id().to_string()])

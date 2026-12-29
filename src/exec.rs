@@ -30,6 +30,10 @@ pub trait Exec: Sync {
     /// to tidy up, rather than end the process at once.
     fn begin_changes(&self) {}
 
+    /// Called if a run will read for a while before it changes files again. Until then, an
+    /// interruption ends the process at once.
+    fn end_changes(&self) {}
+
     /// Why the whole run has to stop, if it does. No command starts from then on.
     fn interruption(&self) -> Option<Interruption> {
         None
@@ -192,6 +196,10 @@ impl Exec for Installed {
         {
             group.keep_awake();
         }
+    }
+
+    fn end_changes(&self) {
+        self.state().is_changing_files = false;
     }
 
     fn interruption(&self) -> Option<Interruption> {

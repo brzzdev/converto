@@ -6,7 +6,7 @@ use std::sync::mpsc::Receiver;
 use crate::convert::{Failure, OriginalPlace, Outcome, SideEffects};
 use crate::exec::Interruption;
 use crate::plan::SkipReason;
-use crate::replace::{Displaced, ReplaceError};
+use crate::replace::{Displaced, Repair, ReplaceError};
 use crate::run::{Event, FoundFolder};
 use crate::scan::{Kind, UnreadableFolder};
 
@@ -15,18 +15,32 @@ const MKV: &str = "MKV, which QuickTime can't open";
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Totals {
+    /// Includes any file that couldn't be repaired after a crash.
     pub failed: usize,
 }
 
-pub fn summarise(events: Receiver<Event>, output: &mut impl Write) -> io::Result<Totals> {
+/// Writes each repair to `notices` as it's made, then the summary of the run to `output`.
+pub fn summarise(
+    events: Receiver<Event>,
+    output: &mut impl Write,
+    notices: &mut impl Write,
+) -> io::Result<Totals> {
     let mut folder = None;
     let mut ended = Vec::new();
     let mut interruption = None;
+    let mut not_repaired = 0;
+    let mut is_trash_needed = false;
     for event in events {
         match event {
             Event::Ended { outcome, path } => ended.push((path, outcome)),
             Event::FolderScanned(found) => folder = Some(found),
             Event::Interrupted(cause) => interruption = Some(cause),
+            Event::Repaired(repair) => {
+                not_repaired += usize::from(!repair.is_made());
+                is_trash_needed |= repair.may_need_trash();
+                // Losing it is better than losing the summary.
+                let _ = writeln!(notices, "{}", describe_repair(&repair));
+            }
         }
     }
 
@@ -34,10 +48,11 @@ pub fn summarise(events: Receiver<Event>, output: &mut impl Write) -> io::Result
         failed: ended
             .iter()
             .filter(|(_, outcome)| matches!(outcome, Outcome::Failed(_)))
-            .count(),
+            .count()
+            + not_repaired,
     };
     if let Some(folder) = folder {
-        let summary = FolderSummary::new(&folder, ended);
+        let summary = FolderSummary::new(&folder, ended, is_trash_needed);
         summary.write(output)?;
         if summary.not_reached > 0 {
             writeln!(output, "{}", running_again(interruption, "folder"))?;
@@ -45,7 +60,7 @@ pub fn summarise(events: Receiver<Event>, output: &mut impl Write) -> io::Result
         return Ok(totals);
     }
     for (path, outcome) in ended {
-        writeln!(output, "{}", describe(&path, &outcome))?;
+        writeln!(output, "{}", describe(&path, &outcome, is_trash_needed))?;
         if matches!(outcome, Outcome::NotReached) {
             writeln!(output, "{}", running_again(interruption, "file"))?;
         }
@@ -60,16 +75,18 @@ struct FolderSummary<'a> {
     dropped: Vec<(u64, PathBuf)>,
     failed: Vec<(PathBuf, Failure)>,
     folder: &'a FoundFolder,
+    /// Whether the Trash may have the only good copy of an original.
+    is_trash_needed: bool,
     lost_hidden_data: usize,
     not_reached: usize,
+    original_place: Option<OriginalPlace>,
     original_size: u64,
     result_size: u64,
     skipped: BTreeMap<SkipReason, usize>,
-    trashed_size: u64,
 }
 
 impl<'a> FolderSummary<'a> {
-    fn new(folder: &'a FoundFolder, ended: Vec<(PathBuf, Outcome)>) -> Self {
+    fn new(folder: &'a FoundFolder, ended: Vec<(PathBuf, Outcome)>, is_trash_needed: bool) -> Self {
         let mut summary = Self {
             became_mkv: 0,
             converted: 0,
@@ -77,12 +94,13 @@ impl<'a> FolderSummary<'a> {
             dropped: Vec::new(),
             failed: Vec::new(),
             folder,
+            is_trash_needed,
             lost_hidden_data: 0,
             not_reached: 0,
+            original_place: None,
             original_size: 0,
             result_size: 0,
             skipped: BTreeMap::new(),
-            trashed_size: 0,
         };
         for (path, outcome) in ended {
             match outcome {
@@ -94,9 +112,7 @@ impl<'a> FolderSummary<'a> {
                     ..
                 } => {
                     summary.became_mkv += usize::from(side_effects.became_mkv);
-                    if original_place == OriginalPlace::Trash {
-                        summary.trashed_size += original_size;
-                    }
+                    summary.original_place = Some(original_place);
                     summary.converted += 1;
                     summary.lost_hidden_data += usize::from(side_effects.lost_hidden_data);
                     summary.original_size += original_size;
@@ -104,6 +120,7 @@ impl<'a> FolderSummary<'a> {
                 }
                 Outcome::Dropped { original_size } => summary.dropped.push((original_size, path)),
                 Outcome::Failed(Failure::NotReplaced(ReplaceError::Displaced(displaced))) => {
+                    summary.is_trash_needed = true;
                     summary.displaced.push((path, displaced));
                 }
                 Outcome::Failed(failure) => summary.failed.push((path, failure)),
@@ -140,7 +157,7 @@ impl<'a> FolderSummary<'a> {
             writeln!(output)?;
         }
         if !self.displaced.is_empty() {
-            writeln!(output, "Failed, and no longer where they were:")?;
+            writeln!(output, "Failed, and need sorting out:")?;
             for (path, displaced) in &self.displaced {
                 writeln!(output, "  {}: {displaced}", self.name(path))?;
             }
@@ -207,30 +224,24 @@ impl<'a> FolderSummary<'a> {
             return writeln!(output, "There was nothing to convert. Nothing saved.");
         }
 
-        if self.converted == 0 {
-            writeln!(output, "Nothing saved.")?;
-        } else if self.trashed_size > 0 {
-            let advice = if self.displaced.is_empty() {
-                emptying_frees(self.trashed_size)
-            } else {
-                format!(
-                    "Before you empty the Trash to free {}, take out any originals of the files \
-                     that failed.",
-                    bytes(self.trashed_size)
-                )
-            };
-            writeln!(
-                output,
-                "The results are {}.\n{advice}",
-                smaller(self.original_size, self.result_size),
-            )?;
-        } else {
-            writeln!(
+        let smaller = || smaller(self.original_size, self.result_size);
+        match self.original_place {
+            None => writeln!(output, "Nothing saved.")?,
+            Some(OriginalPlace::Deleted) => {
+                writeln!(output, "The results are {}.\n{DELETED}", smaller())?;
+            }
+            Some(OriginalPlace::Kept) => writeln!(
                 output,
                 "The results are {}, in “{}”.\nThe originals are still there, so nothing is freed yet.",
-                smaller(self.original_size, self.result_size),
+                smaller(),
                 file_name(&self.folder.results),
-            )?;
+            )?,
+            Some(OriginalPlace::Trash) => writeln!(
+                output,
+                "The results are {}.\n{}",
+                smaller(),
+                emptying_frees(self.original_size, self.is_trash_needed),
+            )?,
         }
         if self.lost_hidden_data > 0 {
             let videos = videos(self.lost_hidden_data);
@@ -268,6 +279,8 @@ impl<'a> FolderSummary<'a> {
     }
 }
 
+const DELETED: &str = "That space is free now.";
+
 /// Says how to finish an interrupted run, and what ended it if that wasn't Ctrl+C.
 fn running_again(interruption: Option<Interruption>, target: &str) -> String {
     let again = format!("Run converto on this {target} again to do the rest.");
@@ -286,8 +299,16 @@ fn videos(count: usize) -> String {
     }
 }
 
-fn emptying_frees(trashed_size: u64) -> String {
-    format!("Empty the Trash to free {}.", bytes(trashed_size))
+fn emptying_frees(trashed_size: u64, is_trash_needed: bool) -> String {
+    let size = bytes(trashed_size);
+    if is_trash_needed {
+        format!(
+            "Before you empty the Trash to free {size}, take out any originals of the files that \
+             failed or couldn't be repaired."
+        )
+    } else {
+        format!("Empty the Trash to free {size}.")
+    }
 }
 
 fn smaller(original_size: u64, result_size: u64) -> String {
@@ -299,7 +320,7 @@ fn smaller(original_size: u64, result_size: u64) -> String {
     )
 }
 
-fn describe(path: &Path, outcome: &Outcome) -> String {
+fn describe(path: &Path, outcome: &Outcome, is_trash_needed: bool) -> String {
     let name = file_name(path);
     match outcome {
         Outcome::Converted {
@@ -314,11 +335,12 @@ fn describe(path: &Path, outcome: &Outcome) -> String {
                 },
         } => {
             let (beside, advice) = match original_place {
+                OriginalPlace::Deleted => ("", DELETED.to_owned()),
                 OriginalPlace::Kept => (
                     " beside it",
                     "The original is still there, so nothing is freed yet.".to_owned(),
                 ),
-                OriginalPlace::Trash => ("", emptying_frees(*original_size)),
+                OriginalPlace::Trash => ("", emptying_frees(*original_size, is_trash_needed)),
             };
             let mut lines = vec![format!(
                 "{name} became “{}”{beside}, which is {}.",
@@ -345,6 +367,86 @@ fn describe(path: &Path, outcome: &Outcome) -> String {
         }
         Outcome::NotReached => format!("{name} wasn't reached, and was left as it was."),
         Outcome::Skipped(reason) => format!("{name} was skipped: {reason}.\nNothing saved."),
+    }
+}
+
+const fn looking_in_trash(may_be_in_trash: bool) -> &'static str {
+    if may_be_in_trash {
+        " The original may be in the Trash if its disk has one, so look there before you empty it."
+    } else {
+        ""
+    }
+}
+
+fn describe_repair(repair: &Repair) -> String {
+    match repair {
+        Repair::Cleared { work_folder } => format!(
+            "Cleared unfinished results that an earlier run left in {}.",
+            work_folder.display()
+        ),
+        Repair::ListedTwice {
+            may_be_in_trash,
+            original,
+            places: [waiting, place],
+        } => format!(
+            "An earlier run ended while replacing {}, which couldn't be repaired: its disk lists \
+             one file as both {} and {}, so deleting either could damage the other. Check the disk \
+             for errors before you delete either of them.{}",
+            original.display(),
+            waiting.display(),
+            place.display(),
+            looking_in_trash(*may_be_in_trash)
+        ),
+        Repair::NotMade {
+            kept,
+            may_be_in_trash,
+            original,
+            reason,
+            result,
+        } => {
+            let kept: Vec<_> = kept.iter().map(|path| path.display().to_string()).collect();
+            let kept = kept.join(" and ");
+            let result = result.as_ref().map_or_else(String::new, |result| {
+                format!(
+                    " Its result may already be in place, as {}.",
+                    result.display()
+                )
+            });
+            let problem = original.as_ref().map_or_else(
+                || "What an earlier run left".to_owned(),
+                |original| {
+                    format!(
+                        "An earlier run ended while replacing {}, which",
+                        original.display()
+                    )
+                },
+            );
+            format!(
+                "{problem} couldn't be repaired: {reason}. What's left is still {kept}.{result} \
+                 Move out what you need of that, then delete the rest from the work folder.{}",
+                looking_in_trash(*may_be_in_trash)
+            )
+        }
+        Repair::OriginalDeleted { original, result } => format!(
+            "Repaired {}: its result is in place as “{}”, so the original was deleted.",
+            original.display(),
+            file_name(result)
+        ),
+        Repair::OriginalPutBack { original } => {
+            format!(
+                "Repaired {}: the original was put back.",
+                original.display()
+            )
+        }
+        Repair::ResultDiscarded { original } => format!(
+            "Repaired {}: the original is in place, so its unused result was deleted.",
+            original.display()
+        ),
+        Repair::ResultPutInPlace { original, result } => format!(
+            "Repaired {}: its result was put in place as “{}”.",
+            original.display(),
+            file_name(result)
+        ),
     }
 }
 
@@ -437,7 +539,7 @@ mod tests {
         drop(events);
 
         let mut output = Vec::new();
-        let totals = summarise(received, &mut output).unwrap();
+        let totals = summarise(received, &mut output, &mut Vec::new()).unwrap();
 
         assert_eq!(totals.failed, 1);
         assert_eq!(

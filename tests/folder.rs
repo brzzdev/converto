@@ -754,7 +754,7 @@ fn a_whole_disk_keeps_its_results_at_its_top_level_and_is_left_out_of_a_folder_a
     let folder = Folder::new();
     folder.png(DETAILED, "Holiday/beach.png");
     let stick = folder.path("Holiday/Stick");
-    let _disk = disk::Disk::mount(&folder.path("stick.dmg"), &stick);
+    let _disk = disk::Disk::mount("APFS", &folder.path("stick.dmg"), &stick);
     folder.png(DETAILED, "Holiday/Stick/sunset.png");
     let on_stick = || {
         let mut names = tree(&stick);

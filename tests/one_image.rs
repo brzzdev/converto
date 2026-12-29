@@ -1483,10 +1483,7 @@ impl<F: Fn(&Path) + Sync> Exec for DamagedAfterEncoding<F> {
         let result = command
             .get_args()
             .map(PathBuf::from)
-            .find(|path| {
-                path.parent()
-                    .is_some_and(|folder| folder.ends_with(".converto"))
-            })
+            .find(|path| path.ancestors().any(|folder| folder.ends_with(".converto")))
             .filter(|_| {
                 ["cjxl", "cwebp", "gif2webp"]
                     .iter()

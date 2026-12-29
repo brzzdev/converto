@@ -36,7 +36,7 @@ fn main() -> ExitCode {
     );
     let (events, received) = mpsc::channel();
     let (ended, summarised) = thread::scope(|scope| {
-        let summary = scope.spawn(|| summarise(received, &mut io::stdout()));
+        let summary = scope.spawn(|| summarise(received, &mut io::stdout(), &mut io::stderr()));
         let ended = run(
             &*commands,
             &trash,
@@ -60,7 +60,8 @@ fn main() -> ExitCode {
                 ToolError::Missing { .. } | ToolError::TooOld { .. } | ToolError::Unusable { .. },
             )
             | RunError::WorkFolder(_) => NEEDS_FIXING,
-            RunError::NoTrash(_)
+            RunError::HasTrash(_)
+            | RunError::NoTrash(_)
             | RunError::Scan(_)
             | RunError::Tool(ToolError::NoEncoder { .. }) => WRONG_COMMAND,
         });
