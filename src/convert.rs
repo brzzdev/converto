@@ -518,11 +518,16 @@ fn encode_smallest(
                 |_| Ok(()),
                 work_folder,
             )?;
-            let Conversion { format, image, .. } = conversion;
-            let Some(encoding) = jxl::Encoding::worth_adding(image, *format, &sizes) else {
+            let image = &conversion.image;
+            let Some(encoding) = jxl::Encoding::worth_adding(image, &sizes) else {
                 return Ok(encoded);
             };
-            let Some(_search) = patch_searches.start(exec, image.dimensions().pixels()) else {
+            let mut pixels = image.dimensions().pixels();
+            // Lossless searches take up to twice as much memory if the picture isn't mostly plain.
+            if !encoding.is_lossy() && encoded.size.saturating_mul(8) > pixels {
+                pixels *= 2;
+            }
+            let Some(_search) = patch_searches.start(exec, pixels) else {
                 return Ok(encoded);
             };
             add_attempt(exec, encoding, source, encoded, work_folder)

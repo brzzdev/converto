@@ -129,8 +129,7 @@ pub fn measure(
         .iter()
         .any(|candidate| matches!(candidate.image, Image::Heic { .. }));
     let measurer = Measurer {
-        finds_patches_cheaply: formats.contains(&ImageFormat::Jxl)
-            && jxl::finds_patches_cheaply(exec),
+        finds_patches_cheaply: formats != [ImageFormat::Webp] && jxl::finds_patches_cheaply(exec),
         formats,
         png_stdout: has_heic.then(PngStdout::new).and_then(Result::ok),
         sampler: Sampler { exec, stop },
@@ -237,7 +236,7 @@ impl<E: Exec> Measurer<'_, E> {
                 sizes.extend(size.map(|size| (encoding, size)));
             }
             if self.finds_patches_cheaply
-                && let Some(encoding) = Encoding::worth_adding(&candidate.image, *format, &sizes)
+                && let Some(encoding) = Encoding::worth_adding(&candidate.image, &sizes)
             {
                 let size = subject.size_of(encoding)?;
                 sizes.extend(size.map(|size| (encoding, size)));
