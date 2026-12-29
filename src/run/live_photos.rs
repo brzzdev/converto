@@ -100,7 +100,13 @@ fn find_pairs(listed: &[PathBuf], files: &[&ScannedFile]) -> Vec<Namesakes> {
         .iter()
         .map(|file| (&file.path, file.contents))
         .collect();
-    let paths: HashSet<_> = scanned.keys().copied().chain(listed).collect();
+    let short_name = |path: &Path| without_suffix(&name(path)).to_owned();
+    let short_names: HashSet<_> = files.iter().map(|file| short_name(&file.path)).collect();
+    // Telling what a file is can take opening it, so this leaves out those that can't be in a pair.
+    let namesakes = listed
+        .iter()
+        .filter(|path| short_names.contains(&short_name(path)));
+    let paths: HashSet<_> = scanned.keys().copied().chain(namesakes).collect();
     let (movies, others): (Vec<_>, Vec<_>) = paths
         .into_iter()
         .partition(|path| is_movie(path, scanned.get(path).copied()));
