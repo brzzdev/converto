@@ -104,7 +104,7 @@ pub enum SkipReason {
     Cmyk,
     #[error("it's damaged")]
     Damaged,
-    #[error("it has more XMP metadata than converto can keep")]
+    #[error("it has more XMP metadata than converto can keep in this format")]
     ExtendedXmp,
     #[error(
         "it holds more than its main picture, such as an HDR gain map or a depth map, which would be lost"
