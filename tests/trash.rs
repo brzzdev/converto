@@ -836,7 +836,8 @@ fn an_original_that_cannot_be_trashed_stays_put_and_fails() {
                 Event::Ended {
                     outcome: Outcome::Failed(Failure::NotReplaced(ReplaceError::NotTrashed(_))),
                     ..
-                }
+                },
+                Event::Finished(_),
             ]
         ),
         "{events:?}"
@@ -974,7 +975,8 @@ fn an_original_is_put_back_if_its_result_will_not_go_in() {
                 Event::Ended {
                     outcome: Outcome::Failed(Failure::NotReplaced(ReplaceError::ResultNotMoved(_))),
                     ..
-                }
+                },
+                Event::Finished(_),
             ]
         ),
         "{events:?}"
@@ -1263,6 +1265,21 @@ fn a_result_that_cannot_have_its_originals_acl_comes_back_out_and_neither_copy_i
         let result = only_result(&photo.with_file_name(".converto"));
         assert!(text(&ended.stdout).contains(result.to_str().unwrap()));
     }
+}
+
+#[test]
+fn the_trash_is_not_to_be_emptied_if_the_folder_was_replaced_after_its_last_file() {
+    let folder = Folder::new();
+    folder.png(DETAILED, "Holiday/photo.png");
+    let holiday = folder.path("Holiday");
+    let trash = StandIn::new(folder.path("Trash"), |_| {});
+
+    let events = run_with(&Installed::default(), &trash, &holiday).unwrap();
+    fs::rename(&holiday, folder.path("Trash/Holiday")).unwrap();
+    fs::create_dir(&holiday).unwrap();
+
+    let summary = summary(events);
+    assert!(summary.contains("Don't empty the Trash until"), "{summary}");
 }
 
 #[test]

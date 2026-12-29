@@ -426,8 +426,8 @@ impl Converted {
                 // Its disk may have lost the last results, or it may be in the Trash itself.
                 let wait = lost_folder.map(file_name).map(|folder| {
                     format!(
-                        "Don't empty the Trash until you've found “{folder}”, which may be in \
-                         there too, and checked that it has every result."
+                        "Don't empty the Trash until “{folder}” is back where it was, with every \
+                         result in it. It may be in the Trash itself."
                     )
                 });
                 return match (wait, is_trash_needed) {
@@ -435,9 +435,9 @@ impl Converted {
                     (None, true) => {
                         format!("Before you empty the Trash to free {size}, {failed}.")
                     }
-                    (Some(wait), false) => format!("{wait} Emptying it will then free {size}."),
+                    (Some(wait), false) => format!("{wait} Emptying that will then free {size}."),
                     (Some(wait), true) => {
-                        format!("{wait} Before you empty it to free {size}, {failed}.")
+                        format!("{wait} Before you empty that to free {size}, {failed}.")
                     }
                 };
             }
@@ -959,7 +959,7 @@ The results are 6.0 kB smaller (75%) in 2 h 3 min
             finished.summary(Look::Plain).join("\n"),
             "\
 Saved 2.0 kB (66%) in 2 h 3 min
-  3.0 kB is now 1.0 kB. Don't empty the Trash until you've found “Holiday”, which may be in there too, and checked that it has every result. Emptying it will then free 3.0 kB.
+  3.0 kB is now 1.0 kB. Don't empty the Trash until “Holiday” is back where it was, with every result in it. It may be in the Trash itself. Emptying that will then free 3.0 kB.
 
   ✓      1  converted
 
@@ -970,7 +970,7 @@ Saved 2.0 kB (66%) in 2 h 3 min
             "\
 Stopped early
 Saved 2.0 kB (66%) in 2 h 3 min
-  3.0 kB is now 1.0 kB. Don't empty the Trash until you've found “Holiday”, which may be in there too, and checked that it has every result. Emptying it will then free 3.0 kB.
+  3.0 kB is now 1.0 kB. Don't empty the Trash until “Holiday” is back where it was, with every result in it. It may be in the Trash itself. Emptying that will then free 3.0 kB.
 
   ✓      1  converted
   ■      1  not reached

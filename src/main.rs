@@ -113,7 +113,7 @@ fn main() -> ExitCode {
         Ok(totals) if totals.failed == 0 => ExitCode::SUCCESS,
         Ok(_) => ExitCode::from(SOME_FILES_FAILED),
         Err(error) => {
-            report_error(format_args!("the summary couldn't be written: {error}"));
+            report_error(format_args!("the output couldn't be written: {error}"));
             ExitCode::from(NEEDS_FIXING)
         }
     }
