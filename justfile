@@ -5,7 +5,7 @@ hooks_target := justfile_directory() / "target/hooks"
 
 # Update the shell completions, which a test compares with the flags.
 completions:
-  UPDATE_COMPLETIONS=1 cargo test --locked --test completions
+  UPDATE_COMPLETIONS=1 cargo test --locked completions_match_the_flags
 
 # Format the source code.
 format:

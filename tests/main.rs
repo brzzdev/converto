@@ -1,6 +1,7 @@
 //! Every test in one program, which compiles once and keeps all the processors busy to the end. Cargo runs
 //! no other file in this folder, so a new one needs a `mod` line here.
 
+mod completions;
 #[cfg(target_os = "macos")]
 #[path = "support/disk.rs"]
 mod disk;
