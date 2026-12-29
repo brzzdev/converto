@@ -5,7 +5,6 @@ use std::time::Duration;
 
 use crate::cli::Choices;
 use crate::convert::{Failure, Outcome};
-use crate::exec::Interruption;
 use crate::offer::{Found, LowSpace};
 use crate::replace::{LeftBehind, Repair};
 use crate::run::{Event, FoundFolder};
@@ -46,7 +45,7 @@ pub fn summarise(
     let mut folder: Option<FoundFolder> = None;
     let mut ended = Vec::new();
     let mut interruption = None;
-    let mut is_target_lost = false;
+    let mut lost_folder = None;
     let mut not_repaired = 0;
     let mut is_trash_needed = false;
     let mut clock = None;
@@ -69,6 +68,7 @@ pub fn summarise(
                 }
                 ended.push((path, outcome));
             }
+            Event::FolderLost(lost) => lost_folder = Some(lost),
             Event::FolderScanned(found) => folder = Some(found),
             Event::Interrupted(cause) => interruption = Some(cause),
             Event::Planned { .. } => clock = Some(Clock::start()),
@@ -96,15 +96,6 @@ pub fn summarise(
             .count()
             + not_repaired,
     };
-    let target_folder = match &folder {
-        Some(folder) => Some(folder.path.as_path()),
-        None => ended.first().and_then(|(path, _)| path.parent()),
-    };
-    // It may have disappeared after another interruption, or too late for the run to notice.
-    let is_lost = |folder: &&Path| {
-        interruption == Some(Interruption::TargetLost) || matches!(folder.try_exists(), Ok(false))
-    };
-    let lost_folder = target_folder.filter(is_lost).map(Path::to_owned);
     let run = FinishedRun {
         ended,
         folder,

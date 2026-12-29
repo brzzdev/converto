@@ -126,14 +126,16 @@ impl FinishedRun {
             }
             Outcome::Skipped(reason) => format!("{name} was skipped, because {reason}."),
         };
-        if is_unfinished && let Some(cause) = self.interruption {
+        let cut_short = self.interruption.filter(|_| is_unfinished);
+        let mut sentences = vec![reason];
+        if let Some(cause) = cut_short {
             write_stopped(page, cause, path);
-            let next = next_steps(Some(cause), self.lost_folder.as_deref(), AGAIN).join(" ");
-            page.say_wrapped(0, None, &format!("{NOTHING_SAVED}. {reason} {next}"));
-            return;
+            sentences.insert(0, format!("{NOTHING_SAVED}."));
+        } else {
+            page.say_at(NOTHING, Some(Style::Bold), NOTHING_SAVED);
         }
-        page.say_at(NOTHING, Some(Style::Bold), NOTHING_SAVED);
-        page.say_wrapped(0, None, &reason);
+        sentences.extend(next_steps(cut_short, self.lost_folder.as_deref(), AGAIN));
+        page.say_wrapped(0, None, &sentences.join(" "));
     }
 }
 

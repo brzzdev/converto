@@ -441,6 +441,19 @@ fn a_run_stops_early_if_its_target_disappears() {
     run.assert_originals_are_in(&elsewhere);
 }
 
+#[test]
+fn an_interrupted_run_says_if_its_folder_was_replaced() {
+    let mut run = Run::start(&[]);
+
+    fs::rename(&run.target, run.folder.path("Elsewhere")).unwrap();
+    fs::create_dir(&run.target).unwrap();
+    run.send(Signal::INT);
+
+    assert_eq!(run.end().signal(), Some(Signal::INT.as_raw()));
+    let screen = run.screen();
+    assert!(screen.contains("Holiday has disappeared"), "{screen}");
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn a_run_stops_early_if_its_disk_is_detached() {

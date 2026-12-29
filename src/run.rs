@@ -40,6 +40,8 @@ pub enum Event {
         outcome: Outcome,
         path: PathBuf,
     },
+    /// The target's folder. Sent after every file has ended, if that or the target has disappeared.
+    FolderLost(PathBuf),
     /// Sent before any file ends, and only if the target is a folder.
     FolderScanned(FoundFolder),
     /// Sent after any repairs, if there may be something to convert.
@@ -232,10 +234,19 @@ pub fn run(
         &work_folder,
         send,
     );
-    exec.interruption()
-        .map(|cause| interrupted(cause, &location))
-        .map(send);
+    send_ending(exec, &location, send);
     Ok(())
+}
+
+fn send_ending(exec: &impl Exec, location: &Location, send: impl Fn(Event)) {
+    let interruption = exec.interruption();
+    // It may have disappeared after another interruption, or once the last file had ended.
+    if interruption == Some(Interruption::TargetLost) || !location.folder.is_there() {
+        send(Event::FolderLost(location.folder.path().to_owned()));
+    }
+    if let Some(interruption) = interruption {
+        send(Event::Interrupted(interruption));
+    }
 }
 
 fn convert_all<T: Trash>(
