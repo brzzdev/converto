@@ -6,7 +6,7 @@ use std::{fs, io, mem, thread};
 use thiserror::Error;
 
 use crate::cli::{Choices, Cloud, Originals};
-use crate::convert::{Failure, Outcome, Stage, convert, convert_video};
+use crate::convert::{Failure, Outcome, PatchSearches, Stage, convert, convert_video};
 use crate::exec::{Exec, Interruption, Watched};
 use crate::known_folder::KnownFolder;
 use crate::measure::Estimator;
@@ -281,6 +281,7 @@ fn convert_all<E: Exec, T: Trash>(
     let exec = arrivals.exec;
     let reason_since = |original: &ScannedFile| live_photos::find_beside(exec, original);
     let encoding_video = Mutex::new(());
+    let patch_searches = PatchSearches::default();
     let take = |kind, turn: Turn| {
         let original = turn.original();
         let path = original.path.clone();
@@ -318,7 +319,14 @@ fn convert_all<E: Exec, T: Trash>(
                 return Outcome::Skipped(SkipReason::NoRoom);
             }
             match planned {
-                Planned::Image(image) => convert(exec, image, work_folder, removal, reason_since),
+                Planned::Image(image) => convert(
+                    exec,
+                    image,
+                    work_folder,
+                    removal,
+                    &patch_searches,
+                    reason_since,
+                ),
                 Planned::Video(video) => {
                     convert_video(exec, video, work_folder, removal, reason_since, &move_on)
                 }

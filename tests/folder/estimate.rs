@@ -22,6 +22,7 @@ use rustix::process::Pid;
 use crate::converto;
 use crate::files::{DETAILED, FLAT, Folder, text};
 use crate::interruption::{LONGEST_WAIT, wait_until_ended};
+use crate::lettering::LETTERING;
 
 const SEED: u64 = 51;
 
@@ -153,28 +154,35 @@ fn an_estimate_holds_what_the_run_then_saves() {
     folder.png(FLAT, "Holiday/small flat.png");
     folder.jpeg("2", "Holiday/photo.jpg");
     folder.jpeg("31", "Holiday/shrunk already.jpg");
-    let holiday = folder.path("Holiday");
+    // Saves something only if repeated shapes are stored once, which an older `cjxl` isn't asked to do.
+    folder.png(LETTERING, "Screenshots/letters.png");
 
-    let estimates = measure_within(LONGEST_WAIT, &Installed::default(), &holiday);
-    converto(&holiday);
+    for name in ["Holiday", "Screenshots"] {
+        let originals = folder.path(name);
+        let estimates = measure_within(LONGEST_WAIT, &Installed::default(), &originals);
+        converto(&originals);
 
-    let results = folder.path("Holiday (converted)");
-    let (mut before, mut after) = (0, 0);
-    for original in fs::read_dir(&holiday).unwrap() {
-        let original = original.unwrap().path();
-        let size = original.metadata().unwrap().len();
-        let result = original.with_extension("jxl");
-        let result = results.join(result.file_name().unwrap());
-        before += size;
-        after += fs::metadata(result).map_or(size, |result| result.len());
+        let results = folder.path(&format!("{name} (converted)"));
+        let (mut before, mut after) = (0, 0);
+        for original in fs::read_dir(&originals).unwrap() {
+            let original = original.unwrap().path();
+            let size = original.metadata().unwrap().len();
+            let result = original.with_extension("jxl");
+            let result = results.join(result.file_name().unwrap());
+            before += size;
+            after += fs::metadata(result).map_or(size, |result| result.len());
+        }
+        let saved = 100 - after * 100 / before;
+        let estimates = estimates.unwrap();
+        match estimates.saving(ImageFormat::Jxl) {
+            Some(Saving::Range { percent, size }) => {
+                assert!(percent.contains(&saved), "{saved}% isn't in {percent:?}");
+                assert!(size.contains(&after), "{after} isn't in {size:?}");
+            }
+            Some(Saving::LittleOrNothing) if name == "Screenshots" => assert_eq!(saved, 0),
+            _ => panic!("{estimates:?}"),
+        }
     }
-    let estimates = estimates.unwrap();
-    let Some(Saving::Range { percent, size }) = estimates.saving(ImageFormat::Jxl) else {
-        panic!("{estimates:?}");
-    };
-    let saved = 100 - after * 100 / before;
-    assert!(percent.contains(&saved), "{saved}% isn't in {percent:?}");
-    assert!(size.contains(&after), "{after} isn't in {size:?}");
 }
 
 #[test]

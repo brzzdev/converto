@@ -34,6 +34,8 @@ mod estimate;
 mod files;
 #[path = "folder/interruption.rs"]
 mod interruption;
+#[path = "support/lettering.rs"]
+mod lettering;
 #[path = "support/live_photos.rs"]
 mod live_photos;
 #[path = "support/missing.rs"]

@@ -4,10 +4,10 @@ use std::process::Command;
 
 use super::pam::Measure;
 use super::sample::{Sample, Sampler};
-use super::{Tool, ToolFailure, run};
+use super::{Tool, ToolFailure, Version, read_output, run};
 use crate::cli::ImageFormat;
 use crate::exec::Exec;
-use crate::scan::{Coordinates, Dimensions, Image, MetadataKind, MisreadCurve};
+use crate::scan::{Compression, Coordinates, Dimensions, Image, MetadataKind, MisreadCurve};
 
 pub const TOOLS: [Tool; 2] = [Tool::Cjxl, Tool::Djxl];
 
@@ -16,14 +16,29 @@ pub const MOST_BITS_PER_CHANNEL: u32 = 16;
 
 const THREADS: &str = "--num_threads=2";
 
+/// Finds shapes that a picture repeats, such as letters, and stores each only once.
+const PATCHES: &str = "--patches=1";
+/// Older ones need several times as much memory to find patches in a page of text.
+const FIRST_TO_FIND_PATCHES_CHEAPLY: Version = Version {
+    major: 0,
+    minor: 12,
+};
+/// The most pixels to look for patches in, which takes about 60 to 150 bytes for each. A screenshot of
+/// a 6K display has slightly fewer.
+const MOST_PIXELS_FOR_PATCHES: u64 = 21_000_000;
+/// Pictures that take more than this as lossless are nearly all photos, which have no patches.
+const MOST_BITS_PER_PIXEL_FOR_PATCHES: u64 = 6;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Encoding {
     ExactRepack,
     /// Lossless and quick, for a file that is only a step on the way to a result.
     Intermediate,
     Lossless,
+    LosslessWithPatches,
     Lossy,
     LossyFromJpeg,
+    LossyWithPatches,
 }
 
 impl Encoding {
@@ -37,19 +52,57 @@ impl Encoding {
         }
     }
 
+    /// The encoding that may turn out smaller still, going by the sizes of the first ones. A result stays
+    /// lossless if it is already.
+    #[must_use]
+    pub fn worth_adding(image: &Image, format: ImageFormat, sizes: &[(Self, u64)]) -> Option<Self> {
+        let size_of = |wanted| {
+            let found = sizes.iter().find(|(encoding, _)| *encoding == wanted);
+            found.map(|&(_, size)| size)
+        };
+        let lossless = size_of(Self::Lossless).filter(|_| format == ImageFormat::Jxl)?;
+        let pixels = image.dimensions().pixels();
+        // Lossy encoding has made the same letter slightly different each time.
+        let is_from_lossy = matches!(
+            image,
+            Image::Heic { .. }
+                | Image::JpegXl {
+                    compression: Compression::RepackedJpeg,
+                    ..
+                }
+        );
+        if is_from_lossy
+            || pixels > MOST_PIXELS_FOR_PATCHES
+            || lossless.saturating_mul(8) > pixels * MOST_BITS_PER_PIXEL_FOR_PATCHES
+        {
+            return None;
+        }
+        let is_lossy = size_of(Self::Lossy).is_some_and(|lossy| lossy <= lossless);
+        Some(if is_lossy {
+            Self::LossyWithPatches
+        } else {
+            Self::LosslessWithPatches
+        })
+    }
+
     const fn flags(self) -> &'static [&'static str] {
         match self {
             Self::ExactRepack => &["-j", "1", "-d", "0", "-e", "7"],
             Self::Intermediate => &["-j", "0", "-d", "0", "-e", "1"],
             Self::Lossless => &["-d", "0", "-e", "7"],
+            Self::LosslessWithPatches => &["-d", "0", "-e", "7", PATCHES],
             Self::Lossy => &["-q", "90", "-e", "4"],
             Self::LossyFromJpeg => &["-j", "0", "-q", "90", "-e", "4"],
+            Self::LossyWithPatches => &["-q", "90", "-e", "4", PATCHES],
         }
     }
 
     #[must_use]
     pub const fn is_lossy(self) -> bool {
-        matches!(self, Self::Lossy | Self::LossyFromJpeg)
+        matches!(
+            self,
+            Self::Lossy | Self::LossyFromJpeg | Self::LossyWithPatches
+        )
     }
 
     /// Whether `cjxl` refuses this encoding for some undamaged files.
@@ -121,6 +174,15 @@ fn colour_space_of(coordinates: &Coordinates, curve: &str) -> String {
 fn decimal(hundred_thousandths: u32) -> String {
     let (whole, part) = (hundred_thousandths / 100_000, hundred_thousandths % 100_000);
     format!("{whole}.{part:05}")
+}
+
+#[must_use]
+pub fn finds_patches_cheaply(exec: &impl Exec) -> bool {
+    let version = read_output(exec, Tool::Cjxl, Tool::Cjxl.version_flag());
+    version
+        .ok()
+        .and_then(|version| Version::find(&version))
+        .is_some_and(|version| version >= FIRST_TO_FIND_PATCHES_CHEAPLY)
 }
 
 /// Encodes a GIF, JPEG, PAM, or PNG file, adding the colours and metadata that `cjxl` wouldn't find in
