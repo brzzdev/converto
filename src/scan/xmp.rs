@@ -78,7 +78,18 @@ impl<'a> Packet<'a> {
             if !description.has_tag_name((RDF, "Description")) {
                 return None;
             }
-            let subject = description.attribute((RDF, "about")).unwrap_or_default();
+            // Any other attribute of RDF's own would name what it's about in another way.
+            let mut own_attributes = description
+                .attributes()
+                .filter(|attribute| attribute.namespace() == Some(RDF));
+            if own_attributes.any(|attribute| attribute.name() != "about") {
+                return None;
+            }
+            // Old software left out the namespace.
+            let subject = description
+                .attribute((RDF, "about"))
+                .or_else(|| description.attribute("about"))
+                .unwrap_or_default();
             if about.is_empty() {
                 about = subject;
             }
@@ -140,7 +151,9 @@ fn says_utf_8(xmp: &str) -> bool {
         .filter(|rest| rest.starts_with(|c: char| c.is_ascii_whitespace()))
         .and_then(|rest| rest.split_once("?>"))
         .map(|(declaration, _)| declaration.to_ascii_lowercase());
-    declaration.is_none_or(|text| !text.contains("encoding") || text.contains("utf-8"))
+    declaration.is_none_or(|text| {
+        !text.contains("encoding") || text.contains("\"utf-8\"") || text.contains("'utf-8'")
+    })
 }
 
 fn describe(about: &str, properties: &[Property]) -> String {

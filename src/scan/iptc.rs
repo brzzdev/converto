@@ -104,6 +104,12 @@ pub fn add_to_xmp(resources: &[u8], packets: &[Vec<u8>]) -> Result<Option<Vec<u8
     Ok((!properties.is_empty()).then(|| packet.with(&properties)))
 }
 
+/// Whether a JPEG's resources seem to have IPTC among them, readable or not.
+pub fn is_in(resources: &[u8]) -> bool {
+    const START: &[u8] = b"8BIM\x04\x04";
+    resources.windows(START.len()).any(|bytes| bytes == START)
+}
+
 #[derive(Clone, Copy)]
 enum Encoding {
     Ascii,
@@ -121,8 +127,7 @@ impl<'a> Iptc<'a> {
     /// Looks through the resources that Photoshop defined for a JPEG. Gives nothing if there's IPTC
     /// that can't be read.
     fn find(resources: &'a [u8]) -> Option<Self> {
-        const START: &[u8] = b"8BIM\x04\x04";
-        if !resources.windows(START.len()).any(|bytes| bytes == START) {
+        if !is_in(resources) {
             return Some(Self::default());
         }
         let mut blocks = read_blocks(resources)?;

@@ -78,14 +78,14 @@ fn find_extra(reader: &mut (impl BufRead + Seek)) -> io::Result<Option<Extra>> {
     let mut details = Details::default();
     let mut extra = None;
     let mut thumbnails = Vec::new();
-    let mut xmp_before_scan = None;
+    let mut counts_before_scan = None;
     loop {
         let marker = next_marker(reader)?;
         if marker == END_OF_IMAGE {
             break;
         }
         if marker == START_OF_SCAN {
-            xmp_before_scan.get_or_insert_with(|| details.xmp_with_iptc());
+            counts_before_scan.get_or_insert(details.counts());
         }
         let length = segment_length(reader)?;
         if !matches!(marker, APP1..=APP3 | APP13) {
@@ -111,11 +111,6 @@ fn find_extra(reader: &mut (impl BufRead + Seek)) -> io::Result<Option<Extra>> {
         );
     }
 
-    // Results get only what comes before the pixels.
-    if xmp_before_scan.is_some_and(|xmp| xmp != details.xmp_with_iptc()) {
-        extra = extra.max(Some(Extra::IptcUnreadable));
-    }
-
     let end = reader.stream_position()?;
     let mut contents = Vec::new();
     reader.read_to_end(&mut contents)?;
@@ -123,7 +118,11 @@ fn find_extra(reader: &mut (impl BufRead + Seek)) -> io::Result<Option<Extra>> {
         let position = end + offset as u64;
         thumbnails.iter().any(|range| range.contains(&position))
     });
-    Ok(extra.max(after_end))
+    // Results get only what comes before the pixels.
+    let has_late_details = counts_before_scan.is_some_and(|counts| counts != details.counts())
+        && iptc::is_in(&details.photoshop_resources);
+    let late_details = has_late_details.then_some(Extra::IptcUnreadable);
+    Ok(extra.max(after_end).or(late_details))
 }
 
 fn extra_in_segment(marker: u8, segment: &[u8]) -> Option<Extra> {
@@ -159,7 +158,7 @@ fn read_segments_before_scan(reader: &mut (impl BufRead + Seek)) -> io::Result<O
         let length = segment_length(reader)?;
         match marker {
             START_OF_SCAN => break,
-            APP1..=APP3 => {
+            APP1..=APP3 | APP13 => {
                 let segment = read_segment(reader, length)?;
                 details.add(marker, &segment);
                 extra = extra.max(extra_in_segment(marker, &segment));
@@ -170,7 +169,6 @@ fn read_segments_before_scan(reader: &mut (impl BufRead + Seek)) -> io::Result<O
                     exif = Some(segment);
                 }
             }
-            APP13 => details.add(marker, &read_segment(reader, length)?),
             // C4, C8, and CC share the frame headers' range but mean something else.
             0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => {
                 let [bits, h1, h2, w1, w2, components] = read_array(reader)?;
@@ -211,12 +209,12 @@ fn read_segments_before_scan(reader: &mut (impl BufRead + Seek)) -> io::Result<O
     )
 }
 
-/// The parts of a JPEG that hold a caption and the like.
+/// What a JPEG's segments say about its picture, as far as a result can keep it.
 #[derive(Default)]
 struct Details {
     /// How much there is of the metadata that every result keeps.
     kept_size: u64,
-    /// Every different packet of XMP. There should be only one.
+    /// Up to two different packets of XMP. There should be only one.
     packets: Vec<Vec<u8>>,
     /// Joined, because one that's too long for a segment carries on in the next.
     photoshop_resources: Vec<u8>,
@@ -232,7 +230,7 @@ impl Details {
             self.kept_size += segment.len() as u64;
         }
         match marker {
-            APP1 => {
+            APP1 if self.packets.len() < 2 => {
                 let packet = segment.strip_prefix(XMP_PREFIX).map(<[u8]>::to_vec);
                 self.packets
                     .extend(packet.filter(|packet| !self.packets.contains(packet)));
@@ -244,6 +242,10 @@ impl Details {
             }
             _ => {}
         }
+    }
+
+    const fn counts(&self) -> (usize, usize) {
+        (self.packets.len(), self.photoshop_resources.len())
     }
 
     fn xmp_with_iptc(&self) -> Result<Option<Vec<u8>>, Extra> {

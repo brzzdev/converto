@@ -509,7 +509,7 @@ pub enum MetadataKind {
     Xmp,
 }
 
-/// What a JPEG's result needs as its XMP.
+/// A JPEG's XMP, before and after its IPTC is added.
 pub struct JpegXmp {
     pub original: Option<Vec<u8>>,
     /// The same with the fields that only the JPEG's IPTC has, if there are any, or what stops them

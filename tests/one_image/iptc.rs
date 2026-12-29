@@ -19,6 +19,10 @@ const XMP_BASIC: &str = "http://ns.adobe.com/xap/1.0/";
 /// XMP that holds nothing but a rating.
 const RATING: &str = "xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" xmp:Rating=\"3\"/>";
 
+const OTHER_CAPTION: &str = "xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\
+        <dc:description><rdf:Alt><rdf:li xml:lang=\"x-default\">Another</rdf:li></rdf:Alt>\
+        </dc:description></rdf:Description>";
+
 const CAPTION: u8 = 120;
 const CITY: u8 = 90;
 
@@ -153,10 +157,7 @@ fn details_that_a_jpeg_has_only_as_iptc_are_added_to_its_xmp() {
     // This one isn't marked as UTF-8, but its place in the XMP is taken.
     let fields = [([2, CAPTION], caption), ([2, CITY], b"Whitby")];
     insert(&captioned, &iptc_segment(&fields));
-    let other_caption = "xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\
-        <dc:description><rdf:Alt><rdf:li xml:lang=\"x-default\">Another</rdf:li></rdf:Alt>\
-        </dc:description></rdf:Description>";
-    insert(&captioned, &xmp_segment(other_caption));
+    insert(&captioned, &xmp_segment(OTHER_CAPTION));
     let from_captioned = expected(&[
         (DC, "description", &["Another"]),
         (PHOTOSHOP, "City", &["Whitby"]),
@@ -256,7 +257,10 @@ fn a_jpeg_whose_iptc_cannot_be_copied_safely_is_skipped_with_a_reason() {
     let caption = iptc_segment(&[([2, CAPTION], b"A kite")]);
     let declaration = b"<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?>";
     let start = b"http://ns.adobe.com/xap/1.0/\0";
-    let two_subjects = "rdf:about=\"a\"/><rdf:Description rdf:about=\"b\"/>";
+    let subjects = |first: &str| {
+        let second = "rdf:about=\"b\"/>";
+        vec![xmp_segment(&format!("{first}/><rdf:Description {second}"))]
+    };
     for (name, packets) in [
         ("broken-xmp.jpg", vec![xmp_segment("<not closed/>")]),
         (
@@ -267,7 +271,9 @@ fn a_jpeg_whose_iptc_cannot_be_copied_safely_is_skipped_with_a_reason() {
             "two-packets.jpg",
             vec![xmp_segment(RATING), jpeg_segment(0xE1, &[start, XMP])],
         ),
-        ("two-subjects.jpg", vec![xmp_segment(two_subjects)]),
+        ("two-subjects.jpg", subjects("rdf:about=\"a\"")),
+        ("old-subject.jpg", subjects("about=\"a\"")),
+        ("other-subject.jpg", subjects("rdf:ID=\"a\"")),
     ] {
         let original = folder.jpeg("2", name);
         for segment in packets.iter().chain([&caption]) {
@@ -276,10 +282,15 @@ fn a_jpeg_whose_iptc_cannot_be_copied_safely_is_skipped_with_a_reason() {
         assert_skipped(&folder, name, "jxl", UNREADABLE);
     }
 
-    let late = folder.jpeg("2", "late.jpg");
-    let end = fs::read(&late).unwrap().len() - 2;
-    insert_at(end, &late, &caption);
-    assert_skipped(&folder, "late.jpg", "jxl", UNREADABLE);
+    for (name, details) in [
+        ("late-iptc.jpg", caption.clone()),
+        ("late.jpg", [xmp_segment(OTHER_CAPTION), caption].concat()),
+    ] {
+        let original = folder.jpeg("2", name);
+        let end = fs::read(&original).unwrap().len() - 2;
+        insert_at(end, &original, &details);
+        assert_skipped(&folder, name, "jxl", UNREADABLE);
+    }
 }
 
 #[test]

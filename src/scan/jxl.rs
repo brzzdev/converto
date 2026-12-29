@@ -66,11 +66,11 @@ pub fn with_xmp(mut file: Vec<u8>, xmp: &[u8]) -> Option<Vec<u8>> {
     const COME_FIRST: [&[u8; 4]; 3] = [b"JXL ", b"ftyp", b"jxll"];
     const HEADER_LENGTH: usize = 8;
 
-    let mut start = 0;
-    let mut kind = file.get(4..HEADER_LENGTH)?;
     if !file.starts_with(&CONTAINER_SIGNATURE) {
         return None;
     }
+    let mut start = 0;
+    let mut kind = file.get(4..HEADER_LENGTH)?;
     while COME_FIRST.iter().any(|first| *first == kind) {
         let length = u32::from_be_bytes(*file.get(start..)?.first_chunk()?);
         start += (length as usize).max(HEADER_LENGTH);

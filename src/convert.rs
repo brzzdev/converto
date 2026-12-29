@@ -288,7 +288,9 @@ fn reason_out_of_sight(
                     Ok(Some(SkipReason::UnrestorableJpeg))
                 }
                 Err(failure) => Err(failure.into()),
-                Ok(()) => Ok(reason_in(jpeg.path())?),
+                // Only an original that's a JPEG itself has its IPTC looked after.
+                Ok(()) => Ok(reason_in(jpeg.path())?
+                    .filter(|reason| !matches!(reason, SkipReason::IptcUnreadable))),
             }
         }
         Image::Gif { .. }
