@@ -100,8 +100,10 @@ impl<'a, E: Exec> Prospects<'a, E> {
         count(&sizes(conversions.map(|conversion| &conversion.original)))
     }
 
-    /// Finds the videos that any of these formats would convert. Its tools have to be checked first.
-    pub fn read_videos(&self, formats: &[VideoFormat]) -> Tally {
+    /// Finds the videos that any of these formats would convert, whether or not `ffmpeg` can write
+    /// them.
+    pub fn read_videos(&self, formats: &[VideoFormat]) -> Result<Tally, ToolError> {
+        self.planner.check_video_readers()?;
         let mut found = Convertible::new();
         for &format in formats {
             let mut videos = self.videos.borrow_mut();
@@ -112,7 +114,7 @@ impl<'a, E: Exec> Prospects<'a, E> {
                     .clone(),
             );
         }
-        count(&found)
+        Ok(count(&found))
     }
 
     fn images_for(&self, format: ImageFormat) -> &[Conversion] {

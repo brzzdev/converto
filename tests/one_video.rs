@@ -1054,4 +1054,8 @@ fn a_format_that_ffmpeg_has_no_encoder_for_is_a_wrong_command() {
 
     let av1 = converto_with_tools_in(path, &video, &["--videos", "av1"]);
     assert_eq!(av1.status.code(), Some(0), "{av1:?}");
+
+    let unconvertible = folder.clip("-c:v libx264 -pix_fmt yuv444p", "444.mp4");
+    let skipped = converto_with_tools_in(path, &unconvertible, &["--videos", "h265"]);
+    assert_eq!(skipped.status.code(), Some(0), "{skipped:?}");
 }

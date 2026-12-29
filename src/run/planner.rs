@@ -39,7 +39,7 @@ impl<'a, E: Exec> Planner<'a, E> {
         }
     }
 
-    /// Plans every file. Videos can be read only once their tools have been checked.
+    /// Plans every file. Videos can be read only once their readers have been checked.
     pub fn plan(&self, choices: Choices, destination: &Destination) -> Plan {
         self.read_videos(&self.videos(choices, destination));
         let mut left_alone = self.live_photos.clone();
@@ -56,7 +56,7 @@ impl<'a, E: Exec> Planner<'a, E> {
             let heics: Vec<_> = heics
                 .map(|heic| (heic.original.path.clone(), SkipReason::NoHeicDecoder))
                 .collect();
-            // Any problem with the tool itself is for whoever checks the tools.
+            // A problem with the tool itself is no reason to skip a file.
             if heics.is_empty() || self.decodes_heic().unwrap_or(true) {
                 return plan;
             }
@@ -106,8 +106,13 @@ impl<'a, E: Exec> Planner<'a, E> {
         self.check_installed(&needed(conversions))
     }
 
+    /// Checks what reading a video takes, whatever becomes of it.
+    pub fn check_video_readers(&self) -> Result<(), ToolError> {
+        self.check_installed(&ffmpeg::TOOLS)
+    }
+
     pub fn check_video_tools(&self, format: VideoFormat) -> Result<(), ToolError> {
-        self.check_installed(&ffmpeg::TOOLS)?;
+        self.check_video_readers()?;
         if !self.writable.borrow().contains(&format) {
             ffmpeg::check_encoder(self.exec, format)?;
             self.writable.borrow_mut().insert(format);
@@ -118,7 +123,7 @@ impl<'a, E: Exec> Planner<'a, E> {
     fn check_installed(&self, tools: &[Tool]) -> Result<(), ToolError> {
         for &tool in tools {
             if !self.installed.borrow().contains(&tool) {
-                check_installed(self.exec, &[tool])?;
+                check_installed(self.exec, tool)?;
                 self.installed.borrow_mut().insert(tool);
             }
         }

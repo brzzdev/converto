@@ -21,7 +21,6 @@ pub struct Asking<'a> {
     screen: File,
 }
 
-/// A question that was asked, to go back to.
 struct Asked {
     answers_before: usize,
     so_far: Flags,
@@ -120,11 +119,7 @@ impl<'a> Asking<'a> {
                         topic,
                     });
                     chosen_before[topic] = Some(answer);
-                    Answered {
-                        answer,
-                        notes: question.notes,
-                        subject: question.subject,
-                    }
+                    question.answered(answer)
                 }
             };
             so_far = answered.answer.apply_to(so_far);

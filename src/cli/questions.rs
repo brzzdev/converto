@@ -126,9 +126,7 @@ pub struct Question {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Answered {
     pub answer: Answer,
-    /// Why any choice was left out.
     pub notes: Vec<String>,
-    /// What stands before the answer.
     pub subject: &'static str,
 }
 
@@ -150,12 +148,16 @@ impl Question {
                     answer: Some(answer),
                     ..
                 },
-            ] => Next::Answered(Answered {
-                answer,
-                notes: self.notes,
-                subject: self.subject,
-            }),
+            ] => Next::Answered(self.answered(answer)),
             _ => Next::Ask(self),
+        }
+    }
+
+    pub fn answered(self, answer: Answer) -> Answered {
+        Answered {
+            answer,
+            notes: self.notes,
+            subject: self.subject,
         }
     }
 }
@@ -260,7 +262,12 @@ fn videos(so_far: Flags, offer: &Offer) -> Result<Next, RunError> {
     let formats = so_far
         .videos
         .map_or(VideoFormat::OFFERED.to_vec(), |format| vec![format]);
-    let checked = formats.iter().map(|&format| {
+    let (subject, title) = match (offer.read_videos)(&formats)?.files {
+        0 => return Ok(Next::LeaveOut),
+        1 => ("Video", "Which format for the video?"),
+        _ => ("Videos", "Which format for the videos?"),
+    };
+    let checked = formats.into_iter().map(|format| {
         let choice = Choice::new(
             Answer::Videos(format),
             match format {
@@ -277,11 +284,6 @@ fn videos(so_far: Flags, offer: &Offer) -> Result<Next, RunError> {
             Err(_) => RunError::NoVideoFormat,
         });
     }
-    let (subject, title) = match (offer.read_videos)(&formats).files {
-        0 => return Ok(Next::LeaveOut),
-        1 => ("Video", "Which format for the video?"),
-        _ => ("Videos", "Which format for the videos?"),
-    };
     Ok(offered.question(subject, title).settle())
 }
 
@@ -301,7 +303,9 @@ fn converts_something(so_far: Flags, offer: &Offer) -> bool {
     let has_images = image_format.is_some_and(|format| (offer.count_images)(format).files > 0);
     let has_videos = || {
         let format = so_far.videos;
-        format.is_some_and(|format| (offer.read_videos)(&[format]).files > 0)
+        format.is_some_and(|format| {
+            (offer.read_videos)(&[format]).is_ok_and(|videos| videos.files > 0)
+        })
     };
     has_images || (may_have_videos(so_far, offer) && has_videos())
 }
@@ -506,7 +510,7 @@ mod tests {
             is_for_one_file: false,
             keeping: Ok(()),
             low_space: None,
-            read_videos: &|_| SOME,
+            read_videos: &|_| Ok(SOME),
             removing: Some(Ok(Originals::Trash)),
             results: Path::new("/Holiday (converted)"),
             target: Path::new("/Holiday"),

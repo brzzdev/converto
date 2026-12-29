@@ -510,8 +510,8 @@ pub fn describe_found(found: &Found) -> String {
     let kinds = [(found.images, "image"), (found.videos, "video")];
     let described: Vec<_> = kinds
         .into_iter()
-        .filter(|(batch, _)| batch.files > 0)
-        .map(|(batch, name)| format!("{} ({})", files(batch.files, name), bytes(batch.bytes)))
+        .filter(|(tally, _)| tally.files > 0)
+        .map(|(tally, name)| format!("{} ({})", files(tally.files, name), bytes(tally.bytes)))
         .collect();
     format!("Found {}", described.join(" and "))
 }

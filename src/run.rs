@@ -283,13 +283,15 @@ fn plan_with_tools<E: Exec>(
     choices: Choices,
     destination: &Destination,
 ) -> Result<Plan, RunError> {
-    if let Some(format) = choices.videos
-        && !planner.videos(choices, destination).is_empty()
-    {
-        planner.check_video_tools(format)?;
+    if !planner.videos(choices, destination).is_empty() {
+        planner.check_video_readers()?;
     }
     let plan = planner.plan(choices, destination);
-    let checked = planner.check_image_tools(&plan.conversions);
+    let checked = match choices.videos {
+        Some(format) if !plan.video_conversions.is_empty() => planner.check_video_tools(format),
+        _ => Ok(()),
+    };
+    let checked = checked.and_then(|()| planner.check_image_tools(&plan.conversions));
     if exec.interruption().is_some() {
         return Err(RunError::Stopped);
     }

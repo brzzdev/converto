@@ -71,9 +71,9 @@ pub struct Offer<'a> {
     pub is_for_one_file: bool,
     pub keeping: Result<(), RunError>,
     pub low_space: Option<LowSpace>,
-    /// Reads the videos, and finds those that any of these formats would convert. Its tools have to
-    /// be checked first.
-    pub read_videos: &'a dyn Fn(&[VideoFormat]) -> Tally,
+    /// Reads the videos, and counts those that any of these formats would convert, whether or not
+    /// `ffmpeg` can write them.
+    pub read_videos: &'a dyn Fn(&[VideoFormat]) -> Result<Tally, ToolError>,
     /// How originals can give up their places. Not looked into if they're kept anyway.
     pub removing: Option<Result<Originals, WorkFolderError>>,
     /// Where the results go if originals are kept.
