@@ -827,7 +827,9 @@ fn an_original_that_cannot_be_trashed_stays_put_and_fails() {
         matches!(
             events[..],
             [
-                ..,
+                Event::Found(_),
+                Event::Planned { .. },
+                Event::Started { .. },
                 Event::Ended {
                     outcome: Outcome::Failed(Failure::NotReplaced(ReplaceError::NotTrashed(_))),
                     ..
@@ -963,7 +965,9 @@ fn an_original_is_put_back_if_its_result_will_not_go_in() {
         matches!(
             events[..],
             [
-                ..,
+                Event::Found(_),
+                Event::Planned { .. },
+                Event::Started { .. },
                 Event::Ended {
                     outcome: Outcome::Failed(Failure::NotReplaced(ReplaceError::ResultNotMoved(_))),
                     ..

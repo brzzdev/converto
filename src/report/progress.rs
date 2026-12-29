@@ -66,9 +66,13 @@ pub struct BatchProgress {
     /// How long those files took, added up even if they were encoded at the same time.
     encoding_time: Duration,
     ended_bytes: u64,
+    /// How many videos have got as far as being encoded.
+    files_encoded: u32,
     /// The most files that have been active at once.
     most_active: usize,
     started: Option<Duration>,
+    /// How long videos took before they were encoded, such as to try samples.
+    time_before_encoding: Duration,
 }
 
 impl BatchProgress {
@@ -80,11 +84,13 @@ impl BatchProgress {
             ended: 0,
             ended_bytes: 0,
             failed: 0,
+            files_encoded: 0,
             kind,
             most_active: 0,
             planned,
             saved: 0,
             started: None,
+            time_before_encoding: Duration::ZERO,
         }
     }
 
@@ -140,7 +146,25 @@ impl BatchProgress {
         }
         let left = u128::from(self.planned.bytes.saturating_sub(self.bytes_behind()));
         let left = spent.as_millis() * left / encoded;
-        u64::try_from(left).ok().map(Duration::from_millis)
+        let left = Duration::from_millis(u64::try_from(left).ok()?);
+        Some(left + self.time_left_before_encoding(now))
+    }
+
+    /// Takes each video that's yet to be encoded to need as long before that as the others did.
+    fn time_left_before_encoding(&self, now: Duration) -> Duration {
+        let each = self.time_before_encoding.checked_div(self.files_encoded);
+        let each = each.unwrap_or_default();
+        let not_started = self
+            .planned
+            .files
+            .saturating_sub(self.ended + self.active.len());
+        let active = self.active.iter().filter(|file| file.is_yet_to_encode());
+        active
+            .map(|file| each.saturating_sub(now.saturating_sub(file.started)))
+            .fold(
+                each.saturating_mul(u32::try_from(not_started).unwrap_or(u32::MAX)),
+                Duration::saturating_add,
+            )
     }
 
     fn active_encoded_bytes(&self) -> u64 {
@@ -163,10 +187,13 @@ impl BatchProgress {
             return;
         };
         let file = &mut self.active[index];
-        if file.is_yet_to_encode() {
+        let was_yet_to_encode = file.is_yet_to_encode();
+        file.stage = Some(stage);
+        if was_yet_to_encode && !file.is_yet_to_encode() {
+            self.files_encoded += 1;
+            self.time_before_encoding += now.saturating_sub(file.started);
             file.started = now;
         }
-        file.stage = Some(stage);
     }
 
     fn end(&mut self, path: &Path, outcome: &Outcome, now: Duration) {
@@ -304,7 +331,7 @@ mod tests {
     }
 
     #[test]
-    fn a_video_gives_a_time_once_it_has_encoded_for_long_enough_leaving_out_its_samples() {
+    fn videos_give_a_time_once_one_has_encoded_for_long_enough_with_time_for_samples_to_come() {
         let videos = Tally {
             bytes: 400,
             files: 2,
@@ -324,8 +351,8 @@ mod tests {
         progress.move_on(video, encoding(50), seconds(1050));
         assert_eq!(progress.time_left(seconds(1050)), None);
 
-        // A quarter of the batch in 100 seconds.
-        assert_eq!(progress.time_left(seconds(1100)), Some(seconds(300)));
+        // A quarter of the batch in 100 seconds, and the other video needs its own 1000 first.
+        assert_eq!(progress.time_left(seconds(1100)), Some(seconds(1300)));
     }
 
     #[test]

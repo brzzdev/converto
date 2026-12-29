@@ -636,14 +636,11 @@ fn batch<'a>(
     unreadable_files: &[UnreadableFile],
 ) -> Tally {
     let unreadable = unreadable_files.iter().filter(|file| file.kind == kind);
-    let start = Tally {
-        bytes: 0,
-        files: unreadable.count(),
-    };
-    originals.fold(start, |batch, original| Tally {
-        bytes: batch.bytes + original.stamp.size,
-        files: batch.files + 1,
-    })
+    let sizes: Vec<_> = originals.map(|original| original.stamp.size).collect();
+    Tally {
+        bytes: sizes.iter().sum(),
+        files: sizes.len() + unreadable.count(),
+    }
 }
 
 /// Gives a warning if some originals take up more space than is free where their results go.

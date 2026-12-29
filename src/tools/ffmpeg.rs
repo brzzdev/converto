@@ -253,7 +253,7 @@ pub fn encode(
     let mut is_too_large = false;
     let ending = run_until(exec, Tool::Ffmpeg, command, &mut |bytes| {
         lines.read(bytes, |line| {
-            is_too_large |= size_so_far(line).is_some_and(|size| size > largest_size);
+            is_too_large |= progress(line, b"total_size=").is_some_and(|size| size > largest_size);
             // Its time would be no use, since that can go backwards, and includes the sound.
             if let Some(frames) = progress(line, b"frame=") {
                 on_frames(frames);
@@ -446,10 +446,6 @@ pub fn has_dolby_vision_throughout(
             .iter()
             .zip(&stripped)
             .all(|(kept, stripped)| kept.size > stripped.size))
-}
-
-fn size_so_far(line: &[u8]) -> Option<u64> {
-    progress(line, b"total_size=")
 }
 
 /// Reads a line of `ffmpeg`'s progress, such as `total_size=1234`.
