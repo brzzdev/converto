@@ -17,9 +17,10 @@ use converto::replace::{SystemTrash, WorkFolder};
 use converto::run::{Event, RunError};
 use converto::scan::Kind;
 
-use crate::files::{DETAILED, FLAT, Folder, cut_short, text, tool};
+use crate::files::{DETAILED, FLAT, Folder, cut_short, text};
 use crate::live_photos::{IDENTIFIER, live_photo_video};
 use crate::missing::Without;
+use crate::tools::{read, tool};
 use crate::videos::{CLIP, H264};
 
 #[path = "folder/conversation.rs"]
@@ -106,9 +107,8 @@ fn set_mode(path: &Path, mode: u32) {
 
 /// One of this user's groups, and not the one that new files get if there's another.
 fn another_group() -> u32 {
-    let output = Command::new("id").arg("-G").output().unwrap();
-    let groups = text(&output.stdout).split_whitespace();
-    groups.last().unwrap().parse().unwrap()
+    let groups = read(Command::new("id").arg("-G"));
+    groups.split_whitespace().last().unwrap().parse().unwrap()
 }
 
 /// Lists every file and empty folder inside a folder, however deep.

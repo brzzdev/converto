@@ -1,22 +1,10 @@
-use std::io::ErrorKind;
 use std::path::Path;
-use std::process::Command;
+
+use crate::tools::{read, tool_command};
 
 fn run(folder: &Path, tool: &str, args: &[&str]) -> String {
-    let output = Command::new(tool)
-        .args(args)
-        .current_dir(folder)
-        .output()
-        .unwrap_or_else(|error| match error.kind() {
-            ErrorKind::NotFound => panic!("{tool} is not installed"),
-            _ => panic!("{tool} did not start: {error}"),
-        });
-    assert!(
-        output.status.success(),
-        "{tool} {args:?} failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    let output = read(tool_command(tool).args(args).current_dir(folder));
+    output.trim().to_owned()
 }
 
 #[test]
@@ -37,8 +25,6 @@ fn every_installed_tool_encodes_or_decodes_a_tiny_file() {
         run(
             "ffprobe",
             &[
-                "-v",
-                "error",
                 "-count_frames",
                 "-show_entries",
                 fields,
@@ -49,20 +35,21 @@ fn every_installed_tool_encodes_or_decodes_a_tiny_file() {
         )
     };
 
-    generate(&["-c:v", "libx265"], "h265.mp4");
+    let x265 = ["-c:v", "libx265", "-x265-params", "log-level=warning"];
+    generate(&x265, "h265.mp4");
     assert_eq!(decoded("h265.mp4"), "hevc,128,96,5");
 
     generate(&["-c:v", "libsvtav1"], "av1.mp4");
     assert_eq!(decoded("av1.mp4"), "av1,128,96,5");
 
-    generate(&["-frames:v", "1"], "still.png");
+    generate(&["-frames:v", "1", "-update", "1"], "still.png");
 
-    run("cjxl", &["still.png", "still.jxl"]);
-    run("djxl", &["still.jxl", "from-jxl.png"]);
+    run("cjxl", &["--quiet", "still.png", "still.jxl"]);
+    run("djxl", &["--quiet", "still.jxl", "from-jxl.png"]);
     assert_eq!(decoded("from-jxl.png"), "png,128,96,1");
 
-    run("cwebp", &["still.png", "-o", "still.webp"]);
-    run("dwebp", &["still.webp", "-o", "from-webp.png"]);
+    run("cwebp", &["-quiet", "still.png", "-o", "still.webp"]);
+    run("dwebp", &["-quiet", "still.webp", "-o", "from-webp.png"]);
     assert_eq!(decoded("from-webp.png"), "png,128,96,1");
 
     run("heif-enc", &["still.png", "-o", "still.heic"]);
@@ -70,11 +57,14 @@ fn every_installed_tool_encodes_or_decodes_a_tiny_file() {
     assert_eq!(decoded("from-heic.png"), "png,128,96,1");
 
     generate(&[], "animated.gif");
-    run("gif2webp", &["animated.gif", "-o", "animated.webp"]);
+    run(
+        "gif2webp",
+        &["-quiet", "animated.gif", "-o", "animated.webp"],
+    );
     run(
         "webpmux",
         &["-get", "frame", "1", "animated.webp", "-o", "frame.webp"],
     );
-    run("dwebp", &["frame.webp", "-o", "from-gif.png"]);
+    run("dwebp", &["-quiet", "frame.webp", "-o", "from-gif.png"]);
     assert_eq!(decoded("from-gif.png"), "png,128,96,1");
 }

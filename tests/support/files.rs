@@ -1,10 +1,11 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use tempfile::TempDir;
+
+use crate::tools::tool;
 
 /// A picture that shrinks most when it's encoded as lossy.
 pub const DETAILED: &str = "mandelbrot=size=320x240:start_scale=0.3";
@@ -32,8 +33,14 @@ impl Folder {
     pub fn generate(&self, picture: &str, encoder_args: &[&str], name: &str) -> PathBuf {
         let path = self.path(name);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let mut args = vec!["-y", "-v", "error", "-f", "lavfi", "-i", picture];
+        let mut args = vec!["-y", "-f", "lavfi", "-i", picture];
         args.extend(encoder_args);
+        // Otherwise `ffmpeg` expects to number its pictures.
+        if encoder_args.contains(&"-frames:v")
+            && path.extension().is_none_or(|extension| extension != "gif")
+        {
+            args.extend(["-update", "1"]);
+        }
         let recipe = format!("{args:?} {:?}", path.extension());
         let made = Arc::clone(GENERATED.lock().unwrap().entry(recipe).or_default());
         let contents = made.get_or_init(|| {
@@ -65,19 +72,6 @@ impl Folder {
         ];
         self.generate(DETAILED, &args, name)
     }
-}
-
-pub fn tool(name: &str, args: &[&str], last: &Path) {
-    let output = Command::new(name)
-        .args(args)
-        .arg(last)
-        .output()
-        .unwrap_or_else(|error| panic!("{name} did not start: {error}"));
-    assert!(
-        output.status.success(),
-        "{name} {args:?} failed: {}",
-        text(&output.stderr)
-    );
 }
 
 pub fn text(bytes: &[u8]) -> &str {

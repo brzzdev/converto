@@ -15,7 +15,12 @@ use super::path_with_tools_after;
 use super::space::take_up;
 #[cfg(target_os = "macos")]
 use crate::disk::Disk;
-use crate::files::{DETAILED, Folder, text};
+#[cfg(target_os = "macos")]
+use crate::files::text;
+use crate::files::{DETAILED, Folder};
+#[cfg(target_os = "macos")]
+use crate::tools::output_of;
+use crate::tools::read;
 use crate::videos::{CLIP, H264};
 
 const CHOICES: &str = "--images jxl --videos h265 --originals keep";
@@ -252,8 +257,8 @@ pub fn wait_until_ended(processes: &[Pid]) {
 #[cfg(target_os = "macos")]
 fn state(process: Pid) -> Option<char> {
     let id = process.as_raw_nonzero().to_string();
-    let ps = Command::new("ps").args(["-o", "stat=", "-p", &id]).output();
-    text(&ps.unwrap().stdout).chars().next()
+    let ps = output_of(Command::new("ps").args(["-o", "stat=", "-p", &id]));
+    text(&ps.stdout).chars().next()
 }
 
 #[cfg(target_os = "linux")]
@@ -291,11 +296,8 @@ fn policy(process: Pid) -> (i32, String) {
     let stat = fs::read_to_string(format!("/proc/{id}/stat")).unwrap();
     let after_name = stat.rsplit(") ").next().unwrap();
     let processor = after_name.split(' ').nth(FIELDS_AFTER_NAME).unwrap();
-    let disk = Command::new("ionice").args(["-p", &id]).output().unwrap();
-    (
-        processor.parse().unwrap(),
-        text(&disk.stdout).trim().to_owned(),
-    )
+    let disk = read(Command::new("ionice").args(["-p", &id]));
+    (processor.parse().unwrap(), disk.trim().to_owned())
 }
 
 pub fn gives_way(process: Pid) -> bool {
@@ -310,8 +312,8 @@ pub fn gives_way(process: Pid) -> bool {
 fn command(process: Pid) -> String {
     let id = process.as_raw_nonzero().to_string();
     let show = ["-ww", "-o", "command=", "-p", &id];
-    let ps = Command::new("ps").args(show).output().unwrap();
-    text(&ps.stdout).to_string()
+    let ps = output_of(Command::new("ps").args(show));
+    text(&ps.stdout).to_owned()
 }
 
 #[cfg(target_os = "linux")]
@@ -324,8 +326,8 @@ fn command(process: Pid) -> String {
 fn keep_awake_helper(run: &Run) -> Pid {
     let id = run.id().as_raw_nonzero().to_string();
     let find = ["-P", &id, "-f", "^/usr/bin/caffeinate -i -w "];
-    let found = Command::new("pgrep").args(find).output().unwrap();
-    let helper = text(&found.stdout).trim().parse().unwrap();
+    let found = read(Command::new("pgrep").args(find));
+    let helper = found.trim().parse().unwrap();
     Pid::from_raw(helper).unwrap()
 }
 

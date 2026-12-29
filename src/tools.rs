@@ -281,6 +281,8 @@ fn read_output(exec: &impl Exec, tool: Tool, flag: &str) -> Result<String, ToolE
     }
 }
 
+/// Passes over what a tool prints if it succeeds. For a picture, that's about metadata too damaged for
+/// other programs to read either, or about damage that converto finds by itself.
 fn run(
     exec: &impl Exec,
     tool: Tool,

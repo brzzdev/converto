@@ -9,7 +9,8 @@ use super::{
     DamagedAfterEncoding, XMP, append, assert_skipped, converto_to, insert_at, jpeg_segment,
     metadata, run_with, xmp_segment,
 };
-use crate::files::{Folder, tool};
+use crate::files::Folder;
+use crate::tools::tool;
 
 const DC: &str = "http://purl.org/dc/elements/1.1/";
 const IPTC_CORE: &str = "http://iptc.org/std/Iptc4xmpCore/1.0/xmlns/";
@@ -217,7 +218,7 @@ fn an_exact_repack_gains_xmp_only_where_the_jpeg_can_still_be_restored() {
     /// At a low quality, its smallest JPEG XL is an exact repack.
     const LARGE: &str = "mandelbrot=size=960x720:start_scale=0.3";
     let folder = Folder::new();
-    let args = ["-frames:v", "1", "-q:v", "8", "-update", "1"];
+    let args = ["-frames:v", "1", "-q:v", "8"];
     let photo = |name: &str| folder.generate(LARGE, &args, name);
     let caption = iptc_segment(&[([2, CAPTION], b"A kite")]);
     let bare = photo("bare.jpg");

@@ -21,6 +21,9 @@ mod one_video;
 mod screen;
 #[path = "support/terminal.rs"]
 mod terminal;
+#[path = "support/tools.rs"]
+mod tools;
 mod trash;
 #[path = "support/videos.rs"]
 mod videos;
+mod warnings;

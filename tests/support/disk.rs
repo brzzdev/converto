@@ -5,6 +5,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::files::text;
+use crate::tools::{output_of, read};
 
 /// One program on CI machines looks at every disk, and took 11 seconds over a test's.
 const LONGEST_WAIT: Duration = Duration::from_secs(60);
@@ -22,13 +23,10 @@ impl Disk {
         let _mounting = MOUNTING.lock().unwrap_or_else(PoisonError::into_inner);
         fs::create_dir_all(at).unwrap();
         create(format, image);
-        let output = Command::new("diskutil")
-            .args(["image", "attach", "--nobrowse", "--mountPoint"])
-            .args([at, image])
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
-        let device = text(&output.stdout).split_whitespace().next().unwrap();
+        let mut attach = Command::new("diskutil");
+        attach.args(["image", "attach", "--nobrowse", "--mountPoint"]);
+        let attached = read(attach.args([at, image]));
+        let device = attached.split_whitespace().next().unwrap();
         Self {
             device: device.to_owned(),
         }
@@ -39,12 +37,11 @@ fn create(format: &str, image: &Path) {
     /// `EX_USAGE` in `sysexits.h`.
     const USAGE_ERROR: i32 = 64;
 
-    let output = Command::new("diskutil")
+    let mut create = Command::new("diskutil");
+    create
         .args(["image", "create", "blank", "--size", "20m", "--fs", format])
-        .args(["--volumeName", "Photos"])
-        .arg(image)
-        .output()
-        .unwrap();
+        .args(["--volumeName", "Photos"]);
+    let output = output_of(create.arg(image));
     if output.status.code() == Some(USAGE_ERROR) {
         create_on_macos_15(format, image);
         return;
@@ -57,12 +54,11 @@ fn create(format: &str, image: &Path) {
 fn create_on_macos_15(format: &str, image: &Path) {
     let start = Instant::now();
     loop {
-        let output = Command::new("hdiutil")
+        let mut create = Command::new("hdiutil");
+        create
             .args(["create", "-size", "20m", "-fs", format])
-            .args(["-volname", "Photos"])
-            .arg(image)
-            .output()
-            .unwrap();
+            .args(["-volname", "Photos"]);
+        let output = output_of(create.arg(image));
         if output.status.success() {
             return;
         }
@@ -76,10 +72,7 @@ impl Drop for Disk {
     fn drop(&mut self) {
         let start = Instant::now();
         loop {
-            let output = Command::new("diskutil")
-                .args(["eject", "force", &self.device])
-                .output()
-                .unwrap();
+            let output = output_of(Command::new("diskutil").args(["eject", "force", &self.device]));
             if output.status.success() {
                 return;
             }
