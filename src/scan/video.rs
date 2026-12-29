@@ -198,7 +198,7 @@ pub struct Timeline {
     pub texts: BTreeMap<usize, Vec<Text>>,
     /// This includes any tracks that only came to light partway through.
     pub track_count: usize,
-    /// How many packets in each track aren't empty but have no known length, by its index.
+    /// How many packets in each track aren't empty or hidden but have no known length, by its index.
     pub without_length: BTreeMap<usize, usize>,
 }
 

@@ -184,7 +184,7 @@ pub fn read_timeline(
             {
                 last.end = last.end.min(packet.start);
             }
-            // One that's hidden still counts, since the same edit can hide text too.
+            // One that's hidden still counts, since `ffmpeg` shows the text after it too early.
             if is_text && packet.size <= EMPTY_TEXT && !packet.is_hidden {
                 return;
             }
@@ -208,20 +208,19 @@ pub fn read_timeline(
         }
     }
 
-    let is_delayed = |index| timeline.spans[index].start > 0;
+    if texts.is_empty() {
+        return Ok(timeline);
+    }
     let without_texts: BTreeSet<_> = texts
         .into_iter()
         .filter(|index| !timeline.texts.contains_key(index))
         .collect();
-    if without_texts.is_empty() && !timeline.texts.keys().any(is_delayed) {
-        return Ok(timeline);
-    }
     // `ffmpeg` hides an empty subtitle in a track that was never filled, which loses nothing.
     timeline
         .hidden
         .retain(|track, _| !without_texts.contains(track));
-    // Without its edits, a track shows any text that they hide. `ffmpeg` 7.1 also takes a delay off the
-    // length of the last subtitle otherwise.
+    // With its edits ignored, a track shows any text that they hide, and how long each one lasts.
+    // `ffmpeg` can give one the wrong length after an edit.
     let mut command = command(container);
     command.args(["-ignore_editlist", "1", "-select_streams", "s"]);
     read_lines(exec, command, PACKETS, file, |line| {

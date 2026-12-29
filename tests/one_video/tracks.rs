@@ -504,7 +504,7 @@ fn delay_first_track(video: &Path) {
 }
 
 #[test]
-fn an_mp4_converts_with_an_empty_text_track_unless_its_text_is_hidden() {
+fn an_mp4_converts_with_an_empty_text_track_unless_an_edit_spoils_its_text() {
     let folder = Folder::new();
     let unused = folder.path("unused.vtt");
     fs::write(&unused, "WEBVTT\n").unwrap();
@@ -522,24 +522,38 @@ fn an_mp4_converts_with_an_empty_text_track_unless_its_text_is_hidden() {
     clip("beside", "-map 0 -map 1 -map 2");
     delay_first_track(&clip("delayed", "-map 1 -map 0"));
     clip("unused", "-map 0 -map 1");
-    // The first is hidden like the one empty subtitle in the others, and the second ends before any
-    // text is shown.
-    for (name, length) in [("hidden", 0_u32), ("cut", 200)] {
+    // How many milliseconds it lasts, and where it starts in the track, in microseconds.
+    let edits = [
+        // Hidden like the one empty subtitle in the others.
+        ("hidden", 0_u32, 0_u32),
+        ("ends before any text", 200, 0),
+        // `ffmpeg` would show the first text too early.
+        ("starts before the text", 800, 100_000),
+        // Some versions of `ffmpeg` give the text the length of the gap before it.
+        ("has only one text", 300, 200_000),
+    ];
+    for (name, length, start) in edits {
         let clip = clip(name, "-map 2 -map 0");
-        change_last_edit(&clip, 0, 12, &length.to_be_bytes());
+        let edit = [length.to_be_bytes(), start.to_be_bytes()].concat();
+        change_last_edit(&clip, 0, 12, &edit);
     }
 
     let output = converto(&folder.path("Clips"));
 
-    for (name, converts) in [
-        ("beside", true),
-        ("cut", false),
-        ("delayed", true),
-        ("hidden", false),
-        ("unused", true),
-    ] {
-        let result = folder.path(&format!("Clips (converted)/{name}.mp4"));
-        assert_eq!(result.exists(), converts, "{name}: {output:?}");
+    let result = |name| folder.path(&format!("Clips (converted)/{name}.mp4"));
+    for name in ["beside", "delayed", "unused"] {
+        assert!(result(name).exists(), "{name}: {output:?}");
+    }
+    for name in ["hidden", "ends before any text", "starts before the text"] {
+        assert!(!result(name).exists(), "{name}: {output:?}");
+    }
+    let one = result("has only one text");
+    if one.exists() {
+        let times = probe_tracks("s", "packet=pts_time,duration_time", &one);
+        assert!(
+            times.contains("pts_time=0.000000\nduration_time=0.300000"),
+            "{times}"
+        );
     }
 }
 
