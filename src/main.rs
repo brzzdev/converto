@@ -160,6 +160,10 @@ impl Start<'_> {
         if can_draw {
             let _ = waiting.erase(&mut screen, Size::of(io::stderr()));
         }
+        let estimates = match estimates {
+            Ok(estimates) => estimates,
+            Err(error) => return (Err(error), Ok(Totals::default())),
+        };
         if self.commands.interruption().is_none() {
             // The list matters more than what it adds up to.
             let _ = conclude(&preview.listing, estimates, &mut screen);

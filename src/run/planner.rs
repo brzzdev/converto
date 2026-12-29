@@ -7,7 +7,7 @@ use super::{files_in, live_photos, work_together};
 use crate::cli::{Choices, VideoFormat};
 use crate::exec::Exec;
 use crate::plan::{Conversion, Destination, Plan, SkipReason, plan, would_read_video};
-use crate::scan::{Container, Contents, Image, ScannedFile, Video, read_video_edits};
+use crate::scan::{Container, Contents, Image, ScannedFile, Unread, Video, read_video_edits};
 use crate::tools::{Tool, ToolError, check_installed, ffmpeg, ffprobe, heif, needed};
 
 /// Plans the same files with different choices, and finds out what each one needs only once.
@@ -141,6 +141,10 @@ impl<'e, 'f, E: Exec> Planner<'e, 'f, E> {
 }
 
 fn read_video(exec: &impl Exec, container: Container, path: &Path) -> Option<Video> {
+    // It can have moved to the cloud while the questions were being answered.
+    if !matches!(Unread::check(path), Ok(None)) {
+        return None;
+    }
     let video = ffprobe::read(exec, container, path).ok()?;
     let edits = read_video_edits(path, container).ok()?;
     Some(Video { edits, ..video })

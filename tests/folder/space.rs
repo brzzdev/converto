@@ -49,6 +49,8 @@ fn files_that_do_not_fit_on_the_disk_are_skipped_by_name_and_the_rest_convert() 
 
     let previewed = converto(&["--dry-run"]);
 
+    assert_eq!(previewed.status.code(), Some(0), "{previewed:?}");
+    assert!(text(&previewed.stderr).contains("Converting the image saves"));
     assert_eq!(
         text(&previewed.stdout),
         "\

@@ -14,12 +14,14 @@ use crate::measure::Estimator;
 use crate::offer::{Choose, Found, LowSpace, Purpose, Tally};
 use crate::plan::{Plan, SkipReason};
 use crate::replace::{Claim, FindTrash, LeftBehind, WorkFolder, find_left_in};
+use crate::scan::Location;
 use crate::space::{Disk, Room};
 
 /// What a run would do, and what it takes to estimate how much that saves.
 pub struct Preview<'a, E> {
     estimator: Estimator<'a, E>,
     pub listing: Listing,
+    location: Location,
 }
 
 /// What a run would do with every file it considers, by name.
@@ -55,10 +57,11 @@ pub enum Notice {
 impl<E: Exec> Preview<'_, E> {
     /// Estimates how much the images would shrink, unless that's known from making the choices. The
     /// number decides which of them it tries.
-    #[must_use]
-    pub fn estimate_images(&self, seed: u64) -> Option<Estimates> {
-        let format = self.listing.choices.images?;
-        self.estimator.estimate(&[format], seed, &Stop::default())
+    pub fn estimate_images(&self, seed: u64) -> Result<Option<Estimates>, RunError> {
+        let format = self.listing.choices.images;
+        let estimates =
+            format.and_then(|format| self.estimator.estimate(&[format], seed, &Stop::default()));
+        unless_lost(&self.location, Ok::<_, RunError>(estimates))
     }
 }
 
@@ -132,9 +135,9 @@ fn settle<'a, E: Exec>(exec: &'a E, prepared: Prepared<'a, E>) -> Preview<'a, E>
         destination,
         estimator,
         folder,
+        location,
         plan,
         unreadable_files,
-        ..
     } = prepared;
     // The folder for results may not be there yet, but would be on the same disk.
     let disk = Disk::around(destination.folder()).or_else(|| Disk::around(destination.originals()));
@@ -189,6 +192,7 @@ fn settle<'a, E: Exec>(exec: &'a E, prepared: Prepared<'a, E>) -> Preview<'a, E>
             images: count_candidates(estimator.candidates()),
             videos: video_conversions.len(),
         },
+        location,
         estimator,
     }
 }

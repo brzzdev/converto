@@ -19,6 +19,9 @@ fn converto(target: &Path, flags: &str) -> Command {
     command.arg(target).args(flags.split_whitespace());
     // Where Linux would create a Trash.
     command.env("XDG_DATA_HOME", target.with_file_name("data"));
+    // Where `ffmpeg` and `ffprobe` would write a report.
+    let report = target.with_file_name("report.log");
+    command.env("FFREPORT", format!("file={}", report.display()));
     command
 }
 

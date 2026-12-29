@@ -417,12 +417,12 @@ fn check_repairs(new_folder: impl Fn() -> Folder, placeholders: Placeholders) {
             let ended = crashed.next_run();
 
             let case = format!("{name} {at:?}: {previewed} {ended:?}");
-            // An empty file could be someone's, so a dry run may promise less.
-            let is_sure = previewed.contains("would try to repair");
-            assert!(
-                is_sure || placeholders == Placeholders::Everywhere,
-                "{case}"
-            );
+            let notice = match placeholders {
+                // An empty file could be someone's, so a dry run may promise less.
+                Placeholders::Everywhere => "An earlier run ended while replacing",
+                Placeholders::Nowhere => "would try to repair",
+            };
+            assert!(previewed.contains(notice), "{case}");
             assert_eq!(ended.status.code(), Some(0), "{case}");
             assert!(text(&ended.stderr).contains(name), "{case}");
             crashed.assert_only_survivor(survivor, &case);
