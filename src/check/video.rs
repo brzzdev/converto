@@ -153,7 +153,14 @@ struct Times {
     frames: FrameTimes,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum CopiedKind {
+    Sound,
+    Subtitles,
+}
+
 struct CopiedTimes {
+    kind: CopiedKind,
     /// Whether it has subtitles without a length, which might show for no time at all.
     lacks_length: bool,
     /// Nothing for a track without any packets.
@@ -164,8 +171,9 @@ struct CopiedTimes {
 impl Times {
     fn of(video: &Video, timeline: &Timeline) -> Option<Self> {
         let start = timeline.start(video);
-        let copied = |index, tolerance, lacks_length| CopiedTimes {
-            lacks_length,
+        let copied = |index, tolerance, kind| CopiedTimes {
+            kind,
+            lacks_length: kind == CopiedKind::Subtitles && timeline.without_length.contains(&index),
             span: timeline.spans.get(&index).map(|span| Span {
                 end: span.end - start,
                 last: span.last - start,
@@ -177,11 +185,14 @@ impl Times {
         for track in &video.audio_tracks {
             let samples_a_second: f64 = track.sample_rate.as_ref()?.parse().ok()?;
             let tolerance = Duration::try_from_secs_f64(AUDIO_TOLERANCE / samples_a_second).ok()?;
-            all_copied.push(copied(track.index, tolerance, false));
+            all_copied.push(copied(track.index, tolerance, CopiedKind::Sound));
         }
         for track in &video.subtitle_tracks {
-            let lacks_length = timeline.without_length.contains(&track.index);
-            all_copied.push(copied(track.index, SUBTITLE_TOLERANCE, lacks_length));
+            all_copied.push(copied(
+                track.index,
+                SUBTITLE_TOLERANCE,
+                CopiedKind::Subtitles,
+            ));
         }
         Some(Self {
             copied: all_copied,
@@ -220,7 +231,8 @@ impl CopiedTimes {
         let is_close = |original, result| between(original, result) <= self.tolerance;
         // Containers can divide sound into other packets, or not say how long the last one lasts.
         is_close(original.start, result.start)
-            && (is_close(original.end, result.end) || is_close(original.last, result.last))
+            && (is_close(original.end, result.end)
+                || (self.kind == CopiedKind::Sound && is_close(original.last, result.last)))
     }
 }
 
@@ -413,6 +425,7 @@ mod tests {
                 sound.last -= 100_000;
             }),
             moved(2, &|sound| sound.start += 100_000),
+            moved(3, &|subtitles| subtitles.end -= 100_000),
             changed(&|_, timeline| timeline.frame_times.first += 100_000),
             changed(&|_, timeline| {
                 timeline.spans.remove(&2);

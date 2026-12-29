@@ -151,7 +151,15 @@ pub fn read_timeline(
     file: &Path,
     video: &Video,
 ) -> Result<Timeline, ToolFailure> {
+    /// An MP4 ends a subtitle with one that has no text, only the length of it.
+    const EMPTY_SUBTITLE: usize = 2;
+
     let picture = video.video_tracks.first().map(|track| track.index);
+    let subtitles: BTreeSet<_> = video
+        .subtitle_tracks
+        .iter()
+        .map(|track| track.index)
+        .collect();
     let mut frame_times = Vec::new();
     let mut timeline = Timeline::default();
     read_lines(exec, command(container), PACKETS, file, |line| {
@@ -162,7 +170,8 @@ pub fn read_timeline(
             if picture == Some(packet.track) && !packet.is_hidden {
                 frame_times.push((packet.start, packet.duration));
             }
-            add_packet(&mut timeline, &packet);
+            let is_empty = packet.size <= EMPTY_SUBTITLE && subtitles.contains(&packet.track);
+            add_packet(&mut timeline, &packet, is_empty);
         }
     })?;
     timeline.frame_times = FrameTimes::new(frame_times);
@@ -223,11 +232,8 @@ fn microseconds(line: &str, name: &str) -> Option<i64> {
     field(line, name)?.replace('.', "").parse().ok()
 }
 
-fn add_packet(timeline: &mut Timeline, packet: &Packet) {
-    /// An MP4 ends a subtitle with one that has no text, only the length of it.
-    const EMPTY_SUBTITLE: usize = 2;
-
-    if packet.duration == 0 && packet.size > EMPTY_SUBTITLE {
+fn add_packet(timeline: &mut Timeline, packet: &Packet, is_empty: bool) {
+    if packet.duration == 0 && !is_empty {
         timeline.without_length.insert(packet.track);
     }
     let span = timeline.spans.get_mut(&packet.track);
@@ -254,7 +260,9 @@ fn add_packet(timeline: &mut Timeline, packet: &Packet) {
             .insert(packet.track, Span { end, last, start });
         return;
     };
-    span.end = span.end.max(end);
+    if !is_empty {
+        span.end = span.end.max(end);
+    }
     span.last = span.last.max(start);
     span.start = span.start.min(start);
 }
