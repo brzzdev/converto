@@ -383,7 +383,7 @@ struct Setting<'a> {
     home: Option<&'a Path>,
     /// The target, or the folder it's in if it's a single file.
     known_folder: KnownFolder,
-    /// Nothing if it isn't there yet.
+    /// Nothing if originals won't be kept, or until it's there.
     known_results: Option<KnownFolder>,
     purpose: Purpose,
     /// How originals can give up their places. Not looked into if they're kept anyway.
