@@ -294,11 +294,11 @@ pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>>
     let mut colours = Colours::default();
     let mut stored = None;
     let mut features = Features::PLAIN;
-    let mut frames = 0;
     let mut has_text = false;
     let mut has_transparency = false;
     let mut is_grey = false;
     let mut jxl_reading = JxlReading::ReadProperly;
+    let mut motion = Motion::Still;
     let mut orientation = Orientation::UPRIGHT;
     let mut reached_pixels = false;
 
@@ -335,7 +335,9 @@ pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>>
                     break;
                 };
                 read = 4;
-                frames = u32::from_be_bytes(count);
+                if u32::from_be_bytes(count) > 1 {
+                    motion = Motion::Animated;
+                }
             }
             b"cHRM" => {
                 colours.coordinates.extend(read_array(reader)?);
@@ -349,6 +351,8 @@ pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>>
                 colours.numbers.push([primaries, curve]);
                 features.range = Range::of_curve(curve.into());
             }
+            // One that comes before the pixels says that they're a frame themselves.
+            b"fcTL" if reached_pixels => motion = Motion::Animated,
             b"gAMA" => {
                 let gamma = read_array(reader)?.map(u32::from_be_bytes);
                 colours.gammas.extend(gamma);
@@ -381,11 +385,7 @@ pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>>
         dimensions: stored.displayed(orientation),
         features,
         jxl_reading,
-        motion: if frames > 1 {
-            Motion::Animated
-        } else {
-            Motion::Still
-        },
+        motion,
         orientation,
     }))
 }
