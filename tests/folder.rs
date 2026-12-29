@@ -362,7 +362,6 @@ fn a_closed_folder_or_anything_inside_it_is_refused_as_a_target() {
     assert_eq!(tree(folder.0.path()), before);
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 fn a_link_cannot_lead_results_into_a_closed_folder() {
     for link in ["Trip (converted)", "Trip (converted)/day"] {
@@ -396,6 +395,7 @@ fn a_link_can_lead_results_to_an_ordinary_folder() {
     assert_eq!(tree(&folder.path("Elsewhere")), ["day/a.jxl"]);
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn cloud_folders_work_as_targets_but_closed_folders_inside_them_are_left_alone() {
     let folder = Folder::new();
