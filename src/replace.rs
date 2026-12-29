@@ -152,6 +152,8 @@ impl WorkFolder {
 impl Drop for WorkFolder {
     fn drop(&mut self) {
         if !self.folder.is_there() {
+            // A command that's just starting shares the lock, so closing it may not release it.
+            let _ = self.lock.as_ref().map(File::unlock);
             return;
         }
         let _ = fs::remove_file(self.path.join(LOCK_NAME));
