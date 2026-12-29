@@ -1,5 +1,7 @@
 use std::env;
 use std::fs::{self, File, Permissions};
+#[cfg(target_os = "macos")]
+use std::mem::MaybeUninit;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::PathBuf;
@@ -7,15 +9,15 @@ use std::process::{self, Child, Command, ExitStatus};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rustix::process::{Pid, Signal, WaitOptions, kill_process, waitpid};
+use rustix::process::{Pid, Signal, WaitOptions, getpid, kill_process, waitpid};
 
-#[cfg(target_os = "macos")]
-use crate::files::text;
-use crate::files::{DETAILED, Folder};
+use crate::files::{DETAILED, Folder, text};
 use crate::videos::{CLIP, H264};
 
-const CHOICES: &str = "--images jxl --videos h265 --originals keep --mode fast";
+const CHOICES: &str = "--images jxl --videos h265 --originals keep";
 const ENCODERS: [&str; 2] = ["cjxl", "ffmpeg"];
+#[cfg(target_os = "macos")]
+const UTILITY: i32 = 20;
 const LONGEST_WAIT: Duration = Duration::from_secs(60);
 const PHOTOS: [&str; 3] = ["Holiday/1.png", "Holiday/2.png", "Holiday/3.png"];
 
@@ -29,7 +31,7 @@ struct Run {
 
 impl Run {
     /// Starts a run, and waits until it's encoding both a photo and the video.
-    fn start(launcher: &[&str]) -> Self {
+    fn start(launcher: &[&str], mode: &str) -> Self {
         let folder = Folder::new();
         let h264: Vec<_> = H264.split(' ').collect();
         let originals = PHOTOS.map(|photo| folder.png(DETAILED, photo));
@@ -46,6 +48,7 @@ impl Run {
             .args(&program[1..])
             .arg(folder.path("Holiday"))
             .args(CHOICES.split(' '))
+            .args(["--mode", mode])
             .env("PATH", path)
             // Bash takes its options from this, and would end the watcher at its first failure.
             .env("SHELLOPTS", "errexit")
@@ -200,6 +203,42 @@ fn state(process: Pid) -> Option<char> {
     stat.ok()?.rsplit(") ").next()?.chars().next()
 }
 
+/// Gives the priority that its policy starts it from, whatever it has used since.
+#[cfg(target_os = "macos")]
+fn policy(process: Pid) -> i32 {
+    let mut info = MaybeUninit::<libc::proc_taskinfo>::uninit();
+    let size = size_of::<libc::proc_taskinfo>().try_into().unwrap();
+    let id = process.as_raw_nonzero().get();
+    // SAFETY: `info` has room for `size` bytes.
+    let filled = unsafe {
+        libc::proc_pidinfo(
+            id,
+            libc::PROC_PIDTASKINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    assert_eq!(filled, size);
+    // SAFETY: it was just filled in.
+    unsafe { info.assume_init() }.pti_priority
+}
+
+/// Gives its processor policy's number and its disk class.
+#[cfg(target_os = "linux")]
+fn policy(process: Pid) -> (i32, String) {
+    const FIELDS_AFTER_NAME: usize = 38;
+    let id = process.as_raw_nonzero().to_string();
+    let stat = fs::read_to_string(format!("/proc/{id}/stat")).unwrap();
+    let after_name = stat.rsplit(") ").next().unwrap();
+    let processor = after_name.split(' ').nth(FIELDS_AFTER_NAME).unwrap();
+    let disk = Command::new("ionice").args(["-p", &id]).output().unwrap();
+    (
+        processor.parse().unwrap(),
+        text(&disk.stdout).trim().to_owned(),
+    )
+}
+
 #[cfg(target_os = "macos")]
 fn command(process: Pid) -> String {
     let id = process.as_raw_nonzero().to_string();
@@ -230,8 +269,13 @@ fn a_force_kill_leaves_no_encoder_running_even_if_the_run_is_paused() {
     #[cfg(target_os = "linux")]
     rustix::process::set_child_subreaper(Some(rustix::process::getpid())).unwrap();
 
-    for is_paused in [false, true] {
-        let mut run = Run::start(&[]);
+    for (mode, is_paused) in [
+        ("fast", false),
+        ("fast", true),
+        ("gentle", false),
+        ("gentle", true),
+    ] {
+        let mut run = Run::start(&[], mode);
         #[cfg(target_os = "macos")]
         let keep_awake_helper = keep_awake_helper(&run);
         if is_paused {
@@ -250,12 +294,13 @@ fn a_force_kill_leaves_no_encoder_running_even_if_the_run_is_paused() {
 
 #[test]
 fn an_interrupted_run_tidies_up_and_ends_through_the_same_signal() {
-    for (signal, cause) in [
-        (Signal::HUP, Some("the terminal was closed")),
-        (Signal::INT, None),
-        (Signal::TERM, Some("asked to quit")),
+    for (signal, cause, mode) in [
+        (Signal::HUP, Some("the terminal was closed"), "fast"),
+        (Signal::INT, None, "fast"),
+        (Signal::INT, None, "gentle"),
+        (Signal::TERM, Some("asked to quit"), "fast"),
     ] {
-        let mut run = Run::start(&[]);
+        let mut run = Run::start(&[], mode);
 
         run.send(signal);
 
@@ -275,16 +320,29 @@ fn an_interrupted_run_tidies_up_and_ends_through_the_same_signal() {
 
 #[test]
 fn a_paused_run_stops_its_encoders_until_it_continues() {
-    let mut run = Run::start(&[]);
+    for mode in ["fast", "gentle"] {
+        let mut run = Run::start(&[], mode);
 
-    run.pause();
+        run.pause();
 
-    wait_until("every encoder is paused", || {
-        let states: Vec<_> = run.encoders().into_iter().map(state).collect();
-        states.iter().all(|&state| state == Some('T'))
-    });
+        wait_until("every encoder is paused", || {
+            let states: Vec<_> = run.encoders().into_iter().map(state).collect();
+            states.iter().all(|&state| state == Some('T'))
+        });
 
-    run.send(Signal::CONT);
+        run.send(Signal::CONT);
+        run.let_encoders_through();
+
+        assert_eq!(run.end().code(), Some(0), "{}", run.screen());
+        assert!(run.screen().contains("4 converted"));
+    }
+}
+
+#[test]
+fn a_run_told_to_outlive_its_terminal_does() {
+    let mut run = Run::start(&["nohup"], "fast");
+
+    run.send(Signal::HUP);
     run.let_encoders_through();
 
     assert_eq!(run.end().code(), Some(0), "{}", run.screen());
@@ -292,12 +350,20 @@ fn a_paused_run_stops_its_encoders_until_it_continues() {
 }
 
 #[test]
-fn a_run_told_to_outlive_its_terminal_does() {
-    let mut run = Run::start(&["nohup"]);
+fn only_a_gentle_encoder_gives_way_to_other_work() {
+    #[cfg(target_os = "linux")]
+    let gentle = (libc::SCHED_IDLE, "idle".to_owned());
+    #[cfg(target_os = "macos")]
+    let gentle = UTILITY;
 
-    run.send(Signal::HUP);
-    run.let_encoders_through();
+    let fast = Run::start(&[], "fast");
+    wait_until("the fast encoders have the policy of this test", || {
+        let own = policy(getpid());
+        fast.encoders().into_iter().all(|id| policy(id) == own)
+    });
 
-    assert_eq!(run.end().code(), Some(0), "{}", run.screen());
-    assert!(run.screen().contains("4 converted"));
+    let run = Run::start(&[], "gentle");
+    wait_until("the gentle encoders give way", || {
+        run.encoders().into_iter().all(|id| policy(id) == gentle)
+    });
 }

@@ -57,8 +57,9 @@ pub enum ImageFormat {
     Webp,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
 pub enum Mode {
+    #[default]
     Fast,
     Gentle,
 }
@@ -86,6 +87,7 @@ pub enum VideoFormat {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Choices {
     pub images: Option<ImageFormat>,
+    pub mode: Mode,
     pub originals: Originals,
     pub subfolders: Subfolders,
     pub videos: Option<VideoFormat>,
@@ -122,6 +124,8 @@ impl Cli {
         }
         Ok(Choices {
             images: self.images,
+            // Only a dry run may leave it out, and that encodes nothing.
+            mode: self.mode.unwrap_or_default(),
             originals,
             subfolders: if self.no_subfolders {
                 Subfolders::LeftOut
@@ -164,7 +168,6 @@ impl Cli {
             (self.cloud == Some(Cloud::Download), "--cloud download"),
             (self.cloud == Some(Cloud::Leave), "--cloud leave"),
             (self.dry_run, "--dry-run"),
-            (self.mode == Some(Mode::Gentle), "--mode gentle"),
             (
                 self.originals == Some(Originals::Delete),
                 "--originals delete",
@@ -195,12 +198,13 @@ mod tests {
     #[test]
     fn only_leaves_out_the_other_kind_and_its_flag() {
         let images = choices("--only images --images jxl --originals keep --mode fast");
-        let videos = choices("--only videos --videos av1 --originals trash --mode fast");
+        let videos = choices("--only videos --videos av1 --originals trash --mode gentle");
 
         assert_eq!(
             images,
             Ok(Choices {
                 images: Some(ImageFormat::Jxl),
+                mode: Mode::Fast,
                 originals: Originals::Keep,
                 subfolders: Subfolders::Included,
                 videos: None,
@@ -210,6 +214,7 @@ mod tests {
             videos,
             Ok(Choices {
                 images: None,
+                mode: Mode::Gentle,
                 originals: Originals::Trash,
                 subfolders: Subfolders::Included,
                 videos: Some(VideoFormat::Av1),
@@ -250,10 +255,6 @@ mod tests {
             ),
             (
                 "--images jxl --videos h265 --originals delete --mode fast",
-                InvalidValue,
-            ),
-            (
-                "--images jxl --videos h265 --originals keep --mode gentle",
                 InvalidValue,
             ),
         ] {

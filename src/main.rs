@@ -22,7 +22,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let choices = cli.choices().unwrap_or_else(|error| error.exit());
 
-    let commands = Arc::new(Installed::default());
+    let commands = Arc::new(Installed::new(choices.mode));
     thread::spawn({
         let commands = Arc::clone(&commands);
         move || signals.pass_to(&commands)

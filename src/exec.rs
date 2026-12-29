@@ -4,8 +4,10 @@ use std::process::{Command, Stdio};
 use std::sync::{Mutex, MutexGuard};
 use std::thread;
 
+use crate::cli::Mode;
 use group::Group;
 
+mod gentle;
 mod group;
 mod signals;
 
@@ -57,6 +59,7 @@ pub enum Interruption {
 /// Runs the tools installed on this computer.
 #[derive(Default)]
 pub struct Installed {
+    mode: Mode,
     /// Locked while a command starts, so that an interruption or a pause can't miss one.
     state: Mutex<State>,
 }
@@ -85,6 +88,14 @@ impl State {
 }
 
 impl Installed {
+    #[must_use]
+    pub fn new(mode: Mode) -> Self {
+        Self {
+            mode,
+            ..Self::default()
+        }
+    }
+
     /// Kills every running command, and starts no more.
     pub fn interrupt(&self, interruption: Interruption) {
         let mut state = self.state();
@@ -121,6 +132,9 @@ impl Exec for Installed {
         mut command: Command,
         on_output: &mut dyn FnMut(&[u8]) -> ControlFlow<()>,
     ) -> io::Result<Ending> {
+        if self.mode == Mode::Gentle {
+            gentle::give_way(&mut command);
+        }
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = {
             let mut state = self.state();
