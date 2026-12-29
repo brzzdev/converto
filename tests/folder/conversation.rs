@@ -14,6 +14,7 @@ use converto::terminal::text::Paint;
 use converto::terminal::{Key, Keyboard, Press, release_on_panic};
 
 use crate::files::{DETAILED, Folder};
+use crate::interruption::{encoders_held, gives_way, hold_encoders, wait_until};
 use crate::screen::{CTRL_C, DOWN, ENTER, LEFT, Screen};
 use crate::set_mode;
 use crate::videos::{CLIP, H264};
@@ -85,6 +86,24 @@ fn the_answers_start_a_run_that_can_be_pasted_to_repeat_it_without_questions() {
     assert!(text.contains("◇  Originals         Keep\n"), "{text}");
     assert!(!text.contains("--originals"), "{text}");
     assert!(folder.path("Tom's holiday (converted)/beach.webp").exists());
+}
+
+#[test]
+fn answering_gentle_makes_the_encoders_give_way() {
+    let folder = Folder::new();
+    folder.png(DETAILED, "Holiday/beach.png");
+    let mut command = converto(&folder.path("Holiday"), "--images jxl --originals keep");
+    command.env("PATH", hold_encoders(&folder));
+    let mut screen = Screen::start(command, WIDE);
+
+    screen.wait_for("● Fast");
+    screen.press(DOWN);
+    screen.wait_for("● Gentle");
+    screen.press(ENTER);
+
+    wait_until("the encoder gives way", || {
+        encoders_held(&folder).into_iter().any(gives_way)
+    });
 }
 
 #[test]

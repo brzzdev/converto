@@ -126,13 +126,7 @@ impl Run {
 
     /// Finds every encoder that the run has started.
     fn encoders(&self) -> Vec<Pid> {
-        fs::read_dir(self.folder.path("encoders"))
-            .unwrap()
-            .map(|entry| {
-                let id = entry.unwrap().file_name();
-                Pid::from_raw(id.to_str().unwrap().parse().unwrap()).unwrap()
-            })
-            .collect()
+        encoders_held(&self.folder)
     }
 
     fn screen(&self) -> String {
@@ -178,7 +172,7 @@ impl Drop for Run {
 
 /// Puts encoders first on the path that, for a result, note their process ID, start it, and wait to be
 /// let through, or for the tests to end, before they become the real ones.
-fn hold_encoders(folder: &Folder) -> String {
+pub fn hold_encoders(folder: &Folder) -> String {
     fs::create_dir(folder.path("encoders")).unwrap();
     File::create(folder.path("hold")).unwrap();
     let before = format!(
@@ -197,7 +191,18 @@ fi"#,
     path_with_tools_after(&before, &ENCODERS, folder)
 }
 
-fn wait_until(event: &str, mut happened: impl FnMut() -> bool) {
+/// Finds every encoder that was held.
+pub fn encoders_held(folder: &Folder) -> Vec<Pid> {
+    fs::read_dir(folder.path("encoders"))
+        .unwrap()
+        .map(|entry| {
+            let id = entry.unwrap().file_name();
+            Pid::from_raw(id.to_str().unwrap().parse().unwrap()).unwrap()
+        })
+        .collect()
+}
+
+pub fn wait_until(event: &str, mut happened: impl FnMut() -> bool) {
     let start = Instant::now();
     while !happened() {
         assert!(start.elapsed() < LONGEST_WAIT, "waited too long: {event}");
@@ -261,6 +266,14 @@ fn policy(process: Pid) -> (i32, String) {
         processor.parse().unwrap(),
         text(&disk.stdout).trim().to_owned(),
     )
+}
+
+pub fn gives_way(process: Pid) -> bool {
+    #[cfg(target_os = "linux")]
+    let gentle = (libc::SCHED_IDLE, "idle".to_owned());
+    #[cfg(target_os = "macos")]
+    let gentle = UTILITY;
+    policy(process) == gentle
 }
 
 #[cfg(target_os = "macos")]
@@ -375,11 +388,6 @@ fn a_run_told_to_outlive_its_terminal_does() {
 
 #[test]
 fn only_a_gentle_encoder_gives_way_to_other_work() {
-    #[cfg(target_os = "linux")]
-    let gentle = (libc::SCHED_IDLE, "idle".to_owned());
-    #[cfg(target_os = "macos")]
-    let gentle = UTILITY;
-
     let fast = Run::start(&[], "fast");
     wait_until("the fast encoders have the policy of this test", || {
         let own = policy(getpid());
@@ -388,7 +396,7 @@ fn only_a_gentle_encoder_gives_way_to_other_work() {
 
     let run = Run::start(&[], "gentle");
     wait_until("the gentle encoders give way", || {
-        run.encoders().into_iter().all(|id| policy(id) == gentle)
+        run.encoders().into_iter().all(gives_way)
     });
 }
 
