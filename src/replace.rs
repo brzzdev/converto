@@ -142,11 +142,15 @@ fn is_unsupported(error: Errno) -> bool {
     [Errno::INVAL, Errno::NOSYS, Errno::NOTSUP, Errno::OPNOTSUPP].contains(&error)
 }
 
-/// For disks that can't refuse to overwrite: creating a file can, and claims the name.
+/// For disks that can't refuse to overwrite, such as exFAT: creating a file can, and claims the
+/// name. Another program can still replace the empty file just before the move, and lose its own.
+/// Copying into it instead would avoid that, but a crash would leave a partial result in place.
 fn rename_over_placeholder(result: &Path, destination: &Path) -> io::Result<()> {
     File::create_new(destination)?;
     fs::rename(result, destination).inspect_err(|_| {
-        let _ = fs::remove_file(destination);
+        if fs::metadata(destination).is_ok_and(|placeholder| placeholder.len() == 0) {
+            let _ = fs::remove_file(destination);
+        }
     })
 }
 
