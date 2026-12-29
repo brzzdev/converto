@@ -1,9 +1,13 @@
 use std::fs;
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
 use super::files::{FLAT, Folder, text, tool};
-use super::{H264, assert_skipped, change_last_edit, frame_times, hashes, insert, probe, report};
+use super::{
+    H264, assert_skipped, change_last_edit, converto_with_tools_in, frame_times, hashes, insert,
+    installed, probe, report, tools_without_ffmpeg, write_script,
+};
 
 const MPEG2: &str = "-c:v mpeg2video -q:v 1";
 const CLIP: &str = "-f lavfi -i testsrc2=duration=1:rate=10:size=128x96";
@@ -409,6 +413,52 @@ fn streamed_subtitles_are_kept_unless_ffmpeg_cannot_tell_how_long_they_last() {
             without_length(&probe_tracks("s", "packet=duration_time", &result)),
             without_length(&lengths)
         );
+    }
+}
+
+#[test]
+fn a_result_whose_last_subtitle_is_lost_or_cut_short_fails() {
+    let folder = Folder::new();
+    let subtitles = |name: &str, last: &str| {
+        let path = folder.path(name);
+        let first = "1\n00:00:00,200 --> 00:00:00,500\nHello\n\n";
+        fs::write(&path, format!("{first}{last}")).unwrap();
+        path
+    };
+    // In an MP4, a subtitle this short would have no text.
+    let whole = subtitles("whole.srt", "2\n00:00:00,700 --> 00:00:00,900\nNo\n");
+    let original = folder.path("clip.mkv");
+    generate(
+        &format!("{CLIP} -i {} {H264} -c:s subrip", whole.display()),
+        &original,
+    );
+    let tools = tools_without_ffmpeg(&folder);
+    symlink(installed("ffprobe"), tools.join("ffprobe")).unwrap();
+
+    for damaged in [
+        subtitles("lost.srt", ""),
+        subtitles("cut-short.srt", "2\n00:00:00,700 --> 00:00:00,750\nNo\n"),
+    ] {
+        // Copies the subtitles as usual, then puts the damaged ones in their place.
+        let forgetful = format!(
+            "real={}\n\
+             case \"$*\" in *0:s*) ;; *) exec $real \"$@\";; esac\n\
+             $real \"$@\" || exit\n\
+             for result; do :; done\n\
+             $real -v error -i \"$result\" -i {} -map 0:v -map 1 -c copy -f matroska \
+             \"$result.new\" && /bin/mv \"$result.new\" \"$result\"",
+            installed("ffmpeg").display(),
+            damaged.display()
+        );
+        write_script(&tools.join("ffmpeg"), &forgetful);
+
+        let flags = ["--videos", "h265"];
+        let output = converto_with_tools_in(tools.to_str().unwrap(), &original, &flags);
+
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
+        let reason = "the result doesn't last as long";
+        assert!(text(&output.stdout).contains(reason), "{output:?}");
+        assert!(!folder.path("clip (converted).mkv").exists());
     }
 }
 
