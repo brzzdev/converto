@@ -292,7 +292,13 @@ mod tests {
         );
         for (name, outcome) in [
             ("no room", Outcome::Skipped(SkipReason::NoRoom)),
-            ("dropped", Outcome::Dropped { original_size: 10 }),
+            (
+                "dropped",
+                Outcome::Dropped {
+                    original_size: 10,
+                    result_size: None,
+                },
+            ),
             (
                 "failed",
                 Outcome::Failed(Failure::Check(FailedCheck::OriginalCutShort)),
@@ -320,7 +326,10 @@ mod tests {
         for (name, size) in [("small.jpg", 20), ("large.jpg", 100)] {
             progress.start(Kind::Image, name.into(), size, seconds(0));
         }
-        let dropped = Outcome::Dropped { original_size: 20 };
+        let dropped = Outcome::Dropped {
+            original_size: 20,
+            result_size: None,
+        };
         progress.end(Path::new("small.jpg"), &dropped, seconds(10));
         progress.start(Kind::Image, "next.jpg".into(), 20, seconds(10));
 
@@ -364,7 +373,14 @@ mod tests {
         let mut progress = Progress::new(batch, batch);
         let photo = Path::new("a.jpg");
         progress.start(Kind::Image, photo.into(), 100, seconds(0));
-        progress.end(photo, &Outcome::Dropped { original_size: 100 }, seconds(10));
+        progress.end(
+            photo,
+            &Outcome::Dropped {
+                original_size: 100,
+                result_size: None,
+            },
+            seconds(10),
+        );
         progress.start(Kind::Video, VIDEO.into(), 100, seconds(0));
 
         assert_eq!(progress.images.time_left(seconds(10)), Some(seconds(10)));

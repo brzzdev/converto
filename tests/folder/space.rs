@@ -72,10 +72,13 @@ would skip     huge.png, because there isn't enough free space to convert it
     let summary = text(&output.stdout);
     assert!(
         summary
-            .contains("Skipped, because there wasn't enough free space:\n  film.mp4\n  huge.png\n"),
+            .contains("Skipped, because there wasn't enough free space\n  film.mp4\n  huge.png\n"),
         "{summary}"
     );
-    assert!(summary.contains("1 converted, 0 left as they were, 0 failed, 2 skipped"));
+    assert!(
+        summary.contains("1  converted\n  ○      2  skipped\n"),
+        "{summary}"
+    );
     assert_eq!(tree(&folder.path("Holiday (converted)")), ["beach.jxl"]);
 }
 
@@ -101,7 +104,7 @@ fn files_that_only_fit_a_few_at_a_time_all_convert() {
 
     let output = converto(&holiday);
 
-    assert!(text(&output.stdout).contains("6 converted"), "{output:?}");
+    assert!(text(&output.stdout).contains("6  converted"), "{output:?}");
 }
 
 /// Takes up this much space on a disk image, or all of it if there's less.

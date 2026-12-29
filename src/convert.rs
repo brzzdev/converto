@@ -31,6 +31,8 @@ pub enum Outcome {
     },
     Dropped {
         original_size: u64,
+        /// Nothing if it was given up on early.
+        result_size: Option<u64>,
     },
     Failed(Failure),
     /// Left unfinished by an interruption, even if it also hit an error.
@@ -120,6 +122,7 @@ fn encode_and_check(
     else {
         return Ok(Outcome::Dropped {
             original_size: original.stamp.size,
+            result_size: Some(encoded.size),
         });
     };
 

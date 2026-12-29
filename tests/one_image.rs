@@ -1303,7 +1303,7 @@ fn a_result_that_saves_too_little_is_dropped_even_if_its_original_is_damaged() {
     let output = converto(&original);
 
     assert_eq!(output.status.code(), Some(0), "{output:?}");
-    assert!(text(&output.stdout).contains("wasn't enough smaller"));
+    assert!(text(&output.stdout).contains("photo.jpg was left as it was, because its result was "));
     assert_eq!(folder.names(), ["photo.jpg"]);
 }
 

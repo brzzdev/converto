@@ -150,7 +150,10 @@ fn a_folder_that_cannot_be_written_to_converts_into_one_beside_it_with_the_same_
     assert_eq!(notices.lines().count(), 1, "{notices}");
     let summary = text(&output.stdout);
     assert!(summary.contains("“Holiday (converted)”"), "{summary}");
-    assert!(summary.contains("2 converted, 0 left as they were, 0 failed, 0 skipped"));
+    assert!(
+        summary.ends_with("\n\n  ✓      2  converted\n"),
+        "{summary}"
+    );
     assert_eq!(
         tree(&folder.path("Holiday (converted)")),
         ["2024/June/sunset.jxl", "beach.jxl"]
@@ -197,12 +200,9 @@ fn running_again_skips_what_has_a_result_in_any_format_and_leaves_both_files_alo
 
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     let summary = text(&output.stdout);
+    assert!(summary.contains("1 already converted\n"), "{summary}");
     assert!(
-        summary.contains("1 because it's already converted"),
-        "{summary}"
-    );
-    assert!(
-        summary.contains("1 because a result with a different modification date"),
+        summary.contains("1 with a result already there that has another date\n"),
         "{summary}"
     );
     assert_eq!(tree(&results), ["2024/sunset.webp", "beach.jxl"]);
@@ -250,7 +250,7 @@ fn a_failed_file_or_an_unreadable_folder_does_not_stop_the_run() {
     assert!(notices.contains("locked.png failed: "), "{notices}");
     assert!(notices.starts_with("Found 2 images ("), "{notices}");
     assert_eq!(notices.lines().count(), 3, "{notices}");
-    assert!(summary.contains("The folder private couldn't be read"));
+    assert!(summary.contains("  private: "), "{summary}");
     assert_eq!(tree(&folder.path("Holiday (converted)")), ["beach.jxl"]);
 }
 
@@ -266,7 +266,7 @@ fn a_run_that_converts_nothing_leaves_no_folder_behind() {
     let dropped = converto(&holiday);
 
     assert_eq!(empty.status.code(), Some(0), "{empty:?}");
-    assert_eq!(text(&empty.stdout), "No images or videos here.\n");
+    assert_eq!(text(&empty.stdout), "No images or videos here\n");
     assert_eq!(dropped.status.code(), Some(0), "{dropped:?}");
     assert!(text(&dropped.stdout).contains("tiny.jpg"), "{dropped:?}");
     assert_eq!(tree(folder.0.path()), ["Holiday/tiny.jpg"]);
@@ -380,12 +380,16 @@ fn hidden_linked_and_closed_items_and_repositories_are_left_alone() {
     let summary = text(&output.stdout);
     assert!(
         summary.contains(&format!(
-            "Not opened:\n  {closed} folders that belong to an app, a disc, or a camcorder\n  \
-             2 Git repositories\n\n"
+            "
+  ✓      1  converted
+  ○      {}  folders not opened
+            {closed} belong to an app, a disc, or a camcorder
+            2 Git repositories
+",
+            closed + 2
         )),
         "{summary}"
     );
-    assert!(summary.contains("1 converted, 0 left as they were, 0 failed, 0 skipped"));
 }
 
 #[test]
@@ -506,7 +510,7 @@ fn raw_photos_and_other_unsupported_images_are_counted_whatever_they_are_called(
 
     let summary = text(&output.stdout);
     assert!(
-        summary.contains("7 because converto can't convert this kind of file"),
+        summary.contains("7 in an unsupported format\n"),
         "{summary}"
     );
 }
@@ -815,8 +819,8 @@ fn a_whole_disk_keeps_its_results_at_its_top_level_and_is_left_out_of_a_folder_a
     assert_eq!(on_stick(), ["sunset.png"]);
 
     for summary in [
-        "1 converted, 0 left as they were, 0 failed, 0 skipped",
-        "Skipped:\n  1 because it's already converted\n\n",
+        "\n\n  ✓      1  converted\n",
+        "\n\n  ○      1  skipped\n            1 already converted\n",
     ] {
         let output = converto(&stick);
         assert_eq!(output.status.code(), Some(0), "{output:?}");

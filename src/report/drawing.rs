@@ -8,8 +8,9 @@ use std::time::{Duration, Instant};
 use rustix::process::getpgrp;
 use rustix::termios::{QueueSelector, tcflush, tcgetpgrp};
 
+use super::page::{Look, NARROWEST_FOR_TWO_SIDES, Page};
 use super::progress::{ActiveFile, BatchProgress, Progress, share};
-use super::{bytes, file_name};
+use super::{bytes, file_name, grouped, length_of_time};
 use crate::convert::Stage;
 use crate::run::Event;
 use crate::scan::Kind;
@@ -19,12 +20,6 @@ use crate::terminal::{LONGEST_WAIT, Region, Size, pauses};
 const BETWEEN_FLUSHES: Duration = Duration::from_millis(100);
 const BETWEEN_FRAMES: Duration = Duration::from_millis(100);
 const MOST_FLUSHES: usize = 10;
-
-const RAIL: &str = "│";
-const RAIL_COLUMNS: usize = 3;
-const WIDEST: usize = 96;
-/// In anything narrower, what goes on the right moves to a line of its own.
-const NARROWEST_FOR_TWO_SIDES: usize = 60;
 
 #[derive(Debug)]
 pub struct Canvas {
@@ -236,11 +231,8 @@ impl Clock {
 }
 
 fn lines(progress: &Progress, now: Duration, size: Size, paint: Paint) -> Vec<String> {
-    let mut page = Page {
-        columns: size.columns.min(WIDEST).saturating_sub(RAIL_COLUMNS).max(1),
-        lines: Vec::new(),
-        paint,
-    };
+    let columns = size.columns;
+    let mut page = Page::new(Look::Terminal { columns, paint });
     page.write_heading(progress, now);
     for batch in [&progress.images, &progress.videos] {
         if batch.planned.files > 0 {
@@ -249,19 +241,10 @@ fn lines(progress: &Progress, now: Duration, size: Size, paint: Paint) -> Vec<St
     }
     page.write_hint();
 
-    let mut lines = page.lines;
-    if lines.len() >= size.rows {
-        let blank = paint.paint(Style::Grey, RAIL);
-        lines.retain(|line| *line != blank);
+    if page.lines.len() >= size.rows {
+        page.close_up();
     }
-    lines
-}
-
-struct Page {
-    /// How many there are beside the rail.
-    columns: usize,
-    lines: Vec<String>,
-    paint: Paint,
+    page.lines
 }
 
 impl Page {
@@ -292,7 +275,7 @@ impl Page {
     }
 
     fn write_batch(&mut self, batch: &BatchProgress, now: Duration) {
-        self.lines.push(self.paint.paint(Style::Grey, RAIL));
+        self.leave_a_line();
         self.write_counts(batch);
         self.write_bar(batch);
         let Some(file) = batch.active.first() else {
@@ -403,19 +386,9 @@ impl Page {
         } else {
             SHORT
         };
-        self.lines.push(self.paint.paint(Style::Grey, RAIL));
+        self.leave_a_line();
         self.lines
             .push(self.paint.paint(Style::Grey, &format!("└  {hint}")));
-    }
-
-    fn say(&mut self, text: &str) {
-        let rail = self.paint.paint(Style::Grey, RAIL);
-        self.lines.push(format!("{rail}  {text}"));
-    }
-
-    fn say_on_both_sides(&mut self, left: &str, right: &str) {
-        let between = self.columns.saturating_sub(width(left) + width(right));
-        self.say(&format!("{left}{}{right}", " ".repeat(between)));
     }
 }
 
@@ -450,33 +423,12 @@ fn clock_time(seconds: u64) -> String {
 fn time_left(time: Duration) -> String {
     const STEP: u64 = 5;
 
-    let seconds = (time.as_secs().div_ceil(STEP) * STEP).max(STEP);
-    let minutes = (time.as_secs() + 30) / 60;
-    let hours = (minutes + 30) / 60;
-    let time = if seconds < 60 {
-        format!("{seconds} s")
-    } else if minutes < 60 {
-        format!("{} min", minutes.max(1))
-    } else if minutes < 24 * 60 {
-        format!("{} h {} min", minutes / 60, minutes % 60)
-    } else {
-        let days = hours / 24;
-        let unit = if days == 1 { "day" } else { "days" };
-        format!("{days} {unit} {} h", hours % 24)
-    };
-    format!("about {time} left")
-}
-
-fn grouped(number: usize) -> String {
-    let digits = number.to_string();
-    let mut grouped = String::new();
-    for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            grouped.push(',');
-        }
-        grouped.push(digit);
-    }
-    grouped
+    let rounded = Duration::from_secs((time.as_secs().div_ceil(STEP) * STEP).max(STEP));
+    let is_short = rounded < Duration::from_mins(1);
+    format!(
+        "about {} left",
+        length_of_time(if is_short { rounded } else { time })
+    )
 }
 
 #[cfg(test)]

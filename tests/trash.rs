@@ -20,7 +20,7 @@ use converto::replace::{
     Displaced, Opened, Removal, Repair, ReplaceError, Trash, WorkFolder, WorkFolderError, checksum,
     repair_left_in, replace,
 };
-use converto::report::summarise;
+use converto::report::{Look, summarise};
 use converto::run::{Event, RunError, run};
 use converto::scan::Dimensions;
 
@@ -170,7 +170,10 @@ fn summary(events: Vec<Event>) -> String {
     }
     drop(sender);
     let mut summary = Vec::new();
-    summarise(&received, &mut summary, &mut Vec::new(), None).unwrap();
+    summarise(&received, &mut summary, &mut Vec::new(), None, || {
+        Look::Plain
+    })
+    .unwrap();
     text(&summary).to_owned()
 }
 
@@ -672,7 +675,7 @@ fn originals_are_deleted_only_where_there_is_no_trash() {
     }
     assert!(!holiday.join(".converto").exists());
     let summary = summary(events);
-    assert!(summary.contains("That space is free now."), "{summary}");
+    assert!(summary.contains("so that space is free now."), "{summary}");
 }
 
 /// Damages each result once it has been read back, without changing its size.
