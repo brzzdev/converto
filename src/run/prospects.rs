@@ -9,6 +9,7 @@ use crate::measure::Candidate;
 use crate::offer::{Found, Tally};
 use crate::plan::{Conversion, Destination, Taken};
 use crate::scan::{Kind, ScannedFile};
+use crate::threads::map_together;
 use crate::tools::ToolError;
 
 /// Where a run can put its results.
@@ -57,29 +58,38 @@ impl<'a, E: Exec> Prospects<'a, E> {
         flags: Flags,
         destinations: Vec<Destination>,
     ) -> Self {
-        let mut in_cloud = BTreeMap::new();
-        let mut find = |format| {
+        let formats = ImageFormat::OFFERED.into_iter();
+        let formats: Vec<_> = formats
+            .filter(|_| flags.include(Kind::Image))
+            .filter(|&format| flags.images.is_none_or(|chosen| chosen == format))
+            .collect();
+        let ways = formats.iter().flat_map(|&format| {
+            destinations
+                .iter()
+                .map(move |destination| (format, destination))
+        });
+        let plans = map_together(ways.collect(), planner.at_once, |(format, destination)| {
             let choices = Flags {
                 cloud: flags.cloud.or(Some(Cloud::Download)),
                 images: Some(format),
                 only: Some(Only::Images),
                 ..flags
             };
-            let mut conversions = Vec::new();
-            for destination in &destinations {
-                let plan = planner.plan(choices.settle(), destination, &Taken::default());
-                let downloads = plan.downloads.into_iter();
-                in_cloud.extend(downloads.map(|file| (file.path.clone(), file)));
-                conversions.extend(plan.conversions);
-            }
-            conversions
-        };
-        let formats = ImageFormat::OFFERED.into_iter();
-        let images = formats
-            .filter(|_| flags.include(Kind::Image))
-            .filter(|&format| flags.images.is_none_or(|chosen| chosen == format))
-            .map(|format| (format, find(format)))
+            let plan = planner.plan(choices.settle(), destination, &Taken::default());
+            (format, plan)
+        });
+        let mut images: Vec<_> = formats
+            .into_iter()
+            .map(|format| (format, Vec::new()))
             .collect();
+        let mut in_cloud = BTreeMap::new();
+        for (format, plan) in plans {
+            let downloads = plan.downloads.into_iter();
+            in_cloud.extend(downloads.map(|file| (file.path.clone(), file)));
+            let image = images.iter_mut().find(|(offered, _)| *offered == format);
+            let (_, conversions) = image.expect("only these formats were planned");
+            conversions.extend(plan.conversions);
+        }
         Self {
             destinations,
             flags,

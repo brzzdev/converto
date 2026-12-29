@@ -22,6 +22,7 @@ use crate::scan::{
     UnreadableFile, UnreadableFolder, check_results,
 };
 use crate::space::{Disk, Space};
+use crate::threads::{cores, work_together};
 use crate::tools::ToolError;
 
 mod arrivals;
@@ -818,28 +819,6 @@ fn unless_interrupted(
         ) if !matches!(cause, Interruption::Lost(_)) => outcome,
         _ => Outcome::NotReached,
     }
-}
-
-fn work_together<T: Send>(items: Vec<T>, at_once: usize, work: impl Fn(T) + Sync) {
-    let workers = at_once.min(items.len());
-    let waiting = Mutex::new(items.into_iter());
-    let next = || {
-        let mut waiting = waiting.lock().expect("taking the next one doesn't panic");
-        waiting.next()
-    };
-    thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|| {
-                while let Some(item) = next() {
-                    work(item);
-                }
-            });
-        }
-    });
-}
-
-fn cores() -> usize {
-    thread::available_parallelism().map_or(1, usize::from)
 }
 
 fn images_at_once(cores: usize) -> usize {

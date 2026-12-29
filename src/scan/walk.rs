@@ -7,7 +7,10 @@ use std::path::{Path, PathBuf};
 
 use super::closed::ClosedFolders;
 use super::{Contents, Extension, Kind, ScannedFile, Subfolders, Unread, read_file, system};
+use crate::threads::map_together;
 
+/// More make macOS slower, because they wait for each other.
+const READS_AT_ONCE: usize = 4;
 pub const RESULTS_SUFFIX: &str = " (converted)";
 /// Stands in for the name of the disk at `/`, which has none.
 const UNNAMED_DISK: &str = "Disk";
@@ -55,16 +58,16 @@ pub fn walk(
         unreadable_folders: Vec::new(),
     };
 
-    let entries = list(&scanned.path)?;
-    let mut waiting = scanned.add(&entries);
+    let mut found = Found::default();
+    found.add(&list(&scanned.path)?);
     if subfolders == Subfolders::LeftOut {
-        return Ok(scanned);
+        found.folders.clear();
     }
-    while let Some(path) = waiting.pop() {
+    while let Some(path) = found.folders.pop() {
         match enter(&path, disk, closed_folders) {
             Ok(Entered::Closed) => scanned.closed_folders += 1,
             Ok(Entered::LeftOut) => {}
-            Ok(Entered::Listed(entries)) => waiting.extend(scanned.add(&entries)),
+            Ok(Entered::Listed(entries)) => found.add(&entries),
             Ok(Entered::Repository) => scanned.repositories += 1,
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => scanned
@@ -75,28 +78,43 @@ pub fn walk(
     scanned
         .unreadable_folders
         .sort_by(|one, other| one.path.cmp(&other.path));
+    for (path, read) in map_together(found.files, READS_AT_ONCE, read) {
+        scanned.add(path, read);
+    }
     Ok(scanned)
 }
 
-impl ScannedFolder {
-    fn add(&mut self, entries: &[DirEntry]) -> Vec<PathBuf> {
-        let mut folders = Vec::new();
+/// What the folders that were entered hold, before any file is opened.
+#[derive(Default)]
+struct Found {
+    files: Vec<(PathBuf, io::Result<Metadata>)>,
+    /// Those still to be entered.
+    folders: Vec<PathBuf>,
+}
+
+impl Found {
+    fn add(&mut self, entries: &[DirEntry]) {
         for entry in entries {
             let metadata = entry.metadata();
             if is_hidden(&entry.file_name(), metadata.as_ref().ok()) {
                 continue;
             }
             match entry.file_type() {
-                Ok(kind) if kind.is_dir() => folders.push(entry.path()),
-                Ok(kind) if kind.is_file() => self.add_file(entry.path(), metadata),
+                Ok(kind) if kind.is_dir() => self.folders.push(entry.path()),
+                Ok(kind) if kind.is_file() => self.files.push((entry.path(), metadata)),
                 _ => {}
             }
         }
-        folders
     }
+}
 
-    fn add_file(&mut self, path: PathBuf, metadata: io::Result<Metadata>) {
-        let read = metadata.and_then(|metadata| read_file(path.clone(), &metadata));
+fn read((path, metadata): (PathBuf, io::Result<Metadata>)) -> (PathBuf, io::Result<ScannedFile>) {
+    let read = metadata.and_then(|metadata| read_file(path.clone(), &metadata));
+    (path, read)
+}
+
+impl ScannedFolder {
+    fn add(&mut self, path: PathBuf, read: io::Result<ScannedFile>) {
         match read {
             Ok(file) if file.contents == Contents::Unread(Unread::SeveralHardLinks) => {}
             Ok(file) => self.files.push(file),
