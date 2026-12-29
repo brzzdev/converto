@@ -10,12 +10,12 @@ use std::time::{Duration, Instant};
 
 use rustix::process::{Pid, Signal, WaitOptions, getpid, kill_process, waitpid};
 
+use super::path_with_tools_after;
+#[cfg(target_os = "macos")]
+use super::space::take_up;
 #[cfg(target_os = "macos")]
 use crate::disk::Disk;
 use crate::files::{DETAILED, Folder, text};
-use crate::path_with_tools_after;
-#[cfg(target_os = "macos")]
-use crate::space::take_up;
 use crate::videos::{CLIP, H264};
 
 const CHOICES: &str = "--images jxl --videos h265 --originals keep";

@@ -4,10 +4,10 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use super::{set_mode, tree};
 use crate::files::{DETAILED, Folder, cut_short, text};
 use crate::screen::{DOWN, ENTER, Screen};
 use crate::videos::{CLIP, H264};
-use crate::{set_mode, tree};
 
 const KEEP: &str = "--images jxl --videos h265 --originals keep";
 const TRASH: &str = "--images jxl --videos h265 --originals trash";

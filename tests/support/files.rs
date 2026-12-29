@@ -1,6 +1,8 @@
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use tempfile::TempDir;
 
@@ -8,6 +10,12 @@ use tempfile::TempDir;
 pub const DETAILED: &str = "mandelbrot=size=320x240:start_scale=0.3";
 /// A picture that shrinks most when it's encoded as lossless.
 pub const FLAT: &str = "testsrc2=size=320x240";
+
+/// A file's contents, once the first test to need it has generated it.
+type Generated = Arc<OnceLock<Vec<u8>>>;
+
+/// What every file generated so far holds, by the arguments it was generated with.
+static GENERATED: LazyLock<Mutex<HashMap<String, Generated>>> = LazyLock::new(Mutex::default);
 
 pub struct Folder(pub TempDir);
 
@@ -24,9 +32,15 @@ impl Folder {
     pub fn generate(&self, picture: &str, encoder_args: &[&str], name: &str) -> PathBuf {
         let path = self.path(name);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let mut args = vec!["-v", "error", "-f", "lavfi", "-i", picture];
+        let mut args = vec!["-y", "-v", "error", "-f", "lavfi", "-i", picture];
         args.extend(encoder_args);
-        tool("ffmpeg", &args, &path);
+        let recipe = format!("{args:?} {:?}", path.extension());
+        let made = Arc::clone(GENERATED.lock().unwrap().entry(recipe).or_default());
+        let contents = made.get_or_init(|| {
+            tool("ffmpeg", &args, &path);
+            fs::read(&path).unwrap()
+        });
+        fs::write(&path, contents).unwrap();
         path
     }
 

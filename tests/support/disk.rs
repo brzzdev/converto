@@ -1,12 +1,16 @@
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::files::text;
 
 /// One program on CI machines looks at every disk, and took 11 seconds over a test's.
 const LONGEST_WAIT: Duration = Duration::from_secs(60);
+
+/// Held while an image is created and mounted, because macOS once hung with four at once.
+static MOUNTING: Mutex<()> = Mutex::new(());
 
 /// A disk image, which macOS can create and mount without a password.
 pub struct Disk {
@@ -15,6 +19,7 @@ pub struct Disk {
 
 impl Disk {
     pub fn mount(format: &str, image: &Path, at: &Path) -> Self {
+        let _mounting = MOUNTING.lock().unwrap_or_else(PoisonError::into_inner);
         fs::create_dir_all(at).unwrap();
         create(format, image);
         let output = Command::new("diskutil")

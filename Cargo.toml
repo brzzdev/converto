@@ -2,6 +2,7 @@
 name = "converto"
 version = "0.1.0"
 edition = "2024"
+autotests = false
 categories = ["command-line-utilities", "multimedia"]
 description = "Shrink the images and videos in a folder by re-encoding them in more efficient formats"
 keywords = ["cli", "compression", "image", "transcoding", "video"]
@@ -12,6 +13,10 @@ repository = "https://github.com/brzzdev/converto"
 [lib]
 # There are no examples in the docs to test, and looking for them takes seconds.
 doctest = false
+
+[[test]]
+name = "converto"
+path = "tests/main.rs"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
