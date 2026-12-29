@@ -23,7 +23,7 @@ mod trash;
 
 pub use repair::{Repair, has_work_folder, repair_left_in};
 pub use slot::checksum;
-use slot::{Record, Slot};
+use slot::{Contents, READS, Record, Slot, kept_changing};
 pub use trash::{SystemTrash, Trash};
 
 const LOCK_NAME: &str = "lock";
@@ -205,11 +205,9 @@ impl<T: Trash> Removal<'_, T> {
     }
 
     /// Checks that an original that was moved out is safe where it went.
-    fn check_taken_out(&self, original: &Opened, moved: &Path, checksum: u64) -> io::Result<()> {
+    fn check_taken_out(&self, original: &Opened, moved: &Path) -> io::Result<()> {
         let is_unchanged = match self {
-            Self::Delete => original
-                .is_unchanged_at(moved)
-                .and_then(|is_unchanged| Ok(is_unchanged && original.checksum()? == checksum)),
+            Self::Delete => original.is_unchanged_at(moved),
             Self::Trash(_) => original.seems_unchanged_at(moved),
         };
         if !is_unchanged? {
@@ -317,8 +315,8 @@ pub fn replace(
     let original = original.as_path();
     let record = record(checked, &opened, original_checksum, destination)
         .map_err(ReplaceError::ResultNotMoved)?;
-    let placement = Placement::prepare(checked.result(), original, destination)
-        .map_err(ReplaceError::ResultNotMoved)?;
+    let placement =
+        Placement::prepare(checked, original, destination).map_err(ReplaceError::ResultNotMoved)?;
     file.slot
         .write_record(&record)
         .map_err(ReplaceError::ResultNotMoved)?;
@@ -354,21 +352,22 @@ pub fn replace(
     };
 
     let placed = removal
-        .check_taken_out(&opened, &moved, original_checksum)
+        .check_taken_out(&opened, &moved)
         .map_err(|result_error| NotPlaced {
             result: file.path().to_owned(),
             result_error,
         })
         .and_then(|()| placement.put())
-        .and_then(|()| placement.settle(&record));
+        .and_then(|()| placement.settle(Some((&opened, &moved, original_checksum))));
     match (placed, removal) {
-        (Err(not_placed), _) => {
-            let error = put_back(removal, &opened, original_checksum, moved, not_placed);
-            if let ReplaceError::ResultNotMoved(_) = error {
-                file.is_needed = write_folder_above_to_disk(original).is_err();
-            }
-            Err(error)
-        }
+        (Err(not_placed), _) => Err(put_back(
+            removal,
+            &opened,
+            original_checksum,
+            moved,
+            not_placed,
+            &mut file,
+        )),
         (Ok(()), Removal::Delete) => {
             delete_original(opened, &moved).map_err(|source| {
                 ReplaceError::Displaced(Displaced::NotDeleted {
@@ -397,6 +396,7 @@ fn put_back(
         result,
         result_error,
     }: NotPlaced,
+    file: &mut Unfinished,
 ) -> ReplaceError {
     let original = opened.path();
     // Another program can save a new version just before the move, or overwrite it in the Trash.
@@ -415,7 +415,9 @@ fn put_back(
             result_error,
         });
     }
+    let flushed = write_folder_above_to_disk(original);
     if opened.is_known_whole(original_checksum) {
+        file.is_needed = flushed.is_err();
         return ReplaceError::ResultNotMoved(result_error);
     }
     if matches!(removal, Removal::Trash(_)) && !opened.is_known_at(original) {
@@ -467,7 +469,7 @@ impl Opened {
 
     /// Finds the checksum of its contents, wherever it is now.
     pub fn checksum(&self) -> io::Result<u64> {
-        slot::checksum_of(&self.file)
+        Ok(Contents::read(&self.file)?.checksum)
     }
 
     fn is_unchanged_at(&self, path: &Path) -> io::Result<bool> {
@@ -484,8 +486,8 @@ impl Opened {
 
     /// Whether it's in its place with the contents that a checksum was found for.
     fn is_known_whole(&self, checksum: u64) -> bool {
-        matches!(self.is_unchanged(), Ok(true))
-            && self.checksum().is_ok_and(|found| found == checksum)
+        self.checksum().is_ok_and(|found| found == checksum)
+            && matches!(self.is_unchanged(), Ok(true))
     }
 
     /// Fails if it's no longer fit to be moved, whatever was true before it was converted.
@@ -672,7 +674,10 @@ fn write_folder_above_to_disk(path: &Path) -> io::Result<()> {
 /// Moves a result to its destination, creating the folders above it. Fails if anything is already
 /// there.
 pub fn put_in_place(checked: &Checked, original: &Path, destination: &Path) -> io::Result<()> {
-    let placement = Placement::prepare(checked.result(), original, destination)?;
+    let placement = Placement::prepare(checked, original, destination)?;
+    if checksum(checked.result())? != checked.result_checksum() {
+        return Err(damaged_result());
+    }
     create_folders_above(original, destination)?;
     Ok(placement.put()?)
 }
@@ -682,6 +687,7 @@ struct Placement<'a> {
     /// Written only after the move, because it can forbid moving or deleting.
     #[cfg(target_os = "macos")]
     acl: Option<Acl>,
+    checksum: u64,
     destination: &'a Path,
     opened: Opened,
     result: &'a Path,
@@ -701,26 +707,34 @@ impl From<NotPlaced> for io::Error {
 
 impl<'a> Placement<'a> {
     /// Fails if the destination is taken, unless that's by the original.
-    fn prepare(result: &'a Path, original: &Path, destination: &'a Path) -> io::Result<Self> {
+    fn prepare(checked: &'a Checked, original: &Path, destination: &'a Path) -> io::Result<Self> {
         refuse_taken(destination, original)?;
         Ok(Self {
             #[cfg(target_os = "macos")]
             acl: Acl::read(&File::open(original)?)?,
+            checksum: checked.result_checksum(),
             destination,
-            opened: Opened::new(result)?,
-            result,
+            opened: Opened::new(checked.result())?,
+            result: checked.result(),
         })
     }
 
-    /// Finds a result that has already moved.
-    fn already_put(result: &'a Path, destination: &'a Path) -> io::Result<Self> {
+    /// Finds the result that a crash left, in its place or waiting for it.
+    fn recorded(record: &'a Record, slot: &'a Slot, now_at: &Path) -> io::Result<Self> {
         Ok(Self {
             #[cfg(target_os = "macos")]
             acl: None,
-            destination,
-            opened: Opened::new(destination)?,
-            result,
+            checksum: record.result_checksum,
+            destination: &record.destination,
+            opened: Opened::new(now_at)?,
+            result: slot.result(),
         })
+    }
+
+    /// Whether the file in the result's place is the result, and still as converto left it.
+    fn is_put(&self) -> io::Result<bool> {
+        Ok(self.opened.checksum()? == self.checksum
+            && self.opened.is_unchanged_at(self.destination)?)
     }
 
     /// Moves the result. If a later step fails, the result is moved back.
@@ -745,21 +759,40 @@ impl<'a> Placement<'a> {
             .map_err(|error| self.take_back(error, rename_without_overwriting))
     }
 
-    /// Waits until the result, once moved, would survive a power cut, and checks that it's still
-    /// whole. If not, moves it back, so that its original can return.
-    fn settle(&self, record: &Record) -> Result<(), NotPlaced> {
+    /// Waits until the result, once moved, would survive a power cut. Then checks that it's still
+    /// whole, and so is its original, given where that is now and its checksum. If not, moves the
+    /// result back, so that its original can return.
+    fn settle(&self, original: Option<(&Opened, &Path, u64)>) -> Result<(), NotPlaced> {
         flush(&self.opened.file)
             .and_then(|()| write_folder_above_to_disk(self.destination))
-            .and_then(|()| {
-                // Another program can replace the result while its checksum is found.
-                let is_whole = record.has_result_at(self.destination)?
-                    && self.opened.is_unchanged_at(self.destination)?;
-                is_whole.then_some(()).ok_or_else(damaged_result)
-            })
+            .and_then(|()| self.check_both(original))
             .map_err(|error| self.take_back(error, rename_without_overwriting))
     }
 
-    /// Moves the result back out, but never a file that another program has put in its place.
+    /// Checks one copy again if it may have changed while the other was read.
+    fn check_both(&self, original: Option<(&Opened, &Path, u64)>) -> io::Result<()> {
+        for _ in 0..READS {
+            let result = Contents::read(&self.opened.file)?;
+            if result.checksum != self.checksum || !self.opened.is_unchanged_at(self.destination)? {
+                return Err(damaged_result());
+            }
+            if let Some((opened, path, checksum)) = original {
+                let contents = Contents::read(&opened.file)?;
+                if contents.checksum != checksum || !opened.seems_unchanged_at(path)? {
+                    return Err(io::Error::other("the original changed at the last moment"));
+                }
+            }
+            if result.are_still_in(&self.opened.file)?
+                && self.opened.is_unchanged_at(self.destination)?
+            {
+                return Ok(());
+            }
+        }
+        Err(kept_changing())
+    }
+
+    /// Moves the result back out, but never a file that another program has put in its place or
+    /// edited there.
     fn take_back(
         &self,
         result_error: io::Error,
@@ -771,10 +804,17 @@ impl<'a> Placement<'a> {
         };
 
         let aside = slot::aside(self.result);
-        let is_known_at = |path| matches!(self.opened.is_at(path), Ok(true));
-        if !is_known_at(self.destination) || rename(self.destination, &aside).is_err() {
+        if !matches!(self.is_put(), Ok(true)) {
+            let message = format!(
+                "{result_error}, so whatever is at {} now was left there",
+                self.destination.display()
+            );
+            return not_placed(self.destination, io::Error::other(message));
+        }
+        if rename(self.destination, &aside).is_err() {
             return not_placed(self.destination, result_error);
         }
+        let is_known_at = |path| matches!(self.opened.is_at(path), Ok(true));
         if is_known_at(&aside) {
             let result = rename(&aside, self.result).map_or(&*aside, |()| self.result);
             return not_placed(result, result_error);
@@ -1104,6 +1144,7 @@ mod tests {
             fs::write(&saved, "someone else's").unwrap();
             let placement = Placement {
                 acl: None,
+                checksum: checksum(&result).unwrap(),
                 destination: &destination,
                 opened: Opened::new(&result).unwrap(),
                 result: &result,

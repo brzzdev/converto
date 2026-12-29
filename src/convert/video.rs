@@ -71,6 +71,7 @@ fn encode_and_check(
     let efficiency = efficiency_of(track.and_then(|track| track.codec.as_deref()));
     let frame_times = timeline.frame_times;
     let picture_start = frame_times.first.abs_diff(timeline.start(&video));
+    let original_checksum = removal.map(|_| opened.checksum()).transpose()?;
     let samples = encode_samples(
         exec,
         format,
@@ -123,7 +124,6 @@ fn encode_and_check(
     let keeps_dolby_vision = !picture.is_dolby_vision
         || ffmpeg::has_dolby_vision_throughout(exec, result_container.into(), result)?;
     let attributes_copied = finish_writing(removal, &original.path, result)?;
-    let original_checksum = removal.map(|_| opened.checksum()).transpose()?;
     let checked = candidate.check_video(VideoFacts {
         attributes_copied,
         codec: format.codec(),

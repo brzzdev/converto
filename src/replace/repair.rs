@@ -26,7 +26,7 @@ pub enum Repair {
     /// A power cut left one file with two names, so that deleting either could damage the other.
     /// Everything stays where it is.
     ListedTwice {
-        /// Whether the original isn't known to be in its place or in the work folder.
+        /// Whether the original isn't known to be whole, in its place or in the work folder.
         may_be_in_trash: bool,
         original: PathBuf,
         places: [PathBuf; 2],
@@ -34,7 +34,7 @@ pub enum Repair {
     /// Everything stays where it is.
     NotMade {
         kept: Vec<PathBuf>,
-        /// Whether an original isn't known to be in its place or in the work folder.
+        /// Whether an original isn't known to be whole, in its place or in the work folder.
         may_be_in_trash: bool,
         /// Nothing if there's no telling which original it was.
         original: Option<PathBuf>,
@@ -182,7 +182,7 @@ fn repair_all(exec: &impl Exec, work_folder: &WorkFolder, on_repair: &mut impl F
         match is_slot(&entry) {
             Ok(true) => {}
             Ok(false) => {
-                on_repair(unfamiliar(entry));
+                on_repair(unfamiliar(entry, true));
                 continue;
             }
             Err(reason) => {
@@ -208,15 +208,15 @@ fn repair_all(exec: &impl Exec, work_folder: &WorkFolder, on_repair: &mut impl F
             None => {}
         }
         if is_done && !matches!(is_there(slot.path()), Ok(false)) {
-            on_repair(unfamiliar(slot.path().to_owned()));
+            on_repair(unfamiliar(slot.path().to_owned(), false));
         }
     }
 }
 
-fn unfamiliar(kept: PathBuf) -> Repair {
+fn unfamiliar(kept: PathBuf, may_be_in_trash: bool) -> Repair {
     Repair::NotMade {
         kept: vec![kept],
-        may_be_in_trash: false,
+        may_be_in_trash,
         original: None,
         reason: unfamiliar_contents(),
         result: None,
@@ -321,9 +321,11 @@ fn repair(slot: &Slot, work_folder: &Path) -> Option<Repair> {
 
 /// A record doesn't say how its original was to give up its place, so any that's missing may be there.
 fn may_be_in_trash(slot: &Slot, record: Option<&Record>) -> bool {
-    let is_in_place =
-        record.is_some_and(|record| matches!(record.has_original_at(&record.original), Ok(true)));
-    !is_in_place && !matches!(is_there(&slot.original()), Ok(true))
+    let is_whole_at =
+        |record: &Record, path: &Path| matches!(record.has_original_at(path), Ok(true));
+    !record.is_some_and(|record| {
+        is_whole_at(record, &record.original) || is_whole_at(record, &slot.original())
+    })
 }
 
 /// Finds a file that has two of the names it could be moved between. Disks such as FAT and exFAT
@@ -361,7 +363,13 @@ fn put_right(slot: &Slot, record: &Record) -> io::Result<Option<Repair>> {
         if is_there(&aside)? {
             return Err(unfamiliar_contents());
         }
-        if record.has_result_at(&record.destination)? || record.has_original_at(&record.original)? {
+        // An earlier repair may have failed to flush what it moved there.
+        if record.has_result_at(&record.destination)? {
+            write_folder_above_to_disk(&record.destination)?;
+            return Ok(None);
+        }
+        if record.has_original_at(&record.original)? {
+            write_folder_above_to_disk(&record.original)?;
             return Ok(None);
         }
         return Err(io::Error::other(
@@ -383,6 +391,9 @@ fn put_right(slot: &Slot, record: &Record) -> io::Result<Option<Repair>> {
     if has_original {
         return finish_or_put_back(slot, record).map(Some);
     }
+    if is_at(record.original_stamp, &record.original)? {
+        write_folder_above_to_disk(&record.original)?;
+    }
     if record.has_original_at(&record.original)? {
         return Ok(Some(Repair::ResultDiscarded {
             original: record.original.clone(),
@@ -396,8 +407,9 @@ fn put_right(slot: &Slot, record: &Record) -> io::Result<Option<Repair>> {
     if !record.has_result_at(slot.result())? {
         return Err(damaged_result());
     }
-    rename_without_overwriting(slot.result(), &record.destination)?;
-    write_folder_above_to_disk(&record.destination)?;
+    let placement = Placement::recorded(record, slot, slot.result())?;
+    placement.put()?;
+    placement.settle(None)?;
     Ok(Some(Repair::ResultPutInPlace {
         original: record.original.clone(),
         result: record.destination.clone(),
@@ -411,11 +423,16 @@ fn finish_or_put_back(slot: &Slot, record: &Record) -> io::Result<Repair> {
     if !record.has_original_at(&waiting)? {
         return Err(changed());
     }
-    let destination = &record.destination;
-    if is_at(record.result_stamp, destination)? && !record.has_result_at(destination)? {
-        return Err(damaged_result());
-    }
-    if put_result_in_place(slot, record).is_ok() {
+    let already_put = if is_at(record.result_stamp, &record.destination)? {
+        let placement = Placement::recorded(record, slot, &record.destination)?;
+        if !placement.is_put()? {
+            return Err(damaged_result());
+        }
+        Some(placement)
+    } else {
+        None
+    };
+    if put_result_in_place(slot, record, already_put, &original).is_ok() {
         delete_original(original, &waiting)?;
         return Ok(Repair::OriginalDeleted {
             original: record.original.clone(),
@@ -423,10 +440,10 @@ fn finish_or_put_back(slot: &Slot, record: &Record) -> io::Result<Repair> {
         });
     }
     rename_without_overwriting(&waiting, &record.original)?;
+    write_folder_above_to_disk(&record.original)?;
     if !record.has_original_at(&record.original)? {
         return Err(changed());
     }
-    write_folder_above_to_disk(&record.original)?;
     Ok(Repair::OriginalPutBack {
         original: record.original.clone(),
     })
@@ -434,22 +451,25 @@ fn finish_or_put_back(slot: &Slot, record: &Record) -> io::Result<Repair> {
 
 /// Puts a result in place while its original waits, or finishes doing so. If that fails, leaves the
 /// place free for the original where it can.
-fn put_result_in_place(slot: &Slot, record: &Record) -> io::Result<()> {
+fn put_result_in_place<'a>(
+    slot: &'a Slot,
+    record: &'a Record,
+    already_put: Option<Placement<'a>>,
+    original: &Opened,
+) -> io::Result<()> {
     let waiting = slot.original();
-    let destination = &record.destination;
-    let placement = if is_at(record.result_stamp, destination)? {
-        let placement = Placement::already_put(slot.result(), destination)?;
-        #[cfg(target_os = "macos")]
-        placement.write_acl(Acl::read(&File::open(&waiting)?)?.as_ref())?;
+    let placement = if let Some(placement) = already_put {
         placement
     } else {
         if !record.has_result_at(slot.result())? {
             return Err(damaged_result());
         }
         write_folder_to_disk(slot.path())?;
-        let placement = Placement::prepare(slot.result(), &waiting, destination)?;
+        let placement = Placement::recorded(record, slot, slot.result())?;
         placement.put()?;
         placement
     };
-    Ok(placement.settle(record)?)
+    #[cfg(target_os = "macos")]
+    placement.write_acl(Acl::read(&File::open(&waiting)?)?.as_ref())?;
+    Ok(placement.settle(Some((original, &waiting, record.original_checksum)))?)
 }

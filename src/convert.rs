@@ -92,6 +92,7 @@ fn encode_and_check(
     if let Some(reason) = reason_out_of_sight(exec, &conversion, work_folder)? {
         return Ok(Outcome::Skipped(reason));
     }
+    let original_checksum = removal.map(|_| opened.checksum()).transpose()?;
     let encoded = encode_smallest(exec, &conversion, work_folder)?;
     let is_gif_to_webp = conversion.is_gif_to_webp();
     let Conversion {
@@ -128,7 +129,6 @@ fn encode_and_check(
         | Image::WebP { .. } => true,
     };
     let attributes_copied = finish_writing(removal, &original.path, result)?;
-    let original_checksum = removal.map(|_| opened.checksum()).transpose()?;
     let facts = Facts {
         animations,
         attributes_copied,

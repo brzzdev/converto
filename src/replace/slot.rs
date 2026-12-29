@@ -2,7 +2,7 @@ use std::ffi::OsString;
 use std::fs::{self, DirBuilder, File};
 use std::io::{self, ErrorKind};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{DirBuilderExt, FileExt};
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -11,8 +11,8 @@ use rustix::fs::{CWD, RenameFlags, renameat_with};
 #[cfg(target_os = "macos")]
 use super::acl::Acl;
 use super::{
-    PRIVATE_FOLDER, create_private_file, is_unsupported, remove_placeholder, write_folder_to_disk,
-    write_to_disk,
+    Opened, PRIVATE_FOLDER, create_private_file, is_unsupported, remove_placeholder,
+    write_folder_to_disk, write_to_disk,
 };
 use crate::scan::Stamp;
 
@@ -33,6 +33,8 @@ const RECORD_SEPARATOR: u8 = 0;
 /// FAT.
 const DATE_STEPS: [i128; 3] = [10_000_000, 1_000_000_000, 2_000_000_000];
 
+/// How often to read a file that changes meanwhile.
+pub const READS: usize = 3;
 const READ_SIZE: usize = 64 * 1024;
 
 /// A folder in the work folder for one result, and for its original while the two change places.
@@ -245,16 +247,72 @@ pub fn aside(result: &Path) -> PathBuf {
 
 /// A power cut can leave a file with the right size and date but without its contents.
 fn has_whole(stamp: Stamp, expected: u64, path: &Path) -> io::Result<bool> {
-    Ok(is_at(stamp, path)? && checksum(path)? == expected)
+    if !is_at(stamp, path)? {
+        return Ok(false);
+    }
+    let opened = Opened::new(path)?;
+    // Another program can replace it while it's read.
+    Ok(opened.checksum()? == expected && opened.is_unchanged_at(path)? && is_at(stamp, path)?)
 }
 
 /// Finds the FNV-1a checksum of a file, which stays the same from one version of converto to the
 /// next.
 pub fn checksum(path: &Path) -> io::Result<u64> {
-    checksum_of(&File::open(path)?)
+    Ok(Contents::read(&File::open(path)?)?.checksum)
 }
 
-pub fn checksum_of(file: &File) -> io::Result<u64> {
+/// What a file had in it for as long as it took to read.
+#[derive(Debug)]
+pub struct Contents {
+    pub checksum: u64,
+    state: State,
+}
+
+impl Contents {
+    /// Reads a file again if it changes meanwhile, which can be only in its attributes, such as when
+    /// a program that syncs it adds one. Fails if it keeps changing.
+    pub fn read(file: &File) -> io::Result<Self> {
+        for _ in 0..READS {
+            let state = State::of(file)?;
+            let checksum = checksum_once(file)?;
+            if State::of(file)? == state {
+                return Ok(Self { checksum, state });
+            }
+        }
+        Err(kept_changing())
+    }
+
+    /// Whether nothing is known to have changed in a file since it was read.
+    pub fn are_still_in(&self, file: &File) -> io::Result<bool> {
+        Ok(State::of(file)? == self.state)
+    }
+}
+
+pub fn kept_changing() -> io::Error {
+    io::Error::other("another program kept changing it while it was checked")
+}
+
+/// What changes with any edit, even one that keeps the size and modification date. Some disks don't
+/// keep the date of the last change of any kind, and then it always looks the same.
+#[derive(Debug, Eq, PartialEq)]
+struct State {
+    changed: (i64, i64),
+    modified: (i64, i64),
+    size: u64,
+}
+
+impl State {
+    fn of(file: &File) -> io::Result<Self> {
+        let metadata = file.metadata()?;
+        Ok(Self {
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+            size: metadata.size(),
+        })
+    }
+}
+
+fn checksum_once(file: &File) -> io::Result<u64> {
     const START: u64 = 0xCBF2_9CE4_8422_2325;
     const PRIME: u64 = 0x0100_0000_01B3;
 

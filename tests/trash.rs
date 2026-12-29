@@ -530,12 +530,15 @@ fn the_trash_is_not_to_be_emptied_while_it_may_have_an_original_that_was_not_rep
     fs::write(&taken.places[RESULT], "someone else's").unwrap();
     let damaged = Crashed::leaving(Folder::new(), "photo.jpg", [Nowhere, Final]);
     blank(&damaged.places[RESULT]);
+    let replaced = Crashed::leaving(Folder::new(), "photo.jpg", [Nowhere, WorkFolder]);
+    fs::write(&replaced.waiting[ORIGINAL], "someone else's").unwrap();
 
     for (crashed, target, mode) in [
         (&taken, "Holiday/beach.png", 0o700),
         (&taken, "Holiday", 0o700),
         (&taken, "Holiday", 0o000),
         (&damaged, "Holiday", 0o700),
+        (&replaced, "Holiday", 0o700),
     ] {
         let trash = StandIn::new(crashed.folder.path("Trash"), |_| {});
         let slot = crashed.waiting[RESULT].parent().unwrap();
@@ -645,15 +648,42 @@ impl Exec for DamagesAfterChecking {
 }
 
 #[test]
-fn an_original_is_not_deleted_if_its_result_changed_after_it_was_checked() {
+fn an_original_is_not_deleted_if_it_or_its_result_changed_without_a_new_date() {
     let folder = Folder::new();
     let photo = folder.png(DETAILED, "photo.png");
     let original = fs::read(&photo).unwrap();
 
-    run_choosing(DELETE, &DamagesAfterChecking, &Absent, &photo).unwrap();
+    for choices in [DELETE, KEEP] {
+        run_choosing(choices, &DamagesAfterChecking, &Absent, &photo).unwrap();
 
-    assert_eq!(names(folder.0.path()), ["photo.png"]);
-    assert_eq!(fs::read(&photo).unwrap(), original);
+        assert_eq!(names(folder.0.path()), ["photo.png"]);
+        assert_eq!(fs::read(&photo).unwrap(), original);
+    }
+
+    let edit = MeanwhileOnce::new(|| blank(&photo));
+    run_choosing(DELETE, &edit, &Absent, &photo).unwrap();
+
+    assert_eq!(fs::read(&photo).unwrap(), vec![0; original.len()]);
+}
+
+#[test]
+fn a_repair_waits_until_what_it_moved_is_on_the_disk() {
+    use Place::{Nowhere, WorkFolder};
+
+    const NOT_READABLE: u32 = 0o300;
+    let crashed = Crashed::leaving(Folder::new(), "photo.jpg", [Nowhere, WorkFolder]);
+    let holiday = crashed.folder.path("Holiday");
+    let set_mode = |mode| fs::set_permissions(&holiday, Permissions::from_mode(mode)).unwrap();
+
+    // A folder has to be opened to be flushed.
+    set_mode(NOT_READABLE);
+    let codes = [(); 2].map(|()| crashed.next_run().status.code());
+    set_mode(0o700);
+
+    assert_eq!(codes, [Some(3); 2]);
+    let ended = crashed.next_run();
+    assert_eq!(ended.status.code(), Some(0), "{ended:?}");
+    crashed.assert_only_survivor(RESULT, "photo.jpg");
 }
 
 fn checked(result: &Path) -> Checked {
@@ -875,16 +905,19 @@ fn an_original_is_put_back_if_its_result_will_not_go_in() {
     assert_eq!(names(&folder.path("Holiday")), ["photo.jxl", "photo.png"]);
     assert_eq!(names(&trash.folder), [""; 0]);
 
-    fs::remove_file(taken).unwrap();
+    fs::remove_file(&taken).unwrap();
     let damages_the_result = StandIn::new(folder.path("Trash"), |_| {
         let left = contents(&folder.path("Holiday/.converto"));
         blank(&left.iter().find(|(path, _)| decodes(path)).unwrap().0);
     });
 
-    run_with(&Installed::default(), &damages_the_result, &photo).unwrap();
+    let events = run_with(&Installed::default(), &damages_the_result, &photo).unwrap();
 
     assert_eq!(fs::read(&photo).unwrap(), original);
-    assert_eq!(names(&folder.path("Holiday")), ["photo.png"]);
+    // It could have someone's edits by now.
+    let left_there = summary(events);
+    assert!(left_there.contains(taken.to_str().unwrap()), "{left_there}");
+    assert!(taken.exists());
 }
 
 /// Gives where the original and the result of a failed file are now.
