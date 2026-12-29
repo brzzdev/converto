@@ -175,10 +175,11 @@ struct FolderSummary<'a> {
     failed: Vec<(PathBuf, Failure)>,
     folder: &'a FoundFolder,
     lost_folder: Option<&'a Path>,
+    /// Those whose reason to be skipped is one that the user can do something about.
+    listed: BTreeMap<SkipReason, Vec<PathBuf>>,
     lost_hidden_data: usize,
-    no_room: Vec<PathBuf>,
     not_reached: usize,
-    /// Includes those there was no room for.
+    /// Includes those that are listed.
     skipped: BTreeMap<SkipReason, usize>,
     trash_risk: TrashRisk,
 }
@@ -211,9 +212,9 @@ impl<'a> FolderSummary<'a> {
             dropped: Vec::new(),
             failed: Vec::new(),
             folder,
+            listed: BTreeMap::new(),
             lost_folder,
             lost_hidden_data: 0,
-            no_room: Vec::new(),
             not_reached: 0,
             skipped: BTreeMap::new(),
             trash_risk,
@@ -255,8 +256,8 @@ impl<'a> FolderSummary<'a> {
                 Outcome::NotReached => summary.not_reached += 1,
                 Outcome::Skipped(reason) => {
                     *summary.skipped.entry(reason).or_default() += 1;
-                    if reason == SkipReason::NoRoom {
-                        summary.no_room.push(path);
+                    if title_of_skipped(reason, 1).is_some() {
+                        summary.listed.entry(reason).or_default().push(path);
                     }
                 }
             }
@@ -321,10 +322,11 @@ impl<'a> FolderSummary<'a> {
         );
         write_list(page, Some(Style::Red), title, self.explain(&self.displaced));
 
-        let rows = self.no_room.iter();
-        let rows = rows.map(|path| (self.name(path), String::new()));
-        let title = "Skipped, because there wasn't enough free space";
-        write_list(page, Some(Style::Yellow), title, rows);
+        for (&reason, paths) in &self.listed {
+            let rows = paths.iter().map(|path| (self.name(path), String::new()));
+            let title = title_of_skipped(reason, paths.len()).unwrap_or_default();
+            write_list(page, Some(Style::Yellow), title, rows);
+        }
 
         write_unreadable_folders(page, self.folder);
     }
@@ -343,7 +345,7 @@ impl<'a> FolderSummary<'a> {
             return;
         }
         page.say_at(NOTHING, Some(Style::Bold), NOTHING_SAVED);
-        if self.tried() + self.no_room.len() == 0 {
+        if self.tried() == 0 && !self.skipped.contains_key(&SkipReason::NoRoom) {
             page.say_wrapped(0, None, "There was nothing to convert.");
         }
     }
@@ -538,6 +540,22 @@ fn compare(original_size: u64, result_size: Option<u64>) -> String {
     }
 }
 
+/// Gives the title of a list of files that were skipped, for a reason whose files are listed.
+const fn title_of_skipped(reason: SkipReason, count: usize) -> Option<&'static str> {
+    match reason {
+        SkipReason::NoRoom => Some("Skipped, because there wasn't enough free space"),
+        SkipReason::ResultDiffers => Some(one_or_many(
+            count,
+            "Skipped, but its result may be out of date",
+            "Skipped, but their results may be out of date",
+        )),
+        SkipReason::ResultUnclear => {
+            Some("Skipped, because a result could be from another file with the same name and date")
+        }
+        _ => None,
+    }
+}
+
 /// Completes a sentence that starts with how many files there are.
 const fn describe_skipped(reason: SkipReason) -> &'static str {
     match reason {
@@ -611,9 +629,8 @@ const fn describe_skipped(reason: SkipReason) -> &'static str {
         }
         SkipReason::PremultipliedOpacity => "with colours already multiplied by their opacity",
         SkipReason::ProfileForJxl => "with a colour profile that macOS can't open in JPEG XL",
-        SkipReason::ResultDiffers => {
-            "with a result already there that has a different modification date"
-        }
+        SkipReason::ResultDiffers => "with a result that may be out of date, listed above",
+        SkipReason::ResultUnclear => "with a result that could be from another file, listed above",
         SkipReason::SeveralHardLinks => "with several hard links, so no space would be freed",
         SkipReason::SeveralVideoTracks => "with several video tracks",
         SkipReason::SpecialPicture => {

@@ -1064,7 +1064,11 @@ fn an_original_stays_if_the_other_half_of_its_live_photo_arrives_as_it_is_conver
         // The first look finds an ordinary video here, and then the half takes its place.
         fs::copy(&ordinary, photo.with_extension("mov")).unwrap();
 
-        for (original, other, extension) in [(&photo, &half, "mov"), (&video, &photo, "png")] {
+        for (original, other, extension) in [
+            (&photo, &half, "mov"),
+            (&photo, &half, "qt"),
+            (&video, &photo, "png"),
+        ] {
             let arrived = original.with_extension(extension);
             let arrive = MeanwhileOnce::new(|| {
                 fs::copy(other, &arrived).unwrap();

@@ -54,6 +54,12 @@ pub fn is_video(signature: &[u8]) -> bool {
     })
 }
 
+/// Whether a video is an MP4 or similar, and not a MOV.
+pub fn is_mp4(signature: &[u8]) -> bool {
+    const MOV_BRAND: &[u8] = b"qt  ";
+    signature.get(4..8) == Some(b"ftyp") && signature.get(8..12) != Some(MOV_BRAND)
+}
+
 /// Whether the last of the picture and sound is missing.
 pub fn is_cut_short(file: &mut (impl Read + Seek)) -> io::Result<bool> {
     let length = file.seek(SeekFrom::End(0))?;

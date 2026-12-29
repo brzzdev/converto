@@ -3283,7 +3283,8 @@ fn a_file_that_takes_the_results_name_is_not_overwritten() {
     assert_eq!(fs::read(&taken).unwrap(), b"someone else's");
 
     let output = converto(&original);
-    assert!(text(&output.stdout).contains("already there"));
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(folder.path("photo.png (converted).jxl").exists());
     assert_eq!(fs::read(&taken).unwrap(), b"someone else's");
 }
 

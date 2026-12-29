@@ -43,7 +43,7 @@ pub use video::{
     Frames, Hidden, MASTERING_DISPLAY, Rotation, STILL_HDR_DATA, Span, Storage, SubtitleTrack,
     Text, Timeline, Video, VideoTrack,
 };
-pub use walk::{RESULTS_SUFFIX, ScannedFolder, UnreadableFile, UnreadableFolder};
+pub use walk::{READS_AT_ONCE, RESULTS_SUFFIX, ScannedFolder, UnreadableFile, UnreadableFolder};
 
 /// Those of sound in a container that can also hold video.
 const AUDIO_EXTENSIONS: [&str; 6] = ["m4a", "m4b", "m4r", "mka", "weba", "wma"];
@@ -113,6 +113,24 @@ impl ScannedFile {
     pub fn has_unsupported_extension(&self) -> bool {
         let extension = self.path.extension();
         extension.is_some_and(|extension| is_among(extension, &UNSUPPORTED_EXTENSIONS))
+    }
+
+    /// Whether an earlier run could have converted it as this kind, even if none would now.
+    #[must_use]
+    pub fn could_have_result(&self, kind: Kind) -> bool {
+        let could_be = match self.contents {
+            Contents::Damaged | Contents::Image(_) => kind == Kind::Image,
+            Contents::Unread(_) => match self.extension {
+                Extension::Common(named) => named == kind && !self.has_unsupported_extension(),
+                Extension::Missing | Extension::Unfamiliar => true,
+            },
+            Contents::Video(_) => kind == Kind::Video,
+            Contents::AnimatedHeic
+            | Contents::Unsupported
+            | Contents::UnsupportedHeic
+            | Contents::UnsupportedImage => false,
+        };
+        could_be && self.extension != Extension::Unfamiliar
     }
 
     /// Whether it's still the file that was scanned, which takes no look inside it.
@@ -950,9 +968,38 @@ pub fn gif_metadata(path: &Path) -> io::Result<Vec<(MetadataKind, Vec<u8>)>> {
     gif::read_metadata(&mut BufReader::new(File::open(path)?))
 }
 
-/// Whether a file's contents are a photo or picture of any kind that converto knows.
-pub fn is_picture(path: &Path) -> io::Result<bool> {
-    Ok(identify(path)?.is_picture())
+/// Finds which kind of original a file could be the result of, by the format it starts as, or by its
+/// extension if reading it would download it.
+pub fn kind_of_result(path: &Path) -> io::Result<Option<Kind>> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_file() || metadata.len() == 0 || has_audio_extension(path) {
+        return Ok(None);
+    }
+    if is_only_in_cloud(&metadata) {
+        let extension = path.extension().unwrap_or_default();
+        let is_image = is_among(extension, &["jxl", "webp"]);
+        let is_video = is_among(extension, &["mkv", "mp4"]);
+        return Ok(is_image
+            .then_some(Kind::Image)
+            .or(is_video.then_some(Kind::Video)));
+    }
+    let header = read_start(&mut File::open(path)?)?;
+    if jxl::is_signature(&header) || webp::is_signature(&header) {
+        return Ok(Some(Kind::Image));
+    }
+    Ok(match container::identify(&header) {
+        Some(Container::Matroska) => Some(Kind::Video),
+        Some(Container::Mp4) if mp4::is_mp4(&header) => Some(Kind::Video),
+        _ => None,
+    })
+}
+
+fn read_start(file: &mut impl Read) -> io::Result<Vec<u8>> {
+    // Room for all of it takes a single read.
+    let mut start = Vec::with_capacity(container::HEADER_LENGTH);
+    file.take(container::HEADER_LENGTH as u64)
+        .read_to_end(&mut start)?;
+    Ok(start)
 }
 
 /// Reads a whole JPEG for anything besides its main picture and thumbnails, because its header
@@ -1151,11 +1198,7 @@ fn read_file(path: PathBuf, metadata: &Metadata) -> io::Result<ScannedFile> {
 
 pub fn identify(path: &Path) -> io::Result<Contents> {
     let mut reader = BufReader::new(File::open(path)?);
-    let mut header = Vec::new();
-    reader
-        .by_ref()
-        .take(container::HEADER_LENGTH)
-        .read_to_end(&mut header)?;
+    let header = read_start(&mut reader)?;
     reader.rewind()?;
 
     let image = if gif::is_signature(&header) {

@@ -1,19 +1,21 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::{files_in, live_photos};
 use crate::cli::{Choices, ImageFormat, VideoFormat};
 use crate::exec::Exec;
 use crate::plan::{
-    Conversion, Destination, Plan, SkipReason, Taken, kind_to_download, plan, would_read_video,
+    Around, Conversion, Destination, Namesakes, Plan, SkipReason, Taken, kind_to_download, plan,
+    would_read_video,
 };
 use crate::replace::WaitingRepair;
 use crate::scan::{
-    Container, Contents, Image, Kind, ScannedFile, Unread, Video, read_video_description,
+    Container, Contents, Image, Kind, READS_AT_ONCE, ScannedFile, Unread, Video, kind_of_result,
+    read_video_description,
 };
-use crate::threads::work_together;
+use crate::threads::{map_together, work_together};
 use crate::tools::{
     Tool, ToolError, check_installed, ffmpeg, ffprobe, heif, needed, needed_after_download,
 };
@@ -90,8 +92,11 @@ pub struct Planner<'e, 'f, E> {
     files: &'f [ScannedFile],
     /// Files that are, or could be, half of a Live Photo, and any that a waiting repair may need.
     left_alone: BTreeMap<PathBuf, SkipReason>,
+    namesakes: Arc<Namesakes>,
     /// Where a waiting repair may still put a file.
     reserved: Vec<PathBuf>,
+    /// The kind of original that each earlier result could be from, or nothing if it isn't one.
+    results: Mutex<HashMap<PathBuf, Option<Kind>>>,
     tools: &'f Toolbox<'e, E>,
     /// Folders where nothing can go, because a waiting repair may need any name in them.
     unsettled: Vec<PathBuf>,
@@ -100,14 +105,21 @@ pub struct Planner<'e, 'f, E> {
 }
 
 impl<'e, 'f, E: Exec> Planner<'e, 'f, E> {
-    pub fn new(tools: &'f Toolbox<'e, E>, files: &'f [ScannedFile], at_once: usize) -> Self {
+    pub fn new(
+        tools: &'f Toolbox<'e, E>,
+        files: &'f [ScannedFile],
+        at_once: usize,
+        namesakes: Arc<Namesakes>,
+    ) -> Self {
         let exec = tools.exec;
         Self {
             at_once,
             exec,
             files,
             left_alone: live_photos::find(exec, files, at_once),
+            namesakes,
             reserved: Vec::new(),
+            results: Mutex::default(),
             tools,
             unsettled: Vec::new(),
             videos: Mutex::default(),
@@ -153,10 +165,14 @@ impl<'e, 'f, E: Exec> Planner<'e, 'f, E> {
             let plan = plan(
                 self.files.to_vec(),
                 choices,
-                &left_alone,
                 destination,
-                taken.clone(),
+                Around {
+                    left_alone: &left_alone,
+                    namesakes: &self.namesakes,
+                    taken: taken.clone(),
+                },
                 files_in,
+                |files| self.identify_results(files),
                 |path, _| self.known_videos().get(path).cloned().flatten(),
             );
             let heics = plan.conversions.iter().filter(|heic| is_heic(heic));
@@ -173,6 +189,24 @@ impl<'e, 'f, E: Exec> Planner<'e, 'f, E> {
             // had.
             left_alone.extend(heics);
         }
+    }
+
+    /// Finds the kind of original that each file could be the result of. Leaves out any that can't be
+    /// read, which costs a conversion but never a file, because nothing is overwritten.
+    fn identify_results(&self, files: Vec<PathBuf>) -> HashMap<PathBuf, Kind> {
+        // Held while they're read, so that plans made at the same time don't read them again.
+        let known = self.results.lock();
+        let mut known = known.expect("reading a file doesn't panic");
+        let unknown = files.iter().filter(|file| !known.contains_key(*file));
+        let read = map_together(unknown.cloned().collect(), READS_AT_ONCE, |file| {
+            let kind = kind_of_result(&file).ok().flatten();
+            (file, kind)
+        });
+        known.extend(read);
+        files
+            .into_iter()
+            .filter_map(|file| known[&file].map(|kind| (file, kind)))
+            .collect()
     }
 
     /// The files that a run would read as videos.
@@ -358,7 +392,7 @@ mod tests {
                 root: folder.to_owned(),
                 waits_for: WaitsFor::Download(vec![folder.join(".converto/1-0/result")]),
             };
-            let planner = Planner::new(&tools, &files, 1).around(&[waiting]);
+            let planner = Planner::new(&tools, &files, 1, Arc::default()).around(&[waiting]);
             let plan = planner.plan(choices, destination, &Taken::default());
 
             let result = |file: &ScannedFile| {
