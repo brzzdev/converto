@@ -1,4 +1,4 @@
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirBuilder, File};
 use std::io::{self, ErrorKind};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -188,6 +188,11 @@ impl Slot {
         ] {
             let _ = fs::remove_file(self.path.join(name));
         }
+        for entry in fs::read_dir(&self.path).into_iter().flatten().flatten() {
+            if is_numbered_png(&entry.file_name()) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
         for path in [aside(&self.result), self.original()] {
             let _ = remove_placeholder(&path);
         }
@@ -197,6 +202,13 @@ impl Slot {
         }
         let _ = fs::remove_dir(&self.path);
     }
+}
+
+/// Whether `heif-dec` would give this name to one of several pictures.
+fn is_numbered_png(name: &OsStr) -> bool {
+    name.to_str()
+        .and_then(|name| name.strip_prefix("result-")?.strip_suffix(".png"))
+        .is_some_and(|number| number.parse::<usize>().is_ok())
 }
 
 /// Where an original and its result belong, and what tells each apart from any other file.
