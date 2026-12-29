@@ -98,7 +98,16 @@ jobs:
         with:
           path: ~/homebrew.tar.zst
           key: ${{ steps.homebrew.outputs.key }}
-      - run: .github/scripts/homebrew.sh install ~/homebrew.tar.zst
+      - wait: rust
+      # Before the packages are unpacked, since they replace the `zstd` that this uses.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # The runner's `rustup` is from Homebrew and uses `xz`, which is replaced while this compiles.
+      - run: dirname "$(rustup which cargo)" >> "$GITHUB_PATH"
+      - id: tools
+        run: .github/scripts/homebrew.sh install ~/homebrew.tar.zst
+        background: true
+      - run: cargo test --locked --no-run
+      - wait: tools
       # Pull requests can use what a push to `main` keeps, so only that fills the cache.
       - if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.packages.outputs.cache-hit != 'true'
         run: .github/scripts/homebrew.sh keep ~/homebrew.tar.zst
@@ -107,8 +116,6 @@ jobs:
         with:
           path: ~/homebrew.tar.zst
           key: ${{ steps.homebrew.outputs.key }}
-      - wait: rust
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test --locked
 
   test-ubuntu:
