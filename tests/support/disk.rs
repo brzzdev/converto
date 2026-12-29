@@ -28,23 +28,29 @@ impl Disk {
 }
 
 fn create(format: &str, image: &Path) {
-    let create = format!("image create blank --size 20m --fs {format} --volumeName Photos");
+    /// `EX_USAGE` in `sysexits.h`.
+    const UNKNOWN_OPTION: i32 = 64;
+
     let output = Command::new("diskutil")
-        .args(create.split(' '))
+        .args(["image", "create", "blank", "--size", "20m", "--fs", format])
+        .args(["--volumeName", "Photos"])
         .arg(image)
         .output()
         .unwrap();
-    if output.status.success() {
+    if output.status.code() == Some(UNKNOWN_OPTION) {
+        // On macOS 15, `diskutil` has no `--fs`, and `hdiutil` isn't deprecated yet.
+        let create = [
+            "create", "-size", "20m", "-fs", format, "-volname", "Photos",
+        ];
+        tool("hdiutil", &create, image);
         return;
     }
-    // `diskutil` can't choose a format on macOS 15, where `hdiutil` isn't deprecated yet.
-    let create = format!("create -quiet -size 20m -fs {format} -volname Photos");
-    tool("hdiutil", &create.split(' ').collect::<Vec<_>>(), image);
+    assert!(output.status.success(), "{output:?}");
 }
 
 impl Drop for Disk {
-    /// The folder is unmounted at once, but the disk stays busy while another program looks at it. One
-    /// on CI machines looks at every disk, and took 11 seconds over these.
+    /// A disk stays busy while another program looks at it, even once its folder is unmounted. One on
+    /// CI machines looks at every disk, and took 11 seconds over these.
     fn drop(&mut self) {
         const LONGEST_WAIT: Duration = Duration::from_secs(60);
 
