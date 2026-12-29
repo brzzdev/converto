@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{BufReader, Cursor};
+use std::io::{BufReader, Cursor, ErrorKind};
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -14,8 +14,8 @@ use crate::offer::Tally;
 use crate::plan::SkipReason;
 use crate::random::Random;
 use crate::scan::{self, Image, Unread};
-use crate::tools::ToolFailure;
-use crate::tools::sample::{Encoding, PngStdout, Sample, Sampler, Tiles};
+use crate::tools::sample::{Encoding, PngStdout, Reader, Sample, Sampler, Tiles};
+use crate::tools::{Tool, ToolFailure};
 
 /// How long to spend on an estimate that someone waits for.
 pub const LONGEST: Duration = Duration::from_secs(5);
@@ -187,7 +187,7 @@ struct Unfinished;
 
 struct Measurer<'a, E> {
     formats: &'a [ImageFormat],
-    /// Only there if some image is a HEIC.
+    /// Only there if some image is a HEIC, and it could be created.
     png_stdout: Option<PngStdout>,
     sampler: Sampler<'a, E>,
 }
@@ -206,20 +206,23 @@ impl<E: Exec> Measurer<'_, E> {
         let Ok(extra) = extra else {
             return Ok(stays_as_it_is);
         };
-        let formats = self.formats.iter().copied().filter(|format| {
-            let skipped = extra.and_then(|extra| SkipReason::for_extra(extra, *format));
-            candidate.formats.contains(format) && skipped.is_none()
-        });
+        let formats = self.formats.iter().copied();
+        let formats: Vec<_> = formats
+            .filter(|format| {
+                let skipped = extra.and_then(|extra| SkipReason::for_extra(extra, *format));
+                candidate.formats.contains(format) && skipped.is_none()
+            })
+            .collect();
         let mut subject = Subject {
             candidate,
-            formats: formats.collect(),
             measurer: self,
             pixels: Pixels::NotDecoded,
+            reader: Reader::for_formats(&candidate.image, &formats),
             seed,
             sizes: Vec::new(),
         };
         let savings = self.formats.iter().map(|format| {
-            if !subject.formats.contains(format) {
+            if !formats.contains(format) {
                 return Ok(0);
             }
             let mut smallest: Option<u64> = None;
@@ -238,10 +241,9 @@ impl<E: Exec> Measurer<'_, E> {
 /// An image that's being measured, with what's known of it so far.
 struct Subject<'a, E> {
     candidate: &'a Candidate,
-    /// The formats that would convert it.
-    formats: Vec<ImageFormat>,
     measurer: &'a Measurer<'a, E>,
     pixels: Pixels,
+    reader: Reader,
     /// Decides where its tiles are.
     seed: u64,
     /// Formats can share an encoding.
@@ -279,6 +281,15 @@ impl<E: Exec> Subject<'_, E> {
         if matches!(self.pixels, Pixels::NotDecoded) {
             self.pixels = unless_refused(self.decode())?.unwrap_or(Pixels::Refused);
         }
+        let is_webp = matches!(encoding, Encoding::Webp(_));
+        // `cwebp` reads some originals that `cjxl` refuses.
+        if is_webp && self.reader == Reader::Cjxl && matches!(self.pixels, Pixels::Refused) {
+            self.reader = Reader::Cwebp;
+            self.pixels = unless_refused(self.decode())?.unwrap_or(Pixels::Refused);
+        }
+        if !is_webp && self.reader == Reader::Cwebp {
+            return Ok(None);
+        }
         let Pixels::Decoded {
             metadata_size,
             tiles,
@@ -310,7 +321,10 @@ impl<E: Exec> Subject<'_, E> {
         let decoded;
         let (pixels, metadata_size) = if matches!(image, Image::Heic { .. }) {
             let Some(png_stdout) = png_stdout else {
-                return Ok(Pixels::Refused);
+                return Err(ToolFailure::NotRun {
+                    source: ErrorKind::NotFound.into(),
+                    tool: Tool::HeifDec,
+                });
             };
             decoded = sampler.decode_heic(path, png_stdout)?;
             let metadata_size = scan::metadata_size(&mut Cursor::new(&decoded), image);
@@ -325,7 +339,7 @@ impl<E: Exec> Subject<'_, E> {
         };
         Ok(Pixels::Decoded {
             metadata_size,
-            tiles: sampler.cut_tiles(image, pixels, &self.formats, Random(self.seed))?,
+            tiles: sampler.cut_tiles(image, pixels, self.reader, Random(self.seed))?,
         })
     }
 }

@@ -16,8 +16,7 @@ use crate::plan::becomes_webp;
 use crate::random::Random;
 use crate::scan::Image;
 
-/// Runs tools on originals and parts of them, all held in memory, so that nothing is left behind
-/// however that ends.
+/// Runs tools on originals and parts of them, with every result held in memory.
 pub struct Sampler<'a, E> {
     pub exec: &'a E,
     pub stop: &'a Stop,
@@ -36,6 +35,25 @@ impl<'a> Sample<'a> {
         match self {
             Self::InMemory(contents) => (Path::new("-"), contents),
             Self::Original(path) => (path, &[]),
+        }
+    }
+}
+
+/// What reads an original that no decoder does.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Reader {
+    Cjxl,
+    Cwebp,
+}
+
+impl Reader {
+    /// Finds one that's sure to be installed if the tools for some formats are.
+    #[must_use]
+    pub fn for_formats(image: &Image, formats: &[ImageFormat]) -> Self {
+        if formats.iter().all(|&format| becomes_webp(image, format)) {
+            Self::Cwebp
+        } else {
+            Self::Cjxl
         }
     }
 }
@@ -70,13 +88,12 @@ impl Encoding {
 }
 
 impl<E: Exec> Sampler<'_, E> {
-    /// Decodes pixels, and keeps enough of them to stand for the rest. The formats are those they're
-    /// for, whose tools are the only ones sure to be installed.
+    /// Decodes pixels, and keeps enough of them to stand for the rest.
     pub fn cut_tiles(
         &self,
         image: &Image,
         pixels: Sample<'_>,
-        formats: &[ImageFormat],
+        reader: Reader,
         random: Random,
     ) -> Result<Tiles, ToolFailure> {
         let mut cutter = Cutter::new(random);
@@ -90,7 +107,7 @@ impl<E: Exec> Sampler<'_, E> {
                 webp::decode_sample(self, pixels, on_pam)?;
                 Tool::Dwebp
             }
-            _ if formats.iter().all(|&format| becomes_webp(image, format)) => {
+            _ if reader == Reader::Cwebp => {
                 let webp = webp::encode_quickly(self, pixels)?;
                 webp::decode_sample(self, Sample::InMemory(&webp), on_pam)?;
                 Tool::Dwebp

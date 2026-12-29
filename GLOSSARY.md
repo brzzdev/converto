@@ -49,7 +49,7 @@ How much smaller than its **Original** a **Result** must be. It's higher for som
 _Avoid_: Threshold, minimum
 
 **Estimate**:
-How much an image format would save on a **Batch**, worked out before a **Run** from part of its **Originals** and given as a range.
+How much an image format would save on a **Batch**, worked out from part of its **Originals** before any is converted, and given as a range.
 _Avoid_: Prediction, forecast
 
 **Replace**:
