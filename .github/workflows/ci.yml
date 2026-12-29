@@ -47,12 +47,27 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: apt-get update
-      - run: apt-get install --yes ffmpeg libjxl-tools webp libheif-examples libheif-plugin-libde265
-      - run: apt-get install --yes gcc libheif-plugin-x265 rustup
+      - run: apt-get install --yes gcc rustup
       # Root ignores file permissions, so the tests run as an ordinary user.
       - run: |
           useradd --create-home tester
           chown --recursive tester .
+      - id: tools
+        run: |
+          apt-get install --yes ffmpeg libjxl-tools webp libheif-examples libheif-plugin-libde265
+          apt-get install --yes libheif-plugin-x265
+        background: true
+      # `rust-toolchain.toml` also lists Clippy and the other systems' targets, which only `lint` needs.
+      - run: |
+          toolchain="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+          echo "RUSTUP_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
+          runuser --user tester -- env HOME=/home/tester \
+            rustup toolchain install "$toolchain" --profile minimal --target x86_64-unknown-linux-musl
+      - run: |
+          runuser --user tester -- env HOME=/home/tester \
+            cargo test --locked --no-run --target x86_64-unknown-linux-musl
+      - wait: tools
+      - run: |
           runuser --user tester -- env HOME=/home/tester \
             cargo test --locked --target x86_64-unknown-linux-musl
 
@@ -65,6 +80,12 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: |
+          toolchain="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+          echo "RUSTUP_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
+      - id: rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+        background: true
       - id: homebrew
         run: |
           key="$(.github/scripts/homebrew.sh key)"
@@ -83,6 +104,7 @@ jobs:
         with:
           path: ~/homebrew.tar.zst
           key: ${{ steps.homebrew.outputs.key }}
+      - wait: rust
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test --locked
 
@@ -92,7 +114,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # apt gives up on a silent mirror but not on a slow one, so a slow Azure mirror is dropped for the next.
-      - run: |
+      - id: tools
+        run: |
           packages=(ffmpeg libjxl-tools webp libheif-examples libheif-plugin-libde265)
           if ! { sudo timeout 1m apt-get update &&
             sudo timeout 2m apt-get install --download-only --yes "${packages[@]}"; }; then
@@ -100,8 +123,15 @@ jobs:
             sudo apt-get update
           fi
           sudo apt-get install --yes "${packages[@]}"
-      - run: sudo apt-get install --yes libheif-plugin-x265
+          sudo apt-get install --yes libheif-plugin-x265
+        background: true
+      - run: |
+          toolchain="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+          echo "RUSTUP_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
+          rustup toolchain install "$toolchain" --profile minimal --target aarch64-unknown-linux-musl
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo test --locked --no-run --target aarch64-unknown-linux-musl
+      - wait: tools
       - run: cargo test --locked --target aarch64-unknown-linux-musl
 
   ci-passed:
