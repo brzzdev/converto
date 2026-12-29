@@ -1,6 +1,6 @@
 use std::fs::{self, FileTimes, Permissions};
 use std::io;
-use std::ops::ControlFlow;
+use std::ops::{self, ControlFlow};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -277,6 +277,24 @@ fn replace(path: &Path, old: &[u8], new: &[u8]) {
 fn grey_profile_segment() -> Vec<u8> {
     let profile = [&[0; 16], &b"GRAY"[..], &[0; 108]].concat();
     jpeg_segment(0xE2, &[b"ICC_PROFILE\0\x01\x01", &profile])
+}
+
+/// Holds an ICC profile as a PNG does, in a single block of zlib's that isn't compressed.
+fn png_profile(profile: &[u8]) -> Vec<u8> {
+    const LARGEST: u32 = 65_521;
+    let length = u16::try_from(profile.len()).unwrap();
+    let (low, high) = profile.iter().fold((1, 0), |(low, high), &byte| {
+        let low = (low + u32::from(byte)) % LARGEST;
+        (low, (high + low) % LARGEST)
+    });
+    [
+        &b"profile\0\0\x78\x01\x01"[..],
+        &length.to_le_bytes(),
+        &(!length).to_le_bytes(),
+        profile,
+        &(high << 16 | low).to_be_bytes(),
+    ]
+    .concat()
 }
 
 fn append(path: &Path, contents: &[u8]) {
@@ -1004,24 +1022,29 @@ impl Patches {
 
     /// Reads the middle of each patch from a result, which a quarter turn put from top to bottom. The
     /// levels go up to 255.
-    fn from_result(result: &Path) -> [Vec<f64>; 4] {
+    fn from_result(result: &Path, largest: u16) -> [Vec<f64>; 4] {
         const END_OF_HEADER: &[u8] = b"ENDHDR\n";
         let pam = result.with_extension("pam");
         tool("djxl", &["--quiet", result.to_str().unwrap()], &pam);
-        let bytes = fs::read(pam).unwrap();
+        let bytes = fs::read(&pam).unwrap();
+        fs::remove_file(pam).unwrap();
         let mut places = bytes.windows(END_OF_HEADER.len());
         let end = places.position(|bytes| bytes == END_OF_HEADER).unwrap();
         let (header, pixels) = bytes.split_at(end + END_OF_HEADER.len());
         let header = text(header);
         assert!(header.contains("WIDTH 64\nHEIGHT 256\n"), "{header}");
-        assert!(header.contains("MAXVAL 65535\n"), "{header}");
+        assert!(header.contains(&format!("MAXVAL {largest}\n")), "{header}");
 
         let bytes_per_pixel = pixels.len() / (4 * Self::SIDE * Self::SIDE);
         std::array::from_fn(|patch| {
             let row = patch * Self::SIDE + Self::SIDE / 2;
             let pixel = row * Self::SIDE + Self::SIDE / 2;
-            let (levels, _) = pixels[pixel * bytes_per_pixel..][..bytes_per_pixel].as_chunks();
-            let levels = levels.iter().map(|level| u16::from_be_bytes(*level));
+            let pixel = &pixels[pixel * bytes_per_pixel..][..bytes_per_pixel];
+            if largest == 255 {
+                return pixel.iter().copied().map(f64::from).collect();
+            }
+            let levels = pixel.as_chunks().0.iter();
+            let levels = levels.map(|level| u16::from_be_bytes(*level));
             levels.map(|level| f64::from(level) / 257.0).collect()
         })
     }
@@ -1094,7 +1117,10 @@ fn a_png_with_a_gamma_that_macos_misreads_looks_the_same_as_a_jpeg_xl() {
         } else {
             3
         };
-        for (number, levels) in Patches::from_result(&result).into_iter().enumerate() {
+        for (number, levels) in Patches::from_result(&result, u16::MAX)
+            .into_iter()
+            .enumerate()
+        {
             assert_eq!(levels.len(), expected_channels, "{name}");
             let is_clear = has_clear_patch && number == 0;
             if let Some(alpha) = levels.get(3) {
@@ -1118,6 +1144,124 @@ fn a_png_with_a_gamma_that_macos_misreads_looks_the_same_as_a_jpeg_xl() {
             }
         }
     }
+}
+
+/// macOS shows nothing of a grey JPEG XL with transparency.
+#[test]
+fn a_grey_png_with_transparency_becomes_a_jpeg_xl_with_colours() {
+    /// Where an ICC profile says what it's for.
+    const CLASS: ops::Range<usize> = 12..16;
+    /// As an ICC profile holds it.
+    const CURVE_OF_GAMMA_OF_HALF: &[u8] = b"para\0\0\0\0\0\0\0\0\0\x02\0\0";
+    const QUARTER_TURN: u8 = 6;
+
+    let folder = Folder::new();
+    let white = folder.generate(
+        "color=white:s=64x64,format=gray",
+        &["-frames:v", "1"],
+        "white.pgm",
+    );
+    let grey = folder.path("grey.jxl");
+    let args = ["--quiet", "-d", "0", "-x", "color_space=Gra_D65_Rel_g0.5"];
+    tool(
+        "cjxl",
+        &[&args[..], &[white.to_str().unwrap()]].concat(),
+        &grey,
+    );
+    let profile = folder.path("grey.icc");
+    let icc_out = format!("--icc_out={}", profile.display());
+    tool(
+        "djxl",
+        &["--quiet", &icc_out, grey.to_str().unwrap()],
+        &folder.path("grey.pgm"),
+    );
+    let mut profile = fs::read(profile).unwrap();
+    profile[CLASS].copy_from_slice(b"prtr");
+    let profile = png_profile(&profile);
+
+    let exif = exif(QUARTER_TURN);
+    let clear = &[0, 200][..];
+    let clear_and_deep = &[200, 200][..];
+    for (name, channels, largest, more) in [
+        ("clear level", 1, 255, Some((&b"tRNS"[..], clear))),
+        (
+            "clear level, deep",
+            1,
+            u16::MAX,
+            Some((b"tRNS", clear_and_deep)),
+        ),
+        ("deep", 2, u16::MAX, None),
+        ("plain", 2, 255, None),
+        ("profile", 2, 255, Some((b"iCCP", &profile))),
+    ] {
+        let has_clear_patch = channels == 1;
+        let patches = Patches {
+            channels,
+            largest,
+            name,
+        };
+        let mut chunks = vec![(&b"eXIf"[..], &exif[..])];
+        chunks.extend(more);
+        let png = patches.png(&folder, &chunks);
+        for format in ["jxl", "jxl-lossless"] {
+            let route = format!("{name} to {format}");
+            let output = converto_to(format, &png);
+            assert_eq!(output.status.code(), Some(0), "{route}: {output:?}");
+
+            let result = folder.path(&format!("{name} (converted).jxl"));
+            let described = Command::new("jxlinfo").arg(&result).output().unwrap();
+            let described = text(&described.stdout);
+            assert!(described.contains("RGB+Alpha"), "{route}: {described}");
+
+            if name == "profile" {
+                let profile = metadata(&result, "icc");
+                // macOS opens no picture with a printer's profile for RGB.
+                assert_eq!(&profile[CLASS], b"mntr", "{route}");
+                let mut parts = profile.windows(CURVE_OF_GAMMA_OF_HALF.len());
+                assert!(parts.any(|part| part == CURVE_OF_GAMMA_OF_HALF), "{route}");
+            }
+
+            let tolerance = if format == "jxl" { 1.0 } else { 0.0 };
+            let results = Patches::from_result(&result, largest);
+            for (number, levels) in results.into_iter().enumerate() {
+                let original = f64::from(Patches::COLOURS[number][0]);
+                let alpha = match number {
+                    _ if !has_clear_patch => Patches::ALPHAS[number],
+                    0 => 0,
+                    _ => 255,
+                };
+                assert_eq!(levels[3], f64::from(alpha), "{route}: {number} {levels:?}");
+                if alpha == 0 && format == "jxl" {
+                    continue;
+                }
+                for channel in &levels[..3] {
+                    assert!(
+                        (channel - original).abs() <= tolerance,
+                        "{route}: {number} {levels:?}"
+                    );
+                }
+            }
+            fs::remove_file(result).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_lossless_grey_jpeg_xl_with_transparency_becomes_a_lossy_one_with_colours() {
+    let folder = Folder::new();
+    let picture = format!("{DETAILED},format=rgba,colorchannelmixer=aa=0.5,format=ya8");
+    let png = folder.generate(&picture, &["-frames:v", "1"], "photo.png");
+    let original = folder.path("photo.jxl");
+    let args = ["--quiet", "-d", "0", png.to_str().unwrap()];
+    tool("cjxl", &args, &original);
+
+    let output = converto(&original);
+
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let result = folder.path("photo (converted).jxl");
+    let described = Command::new("jxlinfo").arg(result).output().unwrap();
+    let described = text(&described.stdout);
+    assert!(described.contains("RGB+Alpha"), "{described} {output:?}");
 }
 
 #[test]

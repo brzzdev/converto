@@ -215,12 +215,14 @@ struct Colours {
     /// Only on sRGB's curve.
     coordinates: Option<Coordinates>,
     features: Features,
+    is_grey_with_transparency: bool,
 }
 
 /// What a file says about its colours.
 struct Description {
     /// Only on sRGB's curve.
     coordinates: Option<Coordinates>,
+    is_grey: bool,
     loses_colours_as_webp: bool,
     /// How bright they can be.
     range: Range,
@@ -272,6 +274,7 @@ impl<'a> Bits<'a> {
             compression: Compression::Lossy,
             coordinates: Some(Coordinates::SRGB),
             features: Features::PLAIN,
+            is_grey_with_transparency: false,
         };
         let mut orientation = Orientation::UPRIGHT;
         let mut motion = Motion::Still;
@@ -308,6 +311,7 @@ impl<'a> Bits<'a> {
             compression: colours.compression,
             dimensions: stored.displayed(orientation),
             features: colours.features,
+            is_grey_with_transparency: colours.is_grey_with_transparency,
             motion,
         };
         Some((image, colours.coordinates))
@@ -361,8 +365,10 @@ impl<'a> Bits<'a> {
         let _fits_16_bit_buffers = self.flag()?;
         let extra_channels = self.one_of([(0, 0), (1, 0), (2, 4), (1, 12)])?;
         let mut extra = None;
+        let mut has_transparency = false;
         for index in 0..extra_channels {
             let ExtraChannel { bits, kind } = self.extra_channel()?;
+            has_transparency |= kind == ALPHA;
             // Other formats hold one alpha channel, no deeper than the colours.
             let is_usual_alpha = index == 0 && kind == ALPHA && bits <= bits_per_channel;
             if !is_usual_alpha {
@@ -373,6 +379,7 @@ impl<'a> Bits<'a> {
         let is_xyb = self.flag()?;
         let Description {
             coordinates,
+            is_grey,
             loses_colours_as_webp,
             range,
         } = self.description()?;
@@ -389,6 +396,7 @@ impl<'a> Bits<'a> {
                 loses_colours_as_webp,
                 range,
             },
+            is_grey_with_transparency: is_grey && has_transparency,
         })
     }
 
@@ -409,21 +417,24 @@ impl<'a> Bits<'a> {
         if all_default {
             return Some(Description {
                 coordinates: Some(Coordinates::SRGB),
+                is_grey: false,
                 loses_colours_as_webp: false,
                 range: Range::Standard,
             });
         }
         let has_profile = self.flag()?;
         let space = self.one_of(NAMED)?;
+        let is_grey = space == GREY;
         if has_profile || space == XYB {
             return Some(Description {
                 coordinates: None,
-                loses_colours_as_webp: has_profile && space == GREY,
+                is_grey,
+                loses_colours_as_webp: has_profile && is_grey,
                 range: Range::Standard,
             });
         }
         let white = self.points(NAMED_WHITES)?;
-        let primaries = if space == GREY {
+        let primaries = if is_grey {
             None
         } else {
             Some(self.points(NAMED_PRIMARIES)?)
@@ -433,6 +444,7 @@ impl<'a> Bits<'a> {
             let gamma = self.number(24)?;
             return Some(Description {
                 coordinates: None,
+                is_grey,
                 loses_colours_as_webp: gamma.abs_diff(SRGB_GAMMA) > SRGB_GAMMA / 20,
                 range: Range::Standard,
             });
@@ -442,6 +454,7 @@ impl<'a> Bits<'a> {
             coordinates: primaries
                 .filter(|_| curve == SRGB_CURVE)
                 .map(|primaries| Coordinates { primaries, white }),
+            is_grey,
             loses_colours_as_webp: curve != SRGB_CURVE,
             range: Range::of_curve(curve),
         })

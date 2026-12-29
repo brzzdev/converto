@@ -13,7 +13,7 @@ use crate::exec::{Exec, Stop};
 use crate::offer::Tally;
 use crate::plan::SkipReason;
 use crate::random::Random;
-use crate::scan::{self, Gamma, Image, Unread};
+use crate::scan::{self, Image, JxlReading, Unread};
 use crate::tools::pam::Converter;
 use crate::tools::sample::{Encoding, PngStdout, Reader, Sample, Sampler, Tiles};
 use crate::tools::{Tool, ToolFailure};
@@ -299,17 +299,17 @@ impl<E: Exec> Subject<'_, E> {
         else {
             return Ok(None);
         };
-        let gamma = match self.candidate.image {
+        let new_converter = || match self.candidate.image {
             Image::Png {
-                gamma: Gamma::Misread { gamma, .. },
+                jxl_reading: JxlReading::Misread { gamma, .. },
                 ..
-            } if !is_webp => Some(gamma),
+            } if !is_webp => Some(Converter::new(Some(gamma), Vec::new())),
+            image if !is_webp && image.is_unseen_in_jxl() => Some(Converter::new(None, Vec::new())),
             _ => None,
         };
         let mut size = 0;
         for pam in &tiles.pams {
-            let converted = gamma.map(|gamma| {
-                let mut converter = Converter::new(gamma, Vec::new());
+            let converted = new_converter().map(|mut converter| {
                 let written = converter.add(pam).and_then(|()| converter.finish());
                 let whole = written.expect("writing to memory doesn't fail");
                 whole.expect("a tile has every pixel")
