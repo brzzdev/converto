@@ -1,10 +1,9 @@
-use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard};
 
-use super::{files_in, live_photos, work_together};
+use super::{files_in, live_photos};
 use crate::cli::{Choices, ImageFormat, VideoFormat};
 use crate::exec::Exec;
 use crate::plan::{
@@ -14,6 +13,7 @@ use crate::replace::WaitingRepair;
 use crate::scan::{
     Container, Contents, Image, Kind, ScannedFile, Unread, Video, read_video_description,
 };
+use crate::threads::work_together;
 use crate::tools::{
     Tool, ToolError, check_installed, ffmpeg, ffprobe, heif, needed, needed_after_download,
 };
@@ -24,7 +24,7 @@ const HEIC_EXTENSIONS: [&str; 3] = ["heic", "heif", "hif"];
 /// Finds out what the installed tools can do, each only once.
 pub struct Toolbox<'e, E> {
     /// Whether the installed `heif-dec` can.
-    decodes_heic: OnceLock<bool>,
+    decodes_heic: Mutex<Option<bool>>,
     pub exec: &'e E,
     installed: Mutex<HashSet<Tool>>,
     writable: Mutex<HashSet<VideoFormat>>,
@@ -33,7 +33,7 @@ pub struct Toolbox<'e, E> {
 impl<'e, E: Exec> Toolbox<'e, E> {
     pub fn new(exec: &'e E) -> Self {
         Self {
-            decodes_heic: OnceLock::new(),
+            decodes_heic: Mutex::default(),
             exec,
             installed: Mutex::default(),
             writable: Mutex::default(),
@@ -59,12 +59,17 @@ impl<'e, E: Exec> Toolbox<'e, E> {
     }
 
     fn decodes_heic(&self) -> Result<bool, ToolError> {
-        if let Some(&decodes) = self.decodes_heic.get() {
+        let mut known = self
+            .decodes_heic
+            .lock()
+            .expect("a panic while checking ends the run too");
+        if let Some(decodes) = *known {
             return Ok(decodes);
         }
         self.check_installed(&[Tool::HeifDec])?;
         let decodes = heif::can_decode(self.exec)?;
-        Ok(*self.decodes_heic.get_or_init(|| decodes))
+        *known = Some(decodes);
+        Ok(decodes)
     }
 }
 
@@ -80,7 +85,7 @@ fn add<T: Eq + Hash>(known: &Mutex<HashSet<T>>, item: T) {
 
 /// Plans the same files with different choices, and finds out what each one needs only once.
 pub struct Planner<'e, 'f, E> {
-    at_once: usize,
+    pub at_once: usize,
     pub exec: &'e E,
     files: &'f [ScannedFile],
     /// Files that are, or could be, half of a Live Photo, and any that a waiting repair may need.
@@ -91,7 +96,7 @@ pub struct Planner<'e, 'f, E> {
     /// Folders where nothing can go, because a waiting repair may need any name in them.
     unsettled: Vec<PathBuf>,
     /// What each video holds, or nothing if it can't be read.
-    videos: RefCell<HashMap<PathBuf, Option<Video>>>,
+    videos: Mutex<HashMap<PathBuf, Option<Video>>>,
 }
 
 impl<'e, 'f, E: Exec> Planner<'e, 'f, E> {
@@ -105,7 +110,7 @@ impl<'e, 'f, E: Exec> Planner<'e, 'f, E> {
             reserved: Vec::new(),
             tools,
             unsettled: Vec::new(),
-            videos: RefCell::default(),
+            videos: Mutex::default(),
         }
     }
 
@@ -152,7 +157,7 @@ impl<'e, 'f, E: Exec> Planner<'e, 'f, E> {
                 destination,
                 taken.clone(),
                 files_in,
-                |path, _| self.videos.borrow().get(path).cloned().flatten(),
+                |path, _| self.known_videos().get(path).cloned().flatten(),
             );
             let heics = plan.conversions.iter().filter(|heic| is_heic(heic));
             let heics: Vec<_> = heics
@@ -191,7 +196,7 @@ impl<'e, 'f, E: Exec> Planner<'e, 'f, E> {
     /// Reads the ones that weren't read yet.
     fn read_videos(&self, files: &[&ScannedFile]) {
         let unread: Vec<_> = {
-            let known = self.videos.borrow();
+            let known = self.known_videos();
             let files = files.iter().filter_map(|file| match file.contents {
                 Contents::Video(container) => Some((file.path.clone(), container)),
                 _ => None,
@@ -208,7 +213,12 @@ impl<'e, 'f, E: Exec> Planner<'e, 'f, E> {
             read.push((path, video));
         });
         let read = read.into_inner().expect("adding to a list doesn't panic");
-        self.videos.borrow_mut().extend(read);
+        self.known_videos().extend(read);
+    }
+
+    fn known_videos(&self) -> MutexGuard<'_, HashMap<PathBuf, Option<Video>>> {
+        let known = self.videos.lock();
+        known.expect("nothing panics while holding it")
     }
 
     /// Checks every tool that some images need, and that some more would need to become a format once

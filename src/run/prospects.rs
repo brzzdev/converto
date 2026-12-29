@@ -9,6 +9,7 @@ use crate::measure::Candidate;
 use crate::offer::{Found, Tally};
 use crate::plan::{Conversion, Destination, Taken};
 use crate::scan::{Kind, ScannedFile};
+use crate::threads::map_together;
 use crate::tools::ToolError;
 
 /// Where a run can put its results.
@@ -57,29 +58,38 @@ impl<'a, E: Exec> Prospects<'a, E> {
         flags: Flags,
         destinations: Vec<Destination>,
     ) -> Self {
-        let mut in_cloud = BTreeMap::new();
-        let mut find = |format| {
+        let formats = ImageFormat::OFFERED.into_iter();
+        let formats: Vec<_> = formats
+            .filter(|_| flags.include(Kind::Image))
+            .filter(|&format| flags.images.is_none_or(|chosen| chosen == format))
+            .collect();
+        let ways = formats.iter().flat_map(|&format| {
+            destinations
+                .iter()
+                .map(move |destination| (format, destination))
+        });
+        let plans = map_together(ways.collect(), planner.at_once, |(format, destination)| {
             let choices = Flags {
                 cloud: flags.cloud.or(Some(Cloud::Download)),
                 images: Some(format),
                 only: Some(Only::Images),
                 ..flags
             };
+            let plan = planner.plan(choices.settle(), destination, &Taken::default());
+            (plan.conversions, plan.downloads)
+        });
+        let mut plans = plans.into_iter();
+        let mut in_cloud = BTreeMap::new();
+        let images = formats.into_iter().map(|format| {
             let mut conversions = Vec::new();
-            for destination in &destinations {
-                let plan = planner.plan(choices.settle(), destination, &Taken::default());
-                let downloads = plan.downloads.into_iter();
+            for (planned, downloads) in plans.by_ref().take(destinations.len()) {
+                let downloads = downloads.into_iter();
                 in_cloud.extend(downloads.map(|file| (file.path.clone(), file)));
-                conversions.extend(plan.conversions);
+                conversions.extend(planned);
             }
-            conversions
-        };
-        let formats = ImageFormat::OFFERED.into_iter();
-        let images = formats
-            .filter(|_| flags.include(Kind::Image))
-            .filter(|&format| flags.images.is_none_or(|chosen| chosen == format))
-            .map(|format| (format, find(format)))
-            .collect();
+            (format, conversions)
+        });
+        let images = images.collect();
         Self {
             destinations,
             flags,

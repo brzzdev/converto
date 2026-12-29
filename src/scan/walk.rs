@@ -7,7 +7,10 @@ use std::path::{Path, PathBuf};
 
 use super::closed::ClosedFolders;
 use super::{Contents, Extension, Kind, ScannedFile, Subfolders, Unread, read_file, system};
+use crate::threads::map_together;
 
+/// More make macOS slower, because they wait for each other.
+const READS_AT_ONCE: usize = 4;
 pub const RESULTS_SUFFIX: &str = " (converted)";
 /// Stands in for the name of the disk at `/`, which has none.
 const UNNAMED_DISK: &str = "Disk";
@@ -81,23 +84,18 @@ pub fn walk(
 impl ScannedFolder {
     fn add(&mut self, entries: &[DirEntry]) -> Vec<PathBuf> {
         let mut folders = Vec::new();
-        for entry in entries {
-            let metadata = entry.metadata();
-            if is_hidden(&entry.file_name(), metadata.as_ref().ok()) {
-                continue;
-            }
-            match entry.file_type() {
-                Ok(kind) if kind.is_dir() => folders.push(entry.path()),
-                Ok(kind) if kind.is_file() => self.add_file(entry.path(), metadata),
-                _ => {}
+        let found = map_together(entries.iter().collect(), READS_AT_ONCE, look_at);
+        for found in found.into_iter().flatten() {
+            match found {
+                Found::File(path, file) => self.add_file(path, file),
+                Found::Folder(path) => folders.push(path),
             }
         }
         folders
     }
 
-    fn add_file(&mut self, path: PathBuf, metadata: io::Result<Metadata>) {
-        let read = metadata.and_then(|metadata| read_file(path.clone(), &metadata));
-        match read {
+    fn add_file(&mut self, path: PathBuf, file: io::Result<ScannedFile>) {
+        match file {
             Ok(file) if file.contents == Contents::Unread(Unread::SeveralHardLinks) => {}
             Ok(file) => self.files.push(file),
             Err(error) if error.kind() == ErrorKind::NotFound => {}
@@ -108,6 +106,28 @@ impl ScannedFolder {
                 }
             }
         }
+    }
+}
+
+enum Found {
+    File(PathBuf, io::Result<ScannedFile>),
+    Folder(PathBuf),
+}
+
+/// Reads it if it's a file. Gives nothing for whatever a run leaves alone.
+fn look_at(entry: &DirEntry) -> Option<Found> {
+    let metadata = entry.metadata();
+    if is_hidden(&entry.file_name(), metadata.as_ref().ok()) {
+        return None;
+    }
+    let path = entry.path();
+    match entry.file_type() {
+        Ok(kind) if kind.is_dir() => Some(Found::Folder(path)),
+        Ok(kind) if kind.is_file() => {
+            let file = metadata.and_then(|metadata| read_file(path.clone(), &metadata));
+            Some(Found::File(path, file))
+        }
+        _ => None,
     }
 }
 

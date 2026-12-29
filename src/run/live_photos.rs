@@ -6,10 +6,10 @@ use std::sync::Mutex;
 
 use unicode_normalization::UnicodeNormalization;
 
-use super::work_together;
 use crate::exec::Exec;
 use crate::plan::SkipReason;
 use crate::scan::{self, Container, Contents, Extension, Kind, ScannedFile, Unread};
+use crate::threads::work_together;
 use crate::tools::live_photo::{CONTENT_IDENTIFIER, is_half};
 
 /// What `icloudpd`, which downloads from iCloud Photos, adds to the name of a HEIC's video.
