@@ -1,0 +1,137 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    needs: ci
+    strategy:
+      matrix:
+        include:
+          - os: macos-26
+            target: aarch64-apple-darwin
+          - os: ubuntu-26.04-arm
+            target: aarch64-unknown-linux-musl
+          - os: ubuntu-26.04
+            target: x86_64-unknown-linux-musl
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      NAME: converto-${{ matrix.target }}
+      PROGRAM: target/${{ matrix.target }}/release/converto
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: cargo build --locked --release --target ${{ matrix.target }}
+      - name: Sign
+        if: runner.os == 'macOS'
+        env:
+          CERTIFICATE_P12: ${{ secrets.DEVELOPER_ID_CERTIFICATE_P12 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.DEVELOPER_ID_CERTIFICATE_PASSWORD }}
+        run: |
+          certificate="$RUNNER_TEMP/certificate.p12"
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          base64 --decode <<< "$CERTIFICATE_P12" > "$certificate"
+          security create-keychain -p "" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "" "$keychain"
+          security import "$certificate" -k "$keychain" -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          # Its output names the certificate's owner.
+          security set-key-partition-list -S apple-tool:,apple: -s -k "" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" login.keychain-db
+          codesign --sign "Developer ID Application" --identifier com.brzzdev.converto \
+            --options runtime --timestamp "$PROGRAM"
+      - name: Notarise
+        if: runner.os == 'macOS'
+        env:
+          API_KEY: ${{ secrets.APP_STORE_CONNECT_API_KEY }}
+          API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          API_KEY_ISSUER: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+        run: |
+          key="$RUNNER_TEMP/key.p8"
+          echo "$API_KEY" > "$key"
+          account=(--key "$key" --key-id "$API_KEY_ID" --issuer "$API_KEY_ISSUER")
+          ditto -c -k "$PROGRAM" "$RUNNER_TEMP/converto.zip"
+          result="$(xcrun notarytool submit "$RUNNER_TEMP/converto.zip" "${account[@]}" --wait --output-format json)"
+          echo "$result"
+          if [ "$(jq --raw-output .status <<< "$result")" != Accepted ]; then
+            xcrun notarytool log "$(jq --raw-output .id <<< "$result")" "${account[@]}"
+            exit 1
+          fi
+      - run: |
+          mkdir "$NAME"
+          cp -R "$PROGRAM" LICENSE completions "$NAME"
+          tar -czf "$NAME.tar.gz" "$NAME"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.NAME }}
+          path: ${{ env.NAME }}.tar.gz
+
+  try:
+    name: try (${{ matrix.target }})
+    needs: build
+    strategy:
+      matrix:
+        include:
+          # The oldest macOS that converto supports.
+          - os: macos-15
+            target: aarch64-apple-darwin
+            tools: brew install ffmpeg jpeg-xl libheif webp
+          - os: ubuntu-26.04-arm
+            target: aarch64-unknown-linux-musl
+            tools: &apt >-
+              sudo apt-get update &&
+              sudo apt-get install --yes ffmpeg libjxl-tools webp libheif-examples libheif-plugin-libde265
+          - os: ubuntu-26.04
+            target: x86_64-unknown-linux-musl
+            tools: *apt
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      NAME: converto-${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ env.NAME }}
+      - run: ${{ matrix.tools }}
+      - run: tar -xzf "$NAME.tar.gz"
+      - if: runner.os == 'macOS'
+        run: codesign --verify --strict --check-notarization --test-requirement "=notarized" "$NAME/converto"
+      - run: .github/scripts/try.sh "$NAME/converto" "${GITHUB_REF_NAME#v}"
+      - run: diff -r completions "$NAME/completions"
+
+  homebrew:
+    needs: build
+    uses: ./.github/workflows/homebrew.yml
+    with:
+      unpublished-tag: ${{ github.ref_name }}
+    secrets:
+      HOMEBREW_TAP_DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+
+  draft:
+    needs: [homebrew, try]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          merge-multiple: true
+          pattern: converto-*
+      # A prerelease, such as `v0.1.0-test.1`, never becomes the latest release or reaches Homebrew.
+      - env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          PRERELEASE: ${{ contains(github.ref_name, '-') }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" converto-*.tar.gz --draft --generate-notes \
+            --prerelease="$PRERELEASE" --title "$GITHUB_REF_NAME" --verify-tag
