@@ -33,19 +33,22 @@ pub fn reset_orientation(tiff: &mut [u8]) {
 /// Whether any EXIF data in a photo of any format has the identifier of a Live Photo, which Apple
 /// keeps among details of its own.
 pub fn names_live_photo(photo: &[u8]) -> bool {
-    const CONTENT_IDENTIFIER: [u8; 2] = [0x00, 0x11];
-    const START: &[u8] = b"Apple iOS\0\0\x01MM";
+    const CONTENT_IDENTIFIER: u16 = 0x0011;
+    const START: &[u8] = b"Apple iOS\0\0\x01";
     photo
         .windows(START.len())
         .enumerate()
         .filter(|(_, bytes)| *bytes == START)
-        .filter_map(|(start, _)| photo[start + START.len()..].split_first_chunk())
-        .any(|(count, entries)| {
-            let (entries, _) = entries.as_chunks::<ENTRY_LENGTH>();
-            entries
-                .iter()
-                .take(u16::from_be_bytes(*count).into())
-                .any(|entry| entry.starts_with(&CONTENT_IDENTIFIER))
+        .any(|(start, _)| {
+            let (order, details) = match photo[start + START.len()..].split_first_chunk() {
+                Some((b"II", details)) => (ByteOrder::Little, details),
+                Some((b"MM", details)) => (ByteOrder::Big, details),
+                _ => return false,
+            };
+            let count = order.read_u16(details, 0).unwrap_or_default();
+            (0..usize::from(count))
+                .map(|index| 2 + index * ENTRY_LENGTH)
+                .any(|entry| order.read_u16(details, entry) == Some(CONTENT_IDENTIFIER))
         })
 }
 

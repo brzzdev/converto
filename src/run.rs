@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -133,8 +132,7 @@ pub fn run(
     check_results(&folders, home)?;
 
     let cores = thread::available_parallelism().map_or(1, usize::from);
-    let (live_photos, first_look) = live_photos::find(exec, &files, cores);
-    let plan = plan_around_tools(exec, &files, choices, live_photos, &destination)?;
+    let plan = plan_around_tools(exec, &files, choices, &destination, cores)?;
     found.extend(plan.skipped.into_iter().map(|(path, reason)| Event::Ended {
         outcome: Outcome::Skipped(reason),
         path,
@@ -156,7 +154,7 @@ pub fn run(
     }
     let work_folder = WorkFolder::open(destination.folder(), destination.originals())?;
     found.into_iter().for_each(send);
-    let reason_since = |original: &ScannedFile| first_look.reason_since(exec, original);
+    let reason_since = |original: &ScannedFile| live_photos::find_beside(exec, original);
     thread::scope(|scope| {
         scope.spawn(|| {
             for conversion in plan.video_conversions {
@@ -205,14 +203,15 @@ fn check_can_go_to(trash: &impl Trash, originals: &Path) -> Result<(), RunError>
     Ok(())
 }
 
-/// Plans every file, leaving out whatever the installed tools can't read.
+/// Plans every file, leaving out Live Photos and whatever the installed tools can't read.
 fn plan_around_tools(
     exec: &impl Exec,
     files: &[ScannedFile],
     choices: Choices,
-    mut left_alone: BTreeMap<PathBuf, SkipReason>,
     destination: &Destination,
+    cores: usize,
 ) -> Result<Plan, RunError> {
+    let mut left_alone = live_photos::find(exec, files, cores);
     let mut others = files
         .iter()
         .filter(|file| !left_alone.contains_key(&file.path));

@@ -22,42 +22,22 @@ struct Namesakes {
     photos: HashSet<PathBuf>,
 }
 
-/// What was beside the scanned files when they were first looked through for Live Photos.
-#[derive(Default)]
-pub struct FirstLook(HashSet<PathBuf>);
-
-impl FirstLook {
-    /// Looks again for the other half of a file, among only what has arrived since.
-    pub fn reason_since(&self, exec: &impl Exec, file: &ScannedFile) -> Option<SkipReason> {
-        let Ok(mut listed) = list(folder_of(file)) else {
-            return Some(SkipReason::PossibleLivePhotoUnread);
-        };
-        listed.retain(|path| !self.0.contains(path));
-        find_pairs(&listed, &[file])
-            .iter()
-            .filter_map(|pair| reason_to_leave_alone(exec, pair))
-            .min()
-    }
-}
-
 /// Finds which files are, or could be, half of a Live Photo, going by every file beside them and not
 /// only those that were scanned.
 pub fn find(
     exec: &impl Exec,
     files: &[ScannedFile],
     at_once: usize,
-) -> (BTreeMap<PathBuf, SkipReason>, FirstLook) {
+) -> BTreeMap<PathBuf, SkipReason> {
     let mut folders: HashMap<&Path, Vec<&ScannedFile>> = HashMap::new();
     for file in files {
         folders.entry(folder_of(file)).or_default().push(file);
     }
-    let mut first_look = FirstLook::default();
     let mut halves = BTreeMap::new();
     let mut pairs = Vec::new();
     for (folder, files) in folders {
-        if let Ok(listed) = list(folder) {
+        if let Ok(listed) = list(folder, |_| true) {
             pairs.extend(find_pairs(&listed, &files));
-            first_look.0.extend(listed);
             continue;
         }
         halves.extend(
@@ -81,8 +61,30 @@ pub fn find(
             .expect("adding to a map doesn't panic")
             .extend(pair.map(|half| (half, reason)));
     });
-    let halves = halves.into_inner().expect("adding to a map doesn't panic");
-    (halves, first_look)
+    halves.into_inner().expect("adding to a map doesn't panic")
+}
+
+/// Looks again beside one file, whose other half may have arrived since.
+pub fn find_beside(exec: &impl Exec, file: &ScannedFile) -> Option<SkipReason> {
+    let name_of_file = name(&file.path);
+    let name_of_file = without_suffix(&name_of_file);
+    let shares_name = |path: &Path| without_suffix(&name(path)) == name_of_file;
+    let mut looked_at = Vec::new();
+    loop {
+        let Ok(mut listed) = list(folder_of(file), shares_name) else {
+            return Some(SkipReason::PossibleLivePhotoUnread);
+        };
+        listed.sort_unstable();
+        let reason = find_pairs(&listed, &[file])
+            .iter()
+            .filter_map(|pair| reason_to_leave_alone(exec, pair))
+            .min();
+        // An original with the same name can go to the Trash while it's being read here.
+        if reason != Some(SkipReason::PossibleLivePhotoUnread) || listed == looked_at {
+            return reason;
+        }
+        looked_at = listed;
+    }
 }
 
 fn folder_of(file: &ScannedFile) -> &Path {
@@ -134,14 +136,24 @@ fn find_pairs(listed: &[PathBuf], files: &[&ScannedFile]) -> Vec<Namesakes> {
 /// Gives a name without its extension, in one case and form of Unicode.
 fn name(path: &Path) -> String {
     let name = path.file_stem().unwrap_or_default().to_string_lossy();
+    if name.is_ascii() {
+        return name.to_ascii_uppercase();
+    }
     // Unlike lowercase, uppercase is the same for every form of a letter, such as a Greek sigma.
     name.to_uppercase().nfc().collect()
 }
 
-fn list(folder: &Path) -> io::Result<Vec<PathBuf>> {
+fn without_suffix(name: &str) -> &str {
+    name.strip_suffix(ICLOUDPD_SUFFIX).unwrap_or(name)
+}
+
+fn list(folder: &Path, is_wanted: impl Fn(&Path) -> bool) -> io::Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     for entry in fs::read_dir(folder)? {
         let entry = entry?;
+        if !is_wanted(Path::new(&entry.file_name())) {
+            continue;
+        }
         let kind = entry.file_type()?;
         // Opening a pipe would wait for ever.
         if kind.is_file() || (kind.is_symlink() && entry.path().is_file()) {
@@ -185,17 +197,24 @@ fn reason_to_leave_alone(exec: &impl Exec, pair: &Namesakes) -> Option<SkipReaso
     }
     pair.movies
         .iter()
-        .filter(|movie| {
-            // Apple writes only MOVs, which programs rename or rewrite as an MP4.
-            !matches!(scan::container(movie), Ok(Some(container)) if container != Container::Mp4)
-        })
-        .filter_map(|movie| match is_half(exec, movie) {
-            Ok(Some(true)) => Some(SkipReason::LivePhoto),
-            Ok(Some(false)) if scan::mov_lacks(movie, CONTENT_IDENTIFIER).unwrap_or_default() => {
-                None
-            }
-            Ok(None) => Some(SkipReason::PossibleLivePhotoWithoutFfprobe),
-            Ok(Some(false)) | Err(_) => Some(SkipReason::PossibleLivePhotoUnread),
-        })
+        .filter_map(|movie| reason_in_movie(exec, movie))
         .min()
+}
+
+fn reason_in_movie(exec: &impl Exec, movie: &Path) -> Option<SkipReason> {
+    let container = match scan::identify(movie) {
+        Ok(Contents::Video(container)) => container,
+        Ok(_) => Container::Mp4,
+        Err(_) => return Some(SkipReason::PossibleLivePhotoUnread),
+    };
+    let lacks_identifier = || {
+        container != Container::Mp4
+            || scan::mov_lacks(movie, CONTENT_IDENTIFIER).unwrap_or_default()
+    };
+    match is_half(exec, container, movie) {
+        Ok(Some(true)) => Some(SkipReason::LivePhoto),
+        Ok(Some(false)) if lacks_identifier() => None,
+        Ok(None) => Some(SkipReason::PossibleLivePhotoWithoutFfprobe),
+        Ok(Some(false)) | Err(_) => Some(SkipReason::PossibleLivePhotoUnread),
+    }
 }

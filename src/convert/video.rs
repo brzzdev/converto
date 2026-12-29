@@ -4,7 +4,10 @@ use std::path::Path;
 use std::time::Duration;
 
 use super::tags::add_details;
-use super::{Failure, Outcome, SideEffects, finish_writing, open_original, put_in_place};
+use super::{
+    Failure, Outcome, SideEffects, finish_writing, open_original, put_in_place,
+    skipped_unless_interrupted,
+};
 use crate::check::{Candidate, Efficiency, FailedCheck, SampleSizes, VideoFacts};
 use crate::cli::VideoFormat;
 use crate::exec::Exec;
@@ -133,7 +136,7 @@ fn encode_and_check(
     })?;
 
     if let Some(reason) = trash.and_then(|_| reason_since(&original)) {
-        return Ok(Outcome::Skipped(reason));
+        return Ok(skipped_unless_interrupted(exec, reason));
     }
     put_in_place(
         exec,

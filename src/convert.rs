@@ -138,7 +138,7 @@ fn encode_and_check(
     let checked = candidate.check(facts)?;
 
     if let Some(reason) = trash.and_then(|_| reason_since(&original)) {
-        return Ok(Outcome::Skipped(reason));
+        return Ok(skipped_unless_interrupted(exec, reason));
     }
     put_in_place(
         exec,
@@ -177,6 +177,14 @@ fn finish_writing(
         replace::write_to_disk(result)?;
     }
     Ok(attributes_copied)
+}
+
+/// An interruption can stop the tool that was looking for the reason.
+fn skipped_unless_interrupted(exec: &impl Exec, reason: SkipReason) -> Outcome {
+    if exec.interruption().is_some() {
+        return Outcome::NotReached;
+    }
+    Outcome::Skipped(reason)
 }
 
 /// Puts a result in the place its original leaves for the Trash, or else beside or apart from it.

@@ -548,6 +548,7 @@ fn both_halves_of_a_live_photo_are_left_alone_whatever_the_run_converts() {
     live_photo(&folder, "Trip/IMG_6.png", "Trip/IMG_6.MP4", identifier);
     live_photo_video(&folder, "Trip/IMG_7.mp4", None);
     name_live_photo(&folder.jpeg("2", "Trip/IMG_7.jpg"), IDENTIFIER);
+    live_photo(&folder, "Trip/IMG_8.png", "Trip/IMG_8.mkv", identifier);
     live_photo(&folder, "Trip/IMG_21.png", "Trip/IMG_21.mp4", None);
     live_photo(&folder, "Trip/IMG_22.png", "Trip/IMG_22.mkv", None);
     let trip = folder.path("Trip");
@@ -584,7 +585,14 @@ fn both_halves_of_a_live_photo_are_left_alone_whatever_the_run_converts() {
     }
     assert_eq!(tree(&trip), names);
     let results = tree(&folder.path("Trip (converted)"));
-    for result in ["IMG_2.jxl", "IMG_21.jxl", "IMG_22.jxl"] {
+    for result in [
+        "IMG_2.jxl",
+        "IMG_2.mp4",
+        "IMG_21.jxl",
+        "IMG_21.mp4",
+        "IMG_22.jxl",
+        "IMG_22.mkv",
+    ] {
         assert!(results.contains(&result.to_owned()), "{results:?}");
     }
     assert!(
