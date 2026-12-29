@@ -311,12 +311,13 @@ fn convert_if_possible(
     if stop_if(location.is_lost()).is_some() {
         return Outcome::NotReached;
     }
-    let Some(_space) = space.set_aside(space_needed) else {
-        return Outcome::Skipped(SkipReason::NoRoom);
+    let outcome = match space.set_aside(space_needed) {
+        Some(_set_aside) => convert(),
+        None => Outcome::Skipped(SkipReason::NoRoom),
     };
-    let outcome = convert();
     let interruption = match &outcome {
-        Outcome::Skipped(_) => return outcome,
+        // A lost disk can look like a reason to skip a file.
+        Outcome::Skipped(_) if !location.is_lost() => return outcome,
         Outcome::Converted { .. }
         | Outcome::Failed(Failure::NotReplaced(ReplaceError::Displaced(_))) => {
             // A single file is out of its place even if its disk is still there.

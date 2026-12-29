@@ -417,10 +417,10 @@ impl Dimensions {
 pub struct Orientation(u8);
 
 impl Orientation {
-    const QUARTER_TURN: Self = Self(6);
+    pub(crate) const QUARTER_TURN: Self = Self(6);
     pub const UPRIGHT: Self = Self(1);
 
-    pub(crate) fn from_tag(tag: u32) -> Option<Self> {
+    fn from_tag(tag: u32) -> Option<Self> {
         let number = u8::try_from(tag).ok()?;
         matches!(number, 1..=8).then_some(Self(number))
     }

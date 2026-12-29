@@ -44,8 +44,8 @@ impl Conversion {
         matches!(self.image, Image::Gif { .. }) && self.becomes_webp()
     }
 
-    /// How much space to have free before starting: enough for a result as large as the original,
-    /// and for its decoded copies.
+    /// How much space to have free before starting. A result can be larger than its original, but
+    /// hardly ever larger than a decoded copy.
     #[must_use]
     pub fn space_needed(&self) -> u64 {
         self.image
@@ -54,18 +54,9 @@ impl Conversion {
             .saturating_add(self.original.stamp.size)
     }
 
-    /// How many decoded copies are on the disk at once.
+    /// How many decoded copies to have room for, whether or not any are made.
     fn decoded_copies(&self) -> u64 {
         match (self.format, self.image) {
-            (_, Image::Heic { .. } | Image::JpegXl { .. })
-            | (
-                ImageFormat::Jxl | ImageFormat::JxlLossless,
-                Image::Png {
-                    is_srgb_by_gamma: true,
-                    ..
-                }
-                | Image::WebP { .. },
-            ) => 1,
             // One as it's stored, and one the right way up.
             (
                 ImageFormat::Webp,
@@ -73,7 +64,7 @@ impl Conversion {
                 | Image::Png { orientation, .. }
                 | Image::WebP { orientation, .. },
             ) if orientation != Orientation::UPRIGHT => 2,
-            _ => 0,
+            _ => 1,
         }
     }
 }
@@ -703,7 +694,7 @@ mod tests {
     }
 
     #[test]
-    fn an_image_needs_room_for_its_result_and_for_any_decoded_copies() {
+    fn an_image_needs_room_for_decoded_copies_as_well_as_its_own_size() {
         const ORIGINAL: u64 = 1_000;
         const PIXELS: u64 = 40 * 30;
         let dimensions = Dimensions {
@@ -727,11 +718,11 @@ mod tests {
             has_exif: false,
             has_xmp: false,
         };
-        let sideways = Orientation::from_tag(6).unwrap();
+        let sideways = Orientation::QUARTER_TURN;
 
         for (image, format, copies) in [
-            (png(Orientation::UPRIGHT), ImageFormat::Webp, 0),
-            (png(sideways), ImageFormat::Jxl, 0),
+            (png(Orientation::UPRIGHT), ImageFormat::Webp, PIXELS * 4),
+            (png(sideways), ImageFormat::Jxl, PIXELS * 4),
             (png(sideways), ImageFormat::Webp, 2 * PIXELS * 4),
             (heic(8), ImageFormat::Jxl, PIXELS * 4),
             (heic(10), ImageFormat::Jxl, PIXELS * 4 * 2),

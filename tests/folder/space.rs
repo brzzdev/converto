@@ -63,19 +63,20 @@ fn files_that_do_not_fit_on_the_disk_are_skipped_by_name_and_the_rest_convert() 
 #[cfg(target_os = "macos")]
 #[test]
 fn files_that_only_fit_a_few_at_a_time_all_convert() {
+    const DECODED: u64 = 800 * 600 * 4;
     const PHOTOS: u64 = 6;
     let stick = Folder::new();
     let holiday = stick.path("Holiday");
     let _disk = Disk::mount("APFS", &stick.path("stick.dmg"), &holiday);
-    let first = stick.png("mandelbrot=size=1280x960:start_scale=0.3", "Holiday/0.png");
+    let first = stick.png("mandelbrot=size=800x600:start_scale=0.3", "Holiday/0.png");
     for number in 1..PHOTOS {
         fs::copy(&first, holiday.join(format!("{number}.png"))).unwrap();
     }
-    let size = fs::metadata(&first).unwrap().len();
+    let needed = fs::metadata(&first).unwrap().len() + DECODED;
     // Their results are far smaller, so they all fit in the end.
     let disk = converto::space::Disk::around(&holiday).unwrap();
     take_up(
-        disk.free - disk.size / 20 - size * 5 / 2,
+        disk.free - disk.size / 20 - needed * 5 / 2,
         &holiday.join("filler"),
     );
 

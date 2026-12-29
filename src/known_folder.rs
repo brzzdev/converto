@@ -1,4 +1,4 @@
-use std::fs::{self, Metadata};
+use std::fs::{self, File, Metadata};
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -40,14 +40,19 @@ impl From<&Metadata> for Identity {
 #[derive(Debug)]
 pub struct KnownFolder {
     identity: Option<Identity>,
+    /// Keeps its number the same, which Linux makes up again on some disks, such as FAT, whenever it
+    /// has forgotten a folder that nothing has open.
+    _open: Option<File>,
     path: PathBuf,
 }
 
 impl KnownFolder {
     #[must_use]
     pub fn new(path: &Path) -> Self {
+        let open = File::open(path).ok();
         Self {
             identity: Identity::of(path),
+            _open: open,
             path: path.to_owned(),
         }
     }

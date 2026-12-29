@@ -11,6 +11,7 @@ use crate::run::{Event, FoundFolder};
 use crate::scan::{Kind, UnreadableFolder};
 
 const HIDDEN_DATA: &str = "a hidden data track, such as motion data";
+const LOST_AT_THE_END: &str = "Its disk may have been disconnected just after that. Once it's back, check that nothing is missing.";
 const MKV: &str = "MKV, which QuickTime can't open";
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -61,18 +62,22 @@ pub fn summarise(
             .count()
             + not_repaired,
     };
+    let is_target_lost = interruption == Some(Interruption::TargetLost);
     if let Some(folder) = folder {
         let summary = FolderSummary::new(&folder, ended, is_trash_needed);
         summary.write(output)?;
-        if summary.not_reached > 0 || interruption == Some(Interruption::TargetLost) {
+        if summary.has_nothing_left() && is_target_lost {
+            writeln!(output, "{LOST_AT_THE_END}")?;
+        } else if summary.not_reached > 0 || is_target_lost {
             writeln!(output, "{}", running_again(interruption, "folder"))?;
         }
         return Ok(totals);
     }
     for (path, outcome) in ended {
         writeln!(output, "{}", describe(&path, &outcome, is_trash_needed))?;
-        if matches!(outcome, Outcome::NotReached) || interruption == Some(Interruption::TargetLost)
-        {
+        if matches!(outcome, Outcome::Converted { .. }) && is_target_lost {
+            writeln!(output, "{LOST_AT_THE_END}")?;
+        } else if matches!(outcome, Outcome::NotReached) || is_target_lost {
             writeln!(output, "{}", running_again(interruption, "file"))?;
         }
     }
@@ -151,6 +156,10 @@ impl<'a> FolderSummary<'a> {
             .sort_by(|(one, _), (other, _)| one.cmp(other));
         summary.no_room.sort();
         summary
+    }
+
+    fn has_nothing_left(&self) -> bool {
+        self.not_reached == 0 && self.displaced.is_empty() && self.failed.is_empty()
     }
 
     fn write(&self, output: &mut impl Write) -> io::Result<()> {
