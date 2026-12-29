@@ -8,8 +8,11 @@ const CONTAINER_SIGNATURE: [u8; 12] = *b"\0\0\0\x0CJXL \r\n\x87\n";
 /// More than the fields before a picture's colours take, unless it has thousands of channels.
 const LONGEST_HEADER: u64 = 64 * 1024;
 
-/// The bit that marks the last part of a codestream, beside the part's number.
-const LAST_PART: u32 = 1 << 31;
+const PART_NUMBER_LENGTH: u64 = 4;
+
+/// Box lengths that mean something else.
+const TO_END_OF_FILE: u32 = 0;
+const LONG: u32 = 1;
 
 const ALPHA: u32 = 0;
 const SPOT_COLOUR: u32 = 2;
@@ -20,53 +23,56 @@ pub fn is_signature(start: &[u8]) -> bool {
 }
 
 pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>> {
-    if !seek_to_codestream(reader)? {
-        return Ok(None);
-    }
-    let mut header = Vec::new();
-    reader.take(LONGEST_HEADER).read_to_end(&mut header)?;
-    Ok(header
+    Ok(read_codestream_start(reader)?
         .strip_prefix(&CODESTREAM_SIGNATURE)
         .and_then(|header| Bits::new(header).image()))
 }
 
-/// Finds the codestream, which a container can hold whole or in numbered parts.
-fn seek_to_codestream(reader: &mut (impl Read + Seek)) -> io::Result<bool> {
+/// Reads the start of the codestream, which a container can hold whole or in several parts.
+fn read_codestream_start(reader: &mut (impl Read + Seek)) -> io::Result<Vec<u8>> {
+    let mut codestream = Vec::new();
     let is_bare = read_array(reader)? == Some(CODESTREAM_SIGNATURE);
-    reader.rewind()?;
     if is_bare {
-        return Ok(true);
+        reader.rewind()?;
+        reader.take(LONGEST_HEADER).read_to_end(&mut codestream)?;
+        return Ok(codestream);
     }
 
+    let file_end = reader.seek(SeekFrom::End(0))?;
     let mut start = 0;
-    while let Some([s1, s2, s3, s4, kind @ ..]) = read_array::<8>(reader)? {
-        let mut length = u64::from(u32::from_be_bytes([s1, s2, s3, s4]));
-        if length == 1 {
-            let Some(long) = read_array(reader)? else {
-                break;
-            };
-            length = u64::from_be_bytes(long);
-        }
-        match &kind {
-            b"jxlc" => return Ok(true),
-            b"jxlp" => {
-                let Some(number) = read_array(reader)? else {
+    let mut wanted = LONGEST_HEADER;
+    while start < file_end && wanted > 0 {
+        reader.seek(SeekFrom::Start(start))?;
+        let Some([s1, s2, s3, s4, kind @ ..]) = read_array::<8>(reader)? else {
+            break;
+        };
+        let mut contents = start + 8;
+        let end = match u32::from_be_bytes([s1, s2, s3, s4]) {
+            TO_END_OF_FILE => file_end,
+            LONG => {
+                let Some(length) = read_array(reader)? else {
                     break;
                 };
-                if u32::from_be_bytes(number) & !LAST_PART == 0 {
-                    return Ok(true);
-                }
+                contents += 8;
+                start.saturating_add(u64::from_be_bytes(length))
             }
-            _ => {}
+            length => start + u64::from(length),
+        };
+        if kind == *b"jxlp" {
+            contents += PART_NUMBER_LENGTH;
         }
-        // A length of 0 means that the box runs to the end of the file.
-        if length < 8 {
+        // A box can't be shorter than its own header.
+        if end < contents {
             break;
         }
-        start += length;
-        reader.seek(SeekFrom::Start(start))?;
+        if matches!(&kind, b"jxlc" | b"jxlp") {
+            reader.seek(SeekFrom::Start(contents))?;
+            let part = wanted.min(end - contents);
+            wanted -= reader.by_ref().take(part).read_to_end(&mut codestream)? as u64;
+        }
+        start = end;
     }
-    Ok(false)
+    Ok(codestream)
 }
 
 /// Reads fields from the lowest bit of each byte up, as the JPEG XL codestream packs them.

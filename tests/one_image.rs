@@ -146,6 +146,16 @@ fn jpeg_segment(marker: u8, contents: &[&[u8]]) -> Vec<u8> {
     [&[0xFF, marker], &length.to_be_bytes()[..], &contents].concat()
 }
 
+/// Puts boxes in a JPEG XL container, each with its kind and contents.
+fn jxl_container(boxes: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+    let mut container = b"\0\0\0\x0CJXL \r\n\x87\n\0\0\0\x14ftypjxl \0\0\0\0jxl ".to_vec();
+    for (kind, contents) in boxes {
+        let length = u32::try_from(contents.len() + 8).unwrap();
+        container.extend([&length.to_be_bytes(), &kind[..], contents].concat());
+    }
+    container
+}
+
 /// Inserts a chunk just after a PNG's header.
 fn insert_png_chunk(png: &Path, kind: &[u8], contents: &[u8]) {
     const END_OF_HEADER: usize = 33;
@@ -429,10 +439,23 @@ fn files_that_cannot_be_converted_are_skipped_with_a_reason() {
         .unwrap();
     bytes[frame + 9] = 4;
     fs::write(&cmyk, bytes).unwrap();
+    // A length of 1 means that a longer one follows, and this one would wrap round to the start.
+    let mut endless = jxl_container(&[]);
+    let back_to_the_start = (endless.len() as u64).wrapping_neg();
+    endless.extend(
+        [
+            &[0, 0, 0, 1],
+            &b"free"[..],
+            &back_to_the_start.to_be_bytes(),
+        ]
+        .concat(),
+    );
+    fs::write(folder.path("endless.jxl"), endless).unwrap();
     let names = folder.names();
 
     for (name, reason) in [
         ("animated.png", "animated"),
+        ("endless.jxl", "damaged"),
         ("linked.jpg", "hard link"),
         ("notes.txt", "kind of file"),
         ("photo.bak", "extension"),
@@ -458,7 +481,11 @@ fn files_that_suit_only_some_formats_are_skipped_for_the_others() {
     let wide = folder.generate("color=size=16384x8", &["-frames:v", "1"], "wide.png");
     let widest = folder.generate("color=size=16383x8", &["-frames:v", "1"], "widest.png");
     for (name, tool_name, args) in [
-        ("animated.jxl", "cjxl", &["--quiet", gif][..]),
+        (
+            "animated.jxl",
+            "cjxl",
+            &["--quiet", "--container=0", gif][..],
+        ),
         ("animated.webp", "gif2webp", &["-quiet", gif, "-o"]),
         ("lossless.jxl", "cjxl", &["--quiet", "-d", "0", png]),
         ("lossy.jxl", "cjxl", &["--quiet", "-d", "1", png]),
@@ -466,9 +493,17 @@ fn files_that_suit_only_some_formats_are_skipped_for_the_others() {
     ] {
         tool(tool_name, args, &folder.path(name));
     }
+    let animated = fs::read(folder.path("animated.jxl")).unwrap();
+    let (start, rest) = animated.split_at(3);
+    let parts = [
+        (b"jxlp", &[&[0, 0, 0, 0], start].concat()[..]),
+        (b"jxlp", &[&[0x80, 0, 0, 1], rest].concat()),
+    ];
+    fs::write(folder.path("animated in parts.jxl"), jxl_container(&parts)).unwrap();
     let names = folder.names();
 
     for (name, format, reason) in [
+        ("animated in parts.jxl", "webp", "animated"),
         ("animated.jxl", "jxl", "animated"),
         ("animated.jxl", "webp", "animated"),
         ("animated.webp", "jxl", "animated"),
