@@ -19,6 +19,12 @@ on:
 permissions:
   contents: read
 
+env:
+  # Git warns about the name it gives a new repository's first branch unless one is chosen.
+  GIT_CONFIG_COUNT: 1
+  GIT_CONFIG_KEY_0: init.defaultBranch
+  GIT_CONFIG_VALUE_0: main
+
 concurrency: homebrew-${{ inputs.unpublished-tag || 'tap' }}
 
 jobs:

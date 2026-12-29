@@ -7,6 +7,12 @@ on:
 permissions:
   contents: read
 
+env:
+  # Git warns about the name it gives a new repository's first branch unless one is chosen.
+  GIT_CONFIG_COUNT: 1
+  GIT_CONFIG_KEY_0: init.defaultBranch
+  GIT_CONFIG_VALUE_0: main
+
 jobs:
   ci:
     uses: ./.github/workflows/ci.yml
@@ -29,6 +35,7 @@ jobs:
       PROGRAM: target/${{ matrix.target }}/release/converto
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install
       - run: cargo build --locked --release --target ${{ matrix.target }}
       - name: Sign
         if: runner.os == 'macOS'
@@ -83,7 +90,7 @@ jobs:
           # The oldest macOS that converto supports.
           - os: macos-15
             target: aarch64-apple-darwin
-            tools: brew install ffmpeg jpeg-xl libheif webp
+            tools: .github/scripts/homebrew.sh install
           - os: ubuntu-26.04-arm
             target: aarch64-unknown-linux-musl
             tools: &apt >-
