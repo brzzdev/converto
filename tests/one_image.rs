@@ -575,7 +575,7 @@ fn every_route_keeps_metadata_and_turns_a_rotated_picture_upright() {
     );
 
     // From a JPEG, `heif-enc` stores the rotation both in EXIF and as HEIC does, like a phone.
-    folder.heic(&[], &[&jpeg], "heic.heic");
+    folder.heic(&["--thumb=64"], &[&jpeg], "heic.heic");
 
     for (original, format) in [
         ("heic.heic", "jxl"),
@@ -1182,6 +1182,8 @@ fn a_heic_that_would_lose_something_or_is_cut_short_is_skipped() {
     insert_after_start(&grey, &grey_profile_segment());
     folder.heic(&[], &[&grey], "grey.heic");
     replace(&photo("undescribed.heic"), b"colr", b"free");
+    let tiled = folder.heic(&["--cut-tiles=128"], &[&png], "tile-shown.heic");
+    replace(&tiled, b"infe\x02\0\0\x01", b"infe\x02\0\0\0");
     let jpeg = folder.jpeg("2", "located.jpg");
     insert_after_start(&jpeg, &jpeg_segment(0xE1, &[b"Exif\0\0", &exif(1)]));
     let unlinked = folder.heic(&[], &[&jpeg], "unlinked-exif.heic");
@@ -1218,6 +1220,7 @@ fn a_heic_that_would_lose_something_or_is_cut_short_is_skipped() {
         ("motion-boxed.heic", "motion photo"),
         ("motion.heic", "motion photo"),
         ("oblong.heic", "would change"),
+        ("tile-shown.heic", "more than its main picture"),
         ("two.heic", "more than its main picture"),
         ("undescribed.heic", "what its colours are"),
         ("unlinked-exif.heic", "leave out some"),

@@ -122,6 +122,7 @@ struct Meta<'a> {
 struct Item<'a> {
     content_type: &'a [u8],
     is_compressed: bool,
+    is_hidden: bool,
     kind: [u8; 4],
     location: Location,
     properties: Vec<Part<'a>>,
@@ -268,10 +269,11 @@ impl<'a> Meta<'a> {
             return Contents::UnsupportedHeic;
         }
 
-        let has_another_picture = self
-            .items
-            .iter()
-            .any(|(number, item)| !item.is_metadata() && !known.contains(number));
+        let has_another_picture = self.items.iter().any(|(number, item)| {
+            // `heif-dec` takes a tile that isn't hidden for a picture of its own.
+            let is_shown_tile = !item.is_hidden && picture[1..].contains(number);
+            !item.is_metadata() && (is_shown_tile || !known.contains(number))
+        });
         let extra = extra.max(has_another_picture.then_some(Extra::Picture));
         let (colours, range) = self.colours(&picture);
         Contents::Image(Image::Heic {
@@ -464,13 +466,14 @@ fn read_items(contents: &[u8]) -> Option<HashMap<u32, Item<'_>>> {
         .filter(|part| part.kind == *b"infe")
         .map(|part| {
             let mut fields = Fields(part.contents);
-            let version = fields.version()?;
+            let [version, _, _, flags] = fields.array()?;
             if version < 2 {
                 return None;
             }
             let number = fields.item_number(version > 2)?;
             let _protection = fields.u16()?;
             let mut item = Item {
+                is_hidden: flags & 1 == 1,
                 kind: fields.array()?,
                 ..Item::default()
             };
