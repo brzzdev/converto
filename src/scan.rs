@@ -46,6 +46,8 @@ const IMAGE_EXTENSIONS: [&str; 16] = [
     "apng", "avif", "bmp", "gif", "heic", "heif", "hif", "jfif", "jpe", "jpeg", "jpg", "jxl",
     "png", "tif", "tiff", "webp",
 ];
+/// Those among the images that converto can't convert.
+const UNSUPPORTED_EXTENSIONS: [&str; 4] = ["avif", "bmp", "tif", "tiff"];
 const VIDEO_EXTENSIONS: [&str; 18] = [
     "3g2", "3gp", "asf", "avi", "flv", "m2ts", "m4v", "mkv", "mov", "mp4", "mpe", "mpeg", "mpg",
     "mts", "ts", "vob", "webm", "wmv",
@@ -87,6 +89,41 @@ pub struct ScannedFile {
     pub stamp: Stamp,
 }
 
+impl ScannedFile {
+    #[must_use]
+    pub fn is_only_in_cloud(&self) -> bool {
+        self.contents == Contents::Unread(Unread::OnlyInCloud)
+    }
+
+    #[must_use]
+    pub fn has_extension(&self, extension: &str) -> bool {
+        let found = self.path.extension();
+        found.is_some_and(|found| found.eq_ignore_ascii_case(extension))
+    }
+
+    /// Whether its extension is enough to tell that converto can't convert it.
+    #[must_use]
+    pub fn has_unsupported_extension(&self) -> bool {
+        let extension = self.path.extension();
+        extension.is_some_and(|extension| is_among(extension, &UNSUPPORTED_EXTENSIONS))
+    }
+
+    /// Whether it's still the file that was scanned, which takes no look inside it.
+    pub fn is_unchanged(&self) -> io::Result<bool> {
+        let metadata = fs::symlink_metadata(&self.path)?;
+        Ok(metadata.is_file() && Stamp::of(&metadata)? == self.stamp)
+    }
+
+    /// Reads a file that was scanned before.
+    pub fn read_again(path: PathBuf) -> io::Result<Self> {
+        let metadata = fs::symlink_metadata(&path)?;
+        if !metadata.is_file() {
+            return Err(io::Error::other("it's no longer an ordinary file"));
+        }
+        read_file(path, &metadata)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Contents {
     AnimatedHeic,
@@ -125,10 +162,10 @@ impl Unread {
     }
 
     fn of(metadata: &Metadata) -> Option<Self> {
-        if metadata.nlink() > 1 {
-            Some(Self::SeveralHardLinks)
-        } else if system::is_only_in_cloud(metadata) {
+        if system::is_only_in_cloud(metadata) {
             Some(Self::OnlyInCloud)
+        } else if metadata.nlink() > 1 {
+            Some(Self::SeveralHardLinks)
         } else {
             None
         }

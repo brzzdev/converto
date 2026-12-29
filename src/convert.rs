@@ -11,7 +11,8 @@ use crate::exec::Exec;
 use crate::plan::{Conversion, SkipReason};
 use crate::replace::{self, Opened, Removal, ReplaceError, Trash, Unfinished, WorkFolder};
 use crate::scan::{self, Compression, Dimensions, Image, ScannedFile, Unread};
-use crate::tools::{self, ToolFailure, gif, jxl, webp};
+use crate::tools::download::NotDownloaded;
+use crate::tools::{self, ToolError, ToolFailure, gif, jxl, webp};
 
 mod source;
 mod tags;
@@ -49,10 +50,11 @@ impl Outcome {
     }
 }
 
-/// How far a video has got, once it has been read.
+/// How far a file has got. An image says only that it's downloading.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Stage {
     Checking,
+    Downloading,
     Encoding {
         encoded_frames: u64,
         frames: u64,
@@ -81,12 +83,16 @@ pub enum Failure {
     Check(#[from] FailedCheck),
     #[error("a file couldn't be read or written: {0}")]
     File(#[from] io::Error),
+    #[error(transparent)]
+    NotDownloaded(#[from] NotDownloaded),
     #[error("the result couldn't be put in place: {0}")]
     NotPutInPlace(io::Error),
     #[error(transparent)]
     NotReplaced(#[from] ReplaceError),
     #[error(transparent)]
     Tool(#[from] ToolFailure),
+    #[error(transparent)]
+    ToolUnusable(#[from] ToolError),
 }
 
 /// Converts one original, and replaces it if there's a way given to remove it, unless there's a new

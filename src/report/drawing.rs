@@ -165,11 +165,16 @@ impl Drawing {
 
     pub fn follow(&mut self, event: &Event) {
         let now = self.clock.elapsed();
-        if let &Event::Planned { images, videos } = event {
+        if let Event::Planned {
+            downloads,
+            images,
+            videos,
+        } = event
+        {
             let painter = Painter::start(Arc::clone(&self.canvas));
             // Leaves out any time spent on questions.
             self.clock = Clock::start();
-            self.started = Some((painter, Progress::new(images, videos)));
+            self.started = Some((painter, Progress::new(*images, *videos, downloads)));
         }
         let Some((_, progress)) = &mut self.started else {
             return;
@@ -259,8 +264,11 @@ impl Page {
                     0 => String::new(),
                     others => format!(" and {} more", grouped(others)),
                 };
-                let time = batch.time_left(now).map_or_else(String::new, time_left);
-                self.write_file(file, &others, &time);
+                let state = match file.stage {
+                    Some(Stage::Downloading) => describe_stage(file.stage),
+                    _ => batch.time_left(now).map_or_else(String::new, time_left),
+                };
+                self.write_file(file, &others, &state);
             }
             Kind::Video => self.write_file(file, "", &describe_stage(file.stage)),
         }
@@ -370,6 +378,7 @@ fn describe_stage(stage: Option<Stage>) -> String {
     match stage {
         // Reading an original through, before anything else, finds out if it's damaged.
         None | Some(Stage::Checking) => "checking".to_owned(),
+        Some(Stage::Downloading) => "downloading".to_owned(),
         Some(Stage::Encoding {
             encoded_frames,
             frames,
@@ -426,7 +435,7 @@ mod tests {
             bytes: 800 * MB,
             files: 12,
         };
-        let mut progress = Progress::new(images, videos);
+        let mut progress = Progress::new(images, videos, &[]);
         for (name, size) in [
             ("large.png", 50 * MB),
             ("cut-short.png", 0),

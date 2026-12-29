@@ -19,10 +19,11 @@ pub struct Progress {
 }
 
 impl Progress {
-    pub const fn new(images: Tally, videos: Tally) -> Self {
+    pub fn new(images: Tally, videos: Tally, downloads: &[Kind]) -> Self {
+        let batch = |kind, planned| BatchProgress::new(kind, planned, downloads.contains(&kind));
         Self {
-            images: BatchProgress::new(Kind::Image, images),
-            videos: BatchProgress::new(Kind::Video, videos),
+            images: batch(Kind::Image, images),
+            videos: batch(Kind::Video, videos),
         }
     }
 
@@ -35,6 +36,7 @@ impl Progress {
     }
 
     pub fn move_on(&mut self, path: &Path, stage: Stage, now: Duration) {
+        self.images.move_on(path, stage, now);
         self.videos.move_on(path, stage, now);
     }
 
@@ -60,6 +62,9 @@ pub struct BatchProgress {
     pub kind: Kind,
     pub planned: Tally,
     pub saved: u64,
+    /// How long videos took to download.
+    download_time: Duration,
+    downloaded_bytes: u64,
     /// How much of the files that have ended was encoded. A file can end without being encoded in
     /// full, which says nothing about how long the rest will take.
     encoded_bytes: u64,
@@ -68,6 +73,9 @@ pub struct BatchProgress {
     ended_bytes: u64,
     /// How many videos have got as far as being encoded.
     files_encoded: u32,
+    /// Whether some files have to be downloaded. Their turns come last, and the speed of the others
+    /// says nothing about theirs.
+    has_downloads: bool,
     /// The most files that have been active at once.
     most_active: usize,
     started: Option<Duration>,
@@ -76,15 +84,18 @@ pub struct BatchProgress {
 }
 
 impl BatchProgress {
-    const fn new(kind: Kind, planned: Tally) -> Self {
+    const fn new(kind: Kind, planned: Tally, has_downloads: bool) -> Self {
         Self {
             active: Vec::new(),
+            download_time: Duration::ZERO,
+            downloaded_bytes: 0,
             encoded_bytes: 0,
             encoding_time: Duration::ZERO,
             ended: 0,
             ended_bytes: 0,
             failed: 0,
             files_encoded: 0,
+            has_downloads,
             kind,
             most_active: 0,
             planned,
@@ -137,17 +148,39 @@ impl BatchProgress {
 
     fn video_time_left(&self, now: Duration) -> Option<Duration> {
         let encoding = self.active.iter().filter(|file| !file.is_yet_to_encode());
+        let encoding = encoding.filter(|file| self.tells_speed(file));
+        let active_encoded: u64 = encoding.clone().map(ActiveFile::encoded_bytes).sum();
         let spent = encoding
             .map(|file| now.saturating_sub(file.started))
             .fold(self.encoding_time, Duration::add);
-        let encoded = u128::from(self.encoded_bytes + self.active_encoded_bytes());
+        let encoded = u128::from(self.encoded_bytes + active_encoded);
         if spent < VIDEOS_SETTLE || encoded == 0 {
             return None;
         }
         let left = u128::from(self.planned.bytes.saturating_sub(self.bytes_behind()));
         let left = spent.as_millis() * left / encoded;
         let left = Duration::from_millis(u64::try_from(left).ok()?);
-        Some(left + self.time_left_before_encoding(now))
+        Some(left + self.time_left_before_encoding(now) + self.time_left_to_download(now))
+    }
+
+    /// Goes by how fast the videos before arrived, and those that are left are all to be downloaded
+    /// once one has been.
+    fn time_left_to_download(&self, now: Duration) -> Duration {
+        let time_for = |bytes: u64| {
+            (self.download_time.as_millis() * u128::from(bytes))
+                .checked_div(self.downloaded_bytes.into())
+                .and_then(|time| u64::try_from(time).ok())
+                .map_or(Duration::ZERO, Duration::from_millis)
+        };
+        let active_bytes: u64 = self.active.iter().map(|file| file.size).sum();
+        let not_started = self
+            .planned
+            .bytes
+            .saturating_sub(self.ended_bytes + active_bytes);
+        let downloading = self.active.iter().filter(|file| file.is_downloading());
+        downloading
+            .map(|file| time_for(file.size).saturating_sub(now.saturating_sub(file.started)))
+            .fold(time_for(not_started), Duration::saturating_add)
     }
 
     /// Takes each video that's yet to be encoded to need as long before that as the others did.
@@ -160,11 +193,20 @@ impl BatchProgress {
             .saturating_sub(self.ended + self.active.len());
         let active = self.active.iter().filter(|file| file.is_yet_to_encode());
         active
-            .map(|file| each.saturating_sub(now.saturating_sub(file.started)))
+            .map(|file| {
+                if file.is_downloading() {
+                    return each;
+                }
+                each.saturating_sub(now.saturating_sub(file.started))
+            })
             .fold(
                 each.saturating_mul(u32::try_from(not_started).unwrap_or(u32::MAX)),
                 Duration::saturating_add,
             )
+    }
+
+    const fn tells_speed(&self, file: &ActiveFile) -> bool {
+        file.was_downloaded || !self.has_downloads
     }
 
     fn active_encoded_bytes(&self) -> u64 {
@@ -173,11 +215,24 @@ impl BatchProgress {
 
     fn start(&mut self, path: PathBuf, size: u64, now: Duration) {
         self.started.get_or_insert(now);
+        if let Some(index) = self.find(&path) {
+            let file = &mut self.active[index];
+            file.stage = None;
+            file.was_downloaded = true;
+            // The time that an image takes counts as a whole.
+            if self.kind == Kind::Video {
+                self.download_time += now.saturating_sub(file.started);
+                self.downloaded_bytes += file.size;
+                file.started = now;
+            }
+            return;
+        }
         self.active.push(ActiveFile {
             path,
             size,
             stage: None,
             started: now,
+            was_downloaded: false,
         });
         self.most_active = self.most_active.max(self.active.len());
     }
@@ -190,9 +245,12 @@ impl BatchProgress {
         let was_yet_to_encode = file.is_yet_to_encode();
         file.stage = Some(stage);
         if was_yet_to_encode && !file.is_yet_to_encode() {
-            self.files_encoded += 1;
-            self.time_before_encoding += now.saturating_sub(file.started);
+            let time_before = now.saturating_sub(file.started);
             file.started = now;
+            if self.tells_speed(&self.active[index]) {
+                self.files_encoded += 1;
+                self.time_before_encoding += time_before;
+            }
         }
     }
 
@@ -207,7 +265,7 @@ impl BatchProgress {
             (Kind::Image, _) => file.size,
             (Kind::Video, _) => file.encoded_bytes(),
         };
-        if encoded_bytes > 0 {
+        if encoded_bytes > 0 && self.tells_speed(&file) {
             self.encoded_bytes += encoded_bytes;
             self.encoding_time += now.saturating_sub(file.started);
         }
@@ -234,19 +292,28 @@ pub struct ActiveFile {
     pub path: PathBuf,
     pub stage: Option<Stage>,
     size: u64,
-    /// When it started to be encoded, or started at all if it hasn't been yet or is an image.
+    /// When it started to be encoded, or started at all if it hasn't been yet or is an image. A video
+    /// that had to be downloaded starts once it has been.
     started: Duration,
+    was_downloaded: bool,
 }
 
 impl ActiveFile {
+    const fn is_downloading(&self) -> bool {
+        matches!(self.stage, Some(Stage::Downloading))
+    }
+
     /// Images don't say, so it's true of them until they end.
     const fn is_yet_to_encode(&self) -> bool {
-        matches!(self.stage, None | Some(Stage::Sampling))
+        matches!(
+            self.stage,
+            None | Some(Stage::Downloading | Stage::Sampling)
+        )
     }
 
     fn encoded_bytes(&self) -> u64 {
         match self.stage {
-            None | Some(Stage::Sampling) => 0,
+            None | Some(Stage::Downloading | Stage::Sampling) => 0,
             Some(Stage::Checking) => self.size,
             Some(Stage::Encoding {
                 encoded_frames,
@@ -284,7 +351,7 @@ mod tests {
             bytes: 100,
             files: 4,
         };
-        let mut progress = Progress::new(batch, Tally::default());
+        let mut progress = Progress::new(batch, Tally::default(), &[]);
         progress.end(
             Path::new("skipped beforehand"),
             &Outcome::Skipped(SkipReason::Damaged),
@@ -306,11 +373,15 @@ mod tests {
             ("not reached", Outcome::NotReached),
         ] {
             let path = Path::new(name);
+            // One that's downloaded first starts twice.
+            progress.start(Kind::Image, path.into(), 10, seconds(0));
+            progress.move_on(path, Stage::Downloading, seconds(0));
             progress.start(Kind::Image, path.into(), 10, seconds(0));
             progress.end(path, &outcome, seconds(1));
         }
 
         let images = &progress.images;
+        assert!(images.active.is_empty(), "{:?}", images.active);
         assert_eq!((images.ended, images.failed), (3, 1));
         assert_eq!((images.bytes_behind(), images.saved), (30, 0));
         assert!(!images.is_over());
@@ -322,7 +393,7 @@ mod tests {
             bytes: 200,
             files: 4,
         };
-        let mut progress = Progress::new(images, Tally::default());
+        let mut progress = Progress::new(images, Tally::default(), &[]);
         for (name, size) in [("small.jpg", 20), ("large.jpg", 100)] {
             progress.start(Kind::Image, name.into(), size, seconds(0));
         }
@@ -340,12 +411,71 @@ mod tests {
     }
 
     #[test]
+    fn images_to_download_give_a_time_only_once_one_of_them_has_ended() {
+        let images = Tally {
+            bytes: 400,
+            files: 4,
+        };
+        let mut progress = Progress::new(images, Tally::default(), &[Kind::Image]);
+        let dropped = Outcome::Dropped {
+            original_size: 100,
+            result_size: None,
+        };
+        let here = Path::new("here.jpg");
+        progress.start(Kind::Image, here.into(), 100, seconds(0));
+        progress.end(here, &dropped, seconds(10));
+        assert_eq!(progress.time_left(seconds(10)), None);
+
+        let away = Path::new("away.jpg");
+        progress.start(Kind::Image, away.into(), 100, seconds(10));
+        progress.move_on(away, Stage::Downloading, seconds(10));
+        progress.start(Kind::Image, away.into(), 100, seconds(60));
+        progress.end(away, &dropped, seconds(70));
+        assert_eq!(progress.time_left(seconds(70)), Some(seconds(120)));
+
+        let failed = Path::new("failed.jpg");
+        progress.start(Kind::Image, failed.into(), 100, seconds(70));
+        progress.move_on(failed, Stage::Downloading, seconds(70));
+        let failure = Outcome::Failed(Failure::Check(FailedCheck::OriginalChanged));
+        progress.end(failed, &failure, seconds(70));
+        assert_eq!(progress.time_left(seconds(70)), Some(seconds(60)));
+    }
+
+    #[test]
+    fn the_time_to_download_videos_goes_by_their_size() {
+        let videos = Tally {
+            bytes: 300,
+            files: 2,
+        };
+        let mut progress = Progress::new(Tally::default(), videos, &[Kind::Video]);
+        let video = Path::new(VIDEO);
+        progress.start(Kind::Video, video.into(), 100, seconds(0));
+        progress.move_on(video, Stage::Downloading, seconds(0));
+        progress.start(Kind::Video, video.into(), 100, seconds(500));
+        progress.move_on(video, Stage::Checking, seconds(500));
+
+        // The other is twice as large, so it takes 1000 seconds to download, and 200 to encode.
+        assert_eq!(progress.time_left(seconds(600)), Some(seconds(1200)));
+
+        let dropped = Outcome::Dropped {
+            original_size: 100,
+            result_size: None,
+        };
+        progress.end(video, &dropped, seconds(600));
+        progress.start(Kind::Video, "b.mov".into(), 200, seconds(600));
+        progress.move_on(Path::new("b.mov"), Stage::Downloading, seconds(600));
+        assert_eq!(progress.time_left(seconds(900)), Some(seconds(900)));
+        // It takes longer than expected, but encoding it still comes after.
+        assert_eq!(progress.time_left(seconds(2000)), Some(seconds(200)));
+    }
+
+    #[test]
     fn videos_give_a_time_once_one_has_encoded_for_long_enough_with_time_for_samples_to_come() {
         let videos = Tally {
             bytes: 400,
             files: 2,
         };
-        let mut progress = Progress::new(Tally::default(), videos);
+        let mut progress = Progress::new(Tally::default(), videos, &[]);
         let video = Path::new(VIDEO);
         let encoding = |encoded_frames| Stage::Encoding {
             encoded_frames,
@@ -370,7 +500,7 @@ mod tests {
             bytes: 200,
             files: 2,
         };
-        let mut progress = Progress::new(batch, batch);
+        let mut progress = Progress::new(batch, batch, &[]);
         let photo = Path::new("a.jpg");
         progress.start(Kind::Image, photo.into(), 100, seconds(0));
         progress.end(

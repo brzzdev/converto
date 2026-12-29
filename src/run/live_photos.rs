@@ -15,7 +15,7 @@ use crate::tools::live_photo::{CONTENT_IDENTIFIER, is_half};
 /// What `icloudpd`, which downloads from iCloud Photos, adds to the name of a HEIC's video.
 const ICLOUDPD_SUFFIX: &str = "_HEVC";
 
-/// Photos and videos in one folder with the same name.
+/// Photos and videos in one folder with the same name. A file that could be either is in both.
 #[derive(Default)]
 struct Namesakes {
     movies: HashSet<PathBuf>,
@@ -44,7 +44,9 @@ pub fn find(
             files
                 .into_iter()
                 .filter(|file| {
-                    file.contents.is_picture() || is_movie(&file.path, Some(file.contents))
+                    file.contents.is_picture()
+                        || file.is_only_in_cloud()
+                        || is_movie(&file.path, Some(file.contents))
                 })
                 .map(|file| (file.path.clone(), SkipReason::PossibleLivePhotoUnread)),
         );
@@ -98,13 +100,24 @@ fn find_pairs(listed: &[PathBuf], files: &[&ScannedFile]) -> Vec<Namesakes> {
         .iter()
         .map(|file| (&file.path, file.contents))
         .collect();
-    let paths: HashSet<_> = scanned.keys().copied().chain(listed).collect();
+    let short_name = |path: &Path| without_suffix(&name(path)).to_owned();
+    let short_names: HashSet<_> = files.iter().map(|file| short_name(&file.path)).collect();
+    // Telling what a file is can take opening it, so this leaves out those that can't be in a pair.
+    let namesakes = listed
+        .iter()
+        .filter(|path| short_names.contains(&short_name(path)));
+    let paths: HashSet<_> = scanned.keys().copied().chain(namesakes).collect();
     let (movies, others): (Vec<_>, Vec<_>) = paths
         .into_iter()
         .partition(|path| is_movie(path, scanned.get(path).copied()));
+    let unknown: Vec<_> = others
+        .iter()
+        .copied()
+        .filter(|path| is_unknown(path, scanned.get(path).copied()))
+        .collect();
 
     let mut names: HashMap<_, Namesakes> = HashMap::new();
-    for movie in movies {
+    for movie in movies.into_iter().chain(unknown) {
         let name = name(movie);
         let name_of_photo = name.strip_suffix(ICLOUDPD_SUFFIX).map(str::to_owned);
         for name in name_of_photo.into_iter().chain([name]) {
@@ -118,14 +131,15 @@ fn find_pairs(listed: &[PathBuf], files: &[&ScannedFile]) -> Vec<Namesakes> {
         let is_photo = Extension::of(path) == Extension::Common(Kind::Image)
             || scanned
                 .get(path)
-                .map_or_else(|| is_picture(path), Contents::is_picture);
+                .map_or_else(|| is_picture(path), Contents::is_picture)
+            || is_unknown(path, scanned.get(path).copied());
         if is_photo {
             namesakes.photos.insert(path.clone());
         }
     }
     names
         .into_values()
-        .filter(|names| !names.photos.is_empty())
+        .filter(|names| !names.photos.is_empty() && names.photos != names.movies)
         .filter(|names| {
             let mut pair = names.movies.iter().chain(&names.photos);
             pair.any(|path| scanned.contains_key(path))
@@ -165,18 +179,34 @@ fn list(folder: &Path, is_wanted: impl Fn(&Path) -> bool) -> io::Result<Vec<Path
 
 /// Goes by the contents of a file whose extension doesn't tell, but not if that would download it.
 fn is_picture(path: &Path) -> bool {
+    is_readable(path) && scan::is_picture(path).unwrap_or_default()
+}
+
+fn is_readable(path: &Path) -> bool {
     matches!(
         Unread::check(path),
         Ok(None | Some(Unread::SeveralHardLinks))
-    ) && scan::is_picture(path).unwrap_or_default()
+    )
 }
 
 fn is_movie(path: &Path, scanned: Option<Contents>) -> bool {
     match scanned {
         Some(Contents::Video(_)) => true,
         Some(contents) if contents.is_picture() => false,
+        None if Extension::of(path) == Extension::Missing => {
+            is_readable(path) && matches!(scan::identify(path), Ok(Contents::Video(_)))
+        }
         _ => Extension::of(path) == Extension::Common(Kind::Video),
     }
+}
+
+/// Whether nothing tells what a file is, because it has no extension and is only in the cloud.
+fn is_unknown(path: &Path, scanned: Option<Contents>) -> bool {
+    let is_only_in_cloud = || match scanned {
+        Some(contents) => contents == Contents::Unread(Unread::OnlyInCloud),
+        None => matches!(Unread::check(path), Ok(Some(Unread::OnlyInCloud))),
+    };
+    Extension::of(path) == Extension::Missing && is_only_in_cloud()
 }
 
 /// Goes by whether either half has the identifier that Apple gives to both.
@@ -216,5 +246,49 @@ fn reason_in_movie(exec: &impl Exec, movie: &Path) -> Option<SkipReason> {
         Ok(Some(false)) if lacks_identifier() => None,
         Ok(None) => Some(SkipReason::PossibleLivePhotoWithoutFfprobe),
         Ok(Some(false)) | Err(_) => Some(SkipReason::PossibleLivePhotoUnread),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::SystemTime;
+
+    use super::*;
+    use crate::scan::Stamp;
+
+    const IN_CLOUD: Contents = Contents::Unread(Unread::OnlyInCloud);
+
+    fn are_paired(files: &[(&str, Contents)]) -> bool {
+        let files = files.iter().map(|&(name, contents)| {
+            let path = Path::new("/Trip").join(name);
+            ScannedFile {
+                contents,
+                extension: Extension::of(&path),
+                path,
+                stamp: Stamp {
+                    modified: SystemTime::UNIX_EPOCH,
+                    size: 1,
+                },
+            }
+        });
+        let files: Vec<_> = files.collect();
+        !find_pairs(&[], &files.iter().collect::<Vec<_>>()).is_empty()
+    }
+
+    #[test]
+    fn a_cloud_only_file_without_an_extension_could_be_either_half() {
+        let photo = Contents::UnsupportedImage;
+        let video = Contents::Video(Container::Mp4);
+
+        for (one, other, may_be_pair) in [
+            (("IMG_1", photo), ("IMG_1.MOV", IN_CLOUD), true),
+            (("IMG_1.dat", photo), ("IMG_1.MOV", IN_CLOUD), true),
+            (("IMG_1", IN_CLOUD), ("IMG_1.MOV", video), true),
+            (("IMG_1", IN_CLOUD), ("IMG_1.HEIC", photo), true),
+            (("IMG_1.AAE", IN_CLOUD), ("IMG_1.MOV", video), false),
+            (("IMG_1", IN_CLOUD), ("IMG_2.MOV", video), false),
+        ] {
+            assert_eq!(are_paired(&[one, other]), may_be_pair, "{one:?}, {other:?}");
+        }
     }
 }

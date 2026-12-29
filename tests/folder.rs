@@ -601,6 +601,8 @@ fn both_halves_of_a_live_photo_are_left_alone_whatever_the_run_converts() {
     let trip = folder.path("Trip");
     live_photo(&folder, "Trip/IMG_4.png", "Trip/IMG_4.mov", identifier);
     fs::rename(trip.join("IMG_4.png"), trip.join("IMG_4")).unwrap();
+    live_photo(&folder, "Trip/IMG_9.png", "Trip/IMG_9.mov", identifier);
+    fs::rename(trip.join("IMG_9.mov"), trip.join("IMG_9")).unwrap();
     let names = tree(&trip);
 
     for target in [
@@ -610,6 +612,7 @@ fn both_halves_of_a_live_photo_are_left_alone_whatever_the_run_converts() {
         &trip.join("IMG_4.mov"),
         &trip.join("IMG_6.MP4"),
         &trip.join("IMG_7.jpg"),
+        &trip.join("IMG_9.png"),
     ] {
         for formats in [
             "--only images --images jxl",

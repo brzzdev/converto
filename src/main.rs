@@ -103,7 +103,8 @@ fn main() -> ExitCode {
                 ToolError::Missing { .. } | ToolError::TooOld { .. } | ToolError::Unusable { .. },
             )
             | RunError::WorkFolder(_) => NEEDS_FIXING,
-            RunError::HasTrash(_)
+            RunError::CloudNotChosen(_)
+            | RunError::HasTrash(_)
             | RunError::NoTrash(_)
             | RunError::Scan(_)
             | RunError::Tool(ToolError::NoEncoder { .. }) => WRONG_COMMAND,

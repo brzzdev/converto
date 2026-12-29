@@ -1,63 +1,134 @@
-use std::cell::{OnceCell, RefCell};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::Hash;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use super::{files_in, live_photos, work_together};
-use crate::cli::{Choices, VideoFormat};
+use crate::cli::{Choices, ImageFormat, VideoFormat};
 use crate::exec::Exec;
-use crate::plan::{Conversion, Destination, Plan, SkipReason, plan, would_read_video};
-use crate::scan::{Container, Contents, Image, ScannedFile, Unread, Video, read_video_edits};
-use crate::tools::{Tool, ToolError, check_installed, ffmpeg, ffprobe, heif, needed};
+use crate::plan::{
+    Conversion, Destination, Plan, SkipReason, Taken, kind_to_download, plan, would_read_video,
+};
+use crate::scan::{Container, Contents, Image, Kind, ScannedFile, Unread, Video, read_video_edits};
+use crate::tools::{
+    Tool, ToolError, check_installed, ffmpeg, ffprobe, heif, needed, needed_after_download,
+};
+
+/// The extensions of files that only `heif-dec` can read.
+const HEIC_EXTENSIONS: [&str; 3] = ["heic", "heif", "hif"];
+
+/// Finds out what the installed tools can do, each only once.
+pub struct Toolbox<'e, E> {
+    /// Whether the installed `heif-dec` can.
+    decodes_heic: OnceLock<bool>,
+    pub exec: &'e E,
+    installed: Mutex<HashSet<Tool>>,
+    writable: Mutex<HashSet<VideoFormat>>,
+}
+
+impl<'e, E: Exec> Toolbox<'e, E> {
+    pub fn new(exec: &'e E) -> Self {
+        Self {
+            decodes_heic: OnceLock::new(),
+            exec,
+            installed: Mutex::default(),
+            writable: Mutex::default(),
+        }
+    }
+
+    fn check_installed(&self, tools: &[Tool]) -> Result<(), ToolError> {
+        for &tool in tools {
+            if !is_known(&self.installed, &tool) {
+                check_installed(self.exec, tool)?;
+                add(&self.installed, tool);
+            }
+        }
+        Ok(())
+    }
+
+    fn check_encoder(&self, format: VideoFormat) -> Result<(), ToolError> {
+        if !is_known(&self.writable, &format) {
+            ffmpeg::check_encoder(self.exec, format)?;
+            add(&self.writable, format);
+        }
+        Ok(())
+    }
+
+    fn decodes_heic(&self) -> Result<bool, ToolError> {
+        if let Some(&decodes) = self.decodes_heic.get() {
+            return Ok(decodes);
+        }
+        self.check_installed(&[Tool::HeifDec])?;
+        let decodes = heif::can_decode(self.exec)?;
+        Ok(*self.decodes_heic.get_or_init(|| decodes))
+    }
+}
+
+fn is_known<T: Eq + Hash>(known: &Mutex<HashSet<T>>, item: &T) -> bool {
+    let known = known.lock().expect("looking in a set doesn't panic");
+    known.contains(item)
+}
+
+fn add<T: Eq + Hash>(known: &Mutex<HashSet<T>>, item: T) {
+    let mut known = known.lock().expect("adding to a set doesn't panic");
+    known.insert(item);
+}
 
 /// Plans the same files with different choices, and finds out what each one needs only once.
 pub struct Planner<'e, 'f, E> {
     at_once: usize,
     pub exec: &'e E,
     files: &'f [ScannedFile],
-    /// Whether the installed `heif-dec` can.
-    decodes_heic: OnceCell<bool>,
-    installed: RefCell<HashSet<Tool>>,
     /// Files that are, or could be, half of a Live Photo.
     live_photos: BTreeMap<PathBuf, SkipReason>,
+    tools: &'f Toolbox<'e, E>,
     /// What each video holds, or nothing if it can't be read.
     videos: RefCell<HashMap<PathBuf, Option<Video>>>,
-    writable: RefCell<HashSet<VideoFormat>>,
 }
 
 impl<'e, 'f, E: Exec> Planner<'e, 'f, E> {
-    pub fn new(exec: &'e E, files: &'f [ScannedFile], at_once: usize) -> Self {
+    pub fn new(tools: &'f Toolbox<'e, E>, files: &'f [ScannedFile], at_once: usize) -> Self {
+        let exec = tools.exec;
         Self {
             at_once,
             exec,
             files,
-            decodes_heic: OnceCell::new(),
-            installed: RefCell::default(),
             live_photos: live_photos::find(exec, files, at_once),
+            tools,
             videos: RefCell::default(),
-            writable: RefCell::default(),
         }
     }
 
-    /// Plans every file. Videos can be read only once their readers have been checked.
-    pub fn plan(&self, choices: Choices, destination: &Destination) -> Plan {
+    /// Plans every file around some names. Videos can be read only once their readers have been
+    /// checked.
+    pub fn plan(&self, choices: Choices, destination: &Destination, taken: &Taken) -> Plan {
         self.read_videos(&self.videos(choices, destination));
         let mut left_alone = self.live_photos.clone();
+        // One may have gone to the cloud since the scan, such as while a question was open.
+        let videos = self.videos(choices, destination).into_iter();
+        left_alone.extend(videos.filter_map(|video| {
+            let unread = Unread::check(&video.path).ok()??;
+            Some((video.path.clone(), unread.into()))
+        }));
         loop {
             let plan = plan(
                 self.files.to_vec(),
                 choices,
                 &left_alone,
                 destination,
+                taken.clone(),
                 files_in,
                 |path, _| self.videos.borrow().get(path).cloned().flatten(),
             );
             let heics = plan.conversions.iter().filter(|heic| is_heic(heic));
             let heics: Vec<_> = heics
-                .map(|heic| (heic.original.path.clone(), SkipReason::NoHeicDecoder))
+                .map(|heic| &heic.original)
+                .chain(plan.downloads.iter().filter(|file| seems_heic(file)))
+                .map(|heic| (heic.path.clone(), SkipReason::NoHeicDecoder))
                 .collect();
             // A problem with the tool itself is no reason to skip a file.
-            if heics.is_empty() || self.decodes_heic().unwrap_or(true) {
+            if heics.is_empty() || self.tools.decodes_heic().unwrap_or(true) {
                 return plan;
             }
             // Another file, even another HEIC, may now have the name that one of these would have
@@ -73,6 +144,15 @@ impl<'e, 'f, E: Exec> Planner<'e, 'f, E> {
             .filter(|file| !self.live_photos.contains_key(&file.path))
             .filter(|file| would_read_video(file, choices, destination))
             .collect()
+    }
+
+    /// The videos that are only in the cloud and could be downloaded, including any that have been
+    /// converted already.
+    pub fn videos_in_cloud(&self, choices: Choices) -> impl Iterator<Item = &'f ScannedFile> {
+        self.files
+            .iter()
+            .filter(|file| !self.live_photos.contains_key(&file.path))
+            .filter(move |file| kind_to_download(file, choices) == Some(Kind::Video))
     }
 
     /// Reads the ones that weren't read yet.
@@ -98,45 +178,30 @@ impl<'e, 'f, E: Exec> Planner<'e, 'f, E> {
         self.videos.borrow_mut().extend(read);
     }
 
-    /// Checks every tool that some images need.
-    pub fn check_image_tools(&self, conversions: &[Conversion]) -> Result<(), ToolError> {
-        if conversions.iter().any(is_heic) {
-            self.decodes_heic()?;
+    /// Checks every tool that some images need, and that some more would need to become a format once
+    /// they're downloaded.
+    pub fn check_image_tools(
+        &self,
+        conversions: &[Conversion],
+        downloads: &[ScannedFile],
+        format: ImageFormat,
+    ) -> Result<(), ToolError> {
+        if conversions.iter().any(is_heic) || downloads.iter().any(seems_heic) {
+            self.tools.decodes_heic()?;
         }
-        self.check_installed(&needed(conversions))
+        self.tools.check_installed(&needed(conversions))?;
+        let needed = needed_after_download(downloads, format);
+        self.tools.check_installed(&needed)
     }
 
     /// Checks what reading a video takes, whatever becomes of it.
     pub fn check_video_readers(&self) -> Result<(), ToolError> {
-        self.check_installed(&ffmpeg::TOOLS)
+        self.tools.check_installed(&ffmpeg::TOOLS)
     }
 
     pub fn check_video_tools(&self, format: VideoFormat) -> Result<(), ToolError> {
         self.check_video_readers()?;
-        if !self.writable.borrow().contains(&format) {
-            ffmpeg::check_encoder(self.exec, format)?;
-            self.writable.borrow_mut().insert(format);
-        }
-        Ok(())
-    }
-
-    fn check_installed(&self, tools: &[Tool]) -> Result<(), ToolError> {
-        for &tool in tools {
-            if !self.installed.borrow().contains(&tool) {
-                check_installed(self.exec, tool)?;
-                self.installed.borrow_mut().insert(tool);
-            }
-        }
-        Ok(())
-    }
-
-    fn decodes_heic(&self) -> Result<bool, ToolError> {
-        if let Some(&decodes) = self.decodes_heic.get() {
-            return Ok(decodes);
-        }
-        self.check_installed(&[Tool::HeifDec])?;
-        let decodes = heif::can_decode(self.exec)?;
-        Ok(*self.decodes_heic.get_or_init(|| decodes))
+        self.tools.check_encoder(format)
     }
 }
 
@@ -152,4 +217,9 @@ fn read_video(exec: &impl Exec, container: Container, path: &Path) -> Option<Vid
 
 fn is_heic(conversion: &Conversion) -> bool {
     matches!(conversion.image, Image::Heic { .. })
+}
+
+fn seems_heic(file: &ScannedFile) -> bool {
+    let mut extensions = HEIC_EXTENSIONS.iter();
+    extensions.any(|extension| file.has_extension(extension))
 }

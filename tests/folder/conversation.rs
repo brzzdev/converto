@@ -47,16 +47,20 @@ fn the_answers_start_a_run_that_can_be_pasted_to_repeat_it_without_questions() {
     screen.press(ENTER);
     screen.wait_for("● JPEG XL");
     screen.press(ENTER);
+    // Files must never reach the real Trash, so nothing else may be highlighted on Enter.
     screen.wait_for("● Move to the Trash");
+    screen.press(DOWN);
+    screen.wait_for("● Keep the originals");
+    screen.press(ENTER);
+    screen.wait_for("● Fast");
+    screen.press(LEFT);
+    screen.wait_for("● Keep the originals");
     screen.press(LEFT);
     screen.wait_for("● JPEG XL");
     screen.press(DOWN);
     screen.wait_for("● WebP");
     screen.wait_for("A rough estimate, from only one image");
     screen.press(ENTER);
-    // Files must never reach the real Trash, so nothing else may be highlighted on Enter.
-    screen.wait_for("● Move to the Trash");
-    screen.press(DOWN);
     screen.wait_for("● Keep the originals");
     screen.press(ENTER);
     screen.wait_for("● Fast");

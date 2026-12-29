@@ -9,8 +9,9 @@ use thiserror::Error;
 use crate::cli::ImageFormat;
 use crate::exec::{Ending, Exec};
 use crate::plan::Conversion;
-use crate::scan::{Dimensions, Image};
+use crate::scan::{Dimensions, Image, ScannedFile};
 
+pub mod download;
 pub mod ffmpeg;
 pub mod ffprobe;
 pub mod gif;
@@ -212,6 +213,27 @@ pub fn needed(conversions: &[Conversion]) -> Vec<Tool> {
         tools.extend(webp::TOOLS);
     }
     if any(Conversion::is_gif_to_webp) {
+        tools.push(Tool::Gif2webp);
+    }
+    tools
+}
+
+/// As [`needed`], but for images that are only in the cloud, going by their extensions.
+#[must_use]
+pub fn needed_after_download(images: &[ScannedFile], format: ImageFormat) -> Vec<Tool> {
+    let any = |extension| images.iter().any(|image| image.has_extension(extension));
+    let becomes_webp = format == ImageFormat::Webp;
+    let mut tools = Vec::new();
+    if images.is_empty() {
+        return tools;
+    }
+    if !becomes_webp || any("jxl") {
+        tools.extend(jxl::TOOLS);
+    }
+    if becomes_webp || any("gif") || any("webp") {
+        tools.extend(webp::TOOLS);
+    }
+    if any("gif") {
         tools.push(Tool::Gif2webp);
     }
     tools

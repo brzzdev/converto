@@ -6,7 +6,7 @@ use std::time::Duration;
 use crate::cli::Choices;
 use crate::convert::{Failure, Outcome};
 use crate::exec::Interruption;
-use crate::offer::{Found, LowSpace};
+use crate::offer::{Found, LowSpace, Tally};
 use crate::replace::{LeftBehind, Repair};
 use crate::run::{Event, FoundFolder};
 use crate::scan::Kind;
@@ -263,7 +263,23 @@ pub fn describe_found(found: &Found) -> String {
         .filter(|(tally, _)| tally.files > 0)
         .map(|(tally, name)| format!("{} ({})", files(tally.files, name), bytes(tally.bytes)))
         .collect();
-    format!("Found {}", described.join(" and "))
+    let cloud = found.in_cloud();
+    match (described.join(" and "), cloud.files) {
+        (here, 0) => format!("Found {here}"),
+        (here, _) if here.is_empty() => format!("Found {}, only in the cloud", sized_files(cloud)),
+        (here, _) => format!("Found {here}, and {} only in the cloud", sized_files(cloud)),
+    }
+}
+
+/// Says how many files there are only in the cloud, up to the verb.
+#[must_use]
+pub fn describe_in_cloud(cloud: Tally) -> String {
+    let verb = if cloud.files == 1 { "is" } else { "are" };
+    format!("{} {verb}", sized_files(cloud))
+}
+
+fn sized_files(tally: Tally) -> String {
+    format!("{} ({})", files(tally.files, "file"), bytes(tally.bytes))
 }
 
 #[must_use]

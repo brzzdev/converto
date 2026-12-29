@@ -3,11 +3,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 use super::planner::Planner;
-use crate::cli::{Flags, ImageFormat, Only, Originals, VideoFormat};
+use crate::cli::{Cloud, Flags, ImageFormat, Only, Originals, VideoFormat};
 use crate::exec::Exec;
 use crate::measure::Candidate;
 use crate::offer::{Found, Tally};
-use crate::plan::{Conversion, Destination};
+use crate::plan::{Conversion, Destination, Taken};
 use crate::scan::{Kind, ScannedFile};
 use crate::tools::ToolError;
 
@@ -44,6 +44,8 @@ pub struct Prospects<'a, E> {
     destinations: Vec<Destination>,
     flags: Flags,
     images: Vec<(ImageFormat, Vec<Conversion>)>,
+    /// Images that are only in the cloud, and could be converted once they're downloaded.
+    images_in_cloud: Vec<ScannedFile>,
     planner: &'a Planner<'a, 'a, E>,
     videos: RefCell<HashMap<VideoFormat, Convertible>>,
 }
@@ -55,16 +57,22 @@ impl<'a, E: Exec> Prospects<'a, E> {
         flags: Flags,
         destinations: Vec<Destination>,
     ) -> Self {
-        let find = |format| {
+        let mut in_cloud = BTreeMap::new();
+        let mut find = |format| {
             let choices = Flags {
+                cloud: flags.cloud.or(Some(Cloud::Download)),
                 images: Some(format),
                 only: Some(Only::Images),
                 ..flags
             };
-            let plans = destinations
-                .iter()
-                .map(|destination| planner.plan(choices.settle(), destination));
-            plans.flat_map(|plan| plan.conversions).collect()
+            let mut conversions = Vec::new();
+            for destination in &destinations {
+                let plan = planner.plan(choices.settle(), destination, &Taken::default());
+                let downloads = plan.downloads.into_iter();
+                in_cloud.extend(downloads.map(|file| (file.path.clone(), file)));
+                conversions.extend(plan.conversions);
+            }
+            conversions
         };
         let formats = ImageFormat::OFFERED.into_iter();
         let images = formats
@@ -76,6 +84,7 @@ impl<'a, E: Exec> Prospects<'a, E> {
             destinations,
             flags,
             images,
+            images_in_cloud: in_cloud.into_values().collect(),
             planner,
             videos: RefCell::default(),
         }
@@ -95,14 +104,30 @@ impl<'a, E: Exec> Prospects<'a, E> {
             .destinations
             .iter()
             .flat_map(|destination| self.planner.videos(choices, destination));
+        let videos_in_cloud = self
+            .planner
+            .videos_in_cloud(choices)
+            .filter(|_| choices.cloud != Some(Cloud::Leave));
         Found {
+            cloud_images: count(&sizes(&self.images_in_cloud)),
+            cloud_videos: count(&sizes(videos_in_cloud)),
             images: count(&sizes(images)),
             videos: count(&sizes(videos)),
         }
     }
 
-    pub fn check_image_tools(&self, format: ImageFormat) -> Result<(), ToolError> {
-        self.planner.check_image_tools(self.images_for(format))
+    pub fn check_image_tools(
+        &self,
+        format: ImageFormat,
+        cloud: Option<Cloud>,
+    ) -> Result<(), ToolError> {
+        let downloads = match cloud {
+            Some(Cloud::Download) => self.images_in_cloud.as_slice(),
+            Some(Cloud::Leave) | None => &[],
+        };
+        let conversions = self.images_for(format);
+        self.planner
+            .check_image_tools(conversions, downloads, format)
     }
 
     pub fn count_images(&self, format: ImageFormat) -> Tally {
@@ -140,10 +165,10 @@ impl<'a, E: Exec> Prospects<'a, E> {
             videos: Some(format),
             ..self.flags
         };
-        let plans = self
-            .destinations
-            .iter()
-            .map(|destination| self.planner.plan(choices.settle(), destination));
+        let plans = self.destinations.iter().map(|destination| {
+            let taken = &Taken::default();
+            self.planner.plan(choices.settle(), destination, taken)
+        });
         let conversions: Vec<_> = plans.flat_map(|plan| plan.video_conversions).collect();
         sizes(conversions.iter().map(|conversion| &conversion.original))
     }
