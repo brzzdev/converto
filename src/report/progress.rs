@@ -139,9 +139,8 @@ impl BatchProgress {
         let spent = now
             .saturating_sub(self.started?)
             .saturating_sub(self.time_before_encoding + before_encoding);
-        let is_settled = spent >= VIDEOS_SETTLE || self.encoded_bytes > 0;
         let encoded = u128::from(self.encoded_bytes + self.active_encoded_bytes());
-        if !is_settled || encoded == 0 {
+        if spent < VIDEOS_SETTLE || encoded == 0 {
             return None;
         }
         let left = u128::from(self.planned.bytes.saturating_sub(self.bytes_behind()));
@@ -228,18 +227,24 @@ impl ActiveFile {
         match self.stage {
             None | Some(Stage::Sampling) => 0,
             Some(Stage::Checking) => self.size,
-            Some(Stage::Encoding { length, position }) => share(self.size, position, length),
+            Some(Stage::Encoding { length, position }) => {
+                share_of_time(self.size, position, length)
+            }
         }
     }
 }
 
-/// Takes the share of a whole that a position is through a length, or none if there's no length.
-pub fn share(whole: u64, position: Duration, length: Duration) -> u64 {
-    let position = position.min(length).as_millis();
-    let share = (u128::from(whole) * position)
-        .checked_div(length.as_millis())
+/// Takes the share of a whole that a part is of a total, or none if there's no total.
+pub fn share(whole: u64, part: u64, total: u64) -> u64 {
+    let share = (u128::from(whole) * u128::from(part.min(total)))
+        .checked_div(total.into())
         .unwrap_or_default();
     u64::try_from(share).unwrap_or(whole)
+}
+
+pub fn share_of_time(whole: u64, position: Duration, length: Duration) -> u64 {
+    let milliseconds = |time: Duration| u64::try_from(time.as_millis()).unwrap_or(u64::MAX);
+    share(whole, milliseconds(position), milliseconds(length))
 }
 
 #[cfg(test)]
@@ -262,14 +267,13 @@ mod tests {
             files: 4,
         };
         let mut progress = Progress::new(batch, Tally::default());
-        let skipped = |reason| Outcome::Skipped(reason);
         progress.end(
             Path::new("skipped beforehand"),
-            &skipped(SkipReason::Damaged),
+            &Outcome::Skipped(SkipReason::Damaged),
             seconds(0),
         );
         for (name, outcome) in [
-            ("no room", skipped(SkipReason::NoRoom)),
+            ("no room", Outcome::Skipped(SkipReason::NoRoom)),
             ("dropped", Outcome::Dropped { original_size: 10 }),
             (
                 "failed",

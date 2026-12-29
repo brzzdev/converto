@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use rustix::process::getpgrp;
 use rustix::termios::{QueueSelector, tcflush, tcgetpgrp};
 
-use super::progress::{ActiveFile, BatchProgress, Progress, share};
+use super::progress::{ActiveFile, BatchProgress, Progress, share, share_of_time};
 use super::{bytes, file_name};
 use crate::convert::Stage;
 use crate::run::Event;
@@ -25,7 +25,6 @@ const WIDEST: usize = 96;
 /// In anything narrower, what goes on the right moves to a line of its own.
 const NARROWEST_FOR_TWO_SIDES: usize = 60;
 
-/// A terminal to draw progress on.
 #[derive(Debug)]
 pub struct Canvas {
     /// Whether the summary goes to a terminal too, so that clearing progress late could clear it.
@@ -114,7 +113,6 @@ impl Painter {
     }
 }
 
-/// Draws how far a run has got, between its events.
 pub struct Drawing {
     canvas: Arc<Canvas>,
     clock: Clock,
@@ -237,7 +235,6 @@ fn lines(progress: &Progress, now: Duration, size: Size, paint: Paint) -> Vec<St
     lines
 }
 
-/// Lines beside a rail.
 struct Page {
     /// How many there are beside the rail.
     columns: usize,
@@ -332,15 +329,13 @@ impl Page {
     }
 
     fn write_bar(&mut self, batch: &BatchProgress) {
-        let halves = match (batch.is_over(), batch.planned.bytes) {
-            (true, _) => self.columns * 2,
-            (false, 0) => 0,
-            (false, all) => {
-                let columns = u128::try_from(self.columns).unwrap_or_default();
-                let halves = columns * 2 * u128::from(batch.bytes_behind()) / u128::from(all);
-                usize::try_from(halves)
-                    .map_or(self.columns * 2, |halves| halves.min(self.columns * 2))
-            }
+        let all = self.columns * 2;
+        let halves = if batch.is_over() {
+            all
+        } else {
+            let halves = u64::try_from(all).unwrap_or_default();
+            let filled = share(halves, batch.bytes_behind(), batch.planned.bytes);
+            usize::try_from(filled).unwrap_or(all)
         };
         let filled = "━".repeat(halves / 2) + if halves % 2 == 1 { "╸" } else { "" };
         let rest = "─".repeat(self.columns - halves.div_ceil(2));
@@ -408,7 +403,7 @@ fn describe_stage(stage: Option<Stage>) -> String {
         Some(Stage::Checking) => "checking".to_owned(),
         Some(Stage::Encoding { length, position }) => format!(
             "{}%   {} of {}",
-            share(100, position, length),
+            share_of_time(100, position, length),
             clock_time(position),
             clock_time(length)
         ),
@@ -447,7 +442,6 @@ fn time_left(time: Duration) -> String {
     format!("about {time} left")
 }
 
-/// Writes a number with a comma between its thousands.
 fn grouped(number: usize) -> String {
     let digits = number.to_string();
     let mut grouped = String::new();
