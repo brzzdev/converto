@@ -131,6 +131,11 @@ impl<'a> Asking<'a> {
             self.answered.push(answered);
             topic += 1;
         }
+        // Reading the videos can come after the last question that's asked, and take a while.
+        if keyboard.as_ref().is_some_and(Keyboard::is_closed) {
+            self.lose_terminal();
+            return Ok(Ended::Interrupted);
+        }
         Ok(Ended::Answered {
             flags: so_far,
             was_asked: !asked.is_empty(),

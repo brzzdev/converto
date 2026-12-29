@@ -60,6 +60,13 @@ impl Keyboard {
         tcgetpgrp(&self.input).map_or(true, |front| front == getpgrp())
     }
 
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        // macOS keeps answering for the modes of a terminal that's gone, but refuses even an empty
+        // write.
+        tcgetattr(&self.input).is_err() || write(io::stderr(), &[]) == Err(Errno::IO)
+    }
+
     /// Forgets what was typed so far, which can't have been meant for a question that isn't there
     /// yet.
     pub fn forget_typed(&mut self) {
@@ -79,7 +86,7 @@ impl Keyboard {
         if let Some(key) = take_key(&mut self.pending) {
             return Ok(Press::Key(key));
         }
-        if is_closed(&self.input) {
+        if self.is_closed() {
             return Ok(Press::Closed);
         }
         self.change_modes()?;
@@ -169,11 +176,6 @@ pub fn release_on_panic() {
 
 fn changed_from() -> MutexGuard<'static, Option<Termios>> {
     CHANGED_FROM.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// macOS keeps answering for the modes of a terminal that's gone, but refuses even an empty write.
-fn is_closed(input: &Stdin) -> bool {
-    tcgetattr(input).is_err() || write(io::stderr(), &[]) == Err(Errno::IO)
 }
 
 fn set_modes(modes: &Termios) -> io::Result<()> {
