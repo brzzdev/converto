@@ -324,12 +324,10 @@ pub fn replace(
 ) -> Result<(), ReplaceError> {
     let original = opened.path().to_owned();
     let original = original.as_path();
-    let record = record(checked, &opened, original_checksum, destination)
-        .map_err(ReplaceError::ResultNotMoved)?;
     let placement =
         Placement::prepare(checked, original, destination).map_err(ReplaceError::ResultNotMoved)?;
     file.slot
-        .write_record(&record)
+        .write_record(&placement.record(&opened, original_checksum))
         .map_err(ReplaceError::ResultNotMoved)?;
 
     file.is_needed = true;
@@ -587,26 +585,6 @@ impl Identity {
     }
 }
 
-fn record(
-    checked: &Checked,
-    original: &Opened,
-    original_checksum: u64,
-    destination: &Path,
-) -> io::Result<Record> {
-    let result_checksum = checked.result_checksum();
-    if checksum(checked.result())? != result_checksum {
-        return Err(damaged_result());
-    }
-    Ok(Record {
-        destination: destination.to_owned(),
-        original: original.path().to_owned(),
-        original_checksum,
-        original_stamp: original.stamp(),
-        result_checksum,
-        result_stamp: Stamp::of(&fs::metadata(checked.result())?)?,
-    })
-}
-
 fn damaged_result() -> io::Error {
     io::Error::other("its result is damaged, or has changed")
 }
@@ -695,11 +673,6 @@ fn write_folder_above_to_disk(path: &Path) -> io::Result<()> {
 /// there.
 pub fn put_in_place(checked: &Checked, original: &Path, destination: &Path) -> io::Result<()> {
     let placement = Placement::prepare(checked, original, destination)?;
-    if placement.opened.checksum()? != placement.checksum
-        || !placement.opened.is_unchanged_at(placement.result)?
-    {
-        return Err(damaged_result());
-    }
     create_folders_above(original, destination)?;
     Ok(placement.put()?)
 }
@@ -728,17 +701,47 @@ impl From<NotPlaced> for io::Error {
 }
 
 impl<'a> Placement<'a> {
-    /// Fails if the destination is taken, unless that's by the original.
+    /// Fails if the destination is taken, unless that's by the original, or if the result isn't whole.
     fn prepare(checked: &'a Checked, original: &Path, destination: &'a Path) -> io::Result<Self> {
         refuse_taken(destination, original)?;
-        Ok(Self {
+        let placement = Self {
             #[cfg(target_os = "macos")]
             acl: Acl::read(&File::open(original)?)?,
             checksum: checked.result_checksum(),
             destination,
             opened: Opened::new(checked.result())?,
             result: checked.result(),
-        })
+        };
+        placement.check_result()?;
+        Ok(placement)
+    }
+
+    fn check_result(&self) -> io::Result<()> {
+        let is_whole = self.opened.checksum()? == self.checksum;
+        if !self.opened.is_at(self.result)? {
+            // Another program's file would be deleted with the work folder under this name.
+            let aside = slot::aside(self.result);
+            rename_without_overwriting(self.result, &aside)?;
+            return Err(io::Error::other(format!(
+                "another file took its name in the work folder. That file is {}",
+                aside.display()
+            )));
+        }
+        if !is_whole || self.opened.is_edited()? {
+            return Err(damaged_result());
+        }
+        Ok(())
+    }
+
+    fn record(&self, original: &Opened, original_checksum: u64) -> Record {
+        Record {
+            destination: self.destination.to_owned(),
+            original: original.path().to_owned(),
+            original_checksum,
+            original_stamp: original.stamp(),
+            result_checksum: self.checksum,
+            result_stamp: self.opened.stamp(),
+        }
     }
 
     /// Finds the result that a crash left, in its place or waiting for it.
