@@ -84,14 +84,20 @@ fn describe(file: &mut (impl Read + Seek)) -> io::Result<Description> {
     let mut is_encrypted = false;
     let mut is_in_fragments = false;
     let mut has_samples = false;
+    let mut are_edits_read = true;
     for movie in movies {
         let children = boxes_in(file, *movie)?;
+        let ticks_a_second = ticks_a_second(file, *movie, &[b"mvhd"])?;
         is_compressed |= children.iter().any(|child| child.kind == *b"cmov");
         is_in_fragments |= children.iter().any(|child| child.kind == *b"mvex");
         for track in all_of(b"trak", children) {
-            is_edited |= would_lose_edits(file, track)?;
+            let has_own_samples = has_own_samples(file, track)?;
+            has_samples |= has_own_samples;
+            // `ffmpeg` takes one without any for a sign of fragments, whose edits it can't follow.
+            are_edits_read &= has_own_samples;
+            is_edited |= would_lose_edits(file, track)?
+                || (!are_edits_read && has_unread_edits(file, track, ticks_a_second)?);
             is_encrypted |= check_formats(file, track)?;
-            has_samples |= has_own_samples(file, track)?;
         }
     }
     if is_in_fragments {
@@ -300,7 +306,10 @@ fn would_lose_edits(file: &mut (impl Read + Seek), track: Mp4Box) -> io::Result<
 
     let edits = read_track_edits(file, track)?;
     let parts: Vec<_> = edits.iter().filter(|edit| !edit.is_wait()).collect();
+    // Two packets would then have the same time, which a copy can't.
+    let has_part_without_length = parts.len() > 1 && parts.iter().any(|part| part.length == 0);
     if parts.iter().any(|part| part.speed != NORMAL_SPEED)
+        || has_part_without_length
         || edits.last().is_some_and(Edit::is_wait)
     {
         return Ok(true);
@@ -313,6 +322,30 @@ fn would_lose_edits(file: &mut (impl Read + Seek), track: Mp4Box) -> io::Result<
     let longest_padding = (ticks_a_second(file, track, &[b"mdia", b"mdhd"])? / 10).max(2112);
     let is_cut = parts.iter().any(|part| part.start > longest_padding);
     Ok(parts.len() > 1 || (is_delayed && is_cut))
+}
+
+/// Whether a track's edits do more than wait once, and then start partway through it. That's all that
+/// `ffmpeg` reads after a track without samples.
+fn has_unread_edits(
+    file: &mut (impl Read + Seek),
+    track: Mp4Box,
+    movie_ticks_a_second: i64,
+) -> io::Result<bool> {
+    let edits = read_track_edits(file, track)?;
+    let part = match &edits[..] {
+        [] => return Ok(false),
+        [part] => part,
+        [wait, part] if wait.is_wait() => part,
+        _ => return Ok(true),
+    };
+    if part.length == 0 {
+        return Ok(false);
+    }
+    let ticks_a_second = i128::from(ticks_a_second(file, track, &[b"mdia", b"mdhd"])?);
+    let length = i128::from(part.length) * ticks_a_second / i128::from(movie_ticks_a_second.max(1));
+    let hidden = i128::from(track_length(file, track)?) - i128::from(part.start) - length;
+    // Sound often has a little left over at the end, which an edit hides.
+    Ok(hidden > ticks_a_second / 10)
 }
 
 /// Finds when the edits of each track stop showing it, in microseconds, by the track's number. That's
@@ -410,6 +443,20 @@ pub fn track_id(file: &mut (impl Read + Seek), track: Mp4Box) -> io::Result<Opti
     Ok(contents
         .get(start..start + 4)
         .and_then(|id| id.try_into().ok()))
+}
+
+/// How long everything outside fragments in a track lasts, in ticks of its own clock.
+fn track_length(file: &mut (impl Read + Seek), track: Mp4Box) -> io::Result<u64> {
+    let Some(header) = at_path(file, track, &[b"mdia", b"mdhd"])?.pop() else {
+        return Ok(0);
+    };
+    let contents = read_contents(file, header)?;
+    let place = if contents.first() == Some(&1) {
+        24..32
+    } else {
+        16..20
+    };
+    number(&contents, place)
 }
 
 /// How many ticks are in a second of the clock that a header describes.
@@ -713,6 +760,44 @@ mod tests {
             }
             let description = read_description(&mut Cursor::new(file)).unwrap();
             assert_eq!(description == Description::Damaged, is_damaged, "{parts:?}");
+        }
+    }
+
+    #[test]
+    fn edits_that_ffmpeg_would_ignore_are_lost() {
+        const TICKS_A_SECOND: [u8; 4] = 1000_u32.to_be_bytes();
+        const LENGTH: u32 = 3000;
+        const WAIT: (u32, i32) = (500, -1);
+        const WHOLE: (u32, i32) = (LENGTH, 0);
+
+        let track = |sample_count: u8, edits: &[(u32, i32)]| {
+            let mut list = vec![0; 4];
+            list.extend(u32::try_from(edits.len()).unwrap().to_be_bytes());
+            for (length, start) in edits {
+                list.extend([length.to_be_bytes(), start.to_be_bytes(), [0, 1, 0, 0]].concat());
+            }
+            let header = [&[0; 12], &TICKS_A_SECOND[..], &LENGTH.to_be_bytes()].concat();
+            let sizes = [&[0; 11][..], &[sample_count]].concat();
+            let samples = whole(*b"minf", &whole(*b"stbl", &whole(*b"stsz", &sizes)));
+            let media = [whole(*b"mdhd", &header), samples].concat();
+            let edits = whole(*b"edts", &whole(*b"elst", &list));
+            whole(*b"trak", &[edits, whole(*b"mdia", &media)].concat())
+        };
+        let header = whole(*b"mvhd", &[&[0; 12], &TICKS_A_SECOND[..]].concat());
+        let empty = track(0, &[WHOLE]);
+
+        for (is_lost, tracks) in [
+            (false, vec![track(9, &[WHOLE, WHOLE]), empty.clone()]),
+            (false, vec![empty.clone(), track(9, &[WAIT, WHOLE])]),
+            (false, vec![empty.clone(), track(9, &[(LENGTH - 50, 0)])]),
+            (true, vec![empty.clone(), track(9, &[WHOLE, WHOLE])]),
+            (true, vec![empty.clone(), track(9, &[WAIT, WAIT, WHOLE])]),
+            (true, vec![empty.clone(), track(9, &[(1000, 0)])]),
+            (true, vec![track(9, &[(0, 0), WHOLE])]),
+        ] {
+            let movie = whole(*b"moov", &[header.clone(), tracks.concat()].concat());
+            let description = read_description(&mut Cursor::new(movie)).unwrap();
+            assert_eq!(description == Description::Edited, is_lost, "{tracks:?}");
         }
     }
 }
