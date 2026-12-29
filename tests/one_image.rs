@@ -21,6 +21,8 @@ use missing::Without;
 
 #[path = "support/files.rs"]
 mod files;
+#[path = "one_image/iptc.rs"]
+mod iptc;
 #[path = "support/missing.rs"]
 mod missing;
 

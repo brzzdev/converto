@@ -51,6 +51,14 @@ impl Encoding {
     }
 }
 
+/// How a file holds metadata that `cjxl` was given.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MetadataStorage {
+    Compressed,
+    /// Takes up more space, but converto can read it back. `djxl` 0.11 can't, for a lossy file.
+    Plain,
+}
+
 /// Names colours as `cjxl` does. Gives nothing for those that it can't store.
 #[must_use]
 pub fn colour_space(primaries: u16, curve: u16) -> Option<String> {
@@ -80,6 +88,7 @@ pub fn encode<'a>(
     source: &Path,
     colours: Option<ImageColours>,
     metadata: impl IntoIterator<Item = (MetadataKind, &'a Path)>,
+    storage: MetadataStorage,
     result: &Path,
 ) -> Result<(), ToolFailure> {
     let mut command = Command::new(Tool::Cjxl.command());
@@ -94,6 +103,9 @@ pub fn encode<'a>(
     }
     // An exact repack keeps everything already, and couldn't be undone if anything were added.
     if encoding != Encoding::ExactRepack {
+        if storage == MetadataStorage::Plain {
+            command.arg("--compress_boxes=0");
+        }
         for (kind, contents) in metadata {
             let mut hint = OsString::from(match kind {
                 MetadataKind::ColourProfile => "icc_pathname=",

@@ -10,7 +10,9 @@ use crate::cli::ImageFormat;
 use crate::exec::Exec;
 use crate::plan::{Conversion, SkipReason};
 use crate::replace::{self, Opened, Removal, ReplaceError, Trash, Unfinished, WorkFolder};
-use crate::scan::{self, Compression, Dimensions, Image, ScannedFile, Unread};
+use crate::scan::{
+    self, Compression, Contents, Dimensions, Image, MetadataKind, ScannedFile, Unread,
+};
 use crate::tools::download::NotDownloaded;
 use crate::tools::{self, ToolError, ToolFailure, gif, jxl, webp};
 
@@ -18,7 +20,7 @@ mod source;
 mod tags;
 mod video;
 
-use source::Source;
+use source::{AddedXmp, Source};
 pub use video::convert_video;
 
 #[derive(Debug)]
@@ -123,7 +125,10 @@ fn encode_and_check(
         return Ok(Outcome::Skipped(reason));
     }
     let original_checksum = removal.map(|_| opened.checksum()).transpose()?;
-    let encoded = encode_smallest(exec, &conversion, work_folder)?;
+    let source = Source::prepare(exec, &conversion, work_folder)?;
+    let encoded = encode_smallest(exec, &conversion, &source, work_folder)?;
+    // Its other files take up space that the checks may need.
+    let added_xmp = source.into_added_xmp();
     let is_gif_to_webp = conversion.is_gif_to_webp();
     let Conversion {
         format,
@@ -154,9 +159,14 @@ fn encode_and_check(
         | Image::WebP { .. } => true,
     };
     let attributes_copied = finish_writing(&original.path, result)?;
+    let has_added_xmp = match &added_xmp {
+        Some(xmp) => has_added_xmp(format, result, xmp)?,
+        None => true,
+    };
     let facts = Facts {
         animations,
         attributes_copied,
+        has_added_xmp,
         encoding_failure: encoded.other_failure.map(|failure| failure.to_string()),
         original_dimensions: image.dimensions(),
         original_is_complete,
@@ -289,6 +299,25 @@ fn reason_out_of_sight(
     }
 }
 
+/// Whether a result has the XMP that was made for it. An exact repack can do without, because the
+/// JPEG that it restores has the IPTC.
+fn has_added_xmp(format: ImageFormat, result: &Path, xmp: &[u8]) -> io::Result<bool> {
+    if format == ImageFormat::Webp {
+        let metadata = scan::webp_metadata(result)?;
+        return Ok(metadata
+            .iter()
+            .any(|(kind, contents)| *kind == MetadataKind::Xmp && contents == xmp));
+    }
+    let is_exact_repack = matches!(
+        scan::identify(result)?,
+        Contents::Image(Image::JpegXl {
+            compression: Compression::RepackedJpeg,
+            ..
+        })
+    );
+    Ok(is_exact_repack || scan::jxl_plain_xmp(result)?.is_some_and(|found| found == xmp))
+}
+
 type Decoded = Result<Option<Dimensions>, ToolFailure>;
 
 /// Reads what `gif2webp` wrote, which can be an animation of one frame if the original is still.
@@ -320,21 +349,21 @@ fn read_back_from_gif(
 struct Encoded {
     file: Unfinished,
     /// Why another encoding of the same original failed, if it shouldn't have.
-    other_failure: Option<ToolFailure>,
+    other_failure: Option<Failure>,
     size: u64,
 }
 
 fn encode_smallest(
     exec: &impl Exec,
     conversion: &Conversion,
+    source: &Source,
     work_folder: &WorkFolder,
 ) -> Result<Encoded, Failure> {
-    let source = Source::prepare(exec, conversion, work_folder)?;
     match (conversion.format, conversion.image) {
         (format, image) if conversion.is_gif_to_webp() => smallest(
             gif::Encoding::candidates(format),
             |_| false,
-            |encoding, result| gif::encode_as_webp(exec, encoding, source.path(), result),
+            |encoding, result| Ok(gif::encode_as_webp(exec, encoding, source.path(), result)?),
             |file| {
                 if !image.is_animated_gif() {
                     return Ok(None);
@@ -353,8 +382,19 @@ fn encode_smallest(
                     source.path(),
                     source.colours(),
                     source.metadata(),
+                    if source.added_xmp().is_some() {
+                        jxl::MetadataStorage::Plain
+                    } else {
+                        jxl::MetadataStorage::Compressed
+                    },
                     result,
-                )
+                )?;
+                match source.added_xmp() {
+                    Some(xmp) if encoding == jxl::Encoding::ExactRepack => {
+                        add_xmp_if_still_exact(exec, source.path(), xmp, result, work_folder)
+                    }
+                    _ => Ok(()),
+                }
             },
             |_| Ok(()),
             work_folder,
@@ -363,7 +403,13 @@ fn encode_smallest(
             &webp::Encoding::CANDIDATES,
             |_| false,
             |encoding, result| {
-                webp::encode(exec, encoding, source.path(), source.metadata(), result)
+                Ok(webp::encode(
+                    exec,
+                    encoding,
+                    source.path(),
+                    source.metadata(),
+                    result,
+                )?)
             },
             |_| Ok(()),
             work_folder,
@@ -371,11 +417,39 @@ fn encode_smallest(
     }
 }
 
+/// Adds XMP to an exact repack of a JPEG, unless the JPEG couldn't be restored from it any more.
+fn add_xmp_if_still_exact(
+    exec: &impl Exec,
+    jpeg: &Path,
+    xmp: &AddedXmp,
+    repack: &Path,
+    work_folder: &WorkFolder,
+) -> Result<(), Failure> {
+    // Restoring the JPEG takes the XMP it had, and a file has room for only one.
+    if xmp.replaces_original {
+        return Ok(());
+    }
+    let Some(with_xmp) = scan::jxl_with_xmp(repack, &xmp.contents)? else {
+        return Ok(());
+    };
+    let candidate = work_folder.create_unfinished()?;
+    fs::write(candidate.path(), &with_xmp)?;
+    let restored = work_folder.create_unfinished()?;
+    match jxl::restore_jpeg(exec, candidate.path(), restored.path()) {
+        Err(ToolFailure::Failed { .. }) => return Ok(()),
+        ending => ending?,
+    }
+    if fs::read(restored.path())? == fs::read(jpeg)? {
+        fs::write(repack, with_xmp)?;
+    }
+    Ok(())
+}
+
 /// Finds the smallest file, out of those with the same `trait_to_match` as the first.
 fn smallest<E: Copy, T: PartialEq>(
     encodings: &[E],
     may_be_refused: impl Fn(E) -> bool,
-    encode: impl Fn(E, &Path) -> Result<(), ToolFailure>,
+    encode: impl Fn(E, &Path) -> Result<(), Failure>,
     trait_to_match: impl Fn(&Path) -> io::Result<T>,
     work_folder: &WorkFolder,
 ) -> Result<Encoded, Failure> {
@@ -402,9 +476,8 @@ fn smallest<E: Copy, T: PartialEq>(
     }
 
     let Some((file, size)) = smallest else {
-        let failure = other_failure
-            .expect("the first file matches itself, and one encoding can't be refused");
-        return Err(failure.into());
+        return Err(other_failure
+            .expect("the first file matches itself, and one encoding can't be refused"));
     };
     Ok(Encoded {
         file,

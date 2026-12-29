@@ -1,4 +1,5 @@
 use std::io::{self, Read, Seek, SeekFrom};
+use std::ops;
 
 use super::{
     Compression, Dimensions, Extra, Features, Image, Motion, Orientation, Range, read_array,
@@ -49,6 +50,38 @@ pub fn metadata_size(reader: &mut (impl Read + Seek)) -> io::Result<u64> {
     Ok(read_boxes(reader)?.metadata_size)
 }
 
+/// Gives nothing if the XMP is compressed.
+pub fn read_plain_xmp(reader: &mut (impl Read + Seek)) -> io::Result<Option<Vec<u8>>> {
+    let Some(place) = read_boxes(reader)?.plain_xmp else {
+        return Ok(None);
+    };
+    let mut xmp = Vec::new();
+    reader.seek(SeekFrom::Start(place.start))?;
+    reader.take(place.end - place.start).read_to_end(&mut xmp)?;
+    Ok(Some(xmp))
+}
+
+/// Adds a box of XMP just after those that have to come first. Gives nothing if it isn't a container.
+pub fn with_xmp(mut file: Vec<u8>, xmp: &[u8]) -> Option<Vec<u8>> {
+    const COME_FIRST: [&[u8; 4]; 3] = [b"JXL ", b"ftyp", b"jxll"];
+    const HEADER_LENGTH: usize = 8;
+
+    let mut start = 0;
+    let mut kind = file.get(4..HEADER_LENGTH)?;
+    if !file.starts_with(&CONTAINER_SIGNATURE) {
+        return None;
+    }
+    while COME_FIRST.iter().any(|first| *first == kind) {
+        let length = u32::from_be_bytes(*file.get(start..)?.first_chunk()?);
+        start += (length as usize).max(HEADER_LENGTH);
+        kind = file.get(start + 4..start + HEADER_LENGTH)?;
+    }
+    let length = u32::try_from(HEADER_LENGTH + xmp.len()).ok()?;
+    let xmp = [&length.to_be_bytes(), &b"xml "[..], xmp].concat();
+    file.splice(start..start, xmp);
+    Some(file)
+}
+
 /// What a container holds. A file can also be a codestream with no container around it.
 #[derive(Default)]
 struct Boxes {
@@ -57,6 +90,8 @@ struct Boxes {
     has_gain_map: bool,
     has_restorable_jpeg: bool,
     metadata_size: u64,
+    /// Where any XMP that isn't compressed is.
+    plain_xmp: Option<ops::Range<u64>>,
 }
 
 fn read_boxes(reader: &mut (impl Read + Seek)) -> io::Result<Boxes> {
@@ -89,6 +124,7 @@ fn read_boxes(reader: &mut (impl Read + Seek)) -> io::Result<Boxes> {
             }
             length => start + u64::from(length),
         };
+        let is_plain_xmp = kind == *b"xml ";
         if kind == *b"brob" {
             // A compressed box starts with the kind it had before.
             kind = read_array(reader)?.unwrap_or(kind);
@@ -99,6 +135,9 @@ fn read_boxes(reader: &mut (impl Read + Seek)) -> io::Result<Boxes> {
         // A box can't be shorter than its own header.
         if end < contents {
             break;
+        }
+        if is_plain_xmp {
+            boxes.plain_xmp = Some(contents..end);
         }
         match &kind {
             b"Exif" | b"xml " => boxes.metadata_size += end - contents,

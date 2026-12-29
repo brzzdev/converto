@@ -273,6 +273,12 @@ pub enum SkipReason {
     ImagesLeftOut,
     #[error("it's interlaced")]
     Interlaced,
+    #[error(
+        "its IPTC caption or other details don't say how their accents and symbols are stored, so copying them could garble them"
+    )]
+    IptcEncoding,
+    #[error("its IPTC caption or other details can't be read or copied safely")]
+    IptcUnreadable,
     #[error("it's half of a Live Photo, whose two files belong together")]
     LivePhoto,
     #[error("it has no extension")]
@@ -344,8 +350,15 @@ impl SkipReason {
     #[must_use]
     pub const fn for_extra(extra: Extra, format: ImageFormat) -> Option<Self> {
         match (extra, format) {
-            (Extra::ExtendedXmp, ImageFormat::JxlLossless) => None,
+            (
+                Extra::ExtendedXmp | Extra::IptcEncoding | Extra::IptcUnreadable,
+                ImageFormat::JxlLossless,
+            ) => None,
             (Extra::ExtendedXmp, ImageFormat::Jxl | ImageFormat::Webp) => Some(Self::ExtendedXmp),
+            (Extra::IptcEncoding, ImageFormat::Jxl | ImageFormat::Webp) => Some(Self::IptcEncoding),
+            (Extra::IptcUnreadable, ImageFormat::Jxl | ImageFormat::Webp) => {
+                Some(Self::IptcUnreadable)
+            }
             (Extra::Picture, _) => Some(Self::ExtraPicture),
             (Extra::Video, _) => Some(Self::MotionPhoto),
         }
