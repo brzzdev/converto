@@ -7,7 +7,7 @@ use thiserror::Error;
 
 use crate::cli::{Choices, Cloud, Originals};
 use crate::convert::{Failure, Outcome, Stage, convert, convert_video};
-use crate::exec::{Exec, Interruption, Needed};
+use crate::exec::{Exec, Interruption, Watched};
 use crate::known_folder::KnownFolder;
 use crate::measure::Estimator;
 use crate::offer::{Choose, Found, LowSpace, Offer, Purpose, Tally};
@@ -243,6 +243,7 @@ pub fn run(
     if exec.interruption().is_some() {
         return Err(RunError::Stopped);
     }
+    unless_lost(&location, Ok::<_, RunError>(()))?;
     let work_folder = WorkFolder::open(destination.folder(), destination.originals());
     let work_folder = unless_lost(&location, work_folder)?;
     if choices.originals == Originals::Keep && location.results.is_none() {
@@ -438,6 +439,9 @@ fn prepare<'a, E: Exec>(
         is_for_one_file: scanned_folder.is_none(),
         results,
     };
+    // It can be created at any time before it's needed, even while a question is open.
+    let find_results = || KnownFolder::find(&places.results);
+    let known_results = known_results.or_else(find_results);
     let planner = Planner::new(tools, &files, cores()).around(&waiting_repairs);
     let ways = Ways {
         keeping: check_keeping(flags.originals, &files, &places, home),
@@ -451,7 +455,7 @@ fn prepare<'a, E: Exec>(
     };
     exec.set_mode(choices.mode);
     if choices.originals == Originals::Keep {
-        location.results = known_results.or_else(|| KnownFolder::find(&places.results));
+        location.results = known_results.or_else(find_results);
     }
     let destination = places.destination(choices.originals);
     let plan = plan_with_tools(&planner, choices, &destination, &Taken::default());
@@ -720,7 +724,7 @@ fn unless_lost<T, E: Into<RunError>>(
 ) -> Result<T, RunError> {
     match location.lost() {
         None => result.map_err(Into::into),
-        Some(Needed::Target) => Err(RunError::Lost(location.path.clone())),
+        Some(Watched::Target) => Err(RunError::Lost(location.path.clone())),
         Some(lost) => Err(RunError::Lost(location.folder_of(lost).to_owned())),
     }
 }
@@ -763,7 +767,7 @@ fn unless_interrupted(
     location: &Location,
     take: impl FnOnce() -> Outcome,
 ) -> Outcome {
-    let stop_if = |lost: Option<Needed>| {
+    let stop_if = |lost: Option<Watched>| {
         if let Some(lost) = lost {
             exec.interrupt(Interruption::Lost(lost));
         }

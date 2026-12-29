@@ -8,7 +8,7 @@ use std::time::SystemTime;
 
 use thiserror::Error;
 
-use crate::exec::Needed;
+use crate::exec::Watched;
 use crate::known_folder::KnownFolder;
 
 mod closed;
@@ -622,33 +622,33 @@ pub struct Location {
 
 impl Location {
     #[must_use]
-    pub fn lost(&self) -> Option<Needed> {
+    pub fn lost(&self) -> Option<Watched> {
         let lost_folder = self.lost_folder();
         if self.path.exists() {
             lost_folder
         } else {
-            Some(Needed::Target)
+            Some(Watched::Target)
         }
     }
 
-    /// Finds whether a folder is lost, even if a single file is still where it was, or isn't.
+    /// Finds which folder is lost, whatever became of a single file in it.
     #[must_use]
-    pub fn lost_folder(&self) -> Option<Needed> {
+    pub fn lost_folder(&self) -> Option<Watched> {
         // Checked first, so that losing a disk that both are on always counts as losing the target.
         let has_lost_results = self
             .results
             .as_ref()
             .is_some_and(|results| !results.is_there());
         if !self.folder.is_there() {
-            return Some(Needed::Target);
+            return Some(Watched::Target);
         }
-        has_lost_results.then_some(Needed::Results)
+        has_lost_results.then_some(Watched::Results)
     }
 
     #[must_use]
-    pub fn folder_of(&self, needed: Needed) -> &Path {
-        match (needed, &self.results) {
-            (Needed::Results, Some(results)) => results.path(),
+    pub fn folder_of(&self, watched: Watched) -> &Path {
+        match (watched, &self.results) {
+            (Watched::Results, Some(results)) => results.path(),
             _ => self.folder.path(),
         }
     }

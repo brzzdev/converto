@@ -743,7 +743,7 @@ mod tests {
     use super::*;
     use crate::cli::{Choices, ImageFormat, Mode, Originals};
     use crate::convert::SideEffects;
-    use crate::exec::Needed;
+    use crate::exec::Watched;
     use crate::scan::Subfolders;
     use crate::terminal::text::Paint;
 
@@ -971,7 +971,7 @@ mod tests {
             ("1.png", Outcome::NotReached),
             ("2.png", Outcome::NotReached),
         ]);
-        run.interruption = Some(Interruption::Lost(Needed::Target));
+        run.interruption = Some(Interruption::Lost(Watched::Target));
         run.lost_folder = Some("/Holiday".into());
 
         assert_eq!(
@@ -1059,7 +1059,7 @@ Saved 2.0 kB (66%) in 12 s
             (
                 converted(OriginalPlace::Kept, 3000, 1000),
                 safe,
-                Some(Interruption::Lost(Needed::Target)),
+                Some(Interruption::Lost(Watched::Target)),
                 "\
 The result is 2.0 kB smaller (66%) in 12 s
   beach.png became “beach.jxl” beside it, which takes up 1.0 kB. /Holiday has disappeared since then. If its disk was disconnected, connect it, then check that nothing is missing. The original was kept, so nothing is freed yet.",
@@ -1093,7 +1093,7 @@ Stopped early, because converto was asked to quit
                 ended: vec![("/Holiday/beach.png".into(), outcome)],
                 folder: None,
                 interruption,
-                lost_folder: (interruption == Some(Interruption::Lost(Needed::Target)))
+                lost_folder: (interruption == Some(Interruption::Lost(Watched::Target)))
                     .then(|| "/Holiday".into()),
                 time_taken: Some(Duration::from_secs(12)),
                 trash_risk,

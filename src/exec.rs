@@ -96,13 +96,13 @@ pub enum Ending {
 pub enum Interruption {
     AskedToQuit,
     CtrlC,
-    Lost(Needed),
+    Lost(Watched),
     TerminalClosed,
 }
 
-/// What a run can't go on without.
+/// What ends a run if it's lost.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Needed {
+pub enum Watched {
     /// The folder for results, if originals are kept.
     Results,
     Target,

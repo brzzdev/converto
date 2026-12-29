@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use crate::cli::{Choices, quoted};
 use crate::convert::{Failure, Outcome};
-use crate::exec::{Interruption, Needed};
+use crate::exec::{Interruption, Watched};
 use crate::offer::{Found, LowSpace, Tally};
 use crate::replace::{InTrash, LeftBehind, Repair, WaitingRepair, WaitsFor};
 use crate::run::{Event, FoundFolder};
@@ -111,7 +111,7 @@ pub fn summarise(
             // The run removes a folder that it created for results if there are none.
             _ => location
                 .lost_folder()
-                .filter(|&lost| lost == Needed::Target || has_results),
+                .filter(|&lost| lost == Watched::Target || has_results),
         };
         lost.map(|lost| location.folder_of(lost).to_owned())
     });
