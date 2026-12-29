@@ -18,9 +18,9 @@ pub fn read_header(reader: &mut (impl BufRead + Seek)) -> io::Result<Option<Imag
 }
 
 pub fn read_extra(reader: &mut (impl BufRead + Seek)) -> io::Result<Option<Extra>> {
-    let in_header = read_header(reader)?.and_then(|image| image.features().extra);
-    reader.rewind()?;
-    Ok(in_header.max(none_if_cut_short(find_extra_after_end(reader))?))
+    let mut extra = None;
+    none_if_cut_short(find_extra(reader, &mut extra).map(Some))?;
+    Ok(extra)
 }
 
 pub fn reaches_end_marker(reader: &mut (impl BufRead + Seek)) -> io::Result<bool> {
@@ -39,7 +39,8 @@ fn skip_to_end_marker(reader: &mut (impl BufRead + Seek)) -> io::Result<()> {
     Ok(())
 }
 
-fn find_extra_after_end(reader: &mut (impl BufRead + Seek)) -> io::Result<Option<Extra>> {
+/// Looks through a whole file, and keeps what it found if the file is cut short.
+fn find_extra(reader: &mut (impl BufRead + Seek), extra: &mut Option<Extra>) -> io::Result<()> {
     let mut thumbnails = Vec::new();
     loop {
         let marker = next_marker(reader)?;
@@ -47,12 +48,13 @@ fn find_extra_after_end(reader: &mut (impl BufRead + Seek)) -> io::Result<Option
             break;
         }
         let length = segment_length(reader)?;
-        if marker != APP2 {
+        if !matches!(marker, APP1 | APP2) {
             reader.seek_relative(length)?;
             continue;
         }
         let start = reader.stream_position()? + INDEX_PREFIX.len() as u64;
         let segment = read_segment(reader, length)?;
+        *extra = (*extra).max(extra_in_segment(marker, &segment));
         let listed = segment
             .strip_prefix(INDEX_PREFIX)
             .and_then(mpf::read_index)
@@ -68,10 +70,12 @@ fn find_extra_after_end(reader: &mut (impl BufRead + Seek)) -> io::Result<Option
     let end = reader.stream_position()?;
     let mut contents = Vec::new();
     reader.read_to_end(&mut contents)?;
-    Ok(extra::after_end(&contents, |offset| {
+    let after_end = extra::after_end(&contents, |offset| {
         let position = end + offset as u64;
         thumbnails.iter().any(|range| range.contains(&position))
-    }))
+    });
+    *extra = (*extra).max(after_end);
+    Ok(())
 }
 
 fn extra_in_segment(marker: u8, segment: &[u8]) -> Option<Extra> {
