@@ -150,16 +150,17 @@ pub fn repair_left_in(
 
 fn repair_all(exec: &impl Exec, work_folder: &WorkFolder, on_repair: &mut impl FnMut(Repair)) {
     let path = &work_folder.path;
-    let not_made = |kept: PathBuf, may_be_in_trash, reason| Repair::NotMade {
-        kept: vec![kept],
-        may_be_in_trash,
-        original: None,
-        reason,
-        result: None,
-    };
     let entries = match entries(path) {
         Ok(entries) => entries,
-        Err(error) => return on_repair(not_made(path.clone(), true, error)),
+        Err(reason) => {
+            return on_repair(Repair::NotMade {
+                kept: vec![path.clone()],
+                may_be_in_trash: true,
+                original: None,
+                reason,
+                result: None,
+            });
+        }
     };
     let mut has_cleared = false;
     for entry in entries {
@@ -167,7 +168,7 @@ fn repair_all(exec: &impl Exec, work_folder: &WorkFolder, on_repair: &mut impl F
             return;
         }
         if !is_slot(&entry) {
-            on_repair(not_made(entry, false, unfamiliar()));
+            on_repair(unfamiliar(entry));
             continue;
         }
         let slot = Slot::at(&work_folder.parent, entry);
@@ -182,12 +183,22 @@ fn repair_all(exec: &impl Exec, work_folder: &WorkFolder, on_repair: &mut impl F
             None => {}
         }
         if is_done && !matches!(is_there(slot.path()), Ok(false)) {
-            on_repair(not_made(slot.path().to_owned(), false, unfamiliar()));
+            on_repair(unfamiliar(slot.path().to_owned()));
         }
     }
 }
 
-fn unfamiliar() -> io::Error {
+fn unfamiliar(kept: PathBuf) -> Repair {
+    Repair::NotMade {
+        kept: vec![kept],
+        may_be_in_trash: false,
+        original: None,
+        reason: unfamiliar_contents(),
+        result: None,
+    }
+}
+
+fn unfamiliar_contents() -> io::Error {
     io::Error::other("converto didn't put everything there")
 }
 
@@ -307,6 +318,7 @@ fn put_right(slot: &Slot, record: &Record) -> io::Result<Option<Repair>> {
     remove_placeholder(&slot.original())?;
     remove_placeholder(slot.result())?;
     let aside = aside(slot.result());
+    remove_placeholder(&aside)?;
     if !is_there(slot.result())? && record.has_result_at(&aside) {
         rename_without_overwriting(&aside, slot.result())?;
     }
@@ -314,7 +326,7 @@ fn put_right(slot: &Slot, record: &Record) -> io::Result<Option<Repair>> {
     let has_result = is_there(slot.result())?;
     if !has_original && !has_result {
         return if is_there(&aside)? {
-            Err(unfamiliar())
+            Err(unfamiliar_contents())
         } else {
             Ok(None)
         };
@@ -365,7 +377,7 @@ fn finish_or_put_back(slot: &Slot, record: &Record) -> io::Result<Repair> {
         return Err(damaged_result());
     }
     if put_result_in_place(slot, record).is_ok() {
-        delete_original(&original, &waiting)?;
+        delete_original(original, &waiting)?;
         return Ok(Repair::OriginalDeleted {
             original: record.original.clone(),
             result: record.destination.clone(),
@@ -386,21 +398,19 @@ fn finish_or_put_back(slot: &Slot, record: &Record) -> io::Result<Repair> {
 fn put_result_in_place(slot: &Slot, record: &Record) -> io::Result<()> {
     let waiting = slot.original();
     let destination = &record.destination;
-    let put = || {
-        if is_at(record.result_stamp, destination) {
-            let placement = Placement::resume(slot.result(), destination)?;
-            #[cfg(target_os = "macos")]
-            placement.write_acl(Acl::read(&File::open(&waiting)?)?.as_ref())?;
-            return Ok(placement);
-        }
+    let placement = if is_at(record.result_stamp, destination) {
+        let placement = Placement::already_put(slot.result(), destination)?;
+        #[cfg(target_os = "macos")]
+        placement.write_acl(Acl::read(&File::open(&waiting)?)?.as_ref())?;
+        placement
+    } else {
         if !record.has_result_at(slot.result()) {
             return Err(damaged_result());
         }
         write_folder_to_disk(slot.path())?;
         let placement = Placement::prepare(slot.result(), &waiting, destination)?;
         placement.put()?;
-        Ok::<_, io::Error>(placement)
+        placement
     };
-    put()?.settle(record)?;
-    Ok(())
+    Ok(placement.settle(record)?)
 }

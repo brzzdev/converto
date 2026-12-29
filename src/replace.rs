@@ -82,7 +82,7 @@ impl Drop for Claim {
 pub struct WorkFolder {
     files_named: AtomicUsize,
     /// Locked for as long as it's open.
-    _lock: File,
+    lock: Option<File>,
     parent: PathBuf,
     parent_is_new: bool,
     path: PathBuf,
@@ -113,7 +113,7 @@ impl WorkFolder {
         let path = parent.join(WORK_FOLDER_NAME);
         Ok(Self {
             files_named: AtomicUsize::new(0),
-            _lock: lock(parent, &path)?,
+            lock: Some(lock(parent, &path)?),
             parent: parent.to_owned(),
             parent_is_new: false,
             path,
@@ -149,6 +149,8 @@ impl WorkFolder {
 impl Drop for WorkFolder {
     fn drop(&mut self) {
         let _ = fs::remove_file(self.path.join(LOCK_NAME));
+        // NFS keeps a deleted file in its folder until it's closed.
+        drop(self.lock.take());
         remove_if_empty(&self.path);
         if self.parent_is_new {
             remove_if_empty(&self.parent);
@@ -258,7 +260,7 @@ pub enum Displaced {
         result.display()
     )]
     Missing {
-        /// Where it would have gone, if that wasn't up to the Trash.
+        /// Where it may be instead, if there's a file there.
         original: Option<PathBuf>,
         result: PathBuf,
         source: io::Error,
@@ -302,11 +304,12 @@ pub fn replace(
     removal: &Removal<'_, impl Trash>,
     checked: &Checked,
     mut file: Unfinished,
-    opened: &Opened,
+    opened: Opened,
     destination: &Path,
 ) -> Result<(), ReplaceError> {
-    let original = opened.path();
-    let record = record(checked, opened, destination).map_err(ReplaceError::ResultNotMoved)?;
+    let original = opened.path().to_owned();
+    let original = original.as_path();
+    let record = record(checked, &opened, destination).map_err(ReplaceError::ResultNotMoved)?;
     let placement = Placement::prepare(checked.result(), original, destination)
         .map_err(ReplaceError::ResultNotMoved)?;
     file.slot
@@ -314,7 +317,7 @@ pub fn replace(
         .map_err(ReplaceError::ResultNotMoved)?;
 
     file.is_needed = true;
-    let moved = match removal.take_out(opened, &file.slot) {
+    let moved = match removal.take_out(&opened, &file.slot) {
         Ok(moved) => moved,
         Err(result_error) if opened.is_known_at(original) && !opened.is_known_unchanged() => {
             return Err(ReplaceError::Displaced(Displaced::Edited {
@@ -332,7 +335,7 @@ pub fn replace(
         Err(source) => {
             return Err(ReplaceError::Displaced(Displaced::Missing {
                 original: match removal {
-                    Removal::Delete => Some(file.slot.original()),
+                    Removal::Delete => file.slot.moved_original(),
                     Removal::Trash(_) => None,
                 },
                 result: file.path().to_owned(),
@@ -342,7 +345,7 @@ pub fn replace(
     };
 
     let placed = removal
-        .check_taken_out(opened, &moved)
+        .check_taken_out(&opened, &moved)
         .map_err(|result_error| NotPlaced {
             result: file.path().to_owned(),
             result_error,
@@ -354,7 +357,7 @@ pub fn replace(
         });
     match (placed, removal) {
         (Err(not_placed), _) => {
-            let error = put_back(removal, opened, moved, not_placed);
+            let error = put_back(removal, &opened, moved, not_placed);
             if let ReplaceError::ResultNotMoved(_) = error {
                 file.is_needed = write_folder_above_to_disk(original).is_err();
             }
@@ -562,11 +565,13 @@ fn damaged_result() -> io::Error {
 }
 
 /// Deletes an original that waited in the work folder, once its result has settled in its place.
-fn delete_original(original: &Opened, waiting: &Path) -> io::Result<()> {
+fn delete_original(original: Opened, waiting: &Path) -> io::Result<()> {
     if !original.is_unchanged_at(waiting)? {
         return Err(io::Error::other("it has changed since it was converted"));
     }
     fs::remove_file(waiting)?;
+    // NFS keeps a deleted file in its folder until it's closed.
+    drop(original);
     // Its record goes next, which has to outlast it.
     let _ = write_folder_above_to_disk(waiting);
     Ok(())
@@ -656,7 +661,7 @@ impl<'a> Placement<'a> {
     }
 
     /// Finds a result that has already moved.
-    fn resume(result: &'a Path, destination: &'a Path) -> io::Result<Self> {
+    fn already_put(result: &'a Path, destination: &'a Path) -> io::Result<Self> {
         Ok(Self {
             #[cfg(target_os = "macos")]
             acl: None,
@@ -1086,7 +1091,7 @@ mod tests {
             let opened = Opened::new(&waiting).unwrap();
             meanwhile();
 
-            assert!(delete_original(&opened, &waiting).is_err());
+            assert!(delete_original(opened, &waiting).is_err());
             assert!(waiting.exists());
         }
     }

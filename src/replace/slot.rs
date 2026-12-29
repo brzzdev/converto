@@ -29,12 +29,9 @@ const UNFINISHED_RECORD_NAME: &str = "record.new";
 const RECORD_VERSION: &[u8] = b"1";
 const RECORD_SEPARATOR: u8 = 0;
 
-/// What disks round dates down to once they're unmounted: exFAT, then HFS+, then FAT.
-const DATE_STEPS: [Duration; 3] = [
-    Duration::from_millis(10),
-    Duration::from_secs(1),
-    Duration::from_secs(2),
-];
+/// What disks round dates down to once they're unmounted, in nanoseconds: exFAT, then HFS+, then
+/// FAT.
+const DATE_STEPS: [i128; 3] = [10_000_000, 1_000_000_000, 2_000_000_000];
 
 const READ_SIZE: usize = 64 * 1024;
 
@@ -83,6 +80,11 @@ impl Slot {
     /// Where an original waits to be deleted.
     pub fn original(&self) -> PathBuf {
         self.path.join(ORIGINAL_NAME)
+    }
+
+    /// Gives nothing if no original is known to have moved there.
+    pub fn moved_original(&self) -> Option<PathBuf> {
+        Some(self.original()).filter(|original| matches!(is_there(original), Ok(true)))
     }
 
     pub fn result(&self) -> &Path {
@@ -153,7 +155,9 @@ impl Slot {
         ] {
             let _ = fs::remove_file(self.path.join(name));
         }
-        let _ = remove_placeholder(&self.original());
+        for path in [aside(&self.result), self.original()] {
+            let _ = remove_placeholder(&path);
+        }
         // Without its record, an original would never be put back.
         if matches!(is_there(&self.original()), Ok(false)) {
             let _ = fs::remove_file(self.path.join(RECORD_NAME));
@@ -298,10 +302,7 @@ pub fn is_at(stamp: Stamp, path: &Path) -> bool {
     };
     let found = nanoseconds(modified);
     let recorded = nanoseconds(stamp.modified);
-    let is_rounded_to = |step| {
-        let step = nanoseconds(UNIX_EPOCH + step);
-        found == recorded.div_euclid(step) * step
-    };
+    let is_rounded_to = |step| found == recorded.div_euclid(step) * step;
     let is_same_date = found == recorded || DATE_STEPS.into_iter().any(is_rounded_to);
     metadata.is_file() && metadata.len() == stamp.size && is_same_date
 }

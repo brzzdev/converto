@@ -148,7 +148,7 @@ fn encode_and_check(
         removal,
         &checked,
         encoded.file,
-        &opened,
+        opened,
         destination,
         SideEffects::default(),
     )
@@ -197,13 +197,14 @@ fn put_in_place(
     removal: Option<&Removal<'_, impl Trash>>,
     checked: &Checked,
     file: Unfinished,
-    original: &Opened,
+    original: Opened,
     destination: PathBuf,
     side_effects: SideEffects,
 ) -> Result<Outcome, Failure> {
     if exec.interruption().is_some() {
         return Ok(Outcome::NotReached);
     }
+    let original_size = original.stamp().size;
     let result_size = fs::metadata(checked.result())?.len();
     let original_place = if let Some(removal) = removal {
         replace::replace(removal, checked, file, original, &destination)?;
@@ -218,7 +219,7 @@ fn put_in_place(
     };
     Ok(Outcome::Converted {
         original_place,
-        original_size: original.stamp().size,
+        original_size,
         result: destination,
         result_size,
         side_effects,

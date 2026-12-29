@@ -348,8 +348,15 @@ impl Crashed {
 const ORIGINAL: usize = 0;
 const RESULT: usize = 1;
 
+/// Whether every name that a crashed run could have claimed has an empty file.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Placeholders {
+    Everywhere,
+    Nowhere,
+}
+
 /// Checks every state that a crash can leave, each in a new folder.
-fn check_repairs(new_folder: impl Fn() -> Folder, has_placeholders: bool) {
+fn check_repairs(new_folder: impl Fn() -> Folder, placeholders: Placeholders) {
     use Place::{Aside, Final, Nowhere, WorkFolder};
 
     for name in ["photo.jpg", "photo.jxl"] {
@@ -363,8 +370,14 @@ fn check_repairs(new_folder: impl Fn() -> Folder, has_placeholders: bool) {
             ([WorkFolder, Final], RESULT),
         ] {
             let crashed = Crashed::leaving(new_folder(), name, at);
-            if has_placeholders {
-                for path in crashed.places.iter().chain(&crashed.waiting) {
+            if placeholders == Placeholders::Everywhere {
+                let aside = crashed.waiting[RESULT].with_extension("aside");
+                for path in crashed
+                    .places
+                    .iter()
+                    .chain(&crashed.waiting)
+                    .chain([&aside])
+                {
                     let _ = fs::File::create_new(path);
                 }
             }
@@ -381,7 +394,7 @@ fn check_repairs(new_folder: impl Fn() -> Folder, has_placeholders: bool) {
 
 #[test]
 fn every_state_that_a_crash_can_leave_is_repaired_without_losing_a_file() {
-    check_repairs(Folder::new, false);
+    check_repairs(Folder::new, Placeholders::Nowhere);
 }
 
 #[cfg(target_os = "macos")]
@@ -391,7 +404,10 @@ fn repairs_clear_the_empty_files_that_claim_names_on_a_disk_that_overwrites() {
     let stick = folder.path("Stick");
     let _disk = Disk::mount("ExFAT", &folder.path("stick.dmg"), &stick);
 
-    check_repairs(|| Folder(tempfile::tempdir_in(&stick).unwrap()), true);
+    check_repairs(
+        || Folder(tempfile::tempdir_in(&stick).unwrap()),
+        Placeholders::Everywhere,
+    );
 }
 
 #[test]
@@ -663,7 +679,7 @@ fn an_original_about_to_be_deleted_stays_if_its_result_will_not_go_in_or_it_was_
             &Removal::<Absent>::Delete,
             &checked,
             unfinished,
-            &opened,
+            opened,
             &folder.path(destination),
         );
         drop(work_folder);

@@ -143,7 +143,7 @@ fn encode_and_check(
         removal,
         &checked,
         unfinished,
-        &opened,
+        opened,
         destination,
         side_effects,
     )
