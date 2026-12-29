@@ -168,10 +168,6 @@ impl Cli {
             (self.cloud == Some(Cloud::Download), "--cloud download"),
             (self.cloud == Some(Cloud::Leave), "--cloud leave"),
             (self.dry_run, "--dry-run"),
-            (
-                self.originals == Some(Originals::Delete),
-                "--originals delete",
-            ),
         ]
         .into_iter()
         .find_map(|(is_chosen, choice)| is_chosen.then_some(choice))
@@ -251,10 +247,6 @@ mod tests {
             (&format!("{complete} --cloud leave"), InvalidValue),
             (
                 "--images jxl --videos h265 --originals keep --dry-run",
-                InvalidValue,
-            ),
-            (
-                "--images jxl --videos h265 --originals delete --mode fast",
                 InvalidValue,
             ),
         ] {

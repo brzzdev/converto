@@ -13,7 +13,7 @@ use crate::cli::VideoFormat;
 use crate::exec::Exec;
 use crate::plan::video::ResultContainer;
 use crate::plan::{self, SkipReason, VideoConversion};
-use crate::replace::{Opened, Trash, Unfinished, WorkFolder};
+use crate::replace::{self, Opened, Removal, Trash, Unfinished, WorkFolder};
 use crate::scan::{self, Colours, Container, ScannedFile, Timeline, Video, hevc};
 use crate::tools::ffmpeg::{self, Encoding, Picture, Request};
 use crate::tools::{ToolFailure, ffprobe};
@@ -30,10 +30,10 @@ pub fn convert_video(
     exec: &impl Exec,
     conversion: VideoConversion,
     work_folder: &WorkFolder,
-    trash: Option<&impl Trash>,
+    removal: Option<&Removal<'_, impl Trash>>,
     reason_since: impl Fn(&ScannedFile) -> Option<SkipReason>,
 ) -> Outcome {
-    encode_and_check(exec, conversion, work_folder, trash, reason_since)
+    encode_and_check(exec, conversion, work_folder, removal, reason_since)
         .unwrap_or_else(Outcome::Failed)
 }
 
@@ -41,7 +41,7 @@ fn encode_and_check(
     exec: &impl Exec,
     conversion: VideoConversion,
     work_folder: &WorkFolder,
-    trash: Option<&impl Trash>,
+    removal: Option<&Removal<'_, impl Trash>>,
     reason_since: impl Fn(&ScannedFile) -> Option<SkipReason>,
 ) -> Result<Outcome, Failure> {
     let Contents {
@@ -64,12 +64,11 @@ fn encode_and_check(
 
     let original_size = original.stamp.size;
     let track = video.video_tracks.first();
-    let codec = track.and_then(|track| track.codec.as_deref());
     let picture = Picture {
         colours: &colours,
         is_dolby_vision: track.is_some_and(|track| track.dolby_vision.is_some()),
     };
-    let efficiency = efficiency_of(codec);
+    let efficiency = efficiency_of(track.and_then(|track| track.codec.as_deref()));
     let frame_times = timeline.frame_times;
     let picture_start = frame_times.first.abs_diff(timeline.start(&video));
     let samples = encode_samples(
@@ -85,11 +84,10 @@ fn encode_and_check(
         return Ok(Outcome::Dropped { original_size });
     }
 
-    let cover_art = match result_container {
-        ResultContainer::Mkv => {
-            extract_cover_art(exec, container, &original.path, &video, work_folder)?
-        }
-        ResultContainer::Mp4 => Vec::new(),
+    let cover_art = if result_container == ResultContainer::Mkv {
+        extract_cover_art(exec, container, &original.path, &video, work_folder)?
+    } else {
+        Vec::new()
     };
     let unfinished = work_folder.create_unfinished()?;
     let result = unfinished.path();
@@ -118,12 +116,13 @@ fn encode_and_check(
         return Ok(Outcome::Dropped { original_size });
     };
 
+    let result_checksum = replace::checksum(result)?;
     let read_back = read_back(exec, result_container.into(), result);
     let read_back_video = read_back.as_ref().ok().map(|(result, _)| result);
     let side_effects = side_effects(container, result_container, &video, read_back_video);
     let keeps_dolby_vision = !picture.is_dolby_vision
         || ffmpeg::has_dolby_vision_throughout(exec, result_container.into(), result)?;
-    let attributes_copied = finish_writing(trash, &original.path, result)?;
+    let attributes_copied = finish_writing(removal, &original.path, result)?;
     let checked = candidate.check_video(VideoFacts {
         attributes_copied,
         codec: format.codec(),
@@ -133,14 +132,15 @@ fn encode_and_check(
         original: (video, timeline),
         original_is_unchanged: opened.is_unchanged()?,
         result: read_back.map_err(|failure| failure.to_string()),
+        result_checksum,
     })?;
 
-    if let Some(reason) = trash.and_then(|_| reason_since(&original)) {
+    if let Some(reason) = removal.and_then(|_| reason_since(&original)) {
         return Ok(skipped_unless_interrupted(exec, reason));
     }
     put_in_place(
         exec,
-        trash,
+        removal,
         &checked,
         unfinished,
         &opened,

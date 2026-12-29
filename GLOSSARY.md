@@ -81,8 +81,12 @@ The early end of a **Run**, caused by the user, the system, a crash, or the loss
 _Avoid_: Abort, cancellation
 
 **Work folder**:
-The hidden folder where a **Run** builds each **Result** before it goes into place.
+The hidden folder where a **Run** builds each **Result** before it goes into place, and where an **Original** waits to be deleted until its **Result** is there.
 _Avoid_: Temporary folder, cache
+
+**Repair**:
+To finish or undo a **Replace** that a crash cut short, so that either the **Original** or its **Result** is in its place. The next **Run** that uses the **Work folder** does it before anything else.
+_Avoid_: Recover, resume, clean up
 
 **Motion photo**:
 A single photo file with a short video hidden after the picture, as some Android phones save. A **Live Photo** is two files instead.

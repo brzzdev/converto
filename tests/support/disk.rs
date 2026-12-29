@@ -12,9 +12,9 @@ pub struct Disk {
 }
 
 impl Disk {
-    pub fn mount(image: &Path, at: &Path) -> Self {
-        fs::create_dir(at).unwrap();
-        let create = "create -quiet -size 20m -fs APFS -volname Photos";
+    pub fn mount(format: &str, image: &Path, at: &Path) -> Self {
+        fs::create_dir_all(at).unwrap();
+        let create = format!("create -quiet -size 20m -fs {format} -volname Photos");
         tool("hdiutil", &create.split(' ').collect::<Vec<_>>(), image);
         let output = Command::new("hdiutil")
             .args(["attach", "-nobrowse"])

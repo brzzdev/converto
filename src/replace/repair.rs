@@ -1,0 +1,406 @@
+use std::ffi::OsStr;
+use std::fs;
+#[cfg(target_os = "macos")]
+use std::fs::File;
+use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+
+#[cfg(target_os = "macos")]
+use super::acl::Acl;
+use super::slot::{Record, Slot, aside, check_is_at, is_at, is_there};
+use super::{
+    LOCK_NAME, Opened, Placement, WORK_FOLDER_NAME, WorkFolder, WorkFolderError, damaged_result,
+    delete_original, remove_placeholder, rename_without_overwriting, write_folder_above_to_disk,
+    write_folder_to_disk,
+};
+use crate::exec::Exec;
+
+/// What was done about something that an earlier run left in its work folder.
+#[derive(Debug)]
+pub enum Repair {
+    /// Unfinished results were deleted. Their originals had never moved.
+    Cleared {
+        work_folder: PathBuf,
+    },
+    /// A power cut left one file with two names, so that deleting either could damage the other.
+    /// Everything stays where it is.
+    ListedTwice {
+        /// Whether the original is neither in its place nor in the work folder.
+        may_be_in_trash: bool,
+        original: PathBuf,
+        places: [PathBuf; 2],
+    },
+    /// Everything stays where it is.
+    NotMade {
+        kept: Vec<PathBuf>,
+        /// Whether an original is neither in its place nor in the work folder, as far as can be told.
+        may_be_in_trash: bool,
+        /// Nothing if there's no telling which original it was.
+        original: Option<PathBuf>,
+        reason: io::Error,
+        /// Where the result may be if it isn't among what was kept.
+        result: Option<PathBuf>,
+    },
+    /// The original was deleted, with its result in place.
+    OriginalDeleted {
+        original: PathBuf,
+        result: PathBuf,
+    },
+    OriginalPutBack {
+        original: PathBuf,
+    },
+    /// The result was deleted, with its original in place.
+    ResultDiscarded {
+        original: PathBuf,
+    },
+    ResultPutInPlace {
+        original: PathBuf,
+        result: PathBuf,
+    },
+}
+
+impl Repair {
+    /// Whether nothing is left of it for a later run.
+    #[must_use]
+    pub const fn is_made(&self) -> bool {
+        !matches!(self, Self::ListedTwice { .. } | Self::NotMade { .. })
+    }
+
+    /// Whether the Trash may have the only good copy of an original.
+    #[must_use]
+    pub const fn may_need_trash(&self) -> bool {
+        matches!(
+            self,
+            Self::ListedTwice {
+                may_be_in_trash: true,
+                ..
+            } | Self::NotMade {
+                may_be_in_trash: true,
+                ..
+            }
+        )
+    }
+
+    /// Gives nothing if there's no telling which original it was, or there were several.
+    #[must_use]
+    pub fn original(&self) -> Option<&Path> {
+        match self {
+            Self::Cleared { .. } => None,
+            Self::ListedTwice { original, .. }
+            | Self::OriginalDeleted { original, .. }
+            | Self::OriginalPutBack { original }
+            | Self::ResultDiscarded { original }
+            | Self::ResultPutInPlace { original, .. } => Some(original),
+            Self::NotMade { original, .. } => original.as_deref(),
+        }
+    }
+}
+
+#[must_use]
+pub fn has_work_folder(folder: &Path) -> bool {
+    fs::symlink_metadata(folder.join(WORK_FOLDER_NAME)).is_ok_and(|metadata| metadata.is_dir())
+}
+
+/// Repairs what earlier runs left in the work folders of some folders. Changes nothing if another
+/// run is using any of them. An interruption stops it only between repairs.
+pub fn repair_left_in(
+    exec: &impl Exec,
+    folders: &[&Path],
+    mut on_repair: impl FnMut(Repair),
+) -> Result<(), WorkFolderError> {
+    let folders: Vec<_> = folders
+        .iter()
+        .filter(|folder| has_work_folder(folder))
+        .collect();
+    if folders.is_empty() {
+        return Ok(());
+    }
+    exec.begin_changes();
+    let mut left = Vec::new();
+    let mut unusable = Vec::new();
+    for folder in folders {
+        let path = folder.join(WORK_FOLDER_NAME);
+        match WorkFolder::open_existing(folder) {
+            Ok(work_folder) => left.push(work_folder),
+            Err(error @ WorkFolderError::InUse(_)) => return Err(error),
+            Err(error) => unusable.push((path, error)),
+        }
+    }
+
+    for (path, error) in unusable {
+        // An empty one has nothing to repair.
+        if entries(&path).is_ok_and(|entries| entries.is_empty()) {
+            continue;
+        }
+        on_repair(Repair::NotMade {
+            kept: vec![path],
+            may_be_in_trash: true,
+            original: None,
+            reason: io::Error::other(error),
+            result: None,
+        });
+    }
+    for work_folder in left {
+        repair_all(exec, &work_folder, &mut on_repair);
+    }
+    exec.end_changes();
+    Ok(())
+}
+
+fn repair_all(exec: &impl Exec, work_folder: &WorkFolder, on_repair: &mut impl FnMut(Repair)) {
+    let path = &work_folder.path;
+    let not_made = |kept: PathBuf, may_be_in_trash, reason| Repair::NotMade {
+        kept: vec![kept],
+        may_be_in_trash,
+        original: None,
+        reason,
+        result: None,
+    };
+    let entries = match entries(path) {
+        Ok(entries) => entries,
+        Err(error) => return on_repair(not_made(path.clone(), true, error)),
+    };
+    let mut has_cleared = false;
+    for entry in entries {
+        if exec.interruption().is_some() {
+            return;
+        }
+        if !is_slot(&entry) {
+            on_repair(not_made(entry, false, unfamiliar()));
+            continue;
+        }
+        let slot = Slot::at(&work_folder.parent, entry);
+        let repair = repair(&slot, path);
+        let is_done = repair.as_ref().is_none_or(Repair::is_made);
+        match repair {
+            Some(Repair::Cleared { .. }) if has_cleared => {}
+            Some(repair) => {
+                has_cleared |= matches!(repair, Repair::Cleared { .. });
+                on_repair(repair);
+            }
+            None => {}
+        }
+        if is_done && !matches!(is_there(slot.path()), Ok(false)) {
+            on_repair(not_made(slot.path().to_owned(), false, unfamiliar()));
+        }
+    }
+}
+
+fn unfamiliar() -> io::Error {
+    io::Error::other("converto didn't put everything there")
+}
+
+/// Lists what's in a work folder by name, without the lock and whatever macOS adds by itself.
+fn entries(work_folder: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(work_folder)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name != LOCK_NAME && !name.as_bytes().starts_with(b".") {
+            entries.push(entry.path());
+        }
+    }
+    entries.sort();
+    Ok(entries)
+}
+
+fn is_slot(entry: &Path) -> bool {
+    let is_number = |part: &str| part.parse::<usize>().is_ok();
+    let is_named_as_one = entry
+        .file_name()
+        .and_then(OsStr::to_str)
+        .and_then(|name| name.split_once('-'))
+        .is_some_and(|(process, number)| is_number(process) && is_number(number));
+    is_named_as_one && fs::symlink_metadata(entry).is_ok_and(|metadata| metadata.is_dir())
+}
+
+/// Repairs one slot. Gives nothing if its run had only the slot itself left to clear.
+fn repair(slot: &Slot, work_folder: &Path) -> Option<Repair> {
+    let not_made = |record: Option<Record>, reason| {
+        let is_left = |path: &Path| !matches!(is_there(path), Ok(false));
+        let mut kept: Vec<_> = [slot.original(), slot.result().to_owned()]
+            .into_iter()
+            .filter(|path| is_left(path))
+            .collect();
+        if kept.is_empty() {
+            kept.push(slot.path().to_owned());
+        }
+        let may_be_in_trash = may_be_in_trash(slot, record.as_ref());
+        let is_kept = is_left(slot.result());
+        let is_lost = !is_left(slot.path());
+        let (original, result) = record
+            .map(|record| {
+                let may_be_in_place =
+                    !is_kept && (is_lost || is_at(record.result_stamp, &record.destination));
+                (
+                    record.original,
+                    may_be_in_place.then_some(record.destination),
+                )
+            })
+            .unzip();
+        Some(Repair::NotMade {
+            kept,
+            may_be_in_trash,
+            original,
+            reason,
+            result: result.flatten(),
+        })
+    };
+
+    let record = match slot.read_record() {
+        Ok(Some(record)) => record,
+        Ok(None) => {
+            if matches!(is_there(&slot.original()), Ok(false)) {
+                slot.clear();
+                return Some(Repair::Cleared {
+                    work_folder: work_folder.to_owned(),
+                });
+            }
+            let reason = io::Error::other("there's no record of where it belongs");
+            return not_made(None, reason);
+        }
+        Err(error) => return not_made(None, error),
+    };
+    if let Some(places) = listed_twice(slot, &record) {
+        return Some(Repair::ListedTwice {
+            may_be_in_trash: may_be_in_trash(slot, Some(&record)),
+            original: record.original,
+            places,
+        });
+    }
+    match put_right(slot, &record) {
+        Ok(repair) => {
+            slot.clear();
+            repair
+        }
+        Err(error) => not_made(Some(record), error),
+    }
+}
+
+/// A record doesn't say how its original was to give up its place, so any that's missing may be there.
+fn may_be_in_trash(slot: &Slot, record: Option<&Record>) -> bool {
+    let is_in_place = record.is_some_and(|record| is_at(record.original_stamp, &record.original));
+    !is_in_place && matches!(is_there(&slot.original()), Ok(false))
+}
+
+/// Finds a file that has two of the names it could be moved between. Disks such as FAT and exFAT
+/// give a moved file its new name before they remove the old one, and both then lead to the same
+/// contents.
+fn listed_twice(slot: &Slot, record: &Record) -> Option<[PathBuf; 2]> {
+    let result = slot.result();
+    let aside = aside(result);
+    [
+        (record.original_stamp, &slot.original(), &record.original),
+        (record.result_stamp, &result.to_owned(), &record.destination),
+        (record.result_stamp, &aside, &record.destination),
+        (record.result_stamp, &aside, &result.to_owned()),
+    ]
+    .into_iter()
+    .find(|(stamp, waiting, place)| is_at(*stamp, waiting) && is_at(*stamp, place))
+    .map(|(_, waiting, place)| [waiting.clone(), place.clone()])
+}
+
+/// Makes sure that either the original or its result is in place. The slot can be cleared once
+/// this succeeds.
+fn put_right(slot: &Slot, record: &Record) -> io::Result<Option<Repair>> {
+    remove_placeholder(&slot.original())?;
+    remove_placeholder(slot.result())?;
+    let aside = aside(slot.result());
+    if !is_there(slot.result())? && record.has_result_at(&aside) {
+        rename_without_overwriting(&aside, slot.result())?;
+    }
+    let has_original = is_there(&slot.original())?;
+    let has_result = is_there(slot.result())?;
+    if !has_original && !has_result {
+        return if is_there(&aside)? {
+            Err(unfamiliar())
+        } else {
+            Ok(None)
+        };
+    }
+    let places = [&record.original, &record.destination];
+    if !places.iter().all(|place| slot.is_inside_root(place)) {
+        return Err(io::Error::other(
+            "the folder it was in is gone, or leads somewhere else now",
+        ));
+    }
+    if slot.needs_placeholders()? {
+        for place in places {
+            remove_placeholder(place)?;
+        }
+    }
+
+    if has_original {
+        return finish_or_put_back(slot, record).map(Some);
+    }
+    if is_at(record.original_stamp, &record.original) {
+        return Ok(Some(Repair::ResultDiscarded {
+            original: record.original.clone(),
+        }));
+    }
+    if is_there(&record.original)? {
+        return Err(io::Error::other(
+            "the file in its place now isn't the one that was converted",
+        ));
+    }
+    if !record.has_result_at(slot.result()) {
+        return Err(damaged_result());
+    }
+    rename_without_overwriting(slot.result(), &record.destination)?;
+    write_folder_above_to_disk(&record.destination)?;
+    Ok(Some(Repair::ResultPutInPlace {
+        original: record.original.clone(),
+        result: record.destination.clone(),
+    }))
+}
+
+fn finish_or_put_back(slot: &Slot, record: &Record) -> io::Result<Repair> {
+    let waiting = slot.original();
+    let original = Opened::new(&waiting)?;
+    check_is_at(
+        record.original_stamp,
+        &waiting,
+        "the original has changed since it was converted",
+    )?;
+    if is_at(record.result_stamp, &record.destination) && !record.has_result_at(&record.destination)
+    {
+        return Err(damaged_result());
+    }
+    if put_result_in_place(slot, record).is_ok() {
+        delete_original(&original, &waiting)?;
+        return Ok(Repair::OriginalDeleted {
+            original: record.original.clone(),
+            result: record.destination.clone(),
+        });
+    }
+    rename_without_overwriting(&waiting, &record.original)?;
+    write_folder_above_to_disk(&record.original)?;
+    Ok(Repair::OriginalPutBack {
+        original: record.original.clone(),
+    })
+}
+
+/// Puts a result in place while its original waits, or finishes doing so. If that fails, leaves the
+/// place free for the original where it can.
+fn put_result_in_place(slot: &Slot, record: &Record) -> io::Result<()> {
+    let waiting = slot.original();
+    let destination = &record.destination;
+    let put = || {
+        if is_at(record.result_stamp, destination) {
+            let placement = Placement::resume(slot.result(), destination)?;
+            #[cfg(target_os = "macos")]
+            placement.write_acl(Acl::read(&File::open(&waiting)?)?.as_ref())?;
+            return Ok(placement);
+        }
+        if !record.has_result_at(slot.result()) {
+            return Err(damaged_result());
+        }
+        write_folder_to_disk(slot.path())?;
+        let placement = Placement::prepare(slot.result(), &waiting, destination)?;
+        placement.put()?;
+        Ok::<_, io::Error>(placement)
+    };
+    put()?.settle(record)?;
+    Ok(())
+}

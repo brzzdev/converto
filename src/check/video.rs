@@ -57,6 +57,8 @@ pub struct VideoFacts {
     pub original: (Video, Timeline),
     pub original_is_unchanged: bool,
     pub result: Result<(Video, Timeline), String>,
+    /// Found before the result was read back.
+    pub result_checksum: u64,
 }
 
 impl Candidate {
@@ -85,6 +87,7 @@ impl Candidate {
             .map_err(FailedCheck::AttributesNotCopied)?;
         Ok(Checked {
             result: self.result,
+            result_checksum: facts.result_checksum,
         })
     }
 }
@@ -351,6 +354,7 @@ mod tests {
             original: video("h264"),
             original_is_unchanged: true,
             result: Ok(video("hevc")),
+            result_checksum: 0,
         }
     }
 
