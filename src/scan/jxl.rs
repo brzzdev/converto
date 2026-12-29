@@ -25,6 +25,8 @@ const FLOATING_POINT: u32 = 32;
 
 const GREY: u32 = 1;
 const SRGB_CURVE: u32 = 13;
+/// As close to sRGB's curve as a gamma can be, in ten-millionths.
+const SRGB_GAMMA: u32 = 4_545_455;
 const XYB: u32 = 2;
 
 /// Marks a white point or primary colours given as coordinates instead of by name.
@@ -264,7 +266,7 @@ impl<'a> Bits<'a> {
         }
         // Only lossy encoding turns the colours into XYB.
         let is_xyb = self.flag()?;
-        let (range, has_grey_profile) = self.range_and_grey_profile()?;
+        let (range, loses_colours_as_webp) = self.range_and_loss_as_webp()?;
         Some(Colours {
             compression: if is_xyb {
                 Compression::Lossy
@@ -274,7 +276,7 @@ impl<'a> Bits<'a> {
             features: Features {
                 bits_per_channel,
                 extra,
-                has_grey_profile,
+                loses_colours_as_webp,
                 range,
             },
         })
@@ -290,9 +292,10 @@ impl<'a> Bits<'a> {
         Some(FLOATING_POINT)
     }
 
-    /// Reads how bright the colours can be, and whether the picture is grey and has a profile once it's
-    /// decoded.
-    fn range_and_grey_profile(&mut self) -> Option<(Range, bool)> {
+    /// Reads how bright the colours can be, and whether they'd change in a WebP. `djxl` writes a profile
+    /// for any unusual curve, often with a gamma, which `cwebp` applies as well. macOS shows the other
+    /// curves differently by name and by profile.
+    fn range_and_loss_as_webp(&mut self) -> Option<(Range, bool)> {
         let all_default = self.flag()?;
         if all_default {
             return Some((Range::Standard, false));
@@ -312,11 +315,12 @@ impl<'a> Bits<'a> {
         }
         let is_gamma = self.flag()?;
         if is_gamma {
-            return Some((Range::Standard, false));
+            let gamma = self.number(24)?;
+            let is_unusual = gamma.abs_diff(SRGB_GAMMA) > SRGB_GAMMA / 20;
+            return Some((Range::Standard, is_unusual));
         }
         let curve = self.one_of(NAMED)?;
-        // `djxl` makes a profile from any other curve that has a name.
-        Some((Range::of_curve(curve), space == GREY && curve != SRGB_CURVE))
+        Some((Range::of_curve(curve), curve != SRGB_CURVE))
     }
 
     fn skip_points(&mut self, points: u32) -> Option<()> {

@@ -800,7 +800,12 @@ fn files_that_suit_only_some_formats_are_skipped_for_the_others() {
 }
 
 #[test]
-fn grey_photos_with_a_profile_are_skipped_for_webp() {
+fn photos_whose_colours_a_webp_would_lose_are_skipped() {
+    const DISPLAY_P3: [u32; 8] = [31270, 32900, 68000, 32000, 26500, 69000, 15000, 6000];
+    const SRGB: [u32; 8] = [31270, 32900, 64000, 33000, 30000, 60000, 15000, 6000];
+    const SMPTE_C: [u32; 8] = [31270, 32900, 63000, 34000, 31000, 59500, 15500, 7000];
+    let points = |points: [u32; 8]| points.map(u32::to_be_bytes).concat();
+    let gamma = |gamma: u32| gamma.to_be_bytes().to_vec();
     let folder = Folder::new();
     let grey_png = |name: &str| {
         let args = ["-frames:v", "1", "-pix_fmt", "gray"];
@@ -810,17 +815,78 @@ fn grey_photos_with_a_profile_are_skipped_for_webp() {
     insert_png_chunk(&png, b"iCCP", b"grey\0\0");
     let jpeg = folder.jpeg("2", "grey.jpg");
     insert_after_start(&jpeg, &grey_profile_segment());
-    let plain = grey_png("plain.png");
-    // `djxl` makes a profile for these colours.
-    let colours = "color_space=Gra_D65_Rel_709";
-    let args = ["--quiet", "-d", "0", "-x", colours, plain.to_str().unwrap()];
-    tool("cjxl", &args, &folder.path("grey.jxl"));
+    let plain_grey = grey_png("plain grey.png");
+    let plain = folder.png(DETAILED, "plain.png");
+    for (name, picture, colours) in [
+        ("bright.jxl", &plain, "RGB_D65_SRG_Rel_Lin"),
+        ("brighter.jxl", &plain, "RGB_D65_SRG_Rel_g0.5555"),
+        ("grey.jxl", &plain_grey, "Gra_D65_Rel_709"),
+        ("usual.jxl", &plain, "RGB_D65_SRG_Rel_g0.4545"),
+        ("wide.jxl", &plain, "RGB_D65_DCI_Rel_SRG"),
+    ] {
+        let colours = format!("color_space={colours}");
+        let picture = picture.to_str().unwrap();
+        let args = ["--quiet", "-d", "0", "-x", &colours, picture];
+        tool("cjxl", &args, &folder.path(name));
+    }
+    // `djxl` writes both a profile and `cICP`, as macOS does.
+    let wide = folder.path("wide.jxl");
+    let args = ["--quiet", wide.to_str().unwrap()];
+    tool("djxl", &args, &folder.path("wide-by-both.png"));
+    for (name, chunks) in [
+        ("by-number.png", &[(b"cICP", vec![12, 13, 0, 1])][..]),
+        ("by-points.png", &[(b"cHRM", points(DISPLAY_P3))]),
+        ("television.png", &[(b"cHRM", points(SMPTE_C))]),
+        (
+            "bright-with-profile.png",
+            &[(b"gAMA", gamma(100_000)), (b"iCCP", b"rgb\0\0".to_vec())],
+        ),
+        ("bright.png", &[(b"gAMA", gamma(100_000))]),
+        (
+            "bright-by-both.png",
+            &[(b"gAMA", gamma(100_000)), (b"cICP", vec![1, 13, 0, 1])],
+        ),
+        (
+            "usual-by-chunks.png",
+            &[(b"gAMA", gamma(45_455)), (b"cHRM", points(SRGB))],
+        ),
+        ("srgb.png", &[(b"sRGB", vec![0]), (b"gAMA", gamma(55_556))]),
+        ("srgb-by-number.png", &[(b"cICP", vec![1, 13, 0, 1])]),
+    ] {
+        let png = folder.png(DETAILED, name);
+        for (kind, contents) in chunks {
+            insert_png_chunk(&png, *kind, contents);
+        }
+    }
 
-    for name in ["grey.jpg", "grey.jxl", "grey.png"] {
+    for name in [
+        "bright-by-both.png",
+        "bright-with-profile.png",
+        "bright.jxl",
+        "brighter.jxl",
+        "by-number.png",
+        "by-points.png",
+        "grey.jpg",
+        "grey.jxl",
+        "grey.png",
+        "television.png",
+    ] {
         assert_skipped(&folder, name, "webp", "colours are described");
     }
-    let output = converto_to("webp", &plain);
-    assert!(text(&output.stdout).contains("became"), "{output:?}");
+    for name in [
+        "bright.png",
+        "plain grey.png",
+        "plain.png",
+        "srgb-by-number.png",
+        "srgb.png",
+        "usual.jxl",
+        "usual-by-chunks.png",
+        "wide-by-both.png",
+        "wide.jxl",
+    ] {
+        let output = converto_to("webp", &folder.path(name));
+        assert!(text(&output.stdout).contains("became"), "{output:?}");
+    }
 }
 
 #[test]
@@ -854,6 +920,21 @@ fn jpeg_xl_keeps_hdr_and_colour_depth() {
         assert!(described.contains("PQ"), "{format}: {described}");
         fs::remove_file(result).unwrap();
     }
+}
+
+#[test]
+fn a_png_with_only_the_gamma_of_srgb_becomes_a_jpeg_xl_that_names_srgb() {
+    let folder = Folder::new();
+    let png = folder.png(DETAILED, "photo.png");
+    insert_png_chunk(&png, b"gAMA", &45_455_u32.to_be_bytes());
+
+    assert_eq!(converto(&png).status.code(), Some(0));
+
+    let result = folder.path("photo (converted).jxl");
+    let described = Command::new("jxlinfo").arg(result).output().unwrap();
+    let described = text(&described.stdout);
+    // Once for the primary colours, and once for the curve.
+    assert_eq!(described.matches("sRGB").count(), 2, "{described}");
 }
 
 #[test]
