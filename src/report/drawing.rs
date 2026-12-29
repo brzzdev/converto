@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use rustix::process::getpgrp;
 use rustix::termios::{QueueSelector, tcflush, tcgetpgrp};
 
-use super::progress::{ActiveFile, BatchProgress, Progress, share, share_of_time};
+use super::progress::{ActiveFile, BatchProgress, Progress, share};
 use super::{bytes, file_name};
 use crate::convert::Stage;
 use crate::run::Event;
@@ -399,21 +399,24 @@ impl Page {
 
 fn describe_stage(stage: Option<Stage>) -> String {
     match stage {
-        None => String::new(),
-        Some(Stage::Checking) => "checking".to_owned(),
-        Some(Stage::Encoding { length, position }) => format!(
+        // Reading an original through, before anything else, finds out if it's damaged.
+        None | Some(Stage::Checking) => "checking".to_owned(),
+        Some(Stage::Encoding {
+            encoded_frames,
+            frames,
+            length,
+        }) => format!(
             "{}%   {} of {}",
-            share_of_time(100, position, length),
-            clock_time(position),
-            clock_time(length)
+            share(100, encoded_frames, frames),
+            clock_time(share(length.as_secs(), encoded_frames, frames)),
+            clock_time(length.as_secs())
         ),
         Some(Stage::Sampling) => "trying short samples".to_owned(),
     }
 }
 
 /// Writes a time as a video player does, such as `7:17` or `1:02:45`.
-fn clock_time(time: Duration) -> String {
-    let seconds = time.as_secs();
+fn clock_time(seconds: u64) -> String {
     let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
     if hours > 0 {
         format!("{hours}:{minutes:02}:{seconds:02}")
@@ -504,8 +507,9 @@ mod tests {
         let video = Path::new("ferry-crossing.mov");
         progress.start(Kind::Video, video.into(), 400 * MB, started);
         let encoding = Stage::Encoding {
+            encoded_frames: 5_475,
+            frames: 10_950,
             length: Duration::from_secs(438),
-            position: Duration::from_secs(219),
         };
         progress.move_on(video, encoding, started);
 

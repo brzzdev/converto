@@ -43,8 +43,9 @@ pub enum Outcome {
 pub enum Stage {
     Checking,
     Encoding {
+        encoded_frames: u64,
+        frames: u64,
         length: Duration,
-        position: Duration,
     },
     Sampling,
 }

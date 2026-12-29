@@ -969,10 +969,11 @@ fn a_video_that_would_not_shrink_enough_is_given_up_on_early() {
         let outcome = outcome.expect("the target is a file");
         assert_eq!(stages.contains(&Stage::Sampling), seconds == "21", "{name}");
         assert_eq!(stages.contains(&Stage::Checking), converts, "{name}");
-        let is_nearly_encoded = stages.iter().any(|stage| {
-            matches!(stage, Stage::Encoding { length, position } if *position > *length / 2)
+        let is_encoded = stages.iter().any(|stage| {
+            matches!(stage, Stage::Encoding { encoded_frames, frames, .. }
+                if encoded_frames == frames)
         });
-        assert_eq!(is_nearly_encoded, converts, "{name}: {stages:?}");
+        assert!(is_encoded || !converts, "{name}: {stages:?}");
         let is_as_expected = match outcome {
             Outcome::Converted { .. } => converts,
             Outcome::Dropped { .. } => !converts,

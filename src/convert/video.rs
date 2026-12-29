@@ -15,7 +15,7 @@ use crate::exec::Exec;
 use crate::plan::video::ResultContainer;
 use crate::plan::{self, SkipReason, VideoConversion};
 use crate::replace::{self, Opened, Removal, Trash, Unfinished, WorkFolder};
-use crate::scan::{self, Colours, Container, ScannedFile, Timeline, Video, hevc};
+use crate::scan::{self, Colours, Container, FrameTimes, ScannedFile, Timeline, Video, hevc};
 use crate::tools::ffmpeg::{self, Encoding, Picture, Request};
 use crate::tools::{ToolFailure, ffprobe};
 
@@ -79,7 +79,6 @@ fn encode_and_check(
         is_dolby_vision: track.is_some_and(|track| track.dolby_vision.is_some()),
     };
     let efficiency = efficiency_of(track.and_then(|track| track.codec.as_deref()));
-    let length = timeline.frame_times.first_to_last;
     let original_checksum = removal.map(|_| opened.checksum()).transpose()?;
     let samples = encode_samples(
         exec,
@@ -114,7 +113,7 @@ fn encode_and_check(
             result_container,
             video: &video,
         },
-        |position| move_on(Stage::Encoding { length, position }),
+        |frames| move_on(encoding(timeline.frame_times, frames)),
     )?;
     if let Encoding::TooLarge = encoding {
         return Ok(Outcome::Dropped { original_size });
@@ -182,6 +181,14 @@ fn read_back(
     let video = ffprobe::read(exec, container, result)?;
     let timeline = ffprobe::read_timeline(exec, container, result, &video)?;
     Ok((video, timeline))
+}
+
+fn encoding(all: FrameTimes, encoded_frames: u64) -> Stage {
+    Stage::Encoding {
+        encoded_frames,
+        frames: all.count,
+        length: all.first_to_last + all.last_length,
+    }
 }
 
 /// When the picture is shown, from when a video starts.

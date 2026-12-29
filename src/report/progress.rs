@@ -227,9 +227,11 @@ impl ActiveFile {
         match self.stage {
             None | Some(Stage::Sampling) => 0,
             Some(Stage::Checking) => self.size,
-            Some(Stage::Encoding { length, position }) => {
-                share_of_time(self.size, position, length)
-            }
+            Some(Stage::Encoding {
+                encoded_frames,
+                frames,
+                ..
+            }) => share(self.size, encoded_frames, frames),
         }
     }
 }
@@ -240,11 +242,6 @@ pub fn share(whole: u64, part: u64, total: u64) -> u64 {
         .checked_div(total.into())
         .unwrap_or_default();
     u64::try_from(share).unwrap_or(whole)
-}
-
-pub fn share_of_time(whole: u64, position: Duration, length: Duration) -> u64 {
-    let milliseconds = |time: Duration| u64::try_from(time.as_millis()).unwrap_or(u64::MAX);
-    share(whole, milliseconds(position), milliseconds(length))
 }
 
 #[cfg(test)]
@@ -320,9 +317,10 @@ mod tests {
         };
         let mut progress = Progress::new(Tally::default(), videos);
         let video = Path::new(VIDEO);
-        let encoding = |position| Stage::Encoding {
-            length: seconds(100),
-            position: seconds(position),
+        let encoding = |encoded_frames| Stage::Encoding {
+            encoded_frames,
+            frames: 100,
+            length: seconds(4),
         };
         progress.start(Kind::Video, video.into(), 200, seconds(0));
         progress.move_on(video, Stage::Sampling, seconds(0));

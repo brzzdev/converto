@@ -229,6 +229,7 @@ pub struct Hidden {
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct FrameTimes {
+    pub count: u64,
     /// When the first frame is shown, in microseconds.
     pub first: i64,
     /// From when the first frame is shown to when the last is.
@@ -249,6 +250,7 @@ impl FrameTimes {
             return Self::default();
         };
         Self {
+            count: u64::try_from(frames.len()).unwrap_or(u64::MAX),
             first,
             first_to_last: between(first, last),
             last_length: between(0, last_length),
