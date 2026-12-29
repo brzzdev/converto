@@ -1,6 +1,6 @@
-use std::fs;
 use std::io::{self, Stderr, Write};
 use std::path::{Path, PathBuf};
+use std::{fs, mem};
 
 use super::asking::{Asking, Ended};
 use super::command::command;
@@ -20,6 +20,9 @@ pub struct Conversation {
     has_started: bool,
     home: Option<PathBuf>,
     paint: Paint,
+    /// What to print once no more repairs are being made. A terminal can stop taking output, and
+    /// nothing can end converto partway through a repair.
+    repairs: Vec<String>,
     screen: Stderr,
     target: PathBuf,
     /// Says what takes a while, until something else is printed.
@@ -40,15 +43,16 @@ impl Choose for Conversation {
     }
 
     fn show_repair(&mut self, repair: &Repair) {
-        let page = self.start();
         self.has_repairs = true;
+        let page = Page::new(Size::of(&self.screen), self.paint);
         let mark = self.paint.paint(Style::Yellow, "◇");
-        let mut lines = page.node(&mark, &describe_repair(repair), None);
-        lines.push(page.rail());
-        self.print(&lines);
+        self.repairs
+            .extend(page.node(&mark, &describe_repair(repair), None));
+        self.repairs.push(page.rail());
     }
 
     fn choose(&mut self, offer: &Offer) -> Result<Option<Choices>, RunError> {
+        self.print_repairs();
         let page = self.start();
         let mark = self.paint.paint(Style::Green, "◇");
         let mut lines = page.node(&mark, &describe_found(&offer.found), None);
@@ -95,6 +99,7 @@ impl Conversation {
             has_started: false,
             home,
             paint,
+            repairs: Vec::new(),
             screen: io::stderr(),
             target,
             waiting: Region::default(),
@@ -118,7 +123,17 @@ impl Conversation {
         page.header(&in_home(target, self.home.as_deref()))
     }
 
+    fn print_repairs(&mut self) {
+        if self.repairs.is_empty() {
+            return;
+        }
+        let repairs = mem::take(&mut self.repairs);
+        self.start();
+        self.print(&repairs);
+    }
+
     fn wait(&mut self, text: &str) {
+        self.print_repairs();
         let size = Size::of(&self.screen);
         let page = Page::new(size, self.paint);
         let mut lines = if self.has_started {
@@ -145,6 +160,7 @@ impl Conversation {
 
 impl Drop for Conversation {
     fn drop(&mut self) {
+        self.print_repairs();
         self.stop_waiting();
     }
 }
