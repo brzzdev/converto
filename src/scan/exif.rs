@@ -30,6 +30,25 @@ pub fn reset_orientation(tiff: &mut [u8]) {
     }
 }
 
+/// Whether any EXIF data in a photo of any format has the identifier of a Live Photo, which Apple
+/// keeps among details of its own.
+pub fn names_live_photo(photo: &[u8]) -> bool {
+    const CONTENT_IDENTIFIER: [u8; 2] = [0x00, 0x11];
+    const START: &[u8] = b"Apple iOS\0\0\x01MM";
+    photo
+        .windows(START.len())
+        .enumerate()
+        .filter(|(_, bytes)| *bytes == START)
+        .filter_map(|(start, _)| photo[start + START.len()..].split_first_chunk())
+        .any(|(count, entries)| {
+            let (entries, _) = entries.as_chunks::<ENTRY_LENGTH>();
+            entries
+                .iter()
+                .take(u16::from_be_bytes(*count).into())
+                .any(|entry| entry.starts_with(&CONTENT_IDENTIFIER))
+        })
+}
+
 /// Whether this starts as EXIF data should.
 #[must_use]
 pub fn is_exif(tiff: &[u8]) -> bool {

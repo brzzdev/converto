@@ -16,6 +16,7 @@ use converto::run::RunError;
 use converto::scan::Kind;
 
 use files::{DETAILED, FLAT, Folder, cut_short, text, tool};
+use live_photos::{IDENTIFIER, live_photo_video};
 use missing::Without;
 use videos::{CLIP, H264};
 
@@ -26,6 +27,8 @@ mod disk;
 mod files;
 #[path = "folder/interruption.rs"]
 mod interruption;
+#[path = "support/live_photos.rs"]
+mod live_photos;
 #[path = "support/missing.rs"]
 mod missing;
 #[path = "support/videos.rs"]
@@ -494,19 +497,38 @@ fn a_tool_that_only_one_original_needs_is_missed_before_anything_converts() {
 /// Apple's identifier.
 fn live_photo(folder: &Folder, photo: &str, video: &str, identifier: Option<&str>) {
     folder.png(DETAILED, photo);
-    let identifier =
-        identifier.map(|identifier| format!("com.apple.quicktime.content.identifier={identifier}"));
-    let mut args = vec!["-movflags", "use_metadata_tags"];
-    if let Some(identifier) = &identifier {
-        args.extend(["-metadata", identifier]);
-    }
-    folder.generate("testsrc2=duration=1:rate=5:size=64x64", &args, video);
+    live_photo_video(folder, video, identifier);
+}
+
+/// Adds the identifier of a Live Photo as an iPhone does, among details of Apple's own in the EXIF.
+fn name_live_photo(jpeg: &Path, identifier: &str) {
+    let apple = [
+        &b"Apple iOS\0\0\x01MM\0\x01"[..],
+        b"\0\x11\0\x02\0\0\0\x25\0\0\0\x20\0\0\0\0",
+        identifier.as_bytes(),
+        b"\0",
+    ]
+    .concat();
+    let length = u8::try_from(apple.len()).unwrap();
+    let exif = [
+        &b"Exif\0\0MM\0*\0\0\0\x08"[..],
+        b"\0\x01\x87\x69\0\x04\0\0\0\x01\0\0\0\x1A\0\0\0\0",
+        &[
+            0, 1, 0x92, 0x7C, 0, 7, 0, 0, 0, length, 0, 0, 0, 44, 0, 0, 0, 0,
+        ],
+        &apple,
+    ]
+    .concat();
+    let length = u8::try_from(exif.len() + 2).unwrap();
+    let mut bytes = fs::read(jpeg).unwrap();
+    bytes.splice(2..2, [&[0xFF, 0xE1, 0, length], &exif[..]].concat());
+    fs::write(jpeg, bytes).unwrap();
 }
 
 #[test]
 fn both_halves_of_a_live_photo_are_left_alone_whatever_the_run_converts() {
     let folder = Folder::new();
-    let identifier = Some("0E4C2F5B-6A1D-4B7E-9C3F-8D2A1B0C9E7F");
+    let identifier = Some(IDENTIFIER);
     live_photo(&folder, "Trip/IMG_1.PNG", "Trip/img_1.MOV", identifier);
     live_photo(&folder, "Trip/IMG_2.png", "Trip/IMG_2.mov", None);
     // The same name twice, in another case and with one letter stored in two ways.
@@ -522,6 +544,12 @@ fn both_halves_of_a_live_photo_are_left_alone_whatever_the_run_converts() {
     live_photo(&folder, "Trip/IMG_3.png", "Trip/IMG_3.mov", identifier);
     let movie = fs::read(folder.path("Trip/IMG_3.mov")).unwrap();
     fs::write(folder.path("Trip/IMG_3.mov"), &movie[..movie.len() - 100]).unwrap();
+    // Google Takeout names the video so, and other programs can drop the identifier from it.
+    live_photo(&folder, "Trip/IMG_6.png", "Trip/IMG_6.MP4", identifier);
+    live_photo_video(&folder, "Trip/IMG_7.mp4", None);
+    name_live_photo(&folder.jpeg("2", "Trip/IMG_7.jpg"), IDENTIFIER);
+    live_photo(&folder, "Trip/IMG_21.png", "Trip/IMG_21.mp4", None);
+    live_photo(&folder, "Trip/IMG_22.png", "Trip/IMG_22.mkv", None);
     let trip = folder.path("Trip");
     live_photo(&folder, "Trip/IMG_4.png", "Trip/IMG_4.mov", identifier);
     fs::rename(trip.join("IMG_4.png"), trip.join("IMG_4")).unwrap();
@@ -532,6 +560,8 @@ fn both_halves_of_a_live_photo_are_left_alone_whatever_the_run_converts() {
         &trip.join("IMG_1.PNG"),
         &trip.join("img_1.MOV"),
         &trip.join("IMG_4.mov"),
+        &trip.join("IMG_6.MP4"),
+        &trip.join("IMG_7.jpg"),
     ] {
         for formats in [
             "--only images --images jxl",
@@ -554,7 +584,9 @@ fn both_halves_of_a_live_photo_are_left_alone_whatever_the_run_converts() {
     }
     assert_eq!(tree(&trip), names);
     let results = tree(&folder.path("Trip (converted)"));
-    assert!(results.contains(&"IMG_2.jxl".to_owned()), "{results:?}");
+    for result in ["IMG_2.jxl", "IMG_21.jxl", "IMG_22.jxl"] {
+        assert!(results.contains(&result.to_owned()), "{results:?}");
+    }
     assert!(
         results.iter().all(|name| name.contains("_2")),
         "{results:?}"

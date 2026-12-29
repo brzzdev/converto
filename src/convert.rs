@@ -64,14 +64,17 @@ pub enum Failure {
     Tool(#[from] ToolFailure),
 }
 
-/// Converts one original, and moves it to the Trash if there's one given.
+/// Converts one original, and moves it to the Trash if there's one given, unless there's a new reason
+/// to skip it by then.
 pub fn convert(
     exec: &impl Exec,
     conversion: Conversion,
     work_folder: &WorkFolder,
     trash: Option<&impl Trash>,
+    reason_since: impl Fn(&ScannedFile) -> Option<SkipReason>,
 ) -> Outcome {
-    encode_and_check(exec, conversion, work_folder, trash).unwrap_or_else(Outcome::Failed)
+    encode_and_check(exec, conversion, work_folder, trash, reason_since)
+        .unwrap_or_else(Outcome::Failed)
 }
 
 fn encode_and_check(
@@ -79,6 +82,7 @@ fn encode_and_check(
     conversion: Conversion,
     work_folder: &WorkFolder,
     trash: Option<&impl Trash>,
+    reason_since: impl Fn(&ScannedFile) -> Option<SkipReason>,
 ) -> Result<Outcome, Failure> {
     let opened = match open_original(&conversion.original)? {
         Err(unread) => return Ok(Outcome::Skipped(unread.into())),
@@ -133,6 +137,9 @@ fn encode_and_check(
     };
     let checked = candidate.check(facts)?;
 
+    if let Some(reason) = trash.and_then(|_| reason_since(&original)) {
+        return Ok(Outcome::Skipped(reason));
+    }
     put_in_place(
         exec,
         trash,

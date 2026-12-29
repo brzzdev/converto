@@ -11,7 +11,7 @@ use crate::exec::Exec;
 use crate::plan::video::ResultContainer;
 use crate::plan::{self, SkipReason, VideoConversion};
 use crate::replace::{Opened, Trash, Unfinished, WorkFolder};
-use crate::scan::{self, Colours, Container, Timeline, Video, hevc};
+use crate::scan::{self, Colours, Container, ScannedFile, Timeline, Video, hevc};
 use crate::tools::ffmpeg::{self, Encoding, Picture, Request};
 use crate::tools::{ToolFailure, ffprobe};
 
@@ -28,8 +28,10 @@ pub fn convert_video(
     conversion: VideoConversion,
     work_folder: &WorkFolder,
     trash: Option<&impl Trash>,
+    reason_since: impl Fn(&ScannedFile) -> Option<SkipReason>,
 ) -> Outcome {
-    encode_and_check(exec, conversion, work_folder, trash).unwrap_or_else(Outcome::Failed)
+    encode_and_check(exec, conversion, work_folder, trash, reason_since)
+        .unwrap_or_else(Outcome::Failed)
 }
 
 fn encode_and_check(
@@ -37,6 +39,7 @@ fn encode_and_check(
     conversion: VideoConversion,
     work_folder: &WorkFolder,
     trash: Option<&impl Trash>,
+    reason_since: impl Fn(&ScannedFile) -> Option<SkipReason>,
 ) -> Result<Outcome, Failure> {
     let Contents {
         colours,
@@ -113,13 +116,8 @@ fn encode_and_check(
     };
 
     let read_back = read_back(exec, result_container.into(), result);
-    let side_effects = SideEffects {
-        became_mkv: result_container == ResultContainer::Mkv && container != Container::Matroska,
-        // An MP4 gets a new track for its timecode, so not every one is lost.
-        lost_hidden_data: read_back
-            .as_ref()
-            .is_ok_and(|(result, _)| result.hidden_tracks < video.hidden_tracks),
-    };
+    let read_back_video = read_back.as_ref().ok().map(|(result, _)| result);
+    let side_effects = side_effects(container, result_container, &video, read_back_video);
     let keeps_dolby_vision = !picture.is_dolby_vision
         || ffmpeg::has_dolby_vision_throughout(exec, result_container.into(), result)?;
     let attributes_copied = finish_writing(trash, &original.path, result)?;
@@ -134,6 +132,9 @@ fn encode_and_check(
         result: read_back.map_err(|failure| failure.to_string()),
     })?;
 
+    if let Some(reason) = trash.and_then(|_| reason_since(&original)) {
+        return Ok(Outcome::Skipped(reason));
+    }
     put_in_place(
         exec,
         trash,
@@ -143,6 +144,20 @@ fn encode_and_check(
         destination,
         side_effects,
     )
+}
+
+fn side_effects(
+    container: Container,
+    result_container: ResultContainer,
+    original: &Video,
+    result: Option<&Video>,
+) -> SideEffects {
+    SideEffects {
+        became_mkv: result_container == ResultContainer::Mkv && container != Container::Matroska,
+        // An MP4 gets a new track for its timecode, so not every one is lost.
+        lost_hidden_data: result
+            .is_some_and(|result| result.hidden_tracks < original.hidden_tracks),
+    }
 }
 
 fn read_back(

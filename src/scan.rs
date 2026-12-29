@@ -599,6 +599,19 @@ pub fn png_marked_as_srgb(path: &Path) -> io::Result<Vec<u8>> {
     Ok(png)
 }
 
+/// Goes by the start of a video, and gives nothing for a file that isn't one.
+pub fn container(path: &Path) -> io::Result<Option<Container>> {
+    Ok(match identify(path)? {
+        Contents::Video(container) => Some(container),
+        _ => None,
+    })
+}
+
+/// Whether a photo has the identifier that Apple gives to both halves of a Live Photo.
+pub fn names_live_photo(photo: &Path) -> io::Result<bool> {
+    Ok(exif::names_live_photo(&fs::read(photo)?))
+}
+
 /// Whether a `.MOV` holds everything that it should, with no detail of this name among it. `ffprobe`
 /// doesn't mention what is missing, and misreads details that several programs have written.
 pub fn mov_lacks(path: &Path, detail: &str) -> io::Result<bool> {

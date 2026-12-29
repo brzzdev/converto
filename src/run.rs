@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -132,7 +133,8 @@ pub fn run(
     check_results(&folders, home)?;
 
     let cores = thread::available_parallelism().map_or(1, usize::from);
-    let plan = plan_around_tools(exec, &files, choices, &destination, cores)?;
+    let (live_photos, first_look) = live_photos::find(exec, &files, cores);
+    let plan = plan_around_tools(exec, &files, choices, live_photos, &destination)?;
     found.extend(plan.skipped.into_iter().map(|(path, reason)| Event::Ended {
         outcome: Outcome::Skipped(reason),
         path,
@@ -154,18 +156,19 @@ pub fn run(
     }
     let work_folder = WorkFolder::open(destination.folder(), destination.originals())?;
     found.into_iter().for_each(send);
+    let reason_since = |original: &ScannedFile| first_look.reason_since(exec, original);
     thread::scope(|scope| {
         scope.spawn(|| {
             for conversion in plan.video_conversions {
                 let path = conversion.original.path.clone();
-                let convert = || convert_video(exec, conversion, &work_folder, trash);
+                let convert = || convert_video(exec, conversion, &work_folder, trash, reason_since);
                 let outcome = unless_interrupted(exec, convert);
                 send(Event::Ended { outcome, path });
             }
         });
         work_together(plan.conversions, images_at_once(cores), |conversion| {
             let path = conversion.original.path.clone();
-            let convert = || convert(exec, conversion, &work_folder, trash);
+            let convert = || convert(exec, conversion, &work_folder, trash, reason_since);
             let outcome = unless_interrupted(exec, convert);
             send(Event::Ended { outcome, path });
         });
@@ -202,15 +205,14 @@ fn check_can_go_to(trash: &impl Trash, originals: &Path) -> Result<(), RunError>
     Ok(())
 }
 
-/// Plans every file, leaving out Live Photos and whatever the installed tools can't read.
+/// Plans every file, leaving out whatever the installed tools can't read.
 fn plan_around_tools(
     exec: &impl Exec,
     files: &[ScannedFile],
     choices: Choices,
+    mut left_alone: BTreeMap<PathBuf, SkipReason>,
     destination: &Destination,
-    cores: usize,
 ) -> Result<Plan, RunError> {
-    let mut left_alone = live_photos::find(exec, files, cores);
     let mut others = files
         .iter()
         .filter(|file| !left_alone.contains_key(&file.path));

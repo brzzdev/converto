@@ -22,6 +22,7 @@ use converto::run::{Event, RunError, run};
 #[cfg(target_os = "macos")]
 use disk::Disk;
 use files::{DETAILED, FLAT, Folder, cut_short, text, tool};
+use live_photos::{IDENTIFIER, live_photo_video};
 use videos::{CLIP, H264};
 
 #[cfg(target_os = "macos")]
@@ -29,6 +30,8 @@ use videos::{CLIP, H264};
 mod disk;
 #[path = "support/files.rs"]
 mod files;
+#[path = "support/live_photos.rs"]
+mod live_photos;
 #[path = "support/videos.rs"]
 mod videos;
 
@@ -342,6 +345,36 @@ fn a_photo_or_video_goes_to_the_trash_unless_it_is_replaced_or_linked_to_as_it_i
 
     assert_eq!(names(&folder.path("Trash")), ["photo.png", "video.mov"]);
     assert_eq!(names(&folder.path("Holiday")), ["photo.jxl", "video.mp4"]);
+}
+
+#[test]
+fn an_original_stays_if_the_other_half_of_its_live_photo_arrives_as_it_is_converted() {
+    let folder = Folder::new();
+    let trash = StandIn::new(folder.path("Trash"), |_| {});
+    let photo = folder.png(DETAILED, "Holiday/IMG_1.png");
+    let video = live_photo_video(&folder, "Holiday/IMG_2.mov", Some(IDENTIFIER));
+    let half = live_photo_video(&folder, "half.mov", Some(IDENTIFIER));
+    let ordinary = live_photo_video(&folder, "ordinary.mov", None);
+
+    for (original, other, extension) in [(&photo, &half, "mov"), (&video, &photo, "png")] {
+        let arrived = original.with_extension(extension);
+        let arrive = MeanwhileOnce::new(|| {
+            fs::copy(other, &arrived).unwrap();
+        });
+
+        let left_alone = summary(run_with(&arrive, &trash, original).unwrap());
+
+        assert!(left_alone.contains("half of a Live Photo"), "{left_alone}");
+        assert!(original.exists());
+        fs::remove_file(arrived).unwrap();
+    }
+    assert_eq!(names(&folder.path("Trash")), [""; 0]);
+
+    let arrive = MeanwhileOnce::new(|| {
+        fs::copy(&ordinary, photo.with_extension("mov")).unwrap();
+    });
+    run_with(&arrive, &trash, &photo).unwrap();
+    assert_eq!(names(&folder.path("Trash")), ["IMG_1.png"]);
 }
 
 #[test]
