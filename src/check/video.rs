@@ -240,15 +240,14 @@ impl CopiedTimes {
         if result.without_length > self.without_length || !self.has_same_texts(result) {
             return false;
         }
-        let has_texts = !self.texts.is_empty();
         let (Some(original), Some(result)) = (self.span, result.span) else {
             return self.span.is_none() && result.span.is_none();
         };
         let is_close = |original, result| between(original, result) <= self.tolerance;
         // Containers can divide sound into other packets, or not say how long the last one lasts.
         let has_same_start = is_close(original.start, result.start)
-            // `ffmpeg` fills a delay with an empty subtitle.
-            || (has_texts && (0..original.start).contains(&result.start));
+            // An empty subtitle can come or go before the first one with any text.
+            || !self.texts.is_empty();
         has_same_start
             && (is_close(original.end, result.end)
                 || (self.kind == CopiedKind::Sound && is_close(original.last, result.last)))
