@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::{self, File, Metadata};
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Seek};
@@ -39,8 +39,8 @@ use closed::ClosedFolders;
 pub use exif::{is_exif, reset_orientation};
 pub use video::{
     AudioTrack, Colours, CoverArt, Description, DolbyVision, FrameKind, FrameTimes, Frames, Hidden,
-    MASTERING_DISPLAY, Rotation, STILL_HDR_DATA, Span, Storage, SubtitleTrack, Timeline, Video,
-    VideoTrack,
+    MASTERING_DISPLAY, Rotation, STILL_HDR_DATA, Span, Storage, SubtitleTrack, Text, Timeline,
+    Video, VideoTrack,
 };
 pub use walk::{RESULTS_SUFFIX, ScannedFolder, UnreadableFile, UnreadableFolder};
 
@@ -901,6 +901,14 @@ pub fn read_video_description(path: &Path, container: Container) -> io::Result<D
     match container {
         Container::Mp4 => mp4::read_description(&mut BufReader::new(File::open(path)?)),
         _ => Ok(Description::Ordinary),
+    }
+}
+
+/// Finds when an MP4's edits stop showing each of its tracks, in microseconds, by the track's number.
+pub fn read_stops(path: &Path, container: Container) -> io::Result<BTreeMap<u32, Vec<i64>>> {
+    match container {
+        Container::Mp4 => mp4::read_stops(&mut BufReader::new(File::open(path)?)),
+        _ => Ok(BTreeMap::new()),
     }
 }
 

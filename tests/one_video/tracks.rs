@@ -463,6 +463,63 @@ fn a_result_whose_last_subtitle_is_lost_or_cut_short_fails() {
 }
 
 #[test]
+fn delayed_subtitles_keep_their_times_or_the_video_is_skipped() {
+    let folder = Folder::new();
+    let original = folder.path("clip.mp4");
+    generate(
+        &format!(
+            "{CLIP} -i {} -map 1 -map 0 {H264} -c:s mov_text -movie_timescale 1000",
+            subtitles(&folder).display()
+        ),
+        &original,
+    );
+    // A second before the start, and then everything up to the end of the last subtitle.
+    let edits = [
+        2_u32.to_be_bytes(),
+        1000_u32.to_be_bytes(),
+        (-1_i32).to_be_bytes(),
+        [0, 1, 0, 0],
+        900_u32.to_be_bytes(),
+        [0; 4],
+        [0, 1, 0, 0],
+    ]
+    .concat();
+    insert(&original, &["moov", "trak", "edts", "elst"], &[0; 12]);
+    change_last_edit(&original, 0, edits.len(), &edits);
+    let cut = folder.path("cut.mp4");
+    fs::copy(&original, &cut).unwrap();
+    // Ends partway through the last subtitle, but `ffmpeg` would show the whole of it.
+    change_last_edit(&cut, 0, 12, &800_u32.to_be_bytes());
+    let has_every_time = |video: &Path| {
+        let times = probe_tracks("s", "packet=pts_time,duration_time", video);
+        [
+            "1.200000\nduration_time=0.300000",
+            "1.700000\nduration_time=0.200000",
+        ]
+        .iter()
+        .all(|time| times.contains(time))
+    };
+
+    let output = converto(&cut);
+
+    assert!(
+        super::text(&output.stdout).contains("skipped"),
+        "{output:?}"
+    );
+
+    let output = converto(&original);
+
+    let result = folder.path("clip (converted).mp4");
+    if has_every_time(&original) {
+        assert!(has_every_time(&result), "{output:?}");
+        return;
+    }
+    let reason = "the installed ffmpeg can't tell how long its subtitles last";
+    assert!(super::text(&output.stdout).contains(reason), "{output:?}");
+    assert!(!result.exists());
+}
+
+#[test]
 fn subtitles_that_would_count_from_the_wrong_time_are_skipped() {
     let folder = Folder::new();
     let mut bytes = STREAMED_TTML.to_vec();

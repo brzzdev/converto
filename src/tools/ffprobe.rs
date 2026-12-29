@@ -2,15 +2,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::Command;
 use std::str::FromStr;
+use std::time::Duration;
 
 use serde::Deserialize;
 
 use super::ffmpeg::CREATION_TIME;
 use super::{Lines, Tool, ToolFailure, run, run_without_errors};
+use crate::check::SUBTITLE_TOLERANCE;
 use crate::exec::Exec;
 use crate::scan::{
     AudioTrack, Colours, Container, CoverArt, Dimensions, DolbyVision, FrameKind, FrameTimes,
-    Frames, Rotation, Span, Storage, SubtitleTrack, Timeline, Video, VideoTrack,
+    Frames, Rotation, Span, Storage, SubtitleTrack, Text, Timeline, Video, VideoTrack,
 };
 
 /// The type of the hidden track that an MP4 keeps its chapters' titles in.
@@ -41,7 +43,7 @@ const ORDINARY_PIXEL_SHAPES: [&str; 2] = ["0:1", "1:1"];
 const WANTED: &str = "chapter=start_time\
     :format_tags\
     :stream=channel_layout,channels,codec_name,codec_tag_string,codec_type,color_primaries,\
-color_range,color_space,color_transfer,field_order,height,index,pix_fmt,sample_aspect_ratio,sample_rate,width\
+color_range,color_space,color_transfer,field_order,height,id,index,pix_fmt,sample_aspect_ratio,sample_rate,width\
     :stream_disposition=attached_pic,timed_thumbnails\
     :stream_tags=alpha_mode,creation_time,filename,mimetype,name,title\
     :stream_side_data=displaymatrix,dv_bl_signal_compatibility_id,dv_profile,el_present_flag,\
@@ -52,7 +54,7 @@ color_transfer,duration_time,height,interlaced_frame,pix_fmt,width\
 /// The numbers in [`STILL_HDR_DATA`](crate::scan::STILL_HDR_DATA).
 const HDR_DETAILS: &str = "blue_x,blue_y,green_x,green_y,max_average,max_content,max_luminance,\
 min_luminance,red_x,red_y,white_point_x,white_point_y";
-const PACKETS: &str = "packet=dts_time,duration_time,flags,pts_time,size,stream_index\
+const PACKETS: &str = "packet=dts_time,duration_time,flags,pos,pts_time,size,stream_index\
     :packet_side_data=skip_samples:format=nb_streams";
 const SIDE_DATA_TYPE: &str = "side_data_type";
 /// Names for a number that has no meaning.
@@ -164,6 +166,7 @@ pub fn read_timeline(
         .map(|track| track.index)
         .collect();
     let mut frame_times = Vec::new();
+    let mut text_lengths = BTreeMap::new();
     let mut timeline = Timeline::default();
     read_lines(exec, command(container), PACKETS, file, |line| {
         if let Some(count) = number(line, "nb_streams") {
@@ -175,9 +178,48 @@ pub fn read_timeline(
             }
             let is_empty = packet.size <= EMPTY_TEXT && texts.contains(&packet.track);
             add_packet(&mut timeline, &packet, is_empty);
+            if !texts.contains(&packet.track) || packet.is_hidden {
+                return;
+            }
+            let shown = timeline.texts.entry(packet.track).or_default();
+            // Where edits join two parts, one can start before the length of the last one is over.
+            if let Some(last) = shown.last_mut() {
+                last.end = last.end.min(packet.start);
+            }
+            if !is_empty {
+                text_lengths.insert((packet.track, packet.position), packet.duration);
+                shown.push(Text {
+                    end: packet.end(),
+                    size: packet.size,
+                    start: packet.start,
+                });
+            }
         }
     })?;
     timeline.frame_times = FrameTimes::new(frame_times);
+    for (track, shown) in &timeline.texts {
+        if let Some(end) = shown.iter().map(|text| text.end).max()
+            && let Some(span) = timeline.spans.get_mut(track)
+        {
+            span.end = end;
+        }
+    }
+
+    let is_delayed = |index| timeline.spans[index].start > 0;
+    if !timeline.texts.keys().any(is_delayed) {
+        return Ok(timeline);
+    }
+    // `ffmpeg` 7.1 takes the delay off the length of the last one, unless it ignores all edits.
+    let mut command = command(container);
+    command.args(["-ignore_editlist", "1", "-select_streams", "s"]);
+    read_lines(exec, command, PACKETS, file, |line| {
+        if let Some(packet) = packet(line)
+            && let Some(&length) = text_lengths.get(&(packet.track, packet.position))
+            && Duration::from_micros(length.abs_diff(packet.duration)) > SUBTITLE_TOLERANCE
+        {
+            *timeline.without_length.entry(packet.track).or_default() += 1;
+        }
+    })?;
     Ok(timeline)
 }
 
@@ -203,9 +245,17 @@ struct Packet {
     /// How many samples to leave out from here on, which can go past this packet.
     hidden_samples: u64,
     is_hidden: bool,
+    /// Where it starts in the file.
+    position: Option<u64>,
     size: usize,
     start: i64,
     track: usize,
+}
+
+impl Packet {
+    const fn end(&self) -> i64 {
+        self.start.saturating_add(self.duration)
+    }
 }
 
 fn packet(line: &str) -> Option<Packet> {
@@ -218,6 +268,7 @@ fn packet(line: &str) -> Option<Packet> {
             .find_map(|field| field.split_once("skip_samples=")?.1.parse().ok())
             .unwrap_or_default(),
         is_hidden: field(line, "flags")?.contains(HIDDEN),
+        position: number(line, "pos"),
         size: number(line, "size")?,
         // Some containers give a packet's place in the file, but not when it's shown.
         start: microseconds(line, "pts_time").or_else(|| microseconds(line, "dts_time"))?,
@@ -237,7 +288,7 @@ fn microseconds(line: &str, name: &str) -> Option<i64> {
 
 fn add_packet(timeline: &mut Timeline, packet: &Packet, is_empty: bool) {
     if packet.duration == 0 && !is_empty {
-        timeline.without_length.insert(packet.track);
+        *timeline.without_length.entry(packet.track).or_default() += 1;
     }
     let span = timeline.spans.get_mut(&packet.track);
     let hidden = timeline.hidden.entry(packet.track).or_default();
@@ -255,7 +306,7 @@ fn add_packet(timeline: &mut Timeline, packet: &Packet, is_empty: bool) {
         return;
     }
     let start = packet.start;
-    let end = start.saturating_add(packet.duration);
+    let end = packet.end();
     let Some(span) = span else {
         let last = start;
         timeline
@@ -357,6 +408,7 @@ struct Stream {
     disposition: Disposition,
     field_order: Option<String>,
     height: Option<u32>,
+    id: Option<String>,
     index: usize,
     pix_fmt: Option<String>,
     sample_aspect_ratio: Option<String>,
@@ -499,6 +551,9 @@ impl Stream {
             codec: self.codec_name,
             index: self.index,
             name: self.tags.track_name(),
+            number: self
+                .id
+                .and_then(|id| u32::from_str_radix(id.strip_prefix("0x")?, 16).ok()),
         }
     }
 

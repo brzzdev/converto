@@ -236,9 +236,38 @@ pub fn accept_timeline(
     }
     // Some versions of `ffmpeg` can't read this from every MP4, such as one in fragments, and a copy
     // would then show the subtitles for no time at all. An MKV can leave it out on purpose.
-    let has_no_length = |track: &SubtitleTrack| timeline.without_length.contains(&track.index);
+    let has_no_length = |track: &SubtitleTrack| timeline.without_length.contains_key(&track.index);
     if result == ResultContainer::Mp4 && video.subtitle_tracks.iter().any(has_no_length) {
         return Err(SkipReason::SubtitleLength);
+    }
+    Ok(())
+}
+
+/// Whether every subtitle is shown to its end. An edit can stop partway through one, but `ffmpeg`
+/// shows the whole of it.
+pub fn accept_stops(
+    video: &Video,
+    timeline: &Timeline,
+    stops: &BTreeMap<u32, Vec<i64>>,
+) -> Result<(), SkipReason> {
+    let is_cut = |track: &SubtitleTrack| {
+        let Some(stops) = track.number.and_then(|number| stops.get(&number)) else {
+            return false;
+        };
+        let texts = timeline.texts.get(&track.index).into_iter().flatten();
+        let whole = timeline.spans.get(&track.index);
+        let mut shown = texts
+            .map(|text| (text.start, text.end))
+            .chain(whole.map(|span| (span.last, span.end)));
+        shown.any(|(start, end)| {
+            stops.iter().any(|&stop| {
+                let hidden = u64::try_from(end.saturating_sub(stop)).unwrap_or(0);
+                start < stop && Duration::from_micros(hidden) > SUBTITLE_TOLERANCE
+            })
+        })
+    };
+    if video.subtitle_tracks.iter().any(is_cut) {
+        return Err(SkipReason::HiddenByEdit);
     }
     Ok(())
 }
