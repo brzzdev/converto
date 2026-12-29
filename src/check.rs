@@ -80,6 +80,9 @@ impl Candidate {
         if let Some(animations) = facts.animations {
             animations.check()?;
         }
+        if !facts.has_added_xmp {
+            return Err(FailedCheck::Iptc);
+        }
         facts
             .attributes_copied
             .map_err(FailedCheck::AttributesNotCopied)?;
@@ -97,6 +100,8 @@ pub struct Facts {
     pub animations: Option<Animations>,
     pub attributes_copied: Result<(), String>,
     pub encoding_failure: Option<String>,
+    /// Whether the result has every field that was to be added to its XMP.
+    pub has_added_xmp: bool,
     pub original_dimensions: Dimensions,
     pub original_is_complete: bool,
     pub original_is_unchanged: bool,
@@ -195,6 +200,8 @@ pub enum FailedCheck {
     Frames,
     #[error("the result has pixels missing")]
     Incomplete,
+    #[error("the result is missing the caption or other details from the original's IPTC")]
+    Iptc,
     #[error("it changed while it was being converted")]
     OriginalChanged,
     #[error("it's damaged: the end of the picture is missing")]
@@ -244,6 +251,7 @@ mod tests {
             }),
             attributes_copied: Ok(()),
             encoding_failure: None,
+            has_added_xmp: true,
             original_dimensions: size,
             original_is_complete: true,
             original_is_unchanged: true,
@@ -290,6 +298,10 @@ mod tests {
             },
             Facts {
                 encoding_failure: Some("an attempt failed".to_owned()),
+                ..sound.clone()
+            },
+            Facts {
+                has_added_xmp: false,
                 ..sound.clone()
             },
             Facts {

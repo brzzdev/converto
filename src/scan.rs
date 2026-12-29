@@ -17,6 +17,7 @@ mod extra;
 mod gif;
 mod heic;
 pub(crate) mod hevc;
+mod iptc;
 mod jpeg;
 mod jxl;
 mod mov;
@@ -30,6 +31,7 @@ mod unsupported;
 mod video;
 mod walk;
 mod webp;
+mod xmp;
 
 use closed::ClosedFolders;
 pub use exif::{is_exif, reset_orientation};
@@ -336,6 +338,10 @@ impl Features {
 pub enum Extra {
     /// The XMP that doesn't fit in a JPEG's main packet.
     ExtendedXmp,
+    /// IPTC text that isn't known to be ASCII or UTF-8, and isn't in the XMP.
+    IptcEncoding,
+    /// IPTC that can't be read, or can't be added to the XMP.
+    IptcUnreadable,
     Picture,
     Video,
 }
@@ -505,6 +511,14 @@ pub enum MetadataKind {
     Xmp,
 }
 
+/// A JPEG's XMP, before and after its IPTC is added.
+pub struct JpegXmp {
+    pub original: Option<Vec<u8>>,
+    /// The same with the fields that only the JPEG's IPTC has, if there are any, or what stops them
+    /// from being added.
+    pub with_iptc: Result<Option<Vec<u8>>, Extra>,
+}
+
 /// What changes when a file is written to.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Stamp {
@@ -662,8 +676,18 @@ pub fn jpeg_reaches_end_marker(path: &Path) -> io::Result<bool> {
     jpeg::reaches_end_marker(&mut BufReader::new(File::open(path)?))
 }
 
-pub fn jpeg_xmp(path: &Path) -> io::Result<Option<Vec<u8>>> {
+pub fn jpeg_xmp(path: &Path) -> io::Result<JpegXmp> {
     jpeg::read_xmp(&mut BufReader::new(File::open(path)?))
+}
+
+/// Reads the XMP of a JPEG XL. Gives nothing if it's compressed.
+pub fn jxl_plain_xmp(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    jxl::read_plain_xmp(&mut BufReader::new(File::open(path)?))
+}
+
+/// Reads a whole JPEG XL, and adds XMP to it. Gives nothing for one without a container.
+pub fn jxl_with_xmp(path: &Path, xmp: &[u8]) -> io::Result<Option<Vec<u8>>> {
+    Ok(jxl::with_xmp(fs::read(path)?, xmp))
 }
 
 pub fn png_exif(path: &Path) -> io::Result<Option<Vec<u8>>> {

@@ -3,21 +3,30 @@ use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use super::Failure;
+use crate::check::FailedCheck;
 use crate::cli::ImageFormat;
 use crate::exec::Exec;
 use crate::plan::Conversion;
 use crate::replace::{Unfinished, WorkFolder};
-use crate::scan::{self, Image, ImageColours, MetadataKind, Orientation};
+use crate::scan::{self, Image, ImageColours, JpegXmp, MetadataKind, Orientation};
 use crate::tools::{Tool, ToolFailure, heif, jxl, webp};
 
 /// What an encoder reads: the original, or a copy in a form that the encoder understands.
 pub struct Source {
+    /// XMP with fields added that a JPEG has only as IPTC.
+    added_xmp: Option<AddedXmp>,
     /// The original's colours, if the copy may not describe them.
     colours: Option<ImageColours>,
     copy: Option<Unfinished>,
     /// Metadata that the encoder wouldn't find by itself, each in a file of its own.
     metadata: Vec<(MetadataKind, Unfinished)>,
     original: PathBuf,
+}
+
+pub struct AddedXmp {
+    pub contents: Vec<u8>,
+    /// Whether it replaces some that the original has.
+    pub replaces_original: bool,
 }
 
 impl Source {
@@ -27,8 +36,9 @@ impl Source {
         work_folder: &WorkFolder,
     ) -> Result<Self, Failure> {
         let original = &conversion.original.path;
+        let (original_xmp, added_xmp) = jpeg_xmp(conversion)?;
         let mut colours = None;
-        let (copy, metadata) = match (conversion.format, conversion.image) {
+        let (copy, mut metadata) = match (conversion.format, conversion.image) {
             // `gif2webp` finds the metadata by itself.
             _ if conversion.is_gif_to_webp() => (None, Vec::new()),
             (_, Image::Gif { .. }) => {
@@ -92,8 +102,7 @@ impl Source {
                 (copy, metadata)
             }
             (ImageFormat::Jxl, Image::Jpeg { .. }) => {
-                let xmp = scan::jpeg_xmp(original)?;
-                let xmp = xmp.map(|xmp| (MetadataKind::Xmp, xmp));
+                let xmp = original_xmp.map(|xmp| (MetadataKind::Xmp, xmp));
                 (None, xmp.into_iter().collect())
             }
             (ImageFormat::Jxl | ImageFormat::JxlLossless, Image::WebP { .. }) => {
@@ -115,24 +124,30 @@ impl Source {
             (ImageFormat::JxlLossless, Image::Jpeg { .. }) => (None, Vec::new()),
         };
 
-        let metadata = metadata
-            .into_iter()
-            .map(|(kind, contents)| {
-                let file = work_folder.create_unfinished()?;
-                fs::write(file.path(), contents)?;
-                Ok((kind, file))
-            })
-            .collect::<io::Result<_>>()?;
+        if let Some(AddedXmp { contents, .. }) = &added_xmp {
+            metadata.retain(|(kind, _)| *kind != MetadataKind::Xmp);
+            metadata.push((MetadataKind::Xmp, contents.clone()));
+        }
+
         Ok(Self {
+            added_xmp,
             colours,
             copy,
-            metadata,
+            metadata: write_each(metadata, work_folder)?,
             original: original.clone(),
         })
     }
 
     pub fn path(&self) -> &Path {
         self.copy.as_ref().map_or(&self.original, Unfinished::path)
+    }
+
+    pub const fn added_xmp(&self) -> Option<&AddedXmp> {
+        self.added_xmp.as_ref()
+    }
+
+    pub fn into_added_xmp(self) -> Option<Vec<u8>> {
+        self.added_xmp.map(|xmp| xmp.contents)
     }
 
     pub const fn colours(&self) -> Option<ImageColours> {
@@ -144,6 +159,43 @@ impl Source {
             .iter()
             .map(|(kind, file)| (*kind, file.path()))
     }
+}
+
+fn write_each(
+    metadata: Vec<(MetadataKind, Vec<u8>)>,
+    work_folder: &WorkFolder,
+) -> io::Result<Vec<(MetadataKind, Unfinished)>> {
+    metadata
+        .into_iter()
+        .map(|(kind, contents)| {
+            let file = work_folder.create_unfinished()?;
+            fs::write(file.path(), contents)?;
+            Ok((kind, file))
+        })
+        .collect()
+}
+
+/// Gives the XMP that a JPEG has, and what it becomes if fields are added.
+fn jpeg_xmp(conversion: &Conversion) -> Result<(Option<Vec<u8>>, Option<AddedXmp>), Failure> {
+    if !matches!(conversion.image, Image::Jpeg { .. }) {
+        return Ok((None, None));
+    }
+    let JpegXmp {
+        original,
+        with_iptc,
+    } = scan::jpeg_xmp(&conversion.original.path)?;
+    let contents = match with_iptc {
+        Ok(contents) => contents,
+        // The JPEG can be restored with its IPTC as it was.
+        Err(_) if conversion.format == ImageFormat::JxlLossless => None,
+        // The plan would have skipped it.
+        Err(_) => return Err(FailedCheck::OriginalChanged.into()),
+    };
+    let added = contents.map(|contents| AddedXmp {
+        contents,
+        replaces_original: original.is_some(),
+    });
+    Ok((original, added))
 }
 
 /// A GIF or WebP can carry a profile for grey pictures, which `cjxl` refuses beside its RGB pixels
