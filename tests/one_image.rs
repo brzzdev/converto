@@ -465,6 +465,24 @@ fn a_still_gif_becomes_the_chosen_format_with_its_metadata() {
 }
 
 #[test]
+fn a_still_gif_with_a_transparent_margin_becomes_a_webp() {
+    const FRAMED: &str = "mandelbrot=size=210x140:start_scale=0.3,format=rgba,\
+        pad=260:200:25:30:color=black@0,split[a][b];\
+        [a]trim=end_frame=1,palettegen[p];[b][p]paletteuse";
+
+    let folder = Folder::new();
+    let original = folder.generate(FRAMED, &["-frames:v", "1"], "framed.gif");
+
+    let output = converto_to("webp", &original);
+
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(
+        folder.path("framed (converted).webp").exists(),
+        "{output:?}"
+    );
+}
+
+#[test]
 fn every_route_keeps_metadata_and_turns_a_rotated_picture_upright() {
     const QUARTER_TURN: u8 = 6;
 

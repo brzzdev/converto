@@ -196,7 +196,7 @@ pub fn needed(conversions: &[Conversion]) -> Vec<Tool> {
     if any(|to| to.becomes_webp() || matches!(to.image, Image::WebP { .. })) {
         tools.extend(webp::TOOLS);
     }
-    if any(|to| to.becomes_webp() && matches!(to.image, Image::Gif { .. })) {
+    if any(Conversion::is_gif_to_webp) {
         tools.push(Tool::Gif2webp);
     }
     tools

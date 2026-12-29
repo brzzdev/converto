@@ -30,7 +30,7 @@ impl Source {
         let original = &conversion.original.path;
         let (copy, metadata) = match (conversion.format, conversion.image) {
             // `gif2webp` finds the metadata by itself.
-            (_, Image::Gif { .. }) if conversion.becomes_webp() => (None, Vec::new()),
+            _ if conversion.is_gif_to_webp() => (None, Vec::new()),
             (_, Image::Gif { .. }) => {
                 let metadata = scan::gif_metadata(original)?;
                 (None, without_grey_profile(metadata))

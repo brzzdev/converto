@@ -38,6 +38,11 @@ impl Conversion {
     pub const fn becomes_webp(&self) -> bool {
         becomes_webp(&self.image, self.format)
     }
+
+    #[must_use]
+    pub const fn is_gif_to_webp(&self) -> bool {
+        matches!(self.image, Image::Gif { .. }) && self.becomes_webp()
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
