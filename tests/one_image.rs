@@ -221,17 +221,21 @@ fn jxl_container(boxes: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
     container
 }
 
-/// Inserts a chunk just after a PNG's header.
-fn insert_png_chunk(png: &Path, kind: &[u8], contents: &[u8]) {
-    const END_OF_HEADER: usize = 33;
-    let checked = [kind, contents].concat();
-    let checksum = !checked.iter().fold(u32::MAX, |checksum, &byte| {
+fn png_checksum(checked: &[u8]) -> [u8; 4] {
+    let checksum = checked.iter().fold(u32::MAX, |checksum, &byte| {
         (0..8).fold(checksum ^ u32::from(byte), |checksum, _| {
             (checksum >> 1) ^ (0xEDB8_8320 * (checksum & 1))
         })
     });
+    (!checksum).to_be_bytes()
+}
+
+/// Inserts a chunk just after a PNG's header.
+fn insert_png_chunk(png: &Path, kind: &[u8], contents: &[u8]) {
+    const END_OF_HEADER: usize = 33;
+    let checked = [kind, contents].concat();
     let length = u32::try_from(contents.len()).unwrap();
-    let chunk = [&length.to_be_bytes()[..], &checked, &checksum.to_be_bytes()].concat();
+    let chunk = [&length.to_be_bytes()[..], &checked, &png_checksum(&checked)].concat();
     let mut bytes = fs::read(png).unwrap();
     bytes.splice(END_OF_HEADER..END_OF_HEADER, chunk);
     fs::write(png, bytes).unwrap();
@@ -1627,6 +1631,51 @@ fn a_result_whose_gamma_was_not_converted_properly_fails() {
         );
         assert_eq!(folder.names(), names);
     }
+}
+
+#[test]
+fn a_damaged_png_fails_in_every_format() {
+    const END_CHUNK: usize = 12;
+    let folder = Folder::new();
+    let whole = fs::read(folder.png(DETAILED, "checksum.png")).unwrap();
+    let end_of_pixels = whole.len() - END_CHUNK;
+
+    let mut wrong_checksum = whole.clone();
+    wrong_checksum[end_of_pixels - 1] ^= 1;
+
+    let transparent = folder.path("transparency.png");
+    fs::write(&transparent, &whole).unwrap();
+    insert_png_chunk(&transparent, b"tRNS", &[0; 6]);
+    let mut lost_transparency = fs::read(&transparent).unwrap();
+    lost_transparency[50] ^= 1;
+
+    let mut missing_rows = whole.clone();
+    let height = u32::from_be_bytes(whole[20..24].try_into().unwrap());
+    missing_rows[20..24].copy_from_slice(&(height * 3 / 2).to_be_bytes());
+    let checksum = png_checksum(&missing_rows[12..29]);
+    missing_rows[29..33].copy_from_slice(&checksum);
+
+    for (name, damaged) in [
+        ("checksum.png", &wrong_checksum[..]),
+        ("end.png", &whole[..whole.len() - 1]),
+        ("rows.png", &missing_rows),
+        ("transparency.png", &lost_transparency),
+    ] {
+        let original = folder.path(name);
+        fs::write(&original, damaged).unwrap();
+
+        for format in ["jxl", "jxl-lossless", "webp"] {
+            let outcome = run_to(format, &Installed::default(), &original).unwrap();
+            assert!(
+                matches!(outcome, Outcome::Failed(Failure::Damaged)),
+                "{name} to {format}: {outcome:?}"
+            );
+        }
+    }
+    assert_eq!(
+        folder.names(),
+        ["checksum.png", "end.png", "rows.png", "transparency.png"]
+    );
 }
 
 #[test]

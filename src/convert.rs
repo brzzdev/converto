@@ -1,8 +1,9 @@
 use std::fs;
-use std::io;
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use png::DecodingError;
 use thiserror::Error;
 
 use crate::check::{Animations, Candidate, Checked, Efficiency, Facts, FailedCheck, Likeness};
@@ -15,7 +16,7 @@ use crate::scan::{
     Unread,
 };
 use crate::tools::download::NotDownloaded;
-use crate::tools::{self, ToolError, ToolFailure, gif, jxl, webp};
+use crate::tools::{self, ToolError, ToolFailure, gif, jxl, pam, webp};
 
 mod source;
 mod tags;
@@ -84,6 +85,8 @@ pub struct SideEffects {
 pub enum Failure {
     #[error(transparent)]
     Check(#[from] FailedCheck),
+    #[error("it's damaged: part of it is missing or can't be read")]
+    Damaged,
     #[error("a file couldn't be read or written: {0}")]
     File(#[from] io::Error),
     #[error("its colour profile for grey can't become one for RGB, which its transparency needs")]
@@ -94,12 +97,25 @@ pub enum Failure {
     NotPutInPlace(io::Error),
     #[error(transparent)]
     NotReplaced(#[from] ReplaceError),
-    #[error("its pixels couldn't be read, so the result couldn't be compared with them")]
-    Pixels(#[from] png::DecodingError),
+    #[error("its pixels couldn't be read: {0}")]
+    Pixels(DecodingError),
     #[error(transparent)]
     Tool(#[from] ToolFailure),
     #[error(transparent)]
     ToolUnusable(#[from] ToolError),
+}
+
+impl From<DecodingError> for Failure {
+    fn from(error: DecodingError) -> Self {
+        match error {
+            DecodingError::Format(_) => Self::Damaged,
+            DecodingError::IoError(source) if source.kind() == ErrorKind::UnexpectedEof => {
+                Self::Damaged
+            }
+            DecodingError::IoError(source) if source.raw_os_error().is_some() => Self::File(source),
+            _ => Self::Pixels(error),
+        }
+    }
 }
 
 /// Converts one original, and replaces it if there's a way given to remove it, unless there's a new
@@ -130,6 +146,10 @@ fn encode_and_check(
         Err(reason) => return Ok(Outcome::Skipped(reason)),
         Ok(xmp) => xmp,
     };
+    if let Image::Png { .. } = conversion.image {
+        // `cjxl` and `cwebp` can pass over damage without an error.
+        pam::check_png(&conversion.original.path)?;
+    }
     let original_checksum = removal.map(|_| opened.checksum()).transpose()?;
     let source = Source::prepare(exec, &conversion, xmp, work_folder)?;
     let encoded = encode_smallest(exec, &conversion, &source, work_folder)?;
