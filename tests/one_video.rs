@@ -14,15 +14,11 @@ use converto::exec::{Ending, Exec, Installed};
 use converto::replace::SystemTrash;
 use converto::run::Event;
 
-use files::{Folder, cut_short, text, tool};
-use videos::{CLIP, H264};
+use crate::files::{Folder, cut_short, text, tool};
+use crate::videos::{CLIP, H264};
 
-#[path = "support/files.rs"]
-mod files;
 #[path = "one_video/tracks.rs"]
 mod tracks;
-#[path = "support/videos.rs"]
-mod videos;
 
 const X265: &str = "-c:v libx265 -tag:v hvc1 -x265-params log-level=error";
 const HLG: &str = "arib-std-b67";

@@ -19,9 +19,9 @@ use converto::run::{RunError, run};
 use converto::scan::{Contents, Scanned, Subfolders, Target};
 use rustix::process::Pid;
 
-use crate::converto;
+use super::converto;
+use super::interruption::{LONGEST_WAIT, wait_until_ended};
 use crate::files::{DETAILED, FLAT, Folder, text};
-use crate::interruption::{LONGEST_WAIT, wait_until_ended};
 use crate::lettering::LETTERING;
 
 const SEED: u64 = 51;

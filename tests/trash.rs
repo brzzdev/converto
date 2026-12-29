@@ -23,20 +23,10 @@ use converto::run::{Event, RunError, run};
 use converto::scan::Dimensions;
 
 #[cfg(target_os = "macos")]
-use disk::Disk;
-use files::{DETAILED, FLAT, Folder, cut_short, text, tool};
-use live_photos::{IDENTIFIER, live_photo_video};
-use videos::{CLIP, H264};
-
-#[cfg(target_os = "macos")]
-#[path = "support/disk.rs"]
-mod disk;
-#[path = "support/files.rs"]
-mod files;
-#[path = "support/live_photos.rs"]
-mod live_photos;
-#[path = "support/videos.rs"]
-mod videos;
+use crate::disk::Disk;
+use crate::files::{DETAILED, FLAT, Folder, cut_short, text, tool};
+use crate::live_photos::{IDENTIFIER, live_photo_video};
+use crate::videos::{CLIP, H264};
 
 const DELETE: &str = "--images jxl --videos h265 --originals delete --mode fast";
 const KEEP: &str = "--only images --images jxl --originals keep --mode fast";
@@ -277,7 +267,7 @@ fn crash_between_the_two_steps(file: &Path) -> PathBuf {
     let crashed = Command::new(env::current_exe().unwrap())
         .args([
             "--exact",
-            "the_next_run_repairs_what_a_crash_left_whichever_target_left_it",
+            "trash::the_next_run_repairs_what_a_crash_left_whichever_target_left_it",
         ])
         .env(CRASH_ON, file)
         .output()
@@ -1359,8 +1349,7 @@ const ACL_REFUSED_FOR: &str = "CONVERTO_TEST_ACL_REFUSED_FOR";
 #[cfg(target_os = "macos")]
 #[test]
 fn a_result_that_cannot_have_its_originals_acl_comes_back_out_and_neither_copy_is_lost() {
-    let name =
-        "a_result_that_cannot_have_its_originals_acl_comes_back_out_and_neither_copy_is_lost";
+    let name = "trash::a_result_that_cannot_have_its_originals_acl_comes_back_out_and_neither_copy_is_lost";
     if let Some(photo) = env::var_os(ACL_REFUSED_FOR) {
         let photo = PathBuf::from(photo);
         let trash = photo.with_file_name("Trash");
@@ -1744,7 +1733,8 @@ fn runs_that_trash_files_with_the_same_name_at_once_overwrite_none_in_the_trash(
     const ORIGINALS_IN: &str = "CONVERTO_TEST_ORIGINALS_IN";
     const RUNS: usize = 4;
 
-    let name = "runs_that_trash_files_with_the_same_name_at_once_overwrite_none_in_the_trash";
+    let name =
+        "trash::runs_that_trash_files_with_the_same_name_at_once_overwrite_none_in_the_trash";
     if let Some(originals) = env::var_os(ORIGINALS_IN) {
         for folder in fs::read_dir(originals).unwrap() {
             let photo = folder.unwrap().path().join("photo.png");

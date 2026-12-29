@@ -7,12 +7,12 @@ use std::{env, io, io::Read, os::unix::fs::MetadataExt, path::Path};
 use converto::replace::WorkFolder;
 
 #[cfg(target_os = "macos")]
-use crate::converto;
+use super::converto;
+use super::{CHOICES, path_with_tools_after, tree};
 #[cfg(target_os = "macos")]
 use crate::disk::Disk;
 use crate::files::{DETAILED, Folder, text};
 use crate::videos::{CLIP, H264};
-use crate::{CHOICES, path_with_tools_after, tree};
 
 #[test]
 fn files_that_do_not_fit_on_the_disk_are_skipped_by_name_and_the_rest_convert() {

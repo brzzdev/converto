@@ -16,40 +16,23 @@ use converto::replace::{SystemTrash, WorkFolder};
 use converto::run::RunError;
 use converto::scan::Kind;
 
-use files::{DETAILED, FLAT, Folder, cut_short, text, tool};
-use live_photos::{IDENTIFIER, live_photo_video};
-use missing::Without;
-use videos::{CLIP, H264};
+use crate::files::{DETAILED, FLAT, Folder, cut_short, text, tool};
+use crate::live_photos::{IDENTIFIER, live_photo_video};
+use crate::missing::Without;
+use crate::videos::{CLIP, H264};
 
 #[path = "folder/conversation.rs"]
 mod conversation;
-#[cfg(target_os = "macos")]
-#[path = "support/disk.rs"]
-mod disk;
 #[path = "folder/dry_run.rs"]
 mod dry_run;
 #[path = "folder/estimate.rs"]
 mod estimate;
-#[path = "support/files.rs"]
-mod files;
 #[path = "folder/interruption.rs"]
 mod interruption;
-#[path = "support/lettering.rs"]
-mod lettering;
-#[path = "support/live_photos.rs"]
-mod live_photos;
-#[path = "support/missing.rs"]
-mod missing;
 #[path = "folder/progress.rs"]
 mod progress;
-#[path = "support/screen.rs"]
-mod screen;
 #[path = "folder/space.rs"]
 mod space;
-#[path = "support/terminal.rs"]
-mod terminal;
-#[path = "support/videos.rs"]
-mod videos;
 
 const CHOICES: &str = "--images jxl --videos h265 --originals keep --mode fast";
 const WEBP: &str = "--images webp --videos h265 --originals keep --mode fast";
@@ -371,8 +354,8 @@ fn hidden_linked_and_closed_items_and_repositories_are_left_alone() {
         copy("Letter.rtfd/a.png");
         closed += 2;
         let marked = [copy("marked.png"), copy("Marked/a.png")];
-        files::tool("chflags", &["hidden"], &marked[0]);
-        files::tool("chflags", &["hidden"], marked[1].parent().unwrap());
+        tool("chflags", &["hidden"], &marked[0]);
+        tool("chflags", &["hidden"], marked[1].parent().unwrap());
     }
 
     let output = converto_at_home(&folder.path("Home"), &folder.path("Home"));
@@ -806,7 +789,7 @@ fn a_whole_disk_keeps_its_results_at_its_top_level_and_is_left_out_of_a_folder_a
     let folder = Folder::new();
     folder.png(DETAILED, "Holiday/beach.png");
     let stick = folder.path("Holiday/Stick");
-    let _disk = disk::Disk::mount("APFS", &folder.path("stick.dmg"), &stick);
+    let _disk = crate::disk::Disk::mount("APFS", &folder.path("stick.dmg"), &stick);
     folder.png(DETAILED, "Holiday/Stick/sunset.png");
     let on_stick = || {
         let mut names = tree(&stick);

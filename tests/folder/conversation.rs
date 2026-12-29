@@ -14,10 +14,10 @@ use converto::run::run;
 use converto::terminal::text::Paint;
 use converto::terminal::{Key, Keyboard, Press, release_on_panic};
 
+use super::interruption::{encoders_held, gives_way, hold_encoders, wait_until};
+use super::set_mode;
 use crate::files::{DETAILED, Folder};
-use crate::interruption::{encoders_held, gives_way, hold_encoders, wait_until};
 use crate::screen::{CTRL_C, DOWN, ENTER, LEFT, Screen};
-use crate::set_mode;
 use crate::videos::{CLIP, H264};
 
 const WIDE: u16 = 200;
@@ -188,8 +188,7 @@ impl Trash for Absent {
 #[test]
 fn enter_deletes_nothing_where_originals_can_neither_be_kept_nor_trashed() {
     const HOLIDAY: &str = "CONVERTO_TEST_HOLIDAY";
-    const THIS_TEST: &str =
-        "conversation::enter_deletes_nothing_where_originals_can_neither_be_kept_nor_trashed";
+    const THIS_TEST: &str = "folder::conversation::enter_deletes_nothing_where_originals_can_neither_be_kept_nor_trashed";
     if let Some(holiday) = env::var_os(HOLIDAY) {
         let cli = Cli::parse_from(["converto".into(), holiday.clone()]);
         let flags = cli.flags().unwrap();
@@ -225,7 +224,7 @@ fn enter_deletes_nothing_where_originals_can_neither_be_kept_nor_trashed() {
 fn a_panic_puts_the_terminal_back_even_if_nothing_is_dropped() {
     const PANICS: &str = "CONVERTO_TEST_PANICS";
     const THIS_TEST: &str =
-        "conversation::a_panic_puts_the_terminal_back_even_if_nothing_is_dropped";
+        "folder::conversation::a_panic_puts_the_terminal_back_even_if_nothing_is_dropped";
     if env::var_os(PANICS).is_some() {
         release_on_panic();
         let mut keyboard = Keyboard::hold().unwrap();

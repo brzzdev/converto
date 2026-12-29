@@ -19,18 +19,12 @@ use converto::run::{Event, RunError};
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
 
-use files::{DETAILED, FLAT, Folder, cut_short, text, tool};
-use lettering::LETTERING;
-use missing::Without;
+use crate::files::{DETAILED, FLAT, Folder, cut_short, text, tool};
+use crate::lettering::LETTERING;
+use crate::missing::Without;
 
-#[path = "support/files.rs"]
-mod files;
 #[path = "one_image/iptc.rs"]
 mod iptc;
-#[path = "support/lettering.rs"]
-mod lettering;
-#[path = "support/missing.rs"]
-mod missing;
 
 const CHOICES: [&str; 6] = ["--only", "images", "--originals", "keep", "--mode", "fast"];
 

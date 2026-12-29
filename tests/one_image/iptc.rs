@@ -5,11 +5,11 @@ use std::path::{Path, PathBuf};
 use converto::check::FailedCheck;
 use converto::convert::{Failure, Outcome};
 
-use crate::files::{Folder, tool};
-use crate::{
+use super::{
     DamagedAfterEncoding, XMP, append, assert_skipped, converto_to, insert_at, jpeg_segment,
     metadata, run_with, xmp_segment,
 };
+use crate::files::{Folder, tool};
 
 const DC: &str = "http://purl.org/dc/elements/1.1/";
 const IPTC_CORE: &str = "http://iptc.org/std/Iptc4xmpCore/1.0/xmlns/";

@@ -3,11 +3,11 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
-use super::files::{FLAT, Folder, text, tool};
 use super::{
     H264, assert_skipped, change_last_edit, converto_with_tools_in, frame_times, hashes, insert,
     installed, probe, report, tools_without_ffmpeg, write_script,
 };
+use crate::files::{FLAT, Folder, text, tool};
 
 const MPEG2: &str = "-c:v mpeg2video -q:v 1";
 const CLIP: &str = "-f lavfi -i testsrc2=duration=1:rate=10:size=128x96";

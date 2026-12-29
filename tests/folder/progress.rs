@@ -2,8 +2,8 @@ use std::fs::File;
 
 use rustix::process::Signal;
 
+use super::interruption::{Run, wait_until};
 use crate::files::Folder;
-use crate::interruption::{Run, wait_until};
 use crate::terminal::Terminal;
 
 #[test]
