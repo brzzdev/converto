@@ -361,7 +361,7 @@ fn put_right(slot: &Slot, record: &Record) -> io::Result<Option<Repair>> {
         rename_without_overwriting(&aside, slot.result())?;
     }
     let has_original = slot.has_original()?;
-    let has_result = is_there(slot.result())?;
+    let has_result = slot.has_result()?;
     slot.check_reachable()?;
     if !has_original && !has_result {
         if is_there(&aside)? {
@@ -442,6 +442,12 @@ fn finish_or_put_back(slot: &Slot, record: &Record) -> io::Result<Repair> {
         let placement = Placement::recorded(record, slot, &record.destination)?;
         if !placement.is_put()? {
             return Err(damaged_result());
+        }
+        // Deleting one name of a file that a disk lists twice can damage the other.
+        if slot.has_result()? || slot.has_aside()? {
+            return Err(io::Error::other(
+                "its result is in its place, but in the work folder too",
+            ));
         }
         Some(placement)
     } else {

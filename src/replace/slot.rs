@@ -106,6 +106,12 @@ impl Slot {
         self.folder.has(RESULT_NAME)
     }
 
+    /// Whether a result that was being moved back is there, even if the slot's path leads elsewhere
+    /// by now.
+    pub fn has_aside(&self) -> io::Result<bool> {
+        self.folder.has(ASIDE_NAME)
+    }
+
     pub fn result(&self) -> &Path {
         &self.result
     }

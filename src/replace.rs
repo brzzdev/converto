@@ -463,6 +463,8 @@ fn put_back(
     file: &mut Unfinished,
 ) -> ReplaceError {
     let original = opened.path();
+    // Looked up before the folder is checked, because it can't be found once its disk is gone.
+    let is_where_it_went = matches!(removal, Removal::Delete) || opened.is_known_at(&moved);
     if let Err(original_error) = folder.check() {
         return ReplaceError::Displaced(Displaced::NotPutBack {
             original: moved,
@@ -473,7 +475,7 @@ fn put_back(
     }
     // Another program can save a new version just before the move, or overwrite it in the Trash.
     // Only the first can happen in the work folder, and that version belongs in the place too.
-    if matches!(removal, Removal::Trash(_)) && !opened.is_known_at(&moved) {
+    if !is_where_it_went {
         return ReplaceError::Displaced(Displaced::NotFound {
             result,
             trashed: moved,
