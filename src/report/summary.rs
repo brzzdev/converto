@@ -554,9 +554,7 @@ const fn describe_skipped(reason: SkipReason) -> &'static str {
         SkipReason::ColoursDiffer => "with colours or HDR details that change partway, or disagree",
         SkipReason::ColoursIgnored => "with colours described in a way that macOS ignores",
         SkipReason::ColoursUnknown => "with no mention of what the colours are",
-        SkipReason::ColoursUnsupported => {
-            "with colours described in a way that the chosen format can't store"
-        }
+        SkipReason::ColoursUnsupported => "with colours that the chosen format can't describe",
         SkipReason::CompressedDescription => {
             "with compressed track details, which can't be checked for edits"
         }

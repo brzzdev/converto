@@ -146,14 +146,7 @@ fn encode_and_check(
         Err(reason) => return Ok(Outcome::Skipped(reason)),
         Ok(xmp) => xmp,
     };
-    // The encoders can pass over damage without an error.
-    match conversion.image {
-        Image::Jpeg { .. } if !scan::jpeg_has_every_scan(&conversion.original.path)? => {
-            return Err(Failure::Damaged);
-        }
-        Image::Png { .. } => pam::check_png(&conversion.original.path)?,
-        _ => {}
-    }
+    find_damage(conversion.image, &conversion.original.path)?;
     let original_checksum = removal.map(|_| opened.checksum()).transpose()?;
     let source = Source::prepare(exec, &conversion, xmp, work_folder)?;
     let encoded = encode_smallest(exec, &conversion, &source, work_folder)?;
@@ -186,9 +179,7 @@ fn encode_and_check(
     } else {
         None
     };
-    let is_exact_repack = encoded.is_lossless_jxl && matches!(image, Image::Jpeg { .. });
-    let restored_jpeg =
-        Likeness::of(!is_exact_repack || jxl::restores(exec, result, &fs::read(&original.path)?)?);
+    let restored_jpeg = compare_restored_jpeg(exec, image, &original.path, &encoded)?;
     let encoded_source = encoded.converted.as_ref().unwrap_or(&source);
     let compared = encoded_source.compare(exec, result, expected_pixels, work_folder)?;
     // Their other files take up space that the checks may need.
@@ -248,6 +239,29 @@ fn encode_and_check(
         destination,
         SideEffects::default(),
     )
+}
+
+/// Fails if an original has damage that the encoders can pass over without an error.
+fn find_damage(image: Image, original: &Path) -> Result<(), Failure> {
+    match image {
+        Image::Jpeg { .. } if !scan::jpeg_has_every_scan(original)? => Err(Failure::Damaged),
+        Image::Png { .. } => Ok(pam::check_png(original)?),
+        _ => Ok(()),
+    }
+}
+
+/// Compares a JPEG with the one that's restored from its exact repack, if that's what it became.
+fn compare_restored_jpeg(
+    exec: &impl Exec,
+    image: Image,
+    original: &Path,
+    encoded: &Encoded,
+) -> Result<Likeness, Failure> {
+    if !encoded.is_lossless_jxl || !matches!(image, Image::Jpeg { .. }) {
+        return Ok(Likeness::Same);
+    }
+    let is_same = jxl::restores(exec, encoded.file.path(), &fs::read(original)?)?;
+    Ok(Likeness::of(is_same))
 }
 
 /// Opens an original for as long as it's being converted, unless it's best left unread.
