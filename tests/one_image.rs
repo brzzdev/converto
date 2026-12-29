@@ -721,7 +721,7 @@ fn photos_with_only_thumbnails_or_details_convert() {
 
     let in_exif = folder.jpeg("2", "in-exif.jpg");
     let length = u32::try_from(small.len()).unwrap().to_be_bytes();
-    let exif = [
+    let with_thumbnail = [
         b"Exif\0\0MM\0*\0\0\0\x08\0\0\0\0\0\x0E\0\x02\
           \x02\x01\0\x04\0\0\0\x01\0\0\0\x2C\
           \x02\x02\0\x04\0\0\0\x01",
@@ -729,11 +729,12 @@ fn photos_with_only_thumbnails_or_details_convert() {
         b"\0\0\0\0",
         &small,
     ];
-    insert_after_start(&in_exif, &jpeg_segment(0xE1, &exif));
+    insert_after_start(&in_exif, &jpeg_segment(0xE1, &with_thumbnail));
     let at_end = folder.jpeg("2", "at-end.jpg");
     add_listed_picture(&at_end, &small, LARGE_THUMBNAIL);
     let kodak = folder.jpeg("2", "kodak.jpg");
-    insert_after_start(&kodak, &jpeg_segment(0xE3, &[b"Meta\0\0II*\0"]));
+    insert_after_start(&kodak, &jpeg_segment(0xE1, &[b"Exif\0\0", &exif(6)]));
+    insert_after_start(&kodak, &jpeg_segment(0xE3, &[b"Exif\0\0II*\0"]));
     let still = folder.jpeg("2", "still.jpg");
     insert_after_start(&still, &xmp_segment("GCamera:MotionPhoto=\"0\"/>"));
 

@@ -17,12 +17,12 @@ const XMP_PREFIX: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
 /// The start of every known use of APP3 but one: thermal pictures, which have no mark of their own.
 /// They are Kodak's details, two kinds of details about 3D photos, and thumbnails.
 const APP3_PREFIXES: [&[u8]; 6] = [
-    &SIGNATURE,
     b"Exif\0",
     b"META\0",
     b"Meta\0",
     b"Stim\0",
     b"_JPSJPS_",
+    b"\xFF\xD8\xFF\xDB",
 ];
 
 pub fn read_header(reader: &mut (impl BufRead + Seek)) -> io::Result<Option<Image>> {
@@ -67,6 +67,9 @@ fn find_extra(reader: &mut (impl BufRead + Seek), extra: &mut Option<Extra>) -> 
         let start = reader.stream_position()? + INDEX_PREFIX.len() as u64;
         let segment = read_segment(reader, length)?;
         *extra = (*extra).max(extra_in_segment(marker, &segment));
+        if marker != APP2 {
+            continue;
+        }
         let listed = segment
             .strip_prefix(INDEX_PREFIX)
             .and_then(mpf::read_index)
@@ -123,7 +126,7 @@ fn read_segments_before_scan(reader: &mut (impl BufRead + Seek)) -> io::Result<O
             APP1 | APP2 | APP3 => {
                 let segment = read_segment(reader, length)?;
                 extra = extra.max(extra_in_segment(marker, &segment));
-                if exif.is_none() && segment.starts_with(exif::PREFIX) {
+                if exif.is_none() && marker == APP1 && segment.starts_with(exif::PREFIX) {
                     exif = Some(segment);
                 }
             }
