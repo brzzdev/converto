@@ -79,7 +79,7 @@ pub enum Mode {
 
 impl Mode {
     /// In the order they're offered.
-    pub const OFFERED: [Self; 1] = [Self::Fast];
+    pub const OFFERED: [Self; 2] = [Self::Fast, Self::Gentle];
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]

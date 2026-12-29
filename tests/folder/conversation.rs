@@ -57,12 +57,17 @@ fn the_answers_start_a_run_that_can_be_pasted_to_repeat_it_without_questions() {
     screen.press(DOWN);
     screen.wait_for("● Keep the originals");
     screen.press(ENTER);
+    screen.wait_for("● Fast");
+    screen.press(DOWN);
+    screen.wait_for("● Gentle");
+    screen.press(ENTER);
 
     assert!(screen.end().success(), "{}", screen.text());
     let text = screen.text();
     assert!(text.contains("◇  Found 1 image ("), "{text}");
     assert!(text.contains("◇  Image             WebP\n"), "{text}");
     assert!(text.contains("◇  Originals         Keep\n"), "{text}");
+    assert!(text.contains("◇  Mode              Gentle\n"), "{text}");
     assert!(text.contains("1 converted"), "{text}");
     assert!(folder.path("Tom's holiday/beach.png").exists());
     assert!(folder.path("Tom's holiday (converted)/beach.webp").exists());
