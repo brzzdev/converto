@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
@@ -10,8 +11,8 @@ use crate::exec::Exec;
 use crate::plan::video::ResultContainer;
 use crate::plan::{self, SkipReason, VideoConversion};
 use crate::replace::{self, Unfinished, WorkFolder};
-use crate::scan::{self, Container, Stamp, Timeline, Unread, Video};
-use crate::tools::ffmpeg::{self, Encoding, Request};
+use crate::scan::{self, Colours, Container, Stamp, Timeline, Unread, Video, hevc};
+use crate::tools::ffmpeg::{self, Encoding, Picture, Request};
 use crate::tools::{ToolFailure, ffprobe};
 
 /// Codecs that already compress well, so encoding again has to save more to be worth its loss.
@@ -35,9 +36,13 @@ fn encode_and_check(
     conversion: VideoConversion,
     work_folder: &WorkFolder,
 ) -> Result<Outcome, Failure> {
-    let timeline = match read_original(exec, &conversion)? {
+    let Contents {
+        colours,
+        hdr_data,
+        timeline,
+    } = match read_original(exec, &conversion)? {
         Err(reason) => return Ok(Outcome::Skipped(reason)),
-        Ok(timeline) => timeline,
+        Ok(contents) => contents,
     };
     let VideoConversion {
         container,
@@ -49,24 +54,27 @@ fn encode_and_check(
     } = conversion;
 
     let original_size = original.stamp.size;
-    let codec = video
-        .video_tracks
-        .first()
-        .and_then(|track| track.codec.as_deref());
+    let track = video.video_tracks.first();
+    let codec = track.and_then(|track| track.codec.as_deref());
+    let picture = Picture {
+        colours: &colours,
+        is_dolby_vision: track.is_some_and(|track| track.dolby_vision.is_some()),
+    };
     let efficiency = if codec.is_some_and(|codec| EFFICIENT_CODECS.contains(&codec)) {
         Efficiency::Efficient
     } else {
         Efficiency::Ordinary
     };
-    let picture = timeline.frame_times;
-    let picture_start = picture.first.abs_diff(timeline.start(&video));
+    let frame_times = timeline.frame_times;
+    let picture_start = frame_times.first.abs_diff(timeline.start(&video));
     let samples = encode_samples(
         exec,
         format,
+        picture,
         container,
         &original.path,
         Duration::from_micros(picture_start),
-        picture.first_to_last,
+        frame_times.first_to_last,
     )?;
     if samples.is_some_and(|sizes| sizes.rule_out(efficiency)) {
         return Ok(Outcome::Dropped { original_size });
@@ -88,6 +96,7 @@ fn encode_and_check(
             format,
             largest_size: efficiency.largest_result(original_size),
             original: &original.path,
+            picture,
             result,
             result_container,
             video: &video,
@@ -115,11 +124,16 @@ fn encode_and_check(
             .as_ref()
             .is_ok_and(|(result, _)| result.hidden_tracks < video.hidden_tracks),
     };
+    let keeps_dolby_vision = !picture.is_dolby_vision
+        || ffmpeg::has_dolby_vision_throughout(exec, result_container.into(), result)?;
     let attributes_copied =
         replace::copy_attributes(&original.path, result).map_err(|error| error.to_string());
     let checked = candidate.check_video(VideoFacts {
         attributes_copied,
         codec: format.codec(),
+        colours,
+        hdr_data,
+        keeps_dolby_vision,
         original: (video, timeline),
         original_is_unchanged: Stamp::read(&original.path)? == original.stamp,
         result: read_back.map_err(|failure| failure.to_string()),
@@ -128,13 +142,21 @@ fn encode_and_check(
     keep_original(&checked, &original, destination, result_size, side_effects)
 }
 
-/// Reads all of a video to find when everything is played, or why it can't be converted.
+struct Contents {
+    colours: Colours,
+    /// The types of HDR data that the result has to have.
+    hdr_data: BTreeSet<String>,
+    timeline: Timeline,
+}
+
+/// Reads all of a video, or finds why it can't be converted.
 fn read_original(
     exec: &impl Exec,
     conversion: &VideoConversion,
-) -> Result<Result<Timeline, SkipReason>, Failure> {
+) -> Result<Result<Contents, SkipReason>, Failure> {
     let VideoConversion {
         container,
+        format,
         original,
         result_container,
         video,
@@ -157,8 +179,15 @@ fn read_original(
         .video_tracks
         .first()
         .expect("only a video with one video track is planned");
+    if track.codec.as_deref() == Some(VideoFormat::H265.codec()) {
+        let layer_counts = ffmpeg::read_layer_counts(exec, *container, &original.path)?;
+        if hevc::has_several_layers(&layer_counts) {
+            return Ok(Err(SkipReason::SpecialPicture));
+        }
+    }
     let frames = ffprobe::read_frames(exec, *container, &original.path)?;
-    if let Err(reason) = plan::video::accept_frames(track, &frames.kinds) {
+    let described = ffprobe::read_container_storage(exec, *container, &original.path)?;
+    if let Err(reason) = plan::video::accept_frames(track, &frames.kinds, &described, *format) {
         return Ok(Err(reason));
     }
     for track in &video.audio_tracks {
@@ -168,9 +197,24 @@ fn read_original(
             return Ok(Err(SkipReason::AudioFormatChanges));
         }
     }
-    Ok(Ok(Timeline {
-        frame_times: frames.times.unwrap_or(timeline.frame_times),
-        ..timeline
+    let colours = frames
+        .kinds
+        .first()
+        .map_or_default(|kind| kind.storage.colours.clone())
+        .or(described.colours);
+    let hdr_data = frames
+        .kinds
+        .iter()
+        .flat_map(|kind| kind.storage.required_hdr_data())
+        .cloned()
+        .collect();
+    Ok(Ok(Contents {
+        colours,
+        hdr_data,
+        timeline: Timeline {
+            frame_times: frames.times.unwrap_or(timeline.frame_times),
+            ..timeline
+        },
     }))
 }
 
@@ -197,6 +241,7 @@ fn extract_cover_art(
 fn encode_samples(
     exec: &impl Exec,
     format: VideoFormat,
+    picture: Picture,
     container: Container,
     original: &Path,
     picture_start: Duration,
@@ -208,7 +253,15 @@ fn encode_samples(
     let mut total = SampleSizes::default();
     for percentage in SAMPLE_PERCENTAGES {
         let start = picture_start + duration * percentage / 100;
-        let sample = ffmpeg::encode_sample(exec, format, container, original, start, SAMPLE_LENGTH);
+        let sample = ffmpeg::encode_sample(
+            exec,
+            format,
+            picture,
+            container,
+            original,
+            start,
+            SAMPLE_LENGTH,
+        );
         let sizes = match sample {
             Err(ToolFailure::Failed { .. }) | Ok(None) => return Ok(None),
             Err(failure) => return Err(failure),

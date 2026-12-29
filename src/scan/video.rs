@@ -74,17 +74,24 @@ pub struct SubtitleTrack {
     pub name: Option<String>,
 }
 
+/// The screen that an HDR video was made on, by the name `ffprobe` gives it.
+pub const MASTERING_DISPLAY: &str = "Mastering display metadata";
+const LIGHT_LEVELS: &str = "Content light level metadata";
+/// The light levels of a whole HDR video and the screen it was made on.
+pub const STILL_HDR_DATA: [&str; 2] = [LIGHT_LEVELS, MASTERING_DISPLAY];
+
 /// Anything `ffprobe` doesn't know is left empty.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct VideoTrack {
     pub codec: Option<String>,
     /// The size as stored, before any rotation.
     pub dimensions: Option<Dimensions>,
+    pub dolby_vision: Option<DolbyVision>,
     /// The order of an interlaced picture's two fields, or `progressive`.
     pub field_order: Option<String>,
-    /// Whether each picture has others beside it, for transparency or a second eye.
-    pub has_layers: bool,
     pub index: usize,
+    /// Whether the container says so. Some leave it to the picture.
+    pub is_transparent: bool,
     pub name: Option<String>,
     /// The width of a pixel against its height, unless they're the same.
     pub pixel_shape: Option<String>,
@@ -93,14 +100,65 @@ pub struct VideoTrack {
     pub storage: Storage,
 }
 
-/// How the pixels of a track or frame are stored.
+/// How the pixels of a track or frame are stored, with anything unknown left empty.
 #[derive(Clone, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Storage {
-    /// How brightness is stored, which differs in HDR.
-    pub colour_transfer: Option<String>,
+    pub colours: Colours,
+    /// The numbers in any [`STILL_HDR_DATA`], such as `34000/50000` for `red_x`.
+    pub hdr_details: BTreeMap<String, String>,
     pub pixel_format: Option<String>,
     /// The types of any further data, such as `DOVI configuration record`.
     pub side_data: BTreeSet<String>,
+}
+
+impl Storage {
+    /// The types of [`STILL_HDR_DATA`] that a copy has to have. `ffprobe` doesn't give an MKV's light
+    /// levels if either is 0, which means it isn't known.
+    pub fn required_hdr_data(&self) -> impl Iterator<Item = &String> {
+        let is_unknown = |name| self.hdr_details.get(name).is_some_and(|level| level == "0");
+        let has_light_levels = !is_unknown("max_average") && !is_unknown("max_content");
+        self.side_data.iter().filter(move |&data| {
+            data == MASTERING_DISPLAY || data == LIGHT_LEVELS && has_light_levels
+        })
+    }
+}
+
+/// How a picture's numbers become colours, with anything unknown left empty.
+#[derive(Clone, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+pub struct Colours {
+    pub matrix: Option<String>,
+    pub primaries: Option<String>,
+    pub range: Option<String>,
+    /// How brightness is stored, which differs in HDR.
+    pub transfer: Option<String>,
+}
+
+impl Colours {
+    /// Whether anything known in both descriptions is different.
+    #[must_use]
+    pub fn disagree_with(&self, other: &Self) -> bool {
+        self.clone().or(other.clone()) != other.clone().or(self.clone())
+    }
+
+    /// Fills in anything unknown from another description.
+    #[must_use]
+    pub fn or(self, other: Self) -> Self {
+        Self {
+            matrix: self.matrix.or(other.matrix),
+            primaries: self.primaries.or(other.primaries),
+            range: self.range.or(other.range),
+            transfer: self.transfer.or(other.transfer),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DolbyVision {
+    /// Which ordinary format it also plays as, such as 1 for HDR10 and 4 for HLG.
+    pub compatibility: u32,
+    /// Whether each picture has a second one that refines it.
+    pub has_second_layer: bool,
+    pub profile: u32,
 }
 
 /// The four numbers of a display matrix that turn or flip a picture.

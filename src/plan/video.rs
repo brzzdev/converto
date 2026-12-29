@@ -1,14 +1,14 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::SkipReason;
 use crate::cli::VideoFormat;
 use crate::scan::{
-    AudioTrack, Container, Edits, FrameKind, Hidden, Storage, SubtitleTrack, Timeline, Video,
-    VideoTrack,
+    AudioTrack, Colours, Container, DolbyVision, Edits, FrameKind, Hidden, MASTERING_DISPLAY,
+    STILL_HDR_DATA, Storage, SubtitleTrack, Timeline, Video, VideoTrack,
 };
 
-/// 8-bit 4:2:0, with either range of brightness.
-const PIXEL_FORMATS: [&str; 2] = ["yuv420p", "yuvj420p"];
+/// 4:2:0 in 8 bits, with either range of brightness, or in 10.
+const PIXEL_FORMATS: [&str; 3] = ["yuv420p", "yuv420p10le", "yuvj420p"];
 const HDR_TRANSFERS: [&str; 2] = ["arib-std-b67", "smpte2084"];
 const SDR_TRANSFERS: [&str; 9] = [
     "bt2020-10",
@@ -22,13 +22,21 @@ const SDR_TRANSFERS: [&str; 9] = [
     "smpte240m",
 ];
 const CLOSED_CAPTIONS: &str = "ATSC A53 Part 4 Closed Captions";
-const DOLBY_VISION: &str = "DOVI configuration record";
-const HDR_SIDE_DATA: [&str; 2] = ["Content light level metadata", "Mastering display metadata"];
+/// Dolby Vision that also plays as HDR10 or as HLG.
+const DOLBY_VISION_PROFILE: u32 = 8;
+const DOLBY_VISION_COMPATIBILITIES: [u32; 2] = [WITH_HDR10, WITH_HLG];
+const WITH_HDR10: u32 = 1;
+const WITH_HLG: u32 = 4;
+const DOLBY_VISION_FRAME_DATA: [&str; 2] = ["Dolby Vision Metadata", "Dolby Vision RPU Data"];
+/// How the names of HDR10+ and others with details that change from frame to frame start.
+const DYNAMIC_HDR: &str = "HDR Dynamic Metadata";
 /// Data that a result has too, or that no player needs to show the whole picture.
-const ORDINARY_SIDE_DATA: [&str; 6] = [
+const ORDINARY_SIDE_DATA: [&str; 8] = [
     "3x3 displaymatrix",
     "AVPanScan",
+    "Ambient viewing environment",
     "CPB properties",
+    "DOVI configuration record",
     "GOP timecode",
     "H.26[45] User Data Unregistered SEI message",
     "SMPTE 12-1 timecode",
@@ -214,13 +222,19 @@ pub fn accept_timeline(
     Ok(())
 }
 
-/// Whether a result can keep every kind of frame that a track has.
-pub fn accept_frames(track: &VideoTrack, kinds: &BTreeSet<FrameKind>) -> Result<(), SkipReason> {
+/// Whether a result can keep every kind of frame that a track has, given how its container
+/// describes them.
+pub fn accept_frames(
+    track: &VideoTrack,
+    kinds: &BTreeSet<FrameKind>,
+    container: &Storage,
+    format: VideoFormat,
+) -> Result<(), SkipReason> {
     if kinds.is_empty() {
         return Err(SkipReason::UndecodableVideo);
     }
     for kind in kinds {
-        accept_storage(&kind.storage)?;
+        accept_storage(&kind.storage, track.dolby_vision)?;
         if kind.is_interlaced {
             return Err(SkipReason::Interlaced);
         }
@@ -228,17 +242,73 @@ pub fn accept_frames(track: &VideoTrack, kinds: &BTreeSet<FrameKind>) -> Result<
             return Err(SkipReason::PictureSizeChanges);
         }
     }
+    let plays_as_hdr10 = track
+        .dolby_vision
+        .is_some_and(|dolby_vision| dolby_vision.compatibility == WITH_HDR10);
+    let has_screen = kinds
+        .iter()
+        .any(|kind| kind.storage.side_data.contains(MASTERING_DISPLAY));
+    if plays_as_hdr10 && !has_screen && format == VideoFormat::H265 {
+        return Err(SkipReason::DolbyVisionForH265);
+    }
+    accept_changes(kinds, container)
+}
+
+/// Whether a video's colours and HDR details can be described once for the whole of it.
+fn accept_changes(kinds: &BTreeSet<FrameKind>, container: &Storage) -> Result<(), SkipReason> {
+    let is_hdr = |colours: &Colours| {
+        let transfer = colours.transfer.as_deref();
+        transfer.is_some_and(|transfer| HDR_TRANSFERS.contains(&transfer))
+    };
+    let colours: BTreeSet<_> = kinds.iter().map(|kind| &kind.storage.colours).collect();
+    let have_other_colours = colours.iter().any(|&colours| {
+        (is_hdr(colours) || is_hdr(&container.colours)) && colours.disagree_with(&container.colours)
+    });
+    // Not every frame repeats the details in H.264.
+    let mut details = BTreeMap::new();
+    let have_other_details = kinds
+        .iter()
+        .flat_map(|kind| &kind.storage.hdr_details)
+        .chain(&container.hdr_details)
+        .any(|(name, value)| !are_close(name, details.entry(name).or_insert(value), value));
+    if colours.len() > 1 || have_other_colours || have_other_details {
+        return Err(SkipReason::ColoursDiffer);
+    }
     Ok(())
+}
+
+/// Whether two numbers such as `34000/50000` differ by no more than AV1 rounds them. All but the
+/// brightest are finer in H.265, so that never hides a change.
+fn are_close(name: &str, one: &str, other: &str) -> bool {
+    let tolerance = match name {
+        "max_luminance" => 1.0 / 256.0,
+        "min_luminance" => 1.0 / 16384.0,
+        _ => 1.0 / 65536.0,
+    };
+    let number = |text: &str| {
+        let (top, bottom) = text.split_once('/').unwrap_or((text, "1"));
+        Some(top.parse::<f64>().ok()? / bottom.parse::<f64>().ok()?)
+    };
+    number(one)
+        .zip(number(other))
+        .is_some_and(|(one, other)| (one - other).abs() <= tolerance)
 }
 
 fn accept_picture(track: &VideoTrack, format: VideoFormat) -> Result<(), SkipReason> {
     let (Some(_), Some(dimensions)) = (&track.codec, track.dimensions) else {
         return Err(SkipReason::UndecodableVideo);
     };
-    accept_storage(&track.storage)?;
-    if track.has_layers {
+    if track.dolby_vision.is_some_and(|dolby_vision| {
+        dolby_vision.profile != DOLBY_VISION_PROFILE
+            || dolby_vision.has_second_layer
+            || !DOLBY_VISION_COMPATIBILITIES.contains(&dolby_vision.compatibility)
+    }) {
+        return Err(SkipReason::DolbyVision);
+    }
+    if track.is_transparent {
         return Err(SkipReason::SpecialPicture);
     }
+    accept_storage(&track.storage, track.dolby_vision)?;
     if track
         .field_order
         .as_deref()
@@ -253,29 +323,35 @@ fn accept_picture(track: &VideoTrack, format: VideoFormat) -> Result<(), SkipRea
     Ok(())
 }
 
-fn accept_storage(storage: &Storage) -> Result<(), SkipReason> {
+fn accept_storage(storage: &Storage, dolby_vision: Option<DolbyVision>) -> Result<(), SkipReason> {
     let Some(pixel_format) = &storage.pixel_format else {
         return Err(SkipReason::UndecodableVideo);
     };
     let has = |kind: &str| storage.side_data.contains(kind);
-    let transfer = storage.colour_transfer.as_deref();
-
-    if has(DOLBY_VISION) {
-        return Err(SkipReason::DolbyVision);
-    }
-    if transfer.is_some_and(|transfer| HDR_TRANSFERS.contains(&transfer))
-        || HDR_SIDE_DATA.into_iter().any(has)
+    if storage
+        .side_data
+        .iter()
+        .any(|data| data.starts_with(DYNAMIC_HDR))
     {
-        return Err(SkipReason::HighDynamicRange);
+        return Err(SkipReason::DynamicHdr);
+    }
+    // Without its description in the container, `ffmpeg` drops the data.
+    if DOLBY_VISION_FRAME_DATA.into_iter().any(has) && dolby_vision.is_none() {
+        return Err(SkipReason::DolbyVision);
     }
     if has(CLOSED_CAPTIONS) {
         return Err(SkipReason::ClosedCaptions);
     }
-    if transfer.is_some_and(|transfer| !SDR_TRANSFERS.contains(&transfer))
-        || storage
-            .side_data
-            .iter()
-            .any(|data| !ORDINARY_SIDE_DATA.contains(&data.as_str()))
+    let has_special_transfer = storage.colours.transfer.as_deref().is_some_and(|transfer| {
+        !HDR_TRANSFERS.contains(&transfer) && !SDR_TRANSFERS.contains(&transfer)
+    });
+    let is_kept = |data: &str| {
+        DOLBY_VISION_FRAME_DATA.contains(&data)
+            || ORDINARY_SIDE_DATA.contains(&data)
+            || STILL_HDR_DATA.contains(&data)
+    };
+    let is_transparent = pixel_format.starts_with("yuva");
+    if is_transparent || has_special_transfer || !storage.side_data.iter().all(|data| is_kept(data))
     {
         return Err(SkipReason::SpecialPicture);
     }
@@ -321,6 +397,17 @@ fn are_among<'a>(mut codecs: impl Iterator<Item = &'a Option<String>>, accepted:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scan::Dimensions;
+
+    fn details(numbers: [(&str, &str); 4]) -> Storage {
+        Storage {
+            hdr_details: numbers
+                .map(|(name, value)| (name.to_owned(), value.to_owned()))
+                .into(),
+            pixel_format: Some("yuv420p10le".to_owned()),
+            ..Storage::default()
+        }
+    }
 
     #[test]
     fn sound_that_an_edit_hides_never_comes_back() {
@@ -356,5 +443,41 @@ mod tests {
         assert!(!accepts("pcm_s16le", ResultContainer::Mkv, start(0, 800)));
         assert!(accepts("pcm_s16le", ResultContainer::Mp4, start(0, 800)));
         assert!(!accepts("aac", ResultContainer::Mp4, later));
+    }
+
+    #[test]
+    fn hdr_details_that_av1_rounded_are_the_same() {
+        let dimensions = Dimensions {
+            height: 1080,
+            width: 1920,
+        };
+        let track = VideoTrack {
+            dimensions: Some(dimensions),
+            ..VideoTrack::default()
+        };
+        // As `ffprobe` gives them for one AV1 video.
+        let kinds = [FrameKind {
+            dimensions,
+            is_interlaced: false,
+            storage: details([
+                ("red_x", "44564/65536"),
+                ("min_luminance", "82/16384"),
+                ("max_luminance", "256000/256"),
+                ("max_content", "1000"),
+            ]),
+        }]
+        .into();
+        let mut container = details([
+            ("red_x", "34000/50000"),
+            ("min_luminance", "50/10000"),
+            ("max_luminance", "10000000/10000"),
+            ("max_content", "1000"),
+        ]);
+        let format = VideoFormat::H265;
+        assert!(accept_frames(&track, &kinds, &container, format).is_ok());
+
+        let least_change = ("min_luminance".to_owned(), "51/10000".to_owned());
+        container.hdr_details.extend([least_change]);
+        assert!(accept_frames(&track, &kinds, &container, format).is_err());
     }
 }

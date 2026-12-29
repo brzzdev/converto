@@ -13,6 +13,7 @@ mod container;
 mod exif;
 mod extra;
 mod gif;
+pub(crate) mod hevc;
 mod jpeg;
 mod jxl;
 pub(crate) mod mp4;
@@ -29,8 +30,9 @@ mod webp;
 use closed::ClosedFolders;
 pub use exif::reset_orientation;
 pub use video::{
-    AudioTrack, CoverArt, Edits, FrameKind, FrameTimes, Frames, Hidden, Rotation, Span, Storage,
-    SubtitleTrack, Timeline, Video, VideoTrack,
+    AudioTrack, Colours, CoverArt, DolbyVision, Edits, FrameKind, FrameTimes, Frames, Hidden,
+    MASTERING_DISPLAY, Rotation, STILL_HDR_DATA, Span, Storage, SubtitleTrack, Timeline, Video,
+    VideoTrack,
 };
 pub use walk::{RESULTS_SUFFIX, ScannedFolder, UnreadableFile, UnreadableFolder};
 

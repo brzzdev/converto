@@ -6,7 +6,7 @@ use crate::scan::{Animation, Dimensions};
 
 mod video;
 
-pub use video::{SampleSizes, VideoFacts};
+pub use video::{PIXEL_FORMAT, SampleSizes, VideoFacts};
 
 /// How well an original's format compresses, which sets its required saving.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -156,6 +156,8 @@ pub enum FailedCheck {
     Audio,
     #[error("the result's chapters aren't the same")]
     Chapters,
+    #[error("the result's colours or HDR details aren't the same")]
+    Colours,
     #[error("the result's cover art or attached files aren't the same")]
     CoverArt,
     #[error(
@@ -166,6 +168,8 @@ pub enum FailedCheck {
         original: Dimensions,
         result: Dimensions,
     },
+    #[error("the result doesn't have Dolby Vision data for every frame")]
+    DolbyVision,
     #[error("the result doesn't last as long")]
     Duration,
     #[error("{0}")]

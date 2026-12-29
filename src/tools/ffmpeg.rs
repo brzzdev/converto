@@ -6,15 +6,19 @@ use std::time::Duration;
 use super::{
     Lines, Tool, ToolError, ToolFailure, refuse_errors, run, run_until, run_without_errors,
 };
-use crate::check::SampleSizes;
+use crate::check::{PIXEL_FORMAT, SampleSizes};
 use crate::cli::VideoFormat;
 use crate::exec::Exec;
 use crate::plan::video::ResultContainer;
-use crate::scan::{AudioTrack, Container, CoverArt, Video};
+use crate::scan::{AudioTrack, Colours, Container, CoverArt, Video};
 
 pub const TOOLS: [Tool; 2] = [Tool::Ffmpeg, Tool::Ffprobe];
 
 pub(super) const CREATION_TIME: &str = "creation_time";
+/// The most bits a second, and the size of a decoder's buffer, which x265 needs for Dolby Vision.
+/// The highest limit of level 5.1, which 4K at 60 frames a second needs anyway. At CRF 20 a grainy
+/// 1080p clip peaked at 12 Mb/s, and its quality stayed within 0.01 dB of having no limit.
+const DOLBY_VISION_BIT_RATE_LIMIT: &str = "160M";
 
 impl VideoFormat {
     /// The name `ffprobe` gives the codec.
@@ -131,6 +135,27 @@ fn length_changes(lengths: &[u64], container: Container) -> bool {
     }
 }
 
+/// Copies the parameter sets that say how many layers each picture of an H.265 video has. They can
+/// be in the container, in the picture itself, or both, and can change partway.
+pub fn read_layer_counts(
+    exec: &impl Exec,
+    container: Container,
+    original: &Path,
+) -> Result<Vec<u8>, ToolFailure> {
+    let mut command = command();
+    read_from(&mut command, container, original);
+    command
+        .args(["-map", "0:V:0", "-c", "copy"])
+        .args(["-bsf:v", "hevc_mp4toannexb,filter_units=pass_types=32"])
+        .args(["-f", "data", "pipe:1"]);
+
+    let mut stream = Vec::new();
+    run_without_errors(exec, Tool::Ffmpeg, command, &mut |bytes| {
+        stream.extend_from_slice(bytes);
+    })?;
+    Ok(stream)
+}
+
 /// Copies a picture out of a video.
 pub fn extract_cover_art(
     exec: &impl Exec,
@@ -148,6 +173,13 @@ pub fn extract_cover_art(
     run_without_errors(exec, Tool::Ffmpeg, command, &mut |_| {})
 }
 
+/// How to describe a picture to the encoder.
+#[derive(Clone, Copy, Debug)]
+pub struct Picture<'a> {
+    pub colours: &'a Colours,
+    pub is_dolby_vision: bool,
+}
+
 pub struct Request<'a> {
     pub container: Container,
     /// Files of the video's cover art, in the same order. Only an MKV needs them.
@@ -156,6 +188,7 @@ pub struct Request<'a> {
     /// In bytes.
     pub largest_size: u64,
     pub original: &'a Path,
+    pub picture: Picture<'a>,
     pub result: &'a Path,
     pub result_container: ResultContainer,
     pub video: &'a Video,
@@ -177,6 +210,7 @@ pub fn encode(exec: &impl Exec, request: &Request) -> Result<Encoding, ToolFailu
         format,
         largest_size,
         original,
+        picture,
         result,
         result_container,
         video,
@@ -187,7 +221,7 @@ pub fn encode(exec: &impl Exec, request: &Request) -> Result<Encoding, ToolFailu
     command.args([
         "-map", "0:V:0", "-map", "0:a?", "-map", "0:s?", "-c", "copy",
     ]);
-    encode_picture(&mut command, format);
+    encode_picture(&mut command, format, picture);
     command
         // Changes nothing, but otherwise `ffmpeg` marks a track of each kind as the one to play.
         .args(["-disposition:v:0", "+0"])
@@ -233,6 +267,7 @@ pub fn encode(exec: &impl Exec, request: &Request) -> Result<Encoding, ToolFailu
 pub fn encode_sample(
     exec: &impl Exec,
     format: VideoFormat,
+    picture: Picture,
     container: Container,
     original: &Path,
     start: Duration,
@@ -243,7 +278,7 @@ pub fn encode_sample(
     read_from(&mut command, container, original);
     // Once to encode, and once to list the original's own packets.
     command.args(["-map", "0:V:0", "-map", "0:V:0"]);
-    encode_picture(&mut command, format);
+    encode_picture(&mut command, format, picture);
     command
         .args(["-c:v:1", "copy"])
         // Keeps the encoder's description of itself out of the picture, as in an MP4.
@@ -336,14 +371,72 @@ fn read_from(command: &mut Command, container: Container, original: &Path) {
 }
 
 /// Encodes the first track of a result, which may have cover art too.
-fn encode_picture(command: &mut Command, format: VideoFormat) {
+fn encode_picture(command: &mut Command, format: VideoFormat, picture: Picture) {
     command
         .args(["-c:v:0", format.encoder()])
         .args(format.flags())
-        .args(["-pix_fmt:v:0", "yuv420p10le"])
+        .args(["-pix_fmt:v:0", PIXEL_FORMAT])
         // Keeps the time of every frame, for a variable frame rate.
         .args(["-fps_mode:v:0", "passthrough"])
         .args(["-enc_time_base:v:0", "demux"]);
+    if let Some(filter) = describe(picture.colours) {
+        command.args(["-filter:v:0", &filter]);
+    }
+    if picture.is_dolby_vision {
+        command.args(["-dolbyvision:v:0", "1", "-strict", "unofficial"]);
+        if format == VideoFormat::H265 {
+            command
+                .args(["-maxrate:v:0", DOLBY_VISION_BIT_RATE_LIMIT])
+                .args(["-bufsize:v:0", DOLBY_VISION_BIT_RATE_LIMIT]);
+        }
+    }
+}
+
+/// A filter that labels every frame with its colours, because `ffmpeg` drops any that only the
+/// container gives.
+fn describe(colours: &Colours) -> Option<String> {
+    let options: Vec<_> = [
+        ("color_primaries", &colours.primaries),
+        ("color_trc", &colours.transfer),
+        ("colorspace", &colours.matrix),
+        ("range", &colours.range),
+    ]
+    .into_iter()
+    .filter_map(|(option, value)| Some(format!("{option}={}", value.as_ref()?)))
+    .collect();
+    (!options.is_empty()).then(|| format!("setparams={}", options.join(":")))
+}
+
+/// Whether every frame of a result has Dolby Vision data, which makes its packet smaller when it's
+/// taken out. Decoding would show the same, but take far longer.
+pub fn has_dolby_vision_throughout(
+    exec: &impl Exec,
+    container: Container,
+    result: &Path,
+) -> Result<bool, ToolFailure> {
+    let mut command = command();
+    read_from(&mut command, container, result);
+    command
+        .args(["-map", "0:V:0", "-map", "0:V:0", "-c", "copy"])
+        // Both filters write a packet out again, so that's never what makes it a different size.
+        .args(["-bsf:v:0", "filter_units=pass_types=0-63"])
+        .args(["-bsf:v:1", "dovi_rpu=strip=1"])
+        .args(["-f", "framecrc", "pipe:1"]);
+
+    let mut report = Vec::new();
+    run_without_errors(exec, Tool::Ffmpeg, command, &mut |bytes| {
+        report.extend_from_slice(bytes);
+    })?;
+    let (kept, stripped): (Vec<_>, Vec<_>) = String::from_utf8_lossy(&report)
+        .lines()
+        .filter_map(Packet::read)
+        .partition(|packet| packet.stream == 0);
+    Ok(!kept.is_empty()
+        && kept.len() == stripped.len()
+        && kept
+            .iter()
+            .zip(&stripped)
+            .all(|(kept, stripped)| kept.size > stripped.size))
 }
 
 /// Reads a line of `ffmpeg`'s progress, which gives the size as `total_size=1234`.

@@ -24,6 +24,31 @@ mod tracks;
 mod videos;
 
 const X265: &str = "-c:v libx265 -tag:v hvc1 -x265-params log-level=error";
+const HLG: &str = "arib-std-b67";
+const PQ: &str = "smpte2084";
+/// The screen a video was made on, and its light levels, as x265 takes them.
+const HDR10_DETAILS: &str = ":master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,50)\
+     :max-cll=1000,400";
+/// Where an MP4 describes a picture in H.265.
+const H265_DESCRIPTION: [&str; 7] = ["moov", "trak", "mdia", "minf", "stbl", "stsd", "hvc1"];
+const H265_FRAME_START: [u8; 6] = [0, 0, 0, 1, 0x46, 1];
+const H265_UNIT_START: [u8; 4] = [0, 0, 0, 1];
+/// One frame's Dolby Vision data in H.265, written by `ffmpeg` from made-up values.
+const DOLBY_VISION_DATA: [u8; 125] = [
+    0x7C, 0x01, 0x19, 0x08, 0x09, 0x08, 0x40, 0x61, 0x36, 0x50, 0x6F, 0x00, 0x3F, 0xF8, 0x01, 0xFF,
+    0xC0, 0x0F, 0xFF, 0xD0, 0x00, 0x00, 0x08, 0x00, 0x00, 0x06, 0x80, 0x00, 0x00, 0x40, 0x00, 0x00,
+    0x34, 0x00, 0x00, 0x03, 0x02, 0x00, 0x00, 0x03, 0x01, 0xC9, 0x59, 0x80, 0x00, 0x0D, 0x7A, 0x89,
+    0x59, 0xBE, 0x7F, 0x3A, 0xC7, 0x09, 0x59, 0x91, 0x32, 0x80, 0x00, 0x00, 0x40, 0x00, 0x00, 0x03,
+    0x02, 0x00, 0x00, 0x03, 0x00, 0x02, 0x00, 0x00, 0x03, 0x00, 0x07, 0x0D, 0x88, 0x90, 0xC0, 0x61,
+    0x82, 0x97, 0x8C, 0x23, 0x81, 0x45, 0x00, 0x00, 0x03, 0x00, 0x69, 0x8F, 0x96, 0xBF, 0xFF, 0xC0,
+    0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x18, 0x08, 0x1F, 0x60, 0x38, 0x54,
+    0x80, 0x30, 0x08, 0x00, 0x41, 0x09, 0x99, 0x80, 0xE1, 0x21, 0x29, 0xEB, 0x80,
+];
+/// One frame's HDR10+ data in H.265, with made-up values.
+const HDR10_PLUS_DATA: [u8; 27] = [
+    0x4E, 0x01, 0x04, 0x16, 0xB5, 0x00, 0x3C, 0x00, 0x01, 0x04, 0x01, 0x40, 0x00, 0x0C, 0x82, 0x22,
+    0xE3, 0x11, 0x73, 0x88, 0xBA, 0xB0, 0xD4, 0x40, 0x01, 0x00, 0x80,
+];
 
 impl Folder {
     /// Generates a clip from a test picture and any other inputs.
@@ -33,6 +58,84 @@ impl Folder {
         let start = ["-v", "error", "-y", "-f", "lavfi", "-i", CLIP];
         let args: Vec<_> = start.into_iter().chain(args.split_whitespace()).collect();
         tool("ffmpeg", &args, &path);
+        path
+    }
+
+    /// Generates an HDR clip in H.265, with units added to the start and end of each frame.
+    fn hdr_clip(
+        &self,
+        transfer: &str,
+        details: &str,
+        [start, end]: [&[u8]; 2],
+        name: &str,
+    ) -> PathBuf {
+        let raw = self.clip(
+            &format!(
+                "-vf format=yuv420p10le,setparams=color_primaries=bt2020:color_trc={transfer}\
+                 :colorspace=bt2020nc:range=tv \
+                 -c:v libx265 -crf 1 -x265-params log-level=error:aud=1:bframes=0{details}"
+            ),
+            "frames.hevc",
+        );
+        let bytes = fs::read(&raw).unwrap();
+        let starts = bytes
+            .windows(H265_FRAME_START.len())
+            .enumerate()
+            .filter(|(_, window)| *window == H265_FRAME_START)
+            .map(|(start, _)| start);
+        let ends = starts.clone().skip(1).chain([bytes.len()]);
+        let unit = |unit: &[u8]| {
+            if unit.is_empty() {
+                Vec::new()
+            } else {
+                [&H265_UNIT_START, unit].concat()
+            }
+        };
+        let frames = starts.zip(ends).flat_map(|(from, to)| {
+            let (delimiter, frame) = bytes[from..to].split_at(H265_FRAME_START.len() + 1);
+            [delimiter, &unit(start), frame, &unit(end)].concat()
+        });
+        fs::write(&raw, frames.collect::<Vec<_>>()).unwrap();
+
+        let path = self.path(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let raw = raw.to_str().unwrap();
+        let args = format!("-v error -y -framerate 10 -i {raw} -c copy -tag:v hvc1");
+        tool("ffmpeg", &args.split(' ').collect::<Vec<_>>(), &path);
+        path
+    }
+
+    fn dolby_vision_clip(
+        &self,
+        transfer: &str,
+        details: &str,
+        kind: [u8; 3],
+        name: &str,
+    ) -> PathBuf {
+        let path = self.hdr_clip(transfer, details, [&[], &DOLBY_VISION_DATA], name);
+        insert(&path, &H265_DESCRIPTION, &dolby_vision_configuration(kind));
+        path
+    }
+
+    fn remuxed(&self, video: &Path, name: &str) -> PathBuf {
+        let path = self.path(name);
+        let video = video.to_str().unwrap();
+        let args = ["-v", "error", "-y", "-i", video, "-c", "copy"];
+        tool(
+            "ffmpeg",
+            &[&args[..], &["-strict", "unofficial"]].concat(),
+            &path,
+        );
+        path
+    }
+
+    /// Copies a video with a filter that changes what its frames say, but not its container.
+    fn refiltered(&self, video: &Path, filter: &str, name: &str) -> PathBuf {
+        let path = self.path(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let video = video.to_str().unwrap();
+        let args = format!("-v error -y -i {video} -c copy -tag:v hvc1 -bsf:v {filter}");
+        tool("ffmpeg", &args.split(' ').collect::<Vec<_>>(), &path);
         path
     }
 }
@@ -95,6 +198,23 @@ fn sorted_details(entries: &str, video: &Path) -> String {
     lines.join("\n")
 }
 
+/// Writes each fraction as a number, since containers divide theirs differently.
+fn hdr_details(video: &Path) -> Vec<String> {
+    let entries = "stream_side_data=blue_x,blue_y,dv_bl_signal_compatibility_id,dv_profile,\
+        green_x,green_y,max_average,max_content,max_luminance,min_luminance,red_x,red_y,\
+        side_data_type,white_point_x,white_point_y";
+    let as_number = |line: &str| {
+        let (name, value) = line.split_once('=')?;
+        let (top, bottom) = value.split_once('/')?;
+        let number = top.parse::<f64>().ok()? / bottom.parse::<f64>().ok()?;
+        Some(format!("{name}={number}"))
+    };
+    sorted_details(entries, video)
+        .lines()
+        .map(|line| as_number(line).unwrap_or_else(|| line.to_owned()))
+        .collect()
+}
+
 /// The time each frame is shown.
 fn frame_times(video: &Path) -> Vec<String> {
     let args = "-v error -select_streams v:0 -of csv=p=0 -show_entries frame=pts_time";
@@ -116,6 +236,18 @@ fn hashes(kind: &str, video: &Path) -> Vec<String> {
         // A transport stream has numbers of its own after the hash.
         .map(|line| line.split(", S=").next().unwrap().to_owned())
         .collect()
+}
+
+/// A `dvvC` box, for a profile, the format it also plays as, and a second layer or none.
+fn dolby_vision_configuration([profile, compatibility, layer]: [u8; 3]) -> [u8; 32] {
+    const LEVEL: u8 = 1;
+
+    let mut configuration = [0; 32];
+    configuration[..10].copy_from_slice(b"\0\0\0\x20dvvC\x01\0");
+    configuration[10] = profile << 1;
+    configuration[11] = LEVEL << 3 | 0b101 | layer << 1;
+    configuration[12] = compatibility << 4;
+    configuration
 }
 
 /// Puts a box at the end of the one that a path of kinds leads to.
@@ -261,6 +393,21 @@ fn ordinary_tags_and_names_stay_where_players_look_for_them() {
     assert!(bytes.windows(4).any(|name| name == b"\xA9nam"));
 }
 
+/// Checks that every video in `Clips` is skipped, for these reasons and in these numbers.
+fn assert_skipped(folder: &Folder, reasons: &[&str]) {
+    let output = converto(&folder.path("Clips"), "h265");
+
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let summary = text(&output.stdout);
+    for reason in reasons {
+        assert!(
+            summary.contains(&format!("  {reason}")),
+            "{reason}: {summary}"
+        );
+    }
+    assert!(!folder.path("Clips (converted)").exists());
+}
+
 #[test]
 fn a_trimmed_video_keeps_the_frames_that_can_be_shown() {
     let folder = Folder::new();
@@ -359,24 +506,12 @@ fn a_video_that_would_lose_something_is_skipped_with_the_reason() {
     let folder = Folder::new();
     let clip = |args: &str, name: &str| folder.clip(args, &format!("Clips/{name}"));
     clip(
-        &format!("-vf format=yuv420p10le,setparams=color_trc=smpte2084 {X265}"),
-        "pq.mp4",
-    );
-    clip(
-        &format!("-vf format=yuv420p10le,setparams=color_trc=arib-std-b67 {X265}"),
-        "hlg.mp4",
-    );
-    let dolby_vision = clip(H264, "dolby-vision.mp4");
-    let mut configuration = [0; 32];
-    configuration[..13].copy_from_slice(b"\0\0\0\x20dvvC\x01\0\x12\x0D\x20");
-    let description = ["moov", "trak", "mdia", "minf", "stbl", "stsd", "avc1"];
-    insert(&dolby_vision, &description, &configuration);
-    clip(
         &format!("-vf setfield=tff {H264} -flags +ildct+ilme"),
         "interlaced.mp4",
     );
     clip("-c:v libx264 -pix_fmt yuv422p", "422.mp4");
-    clip("-c:v libx264 -pix_fmt yuv420p10le", "10-bit.mp4");
+    clip("-c:v libx264 -pix_fmt yuv444p", "444.mp4");
+    clip("-c:v ffv1 -pix_fmt yuv420p12le", "12-bit.mov");
     clip(&format!("-map 0 -map 0 {H264}"), "two-pictures.mp4");
     clip("-vf scale=127:96 -c:v mpeg4", "odd.mp4");
     clip("-f lavfi -i sine=duration=1 -map 1 -c:a aac", "sound.mp4");
@@ -408,29 +543,219 @@ fn a_video_that_would_lose_something_is_skipped_with_the_reason() {
         tool("ffmpeg", &args, &folder.path(&format!("Clips/{name}")));
     }
 
-    let output = converto(&folder.path("Clips"), "h265");
+    assert_skipped(
+        &folder,
+        &[
+            "1 because it's interlaced",
+            "4 because its colours aren't stored as 8-bit or 10-bit 4:2:0",
+            "1 because it has several video tracks",
+            "1 because it has closed captions inside its picture",
+            "1 because its width or height is odd, which H.265 can't store but AV1 can",
+            "1 because it has no video track",
+            "1 because its picture size changes partway",
+            "1 because the installed ffmpeg can't decode it",
+            "1 because ffprobe can't read it",
+        ],
+    );
+}
 
-    assert_eq!(output.status.code(), Some(0), "{output:?}");
-    let summary = text(&output.stdout);
-    for reason in [
-        "2 because it's in HDR",
-        "1 because it's in Dolby Vision",
-        "1 because it's interlaced",
-        "3 because its colours aren't stored as 8-bit 4:2:0",
-        "1 because it has several video tracks",
-        "1 because it has closed captions inside its picture",
-        "1 because its width or height is odd, which H.265 can't store but AV1 can",
-        "1 because it has no video track",
-        "1 because its picture size changes partway",
-        "1 because the installed ffmpeg can't decode it",
-        "1 because ffprobe can't read it",
+#[test]
+fn hdr_and_special_pictures_that_would_lose_something_are_skipped_with_the_reason() {
+    let folder = Folder::new();
+    let hdr10 = folder.hdr_clip(PQ, "", [&[], &[]], "hdr10.mp4");
+    for (filter, name) in [
+        ("transfer_characteristics=1", "two-transfers.mp4"),
+        ("colour_primaries=1", "two-primaries.mp4"),
     ] {
-        assert!(
-            summary.contains(&format!("  {reason}")),
-            "{reason}: {summary}"
+        folder.refiltered(
+            &hdr10,
+            &format!("hevc_metadata={filter}"),
+            &format!("Clips/{name}"),
         );
     }
-    assert!(!folder.path("Clips (converted)").exists());
+    // The container's light levels are 4000 and 800.
+    let two_light_levels =
+        folder.hdr_clip(PQ, HDR10_DETAILS, [&[], &[]], "Clips/two-light-levels.mp4");
+    insert(
+        &two_light_levels,
+        &H265_DESCRIPTION,
+        b"\0\0\0\x0Cclli\x0F\xA0\x03\x20",
+    );
+    folder.hdr_clip(PQ, "", [&HDR10_PLUS_DATA, &[]], "Clips/hdr10-plus.mp4");
+    folder.dolby_vision_clip(PQ, "", [5, 0, 0], "Clips/profile-5.mp4");
+    folder.dolby_vision_clip(PQ, "", [7, 6, 1], "Clips/dual-layer.mp4");
+    folder.dolby_vision_clip(PQ, "", [8, 1, 0], "Clips/unknown-screen.mp4");
+    folder.hdr_clip(HLG, "", [&[], &DOLBY_VISION_DATA], "Clips/undescribed.mp4");
+    let transparent = folder.path("Clips/transparent.mov");
+    fs::write(&transparent, include_bytes!("files/transparent-h265.mov")).unwrap();
+    folder.remuxed(&transparent, "Clips/transparent.ts");
+    // It turns transparent partway, and only its frames say so.
+    let mut partly_transparent = fs::read(folder.clip(X265, "clip.hevc")).unwrap();
+    let raw = folder.remuxed(&transparent, "transparent.hevc");
+    partly_transparent.extend(fs::read(&raw).unwrap());
+    fs::write(&raw, partly_transparent).unwrap();
+    folder.remuxed(&raw, "Clips/partly-transparent.mp4");
+    folder.clip(
+        "-vf format=yuva420p -c:v libvpx-vp9 -deadline realtime",
+        "Clips/transparent.webm",
+    );
+    // `ffmpeg` capitalises the tag that says so when it copies it.
+    folder.remuxed(
+        &folder.path("Clips/transparent.webm"),
+        "Clips/transparent-copy.webm",
+    );
+    folder.clip(
+        "-c:v libx264 -pix_fmt yuv420p -x264-params frame-packing=3",
+        "Clips/stereo.mp4",
+    );
+
+    assert_skipped(
+        &folder,
+        &[
+            "1 because it's in HDR10+",
+            "3 because it's in a kind of Dolby Vision that would be lost",
+            "1 because it's in Dolby Vision without the screen it was made on, which H.265 needs but AV1 doesn't",
+            "3 because its colours or HDR details change partway, or are given in two different ways",
+            "6 because its picture is transparent, stereo",
+        ],
+    );
+}
+
+#[test]
+fn hdr_and_dolby_vision_survive_in_either_format() {
+    const DETAILS: [&str; 14] = [
+        "blue_x=0.15",
+        "blue_y=0.06",
+        "green_x=0.265",
+        "green_y=0.69",
+        "max_average=400",
+        "max_content=1000",
+        "max_luminance=1000",
+        "min_luminance=0.005",
+        "red_x=0.68",
+        "red_y=0.32",
+        "side_data_type=Content light level metadata",
+        "side_data_type=Mastering display metadata",
+        "white_point_x=0.3127",
+        "white_point_y=0.329",
+    ];
+    /// Some of the values in `DOLBY_VISION_DATA`.
+    const FRAME: &str = "rpu_type=2\nsource_max_pq=3079\nsource_diagonal=42\n";
+
+    let folder = Folder::new();
+    let hdr10 = folder.hdr_clip(PQ, HDR10_DETAILS, [&[], &[]], "hdr10.mp4");
+    // `ffprobe` calls a colour numbered 0 `reserved`, and one numbered 2 `unknown`.
+    let unlabelled = "hevc_metadata=colour_primaries=0:transfer_characteristics=2\
+        :matrix_coefficients=2";
+    let only_in_container = folder.refiltered(&hdr10, unlabelled, "container.mp4");
+    let only_in_frames = folder.path("frames.mp4");
+    let mut bytes = fs::read(&hdr10).unwrap();
+    let label = bytes.windows(8).position(|name| name == b"colrnclx");
+    let primaries = label.unwrap() + 8;
+    bytes[primaries..primaries + 2].fill(0);
+    fs::write(&only_in_frames, bytes).unwrap();
+    // Gives the details on its first frame only.
+    let h264 = folder.clip(
+        "-vf format=yuv420p10le,setparams=color_primaries=bt2020:color_trc=smpte2084\
+         :colorspace=bt2020nc:range=tv -c:v libx264 -crf 1 -x264-params mastering-display=\
+         G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,50):cll=1000,400",
+        "h264.mp4",
+    );
+    // As on many discs.
+    let unknown_light = HDR10_DETAILS.replace("1000,400", "0,0");
+    let unknown_light = folder.hdr_clip(PQ, &unknown_light, [&[], &[]], "light.mp4");
+    let unknown_light = folder.remuxed(&unknown_light, "light.mkv");
+    let light_levels = [
+        "max_average=400",
+        "max_content=1000",
+        "side_data_type=Content light level metadata",
+    ];
+    let screen_only: Vec<_> = DETAILS
+        .into_iter()
+        .filter(|detail| !light_levels.contains(detail))
+        .collect();
+    let hlg = folder.hdr_clip(HLG, "", [&[], &[]], "hlg.mp4");
+    let dolby_vision_1 = folder.dolby_vision_clip(PQ, HDR10_DETAILS, [8, 1, 0], "8.1.mp4");
+    let dolby_vision_in_mkv = folder.remuxed(&dolby_vision_1, "mkv.mkv");
+    let dolby_vision_4 = folder.dolby_vision_clip(HLG, "", [8, 4, 0], "8.4.mp4");
+
+    for (original, transfer, details, compatibility) in [
+        (hdr10, PQ, &DETAILS[..], None),
+        (only_in_container, PQ, &DETAILS, None),
+        (only_in_frames, PQ, &DETAILS, None),
+        (h264, PQ, &DETAILS, None),
+        (unknown_light, PQ, &screen_only, None),
+        (hlg, HLG, &[], None),
+        (dolby_vision_1, PQ, &DETAILS, Some(1)),
+        (dolby_vision_in_mkv, PQ, &DETAILS, Some(1)),
+        (dolby_vision_4, HLG, &[], Some(4)),
+    ] {
+        for (format, profile) in [("h265", 8), ("av1", 10)] {
+            let output = converto(&original, format);
+
+            assert_eq!(output.status.code(), Some(0), "{output:?}");
+            let stem = original.file_stem().unwrap().to_str().unwrap();
+            let extension = original.extension().unwrap().to_str().unwrap();
+            let result = folder.path(&format!("{stem} (converted).{extension}"));
+            assert_eq!(
+                probe(
+                    "stream=color_primaries,color_range,color_space,color_transfer",
+                    &result
+                ),
+                format!(
+                    "color_range=tv\ncolor_space=bt2020nc\ncolor_transfer={transfer}\n\
+                     color_primaries=bt2020\n"
+                ),
+                "{stem} {format}"
+            );
+            let dolby_vision = compatibility.map(|compatibility| {
+                [
+                    format!("dv_bl_signal_compatibility_id={compatibility}"),
+                    format!("dv_profile={profile}"),
+                    "side_data_type=DOVI configuration record".to_owned(),
+                ]
+            });
+            let mut expected: Vec<_> = details.iter().map(ToString::to_string).collect();
+            expected.extend(dolby_vision.into_iter().flatten());
+            expected.sort_unstable();
+            assert_eq!(hdr_details(&result), expected, "{stem} {format}");
+            let frames = probe(
+                "frame_side_data=rpu_type,source_diagonal,source_max_pq",
+                &result,
+            );
+            let frame_count = if compatibility.is_some() { 10 } else { 0 };
+            assert_eq!(frames, FRAME.repeat(frame_count), "{stem} {format}");
+            fs::remove_file(result).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_result_with_dolby_vision_data_missing_fails() {
+    let folder = Folder::new();
+    let original = folder.dolby_vision_clip(HLG, "", [8, 4, 0], "clip.mp4");
+    let tools = tools_without_ffmpeg(&folder);
+    symlink(installed("ffprobe"), tools.join("ffprobe")).unwrap();
+    // Encodes as usual, then takes the data out of the frames.
+    let real = installed("ffmpeg");
+    let forgetful = format!(
+        "real={}\n\
+         case \"$*\" in *-dolbyvision*) ;; *) exec $real \"$@\";; esac\n\
+         $real \"$@\" || exit\n\
+         for result; do :; done\n\
+         $real -v error -i \"$result\" -c copy -bsf:v filter_units=remove_types=62 -tag:v hvc1 \
+         -strict unofficial -f mp4 \"$result.new\" && /bin/mv \"$result.new\" \"$result\"",
+        real.display()
+    );
+    write_script(&tools.join("ffmpeg"), &forgetful);
+
+    let flags = ["--videos", "h265"];
+    let output = converto_with_tools_in(tools.to_str().unwrap(), &original, &flags);
+
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let reason = "the result doesn't have Dolby Vision data for every frame";
+    assert!(text(&output.stdout).contains(reason), "{output:?}");
+    assert!(!folder.path("clip (converted).mp4").exists());
 }
 
 #[test]
