@@ -85,6 +85,8 @@ pub fn summarise(
         }
     }
 
+    // Read first, because clearing the progress can wait for a stuck terminal.
+    let time_taken = clock.map(|clock| clock.elapsed());
     if let Some(drawing) = &mut drawing {
         drawing.finish();
     }
@@ -102,7 +104,7 @@ pub fn summarise(
         interruption,
         is_trash_needed,
         lost_folder,
-        time_taken: clock.map(|clock| clock.elapsed()),
+        time_taken,
     };
     for line in run.summary(look()) {
         writeln!(output, "{line}")?;
@@ -315,17 +317,8 @@ pub fn describe_low_space(low: &LowSpace) -> String {
 /// Counts some files, such as `12,480 images`.
 #[must_use]
 pub fn files(count: usize, name: &str) -> String {
-    let digits = count.to_string();
-    let first = digits.len() % 3;
-    let mut grouped = digits[..first].to_owned();
-    for start in (first..digits.len()).step_by(3) {
-        if start > 0 {
-            grouped += ",";
-        }
-        grouped += &digits[start..start + 3];
-    }
     let plural = if count == 1 { "" } else { "s" };
-    format!("{grouped} {name}{plural}")
+    format!("{} {name}{plural}", grouped(count))
 }
 
 /// Writes a size in decimal units, as Finder does.
