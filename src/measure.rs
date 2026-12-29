@@ -16,7 +16,7 @@ use crate::random::Random;
 use crate::scan::{self, Image, JxlReading, Unread};
 use crate::tools::pam::Converter;
 use crate::tools::sample::{Encoding, PngStdout, Reader, Sample, Sampler, Tiles};
-use crate::tools::{Tool, ToolFailure};
+use crate::tools::{Tool, ToolFailure, jxl};
 
 /// How long to spend on an estimate that someone waits for.
 pub const LONGEST: Duration = Duration::from_secs(5);
@@ -129,6 +129,8 @@ pub fn measure(
         .iter()
         .any(|candidate| matches!(candidate.image, Image::Heic { .. }));
     let measurer = Measurer {
+        finds_patches_cheaply: formats.contains(&ImageFormat::Jxl)
+            && jxl::finds_patches_cheaply(exec),
         formats,
         png_stdout: has_heic.then(PngStdout::new).and_then(Result::ok),
         sampler: Sampler { exec, stop },
@@ -188,6 +190,8 @@ fn next(progress: &Mutex<Progress>, stop: &Stop) -> Option<usize> {
 struct Unfinished;
 
 struct Measurer<'a, E> {
+    /// Whether the installed `cjxl` does.
+    finds_patches_cheaply: bool,
     formats: &'a [ImageFormat],
     /// Only there if some image is a HEIC, and it could be created.
     png_stdout: Option<PngStdout>,
@@ -227,11 +231,18 @@ impl<E: Exec> Measurer<'_, E> {
             if !formats.contains(format) {
                 return Ok(0);
             }
-            let mut smallest: Option<u64> = None;
+            let mut sizes = Vec::new();
             for encoding in Encoding::candidates(&candidate.image, *format) {
                 let size = subject.size_of(encoding)?;
-                smallest = smallest.into_iter().chain(size).min();
+                sizes.extend(size.map(|size| (encoding, size)));
             }
+            if self.finds_patches_cheaply
+                && let Some(encoding) = Encoding::worth_adding(&candidate.image, *format, &sizes)
+            {
+                let size = subject.size_of(encoding)?;
+                sizes.extend(size.map(|size| (encoding, size)));
+            }
+            let smallest = sizes.into_iter().map(|(_, size)| size).min();
             let largest = Efficiency::of(&candidate.image).largest_result(candidate.size);
             let kept = smallest.filter(|&size| size <= largest);
             Ok(kept.map_or(0, |size| share(candidate.size - size, candidate.size)))

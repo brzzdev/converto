@@ -12,7 +12,7 @@ use clap::Parser;
 use converto::check::FailedCheck;
 use converto::cli::Cli;
 use converto::convert::{Failure, Outcome};
-use converto::exec::{Ending, Exec, Installed};
+use converto::exec::{Ending, Exec, Installed, Interruption};
 use converto::plan::SkipReason;
 use converto::replace::SystemTrash;
 use converto::run::{Event, RunError};
@@ -20,12 +20,15 @@ use flate2::Compression;
 use flate2::write::ZlibEncoder;
 
 use files::{DETAILED, FLAT, Folder, cut_short, text, tool};
+use lettering::LETTERING;
 use missing::Without;
 
 #[path = "support/files.rs"]
 mod files;
 #[path = "one_image/iptc.rs"]
 mod iptc;
+#[path = "support/lettering.rs"]
+mod lettering;
 #[path = "support/missing.rs"]
 mod missing;
 
@@ -2979,6 +2982,119 @@ fn run_to(format: &str, exec: &impl Exec, original: &Path) -> Result<Outcome, Ru
         _ => None,
     });
     Ok(ended.unwrap())
+}
+
+/// Runs the real tools, except that `cjxl` gives a version of its own, and can end differently once it
+/// has stored repeated shapes only once.
+struct WithPatches {
+    ending: Option<Ending>,
+    installed: Installed,
+    version: &'static str,
+}
+
+impl Exec for WithPatches {
+    fn run(
+        &self,
+        command: Command,
+        on_output: &mut dyn FnMut(&[u8]) -> ControlFlow<()>,
+    ) -> io::Result<Ending> {
+        if command.get_program() == "cjxl" && command.get_args().any(|arg| arg == "--version") {
+            return Reports(self.version).run(command, on_output);
+        }
+        let has_patches = command.get_args().any(|arg| arg == "--patches=1");
+        let ending = self.installed.run(command, on_output)?;
+        let Some(other) = self.ending.clone().filter(|_| has_patches) else {
+            return Ok(ending);
+        };
+        if other == Ending::Stopped {
+            self.installed.interrupt(Interruption::CtrlC);
+        }
+        Ok(other)
+    }
+
+    fn interruption(&self) -> Option<Interruption> {
+        self.installed.interruption()
+    }
+}
+
+#[test]
+fn repeated_shapes_are_stored_once_unless_cjxl_is_too_old_or_fails() {
+    const NEW: &str = "cjxl v0.12.0 0.12.0 [_NEON_BF16_,NEON] {AppleClang 21.0.0.21000334}\n";
+    const OLD: &str = "cjxl v0.11.2 0.11.2 [NEON_BF16,NEON]\n";
+
+    let folder = Folder::new();
+    let args = ["-frames:v", "1", "-compression_level", "0"];
+    let letters = folder.generate(LETTERING, &args, "letters.png");
+    // macOS would misread a lossy result with these colours, so only a lossless one is made.
+    let wide_letters = folder.path("wide letters.png");
+    fs::copy(&letters, &wide_letters).unwrap();
+    let profile = png_profile(&folder.profile("RGB_D65_DCI_Rel_g0.41667"));
+    insert_png_chunk(&wide_letters, b"iCCP", &profile);
+
+    let encoded_size = |settings: &str, original: &Path| {
+        let encoded = folder.path("expected.jxl");
+        let args: Vec<_> = settings
+            .split(' ')
+            .chain(["--quiet", original.to_str().unwrap()])
+            .collect();
+        tool("cjxl", &args, &encoded);
+        let size = fs::metadata(&encoded).unwrap().len();
+        fs::remove_file(encoded).unwrap();
+        size
+    };
+    let without = encoded_size("-d 0 -e 7", &letters);
+    let with = encoded_size("-d 0 -e 7 --patches=1", &letters);
+    let wide_with = encoded_size("-d 0 -e 7 --patches=1", &wide_letters);
+    assert!(with < without / 2, "{with} of {without}");
+    let failed = |errors: &str| {
+        let errors = errors.to_owned();
+        Some(Ending::Failed { errors })
+    };
+    let killed = failed("signal: 9 (SIGKILL)");
+    let disk_is_full =
+        failed("Could not write to file\nError: No space left on deviceCould not write jxl file.");
+
+    for (original, format, version, ending, expected) in [
+        (&letters, "jxl", NEW, None, Ok(with)),
+        (&wide_letters, "jxl", NEW, None, Ok(wide_with)),
+        (&letters, "jxl", NEW, killed, Ok(without)),
+        (&letters, "jxl", NEW, disk_is_full, Err("Failed")),
+        (
+            &letters,
+            "jxl",
+            NEW,
+            Some(Ending::Stopped),
+            Err("NotReached"),
+        ),
+        (&letters, "jxl", OLD, None, Ok(without)),
+        (&letters, "jxl-lossless", NEW, None, Ok(without)),
+    ] {
+        let route = format!("{original:?} to {format} with {version} and {ending:?}");
+        let exec = WithPatches {
+            ending,
+            installed: Installed::default(),
+            version,
+        };
+
+        let outcome = run_to(format, &exec, original).unwrap();
+
+        let name = original.file_stem().unwrap().to_str().unwrap();
+        let result = folder.path(&format!("{name} (converted).jxl"));
+        let outcome = format!("{outcome:?}");
+        match expected {
+            Ok(size) => {
+                let found = fs::metadata(&result).map(|result| result.len());
+                assert_eq!(found.ok(), Some(size), "{route}: {outcome}");
+                fs::remove_file(result).unwrap();
+            }
+            Err(ending) => assert!(outcome.starts_with(ending), "{route}: {outcome}"),
+        }
+        assert_eq!(
+            folder.names(),
+            ["letters.png", "wide letters.png"],
+            "{route}"
+        );
+    }
 }
 
 #[test]

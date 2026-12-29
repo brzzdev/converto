@@ -18,12 +18,17 @@ use crate::scan::{
 use crate::tools::download::NotDownloaded;
 use crate::tools::{self, ToolError, ToolFailure, gif, jxl, pam, webp};
 
+mod patches;
 mod source;
 mod tags;
 mod video;
 
+pub use patches::PatchSearches;
 use source::{AddedXmp, Source};
 pub use video::convert_video;
+
+/// Part of the errors from `cjxl` when it runs out of room.
+const DISK_IS_FULL: &str = "No space left on device";
 
 #[derive(Debug)]
 pub enum Outcome {
@@ -125,10 +130,18 @@ pub fn convert(
     conversion: Conversion,
     work_folder: &WorkFolder,
     removal: Option<&Removal<'_, impl Trash>>,
+    patch_searches: &PatchSearches,
     reason_since: impl Fn(&ScannedFile) -> Option<SkipReason>,
 ) -> Outcome {
-    encode_and_check(exec, conversion, work_folder, removal, reason_since)
-        .unwrap_or_else(Outcome::Failed)
+    encode_and_check(
+        exec,
+        conversion,
+        work_folder,
+        removal,
+        patch_searches,
+        reason_since,
+    )
+    .unwrap_or_else(Outcome::Failed)
 }
 
 fn encode_and_check(
@@ -136,6 +149,7 @@ fn encode_and_check(
     conversion: Conversion,
     work_folder: &WorkFolder,
     removal: Option<&Removal<'_, impl Trash>>,
+    patch_searches: &PatchSearches,
     reason_since: impl Fn(&ScannedFile) -> Option<SkipReason>,
 ) -> Result<Outcome, Failure> {
     let opened = match open_original(&conversion.original)? {
@@ -149,7 +163,7 @@ fn encode_and_check(
     find_damage(conversion.image, &conversion.original.path)?;
     let original_checksum = removal.map(|_| opened.checksum()).transpose()?;
     let source = Source::prepare(exec, &conversion, xmp, work_folder)?;
-    let encoded = encode_smallest(exec, &conversion, &source, work_folder)?;
+    let encoded = encode_smallest(exec, &conversion, &source, work_folder, patch_searches)?;
     let is_gif_to_webp = conversion.is_gif_to_webp();
     let Conversion {
         format,
@@ -463,6 +477,7 @@ fn encode_smallest(
     conversion: &Conversion,
     source: &Source,
     work_folder: &WorkFolder,
+    patch_searches: &PatchSearches,
 ) -> Result<Encoded, Failure> {
     match (conversion.format, conversion.image) {
         (format, image) if conversion.is_gif_to_webp() => smallest(
@@ -481,7 +496,8 @@ fn encode_smallest(
         ),
         (ImageFormat::Jxl | ImageFormat::JxlLossless, _) => {
             let mut may_be_damaged = false;
-            smallest(
+            let mut sizes = Vec::new();
+            let encoded = smallest(
                 jxl::Encoding::candidates(&conversion.image, conversion.format),
                 |encoding, file| {
                     // Only an exact repack keeps what could still be rescued.
@@ -489,17 +505,26 @@ fn encode_smallest(
                         return Ok(None);
                     }
                     let attempt = encode_as_jxl(exec, encoding, source, file, work_folder)?;
-                    if let Some(attempt) = &attempt
-                        && encoding == jxl::Encoding::ExactRepack
-                    {
-                        let repack = attempt.file.path();
-                        may_be_damaged = scan::repacked_jpeg_has_spare_bytes(repack)?;
+                    if let Some(attempt) = &attempt {
+                        let result = attempt.file.path();
+                        if encoding == jxl::Encoding::ExactRepack {
+                            may_be_damaged = scan::repacked_jpeg_has_spare_bytes(result)?;
+                        }
+                        sizes.push((encoding, fs::metadata(result)?.len()));
                     }
                     Ok(attempt)
                 },
                 |_| Ok(()),
                 work_folder,
-            )
+            )?;
+            let Conversion { format, image, .. } = conversion;
+            let Some(encoding) = jxl::Encoding::worth_adding(image, *format, &sizes) else {
+                return Ok(encoded);
+            };
+            let Some(_search) = patch_searches.start(exec, image.dimensions().pixels()) else {
+                return Ok(encoded);
+            };
+            add_attempt(exec, encoding, source, encoded, work_folder)
         }
         (ImageFormat::Webp, _) => smallest(
             &webp::Encoding::CANDIDATES,
@@ -518,6 +543,41 @@ fn encode_smallest(
             work_folder,
         ),
     }
+}
+
+/// Replaces the smallest JPEG XL so far if another encoding gives a smaller one. If that fails, nothing
+/// changes, because it isn't needed, unless the disk is full.
+fn add_attempt(
+    exec: &impl Exec,
+    encoding: jxl::Encoding,
+    source: &Source,
+    smallest: Encoded,
+    work_folder: &WorkFolder,
+) -> Result<Encoded, Failure> {
+    // Converting the pixels again would take up space for another copy.
+    let source = smallest.converted.as_ref().unwrap_or(source);
+    let file = work_folder.create_unfinished()?;
+    let attempt = match encode_as_jxl(exec, encoding, source, file, work_folder) {
+        Err(Failure::Tool(ToolFailure::Failed { errors, .. }))
+            if !errors.contains(DISK_IS_FULL) =>
+        {
+            return Ok(smallest);
+        }
+        Err(Failure::Tool(ToolFailure::NotRun { .. })) | Ok(None) => return Ok(smallest),
+        Err(failure) => return Err(failure),
+        Ok(Some(attempt)) => attempt,
+    };
+    let size = fs::metadata(attempt.file.path())?.len();
+    if size >= smallest.size {
+        return Ok(smallest);
+    }
+    Ok(Encoded {
+        converted: attempt.converted.or(smallest.converted),
+        file: attempt.file,
+        is_lossless_jxl: attempt.is_lossless_jxl,
+        other_failure: smallest.other_failure,
+        size,
+    })
 }
 
 /// Gives nothing if `cjxl` refuses the encoding, or if macOS wouldn't show the original's colours.
@@ -593,7 +653,11 @@ fn encode_as_jxl(
         work_folder,
     )?;
     let file = work_folder.create_unfinished()?;
-    encode(jxl::Encoding::Lossy, &converted, &file)?;
+    let encoding = match encoding {
+        jxl::Encoding::LossyFromJpeg => jxl::Encoding::Lossy,
+        encoding => encoding,
+    };
+    encode(encoding, &converted, &file)?;
     Ok(Some(Attempt {
         converted: Some(converted),
         ..Attempt::from_source(file)

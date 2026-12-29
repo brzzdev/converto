@@ -80,6 +80,19 @@ impl Encoding {
         webp::Encoding::CANDIDATES.map(Self::Webp).to_vec()
     }
 
+    /// The encoding that may turn out smaller still, going by the sizes of the first ones.
+    #[must_use]
+    pub fn worth_adding(image: &Image, format: ImageFormat, sizes: &[(Self, u64)]) -> Option<Self> {
+        let sizes: Vec<_> = sizes
+            .iter()
+            .filter_map(|&(encoding, size)| match encoding {
+                Self::Jxl(encoding) => Some((encoding, size)),
+                Self::Gif(_) | Self::Webp(_) => None,
+            })
+            .collect();
+        jxl::Encoding::worth_adding(image, format, &sizes).map(Self::Jxl)
+    }
+
     /// Whether it depends on a whole original, rather than only on its pixels.
     #[must_use]
     pub const fn needs_original(self) -> bool {
