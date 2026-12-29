@@ -31,7 +31,7 @@ pub fn summarise(
     let mut ended = Vec::new();
     let mut interruption = None;
     let mut not_repaired = 0;
-    let mut is_trash_needed = false;
+    let mut trash_need = TrashNeed::NotNeeded;
     let mut notice = |text: &str| {
         // Losing it is better than losing the summary.
         let _ = writeln!(notices, "{text}");
@@ -43,7 +43,9 @@ pub fn summarise(
             Event::Interrupted(cause) => interruption = Some(cause),
             Event::Repaired(repair) => {
                 not_repaired += usize::from(!repair.is_made());
-                is_trash_needed |= repair.may_need_trash();
+                if repair.may_need_trash() {
+                    trash_need = TrashNeed::ForFailedFiles;
+                }
                 notice(&describe_repair(&repair));
             }
             Event::SpaceIsLow { free, originals } => notice(&format!(
@@ -63,8 +65,11 @@ pub fn summarise(
             + not_repaired,
     };
     let is_target_lost = interruption == Some(Interruption::TargetLost);
+    if is_target_lost {
+        trash_need = TrashNeed::UntilDiskIsBack;
+    }
     if let Some(folder) = folder {
-        let summary = FolderSummary::new(&folder, ended, is_trash_needed);
+        let summary = FolderSummary::new(&folder, ended, trash_need);
         summary.write(output)?;
         if summary.has_nothing_left() && is_target_lost {
             writeln!(output, "{LOST_AT_THE_END}")?;
@@ -74,7 +79,7 @@ pub fn summarise(
         return Ok(totals);
     }
     for (path, outcome) in ended {
-        writeln!(output, "{}", describe(&path, &outcome, is_trash_needed))?;
+        writeln!(output, "{}", describe(&path, &outcome, trash_need))?;
         if matches!(outcome, Outcome::Converted { .. }) && is_target_lost {
             writeln!(output, "{LOST_AT_THE_END}")?;
         } else if matches!(outcome, Outcome::NotReached) || is_target_lost {
@@ -84,6 +89,15 @@ pub fn summarise(
     Ok(totals)
 }
 
+/// Whether the Trash may have the only good copy of an original.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum TrashNeed {
+    NotNeeded,
+    ForFailedFiles,
+    /// The results can't be reached to see that they're all there.
+    UntilDiskIsBack,
+}
+
 struct FolderSummary<'a> {
     became_mkv: usize,
     converted: usize,
@@ -91,8 +105,6 @@ struct FolderSummary<'a> {
     dropped: Vec<(u64, PathBuf)>,
     failed: Vec<(PathBuf, Failure)>,
     folder: &'a FoundFolder,
-    /// Whether the Trash may have the only good copy of an original.
-    is_trash_needed: bool,
     lost_hidden_data: usize,
     no_room: Vec<PathBuf>,
     not_reached: usize,
@@ -100,10 +112,11 @@ struct FolderSummary<'a> {
     original_size: u64,
     result_size: u64,
     skipped: BTreeMap<SkipReason, usize>,
+    trash_need: TrashNeed,
 }
 
 impl<'a> FolderSummary<'a> {
-    fn new(folder: &'a FoundFolder, ended: Vec<(PathBuf, Outcome)>, is_trash_needed: bool) -> Self {
+    fn new(folder: &'a FoundFolder, ended: Vec<(PathBuf, Outcome)>, trash_need: TrashNeed) -> Self {
         let mut summary = Self {
             became_mkv: 0,
             converted: 0,
@@ -111,7 +124,6 @@ impl<'a> FolderSummary<'a> {
             dropped: Vec::new(),
             failed: Vec::new(),
             folder,
-            is_trash_needed,
             lost_hidden_data: 0,
             no_room: Vec::new(),
             not_reached: 0,
@@ -119,6 +131,7 @@ impl<'a> FolderSummary<'a> {
             original_size: 0,
             result_size: 0,
             skipped: BTreeMap::new(),
+            trash_need,
         };
         for (path, outcome) in ended {
             match outcome {
@@ -138,7 +151,7 @@ impl<'a> FolderSummary<'a> {
                 }
                 Outcome::Dropped { original_size } => summary.dropped.push((original_size, path)),
                 Outcome::Failed(Failure::NotReplaced(ReplaceError::Displaced(displaced))) => {
-                    summary.is_trash_needed = true;
+                    summary.trash_need = summary.trash_need.max(TrashNeed::ForFailedFiles);
                     summary.displaced.push((path, displaced));
                 }
                 Outcome::Failed(failure) => summary.failed.push((path, failure)),
@@ -271,7 +284,7 @@ impl<'a> FolderSummary<'a> {
                 output,
                 "The results are {}.\n{}",
                 smaller(),
-                emptying_frees(self.original_size, self.is_trash_needed),
+                emptying_frees(self.original_size, self.trash_need),
             )?,
         }
         if self.lost_hidden_data > 0 {
@@ -333,15 +346,19 @@ fn videos(count: usize) -> String {
     }
 }
 
-fn emptying_frees(trashed_size: u64, is_trash_needed: bool) -> String {
+fn emptying_frees(trashed_size: u64, trash_need: TrashNeed) -> String {
     let size = bytes(trashed_size);
-    if is_trash_needed {
-        format!(
+    match trash_need {
+        TrashNeed::NotNeeded => format!("Empty the Trash to free {size}."),
+        TrashNeed::ForFailedFiles => format!(
             "Before you empty the Trash to free {size}, take out any originals of the files that \
              failed or couldn't be repaired."
-        )
-    } else {
-        format!("Empty the Trash to free {size}.")
+        ),
+        TrashNeed::UntilDiskIsBack => format!(
+            "Don't empty the Trash until the disk is back and every result is there. Before you \
+             empty it to free {size}, take out any originals of the files that failed or couldn't \
+             be repaired."
+        ),
     }
 }
 
@@ -354,7 +371,7 @@ fn smaller(original_size: u64, result_size: u64) -> String {
     )
 }
 
-fn describe(path: &Path, outcome: &Outcome, is_trash_needed: bool) -> String {
+fn describe(path: &Path, outcome: &Outcome, trash_need: TrashNeed) -> String {
     let name = file_name(path);
     match outcome {
         Outcome::Converted {
@@ -374,7 +391,7 @@ fn describe(path: &Path, outcome: &Outcome, is_trash_needed: bool) -> String {
                     " beside it",
                     "The original is still there, so nothing is freed yet.".to_owned(),
                 ),
-                OriginalPlace::Trash => ("", emptying_frees(*original_size, is_trash_needed)),
+                OriginalPlace::Trash => ("", emptying_frees(*original_size, trash_need)),
             };
             let mut lines = vec![format!(
                 "{name} became “{}”{beside}, which is {}.",
@@ -604,6 +621,36 @@ The results are 6.0 kB smaller (75%), in “Holiday (converted)”.
 The originals are still there, so nothing is freed yet.
 2 converted, 2 left as they were, 1 failed, 4 skipped.
 "
+        );
+    }
+
+    #[test]
+    fn the_trash_is_not_to_be_emptied_while_the_results_are_out_of_reach() {
+        let (events, received) = mpsc::channel();
+        for event in [
+            Event::Ended {
+                outcome: Outcome::Converted {
+                    original_place: OriginalPlace::Trash,
+                    original_size: 3000,
+                    result: "/Holiday/a.jxl".into(),
+                    result_size: 1000,
+                    side_effects: SideEffects::default(),
+                },
+                path: "/Holiday/a.png".into(),
+            },
+            Event::Interrupted(Interruption::TargetLost),
+        ] {
+            events.send(event).unwrap();
+        }
+        drop(events);
+
+        let mut output = Vec::new();
+        summarise(received, &mut output, &mut Vec::new()).unwrap();
+
+        let output = str::from_utf8(&output).unwrap();
+        assert!(
+            output.contains("Don't empty the Trash until the disk is back"),
+            "{output}"
         );
     }
 }

@@ -1,7 +1,7 @@
 use std::ffi::OsStr;
 use std::path::Path;
 
-use super::system;
+use super::{ScanError, system, unreadable};
 use crate::known_folder::Identity;
 
 /// Listed because macOS recognises only some of these folders, and Linux none.
@@ -53,20 +53,28 @@ pub struct ClosedFolders {
 }
 
 impl ClosedFolders {
-    pub fn new(home: Option<&Path>) -> Self {
+    /// Fails if there's no telling which folder is the library.
+    pub fn new(home: Option<&Path>) -> Result<Self, ScanError> {
         let library = home
             .filter(|_| cfg!(target_os = "macos"))
             .map(|home| home.join("Library"));
-        let inside_library = |name| Identity::of(&library.as_ref()?.join(name));
-        Self {
+        let inside_library = |name| Identity::of(&library.as_ref()?.join(name)).ok();
+        Ok(Self {
             cloud_storage: inside_library("CloudStorage"),
-            library: library.as_deref().and_then(Identity::of),
+            library: match library.as_deref().map(|path| (path, Identity::of(path))) {
+                Some((_, Ok(library))) => Some(library),
+                Some((path, Err(source))) => match unreadable(path, source) {
+                    ScanError::Missing(_) => None,
+                    error => return Err(error),
+                },
+                None => None,
+            },
             mobile_documents: inside_library("Mobile Documents"),
-        }
+        })
     }
 
     pub fn include(&self, folder: &Path) -> bool {
-        is_same(self.library, folder)
+        self.may_be_library(folder)
             || (has_closed_name(folder) || system::is_package(folder)) && !self.is_account(folder)
     }
 
@@ -80,6 +88,11 @@ impl ClosedFolders {
         })
     }
 
+    fn may_be_library(&self, folder: &Path) -> bool {
+        self.library
+            .is_some_and(|library| !Identity::of(folder).is_ok_and(|found| found != library))
+    }
+
     /// Whether a folder is named after a cloud account, whose domain can look like an app's name.
     fn is_account(&self, folder: &Path) -> bool {
         folder
@@ -89,7 +102,7 @@ impl ClosedFolders {
 }
 
 fn is_same(known: Option<Identity>, folder: &Path) -> bool {
-    known.is_some() && known == Identity::of(folder)
+    known.is_some_and(|known| Identity::of(folder).is_ok_and(|found| found == known))
 }
 
 fn has_closed_name(folder: &Path) -> bool {

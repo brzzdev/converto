@@ -91,9 +91,12 @@ impl Slot {
         self.path.join(ORIGINAL_NAME)
     }
 
-    /// Gives nothing if no original has moved there.
+    /// Gives nothing only if it's certain that no original is there.
     pub fn moved_original(&self) -> Option<PathBuf> {
-        Some(self.original()).filter(|original| !matches!(is_there(original), Ok(false)))
+        let original = self.original();
+        let is_known_missing =
+            matches!(is_there(&original), Ok(false)) && self.check_reachable().is_ok();
+        (!is_known_missing).then_some(original)
     }
 
     pub fn result(&self) -> &Path {

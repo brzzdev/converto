@@ -486,7 +486,7 @@ impl Target {
         let path = fs::canonicalize(target).map_err(unreadable)?;
         let metadata = fs::metadata(&path).map_err(unreadable)?;
         let found = Self {
-            closed_folders: ClosedFolders::new(home),
+            closed_folders: ClosedFolders::new(home)?,
             metadata,
             path,
         };
@@ -572,7 +572,7 @@ pub fn animated_webp(path: &Path) -> io::Result<Option<AnimatedWebp>> {
 
 /// Fails if a result written to any of these folders would end up in a closed folder.
 pub fn check_results(folders: &BTreeSet<PathBuf>, home: Option<&Path>) -> Result<(), ScanError> {
-    let closed_folders = ClosedFolders::new(home);
+    let closed_folders = ClosedFolders::new(home)?;
     for folder in folders {
         // A folder that doesn't exist yet is created inside the nearest one that does.
         let mut above = folder.ancestors();

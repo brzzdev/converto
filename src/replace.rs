@@ -360,7 +360,10 @@ pub fn replace(
         Removal::Trash(_) => ReplaceError::NotTrashed(error),
     };
     let folder = KnownFolder::new(original.parent().unwrap_or(original));
-    file.slot.check_reachable().map_err(not_moved_out)?;
+    folder
+        .check()
+        .and_then(|()| file.slot.check_reachable())
+        .map_err(not_moved_out)?;
     file.is_needed = true;
     let moved = match removal.take_out(&opened, &file.slot) {
         Ok(moved) => moved,
