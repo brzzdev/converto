@@ -291,7 +291,7 @@ fn repair(slot: &Slot, work_folder: &Path) -> Option<Repair> {
             if let Err(error) = slot.check_reachable() {
                 return not_made(None, error);
             }
-            if matches!(is_there(&slot.original()), Ok(false)) {
+            if matches!(slot.has_original(), Ok(false)) {
                 slot.clear();
                 return Some(Repair::Cleared {
                     work_folder: work_folder.to_owned(),
@@ -360,7 +360,7 @@ fn put_right(slot: &Slot, record: &Record) -> io::Result<Option<Repair>> {
     if !is_there(slot.result())? && record.has_result_at(&aside)? {
         rename_without_overwriting(&aside, slot.result())?;
     }
-    let has_original = is_there(&slot.original())?;
+    let has_original = slot.has_original()?;
     let has_result = is_there(slot.result())?;
     slot.check_reachable()?;
     if !has_original && !has_result {
@@ -435,6 +435,7 @@ fn finish_or_put_back(slot: &Slot, record: &Record) -> io::Result<Repair> {
     let original = Opened::new(&waiting)?;
     let changed = || io::Error::other("the original is damaged, or has changed");
     if !record.has_original_at(&waiting)? {
+        slot.check_reachable()?;
         return Err(changed());
     }
     let already_put = if is_at(record.result_stamp, &record.destination)? {

@@ -93,10 +93,12 @@ impl Slot {
 
     /// Gives nothing only if it's certain that no original is there.
     pub fn moved_original(&self) -> Option<PathBuf> {
-        let original = self.original();
-        let is_known_missing =
-            matches!(is_there(&original), Ok(false)) && self.check_reachable().is_ok();
-        (!is_known_missing).then_some(original)
+        (!matches!(self.has_original(), Ok(false))).then(|| self.original())
+    }
+
+    /// Whether an original is there, even if the slot's path leads elsewhere by now.
+    pub fn has_original(&self) -> io::Result<bool> {
+        self.folder.has(ORIGINAL_NAME)
     }
 
     pub fn result(&self) -> &Path {
@@ -147,7 +149,12 @@ impl Slot {
     /// Gives nothing if neither the original nor the result had moved yet.
     pub fn read_record(&self) -> io::Result<Option<Record>> {
         let bytes = match fs::read(self.path.join(RECORD_NAME)) {
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                if self.folder.has(RECORD_NAME)? {
+                    return Err(error);
+                }
+                return Ok(None);
+            }
             other => other?,
         };
         Record::decode(&bytes, &self.root)
@@ -174,7 +181,7 @@ impl Slot {
             let _ = remove_placeholder(&path);
         }
         // Without its record, an original would never be put back.
-        if matches!(is_there(&self.original()), Ok(false)) {
+        if matches!(self.has_original(), Ok(false)) {
             let _ = fs::remove_file(self.path.join(RECORD_NAME));
         }
         let _ = fs::remove_dir(&self.path);
@@ -426,6 +433,22 @@ mod tests {
             file.as_file().set_modified(date).unwrap();
             assert_eq!(is_at(stamp, file.path()).unwrap(), is_same, "{date:?}");
         }
+    }
+
+    #[test]
+    fn a_record_and_an_original_that_are_out_of_reach_are_not_missing() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("1-0");
+        let slot = Slot::create(folder.path(), path.clone(), RESULT_NAME).unwrap();
+        assert!(slot.read_record().unwrap().is_none());
+        for name in [ORIGINAL_NAME, RECORD_NAME] {
+            fs::write(path.join(name), "whole").unwrap();
+        }
+
+        fs::rename(&path, folder.path().join("elsewhere")).unwrap();
+
+        assert!(slot.read_record().is_err());
+        assert!(slot.has_original().unwrap());
     }
 
     #[test]

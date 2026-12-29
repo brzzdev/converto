@@ -134,6 +134,7 @@ impl WorkFolder {
 
     fn create(&self, name: &str) -> io::Result<Unfinished> {
         loop {
+            self.folder.check()?;
             let number = self.files_named.fetch_add(1, Ordering::Relaxed);
             let path = self.path.join(format!("{}-{number}", process::id()));
             match Slot::create(&self.parent, path, name) {
@@ -315,8 +316,8 @@ pub enum Displaced {
         result_error: io::Error,
     },
     #[error(
-        "its folder disappeared while it was being moved out of the way ({source}). It's either \
-         still {}, or {}. Its result is {}",
+        "its folder disappeared while it was being moved ({source}). It's either {}, or {}. Its \
+         result is {}",
         original.display(),
         waiting.as_ref().map_or_else(
             || "in the Trash".to_owned(),
@@ -328,7 +329,7 @@ pub enum Displaced {
         original: PathBuf,
         result: PathBuf,
         source: io::Error,
-        /// Where it would have gone, if that wasn't up to the Trash.
+        /// Where it may be instead, if that isn't known only to the Trash.
         waiting: Option<PathBuf>,
     },
 }
@@ -462,16 +463,7 @@ fn put_back(
     file: &mut Unfinished,
 ) -> ReplaceError {
     let original = opened.path();
-    let reached = folder.check();
-    // Another program can save a new version just before the move, or overwrite it in the Trash.
-    // Only the first can happen in the work folder, and that version belongs in the place too.
-    if reached.is_ok() && matches!(removal, Removal::Trash(_)) && !opened.is_known_at(&moved) {
-        return ReplaceError::Displaced(Displaced::NotFound {
-            result,
-            trashed: moved,
-        });
-    }
-    if let Err(original_error) = reached.and_then(|()| removal.put_back(&moved, original)) {
+    if let Err(original_error) = folder.check() {
         return ReplaceError::Displaced(Displaced::NotPutBack {
             original: moved,
             original_error,
@@ -479,8 +471,17 @@ fn put_back(
             result_error,
         });
     }
+    // Another program can save a new version just before the move, or overwrite it in the Trash.
+    // Only the first can happen in the work folder, and that version belongs in the place too.
+    if matches!(removal, Removal::Trash(_)) && !opened.is_known_at(&moved) {
+        return ReplaceError::Displaced(Displaced::NotFound {
+            result,
+            trashed: moved,
+        });
+    }
+    let was_put_back = removal.put_back(&moved, original);
     let flushed = write_folder_above_to_disk(original);
-    if opened.is_known_whole(original_checksum) {
+    if was_put_back.is_ok() && opened.is_known_whole(original_checksum) {
         let is_edited = !matches!(placement.opened.is_edited(), Ok(false));
         if result != placement.destination && is_edited {
             return ReplaceError::Displaced(Displaced::ResultEdited {
@@ -490,6 +491,22 @@ fn put_back(
         }
         file.is_needed = flushed.is_err();
         return ReplaceError::ResultNotMoved(result_error);
+    }
+    if let Err(source) = folder.check() {
+        return ReplaceError::Displaced(Displaced::OutOfReach {
+            original: original.to_owned(),
+            result,
+            source,
+            waiting: Some(moved),
+        });
+    }
+    if let Err(original_error) = was_put_back {
+        return ReplaceError::Displaced(Displaced::NotPutBack {
+            original: moved,
+            original_error,
+            result,
+            result_error,
+        });
     }
     if matches!(removal, Removal::Trash(_)) && !opened.is_known_at(original) {
         return ReplaceError::Displaced(Displaced::NotFound {

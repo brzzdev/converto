@@ -35,7 +35,11 @@ pub enum Event {
     /// Sent before any file ends, and only if the target is a folder.
     FolderScanned(FoundFolder),
     /// Sent last.
-    Interrupted(Interruption),
+    Interrupted {
+        cause: Interruption,
+        /// The target can disappear after another cause has already stopped the run.
+        is_target_lost: bool,
+    },
     /// Sent before anything else, as each repair is made.
     Repaired(Repair),
     /// Sent before any file ends, if the originals take up more space than is free.
@@ -188,10 +192,17 @@ pub fn run(
             send(Event::Ended { outcome, path });
         });
     });
-    if let Some(interruption) = exec.interruption() {
-        send(Event::Interrupted(interruption));
-    }
+    exec.interruption()
+        .map(|cause| interrupted(cause, &location))
+        .map(send);
     Ok(())
+}
+
+fn interrupted(cause: Interruption, location: &Location) -> Event {
+    Event::Interrupted {
+        cause,
+        is_target_lost: cause == Interruption::TargetLost || !location.folder.is_there(),
+    }
 }
 
 /// Finds the target's folder and the one for its results. A missing file has them too if there's a

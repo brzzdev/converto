@@ -30,6 +30,7 @@ pub fn summarise(
     let mut folder = None;
     let mut ended = Vec::new();
     let mut interruption = None;
+    let mut is_target_lost = false;
     let mut not_repaired = 0;
     let mut trash_need = TrashNeed::NotNeeded;
     let mut notice = |text: &str| {
@@ -40,7 +41,13 @@ pub fn summarise(
         match event {
             Event::Ended { outcome, path } => ended.push((path, outcome)),
             Event::FolderScanned(found) => folder = Some(found),
-            Event::Interrupted(cause) => interruption = Some(cause),
+            Event::Interrupted {
+                cause,
+                is_target_lost: is_lost,
+            } => {
+                interruption = Some(cause);
+                is_target_lost = is_lost;
+            }
             Event::Repaired(repair) => {
                 not_repaired += usize::from(!repair.is_made());
                 if repair.may_need_trash() {
@@ -64,7 +71,6 @@ pub fn summarise(
             .count()
             + not_repaired,
     };
-    let is_target_lost = interruption == Some(Interruption::TargetLost);
     if is_target_lost {
         trash_need = TrashNeed::UntilDiskIsBack;
     }
@@ -638,7 +644,10 @@ The originals are still there, so nothing is freed yet.
                 },
                 path: "/Holiday/a.png".into(),
             },
-            Event::Interrupted(Interruption::TargetLost),
+            Event::Interrupted {
+                cause: Interruption::CtrlC,
+                is_target_lost: true,
+            },
         ] {
             events.send(event).unwrap();
         }

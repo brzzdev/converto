@@ -1271,6 +1271,50 @@ fn an_original_may_still_be_in_its_place_if_its_disk_went_before_it_moved() {
     assert!(summary.contains(photo.to_str().unwrap()), "{summary}");
 }
 
+/// Moves a folder away, as if its disk had gone, once an original is back in it.
+struct LosesDiskAfterPuttingBack {
+    disk: PathBuf,
+    elsewhere: PathBuf,
+    trashed: PathBuf,
+}
+
+impl Trash for LosesDiskAfterPuttingBack {
+    fn is_available(&self, _: &Path) -> bool {
+        true
+    }
+
+    fn put(&self, original: &Opened) -> io::Result<PathBuf> {
+        fs::rename(original.path(), &self.trashed)?;
+        // Its result can't go there now.
+        fs::write(original.path().with_extension("jxl"), "someone else's")?;
+        Ok(self.trashed.clone())
+    }
+
+    fn put_back(&self, trashed: &Path, original: &Path) -> io::Result<()> {
+        fs::rename(trashed, original)?;
+        fs::rename(&self.disk, &self.elsewhere)
+    }
+}
+
+#[test]
+fn an_original_may_be_in_its_place_again_if_its_disk_went_after_it_was_put_back() {
+    let folder = Folder::new();
+    let photo = folder.png(DETAILED, "Holiday/photo.png");
+    let trash = LosesDiskAfterPuttingBack {
+        disk: folder.path("Holiday"),
+        elsewhere: folder.path("Elsewhere"),
+        trashed: folder.path("trashed.png"),
+    };
+
+    let events = run_with(&Installed::default(), &trash, &photo).unwrap();
+
+    assert!(folder.path("Elsewhere/photo.png").exists());
+    let summary = summary(events);
+    for place in [&photo, &trash.trashed] {
+        assert!(summary.contains(place.to_str().unwrap()), "{summary}");
+    }
+}
+
 /// Moves a folder away just before the first repair, and puts a copy of it in its place, as the
 /// disk under it could have.
 struct LosesDiskBeforeRepair {
