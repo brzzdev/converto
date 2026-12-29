@@ -497,18 +497,22 @@ fn next_steps(
     on: &str,
 ) -> Vec<String> {
     let mut sentences = Vec::new();
-    let mut run = "Run";
-    if let Some(folder) = lost_folder {
-        if cut_short != Some(Interruption::TargetLost) {
-            let folder = folder.display();
-            sentences.push(format!("{folder} has disappeared since then."));
+    if let Some(folder) = lost_folder
+        && cut_short != Some(Interruption::TargetLost)
+    {
+        sentences.push(format!("{} has disappeared since then.", folder.display()));
+    }
+    let next = match (lost_folder, cut_short) {
+        (None, None) => return sentences,
+        (None, Some(_)) => format!("Run converto on {on}."),
+        (Some(_), None) => "If its disk was disconnected, connect it, then check that nothing is \
+                            missing."
+            .to_owned(),
+        (Some(_), Some(_)) => {
+            format!("If its disk was disconnected, connect it. Then run converto on {on}.")
         }
-        sentences.push("If its disk was disconnected, connect it.".to_owned());
-        run = "Then run";
-    }
-    if cut_short.is_some() {
-        sentences.push(format!("{run} converto on {on}."));
-    }
+    };
+    sentences.push(next);
     sentences
 }
 
@@ -946,7 +950,7 @@ Saved 2.0 kB (66%) in 2 h 3 min
 
   ✓      1  converted
 
-  /Holiday has disappeared since then. If its disk was disconnected, connect it."
+  /Holiday has disappeared since then. If its disk was disconnected, connect it, then check that nothing is missing."
         );
         assert_eq!(
             interrupted.summary(Look::Plain).join("\n"),
@@ -987,7 +991,7 @@ Saved 2.0 kB (66%) in 12 s
                 Some(Interruption::TargetLost),
                 "\
 The result is 2.0 kB smaller (66%) in 12 s
-  beach.png became “beach.jxl” beside it, which takes up 1.0 kB. /Holiday has disappeared since then. If its disk was disconnected, connect it. The original was kept, so nothing is freed yet.",
+  beach.png became “beach.jxl” beside it, which takes up 1.0 kB. /Holiday has disappeared since then. If its disk was disconnected, connect it, then check that nothing is missing. The original was kept, so nothing is freed yet.",
             ),
             (
                 dropped(1000, 1030),
