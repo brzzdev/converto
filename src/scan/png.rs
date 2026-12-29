@@ -345,7 +345,12 @@ pub fn read_details(reader: &mut (impl Read + Seek)) -> io::Result<Details> {
             if reached_pixels {
                 exif::reset_orientation(&mut chunk);
             }
-            in_own_chunk = Some(chunk);
+            // macOS passes over one that doesn't start with its byte order.
+            in_own_chunk = Some(chunk).filter(|tiff| {
+                [&b"II"[..], b"MM"]
+                    .iter()
+                    .any(|order| tiff.starts_with(order))
+            });
             continue;
         }
         let keyword = KEPT_KEYWORDS.iter().find(|it| chunk.starts_with(it));

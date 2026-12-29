@@ -837,7 +837,8 @@ fn a_png_with_unusual_exif_data_is_turned_as_macos_shows_it() {
     let from_imagemagick = png_chunk(b"zTXt", &from_imagemagick);
     let unicode = [EXIF_AS_UNICODE, &rotated_text[..]].concat();
     let unicode = png_chunk(b"iTXt", &unicode);
-    let repeated = [own_chunk(HALF_TURN), own_chunk(UPRIGHT)].concat();
+    let unusable = png_chunk(b"eXIf", &[b"Exif\0\0", &exif(UPRIGHT)[..]].concat());
+    let repeated = [unusable, own_chunk(HALF_TURN), own_chunk(UPRIGHT)].concat();
     let cut_tag = png_chunk(b"eXIf", &rotated_exif[..rotated_exif.len() - 5]);
 
     let cases = [

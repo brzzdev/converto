@@ -7,7 +7,7 @@ use super::{Orientation, extra};
 
 pub const EMPTY: &[u8] = b"<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\
     <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"/></x:xmpmeta>";
-const ORIENTATION: &str = ":Orientation";
+const ORIENTATION: &str = "tiff:Orientation";
 const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
 
 #[derive(Clone, Copy)]
@@ -148,13 +148,21 @@ impl<'a> Packet<'a> {
 
 /// Reads the rotation, which is upright if there's none. Gives nothing if it's unclear.
 pub fn orientation(xmp: &[u8]) -> Option<Orientation> {
-    let xmp = String::from_utf8_lossy(xmp).replace("</tiff:Orientation>", "");
+    const NAMESPACE: &str = "http://ns.adobe.com/tiff/1.0/";
+    let xmp = String::from_utf8_lossy(xmp);
+    let xmp = xmp.trim_end_matches('\0');
+    let is_utf_16 = xmp.contains('\0');
+    let xmp = xmp.replace('\0', "").replace("</tiff:Orientation>", "");
     let values: Vec<_> = extra::values(&xmp, ORIENTATION).collect();
-    if values.len() < xmp.matches(ORIENTATION).count() {
+    let prefixes = extra::values(&xmp, "xmlns:tiff");
+    let has_other_prefix = xmp.matches(NAMESPACE).count() > prefixes.count();
+    // Some apps can't read a rotation in these.
+    let is_unusual = (is_utf_16 || has_other_prefix) && xmp.contains("Orientation");
+    if is_unusual || values.len() < xmp.matches(ORIENTATION).count() {
         return None;
     }
     let mut found = values.into_iter().map(|value| {
-        let tag = value.parse().ok()?;
+        let tag = value.parse::<char>().ok()?.to_digit(10)?;
         Some(Orientation::from_tag(tag).unwrap_or(Orientation::UPRIGHT))
     });
     let first = found.next().unwrap_or(Some(Orientation::UPRIGHT))?;
@@ -168,7 +176,9 @@ pub fn reset_orientation(xmp: &mut [u8]) {
         if !before.ends_with(ORIENTATION.as_bytes()) {
             continue;
         }
-        if let [b'=', b'"' | b'\'', tag, b'"' | b'\'', ..] | [b'>', tag, b'<', ..] = after {
+        if let [b'=', b'"' | b'\'', tag @ b'2'..=b'8', b'"' | b'\'', ..]
+        | [b'>', tag @ b'2'..=b'8', b'<', ..] = after
+        {
             *tag = b'1';
         }
     }

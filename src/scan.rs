@@ -601,7 +601,7 @@ pub enum Extra {
     /// IPTC that can't be read, or can't be added to the XMP.
     IptcUnreadable,
     Picture,
-    /// XMP that some apps turn the picture by, in another way than the rest do.
+    /// XMP that apps can turn the picture by, in another way than its EXIF data says.
     UnclearRotation,
     Video,
 }

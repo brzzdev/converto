@@ -170,6 +170,7 @@ fn read_segments_before_scan(reader: &mut (impl BufRead + Seek)) -> io::Result<O
     let mut extra = None;
     let mut frame = None;
     let mut has_grey_profile = false;
+    let mut is_turned_by_xmp = false;
     loop {
         let marker = next_marker(reader)?;
         if marker == END_OF_IMAGE {
@@ -184,6 +185,9 @@ fn read_segments_before_scan(reader: &mut (impl BufRead + Seek)) -> io::Result<O
                 extra = extra.max(extra_in_segment(marker, &segment));
                 if let Some([_count, profile @ ..]) = segment.strip_prefix(PROFILE_PREFIX) {
                     has_grey_profile = !describes_rgb(profile);
+                }
+                if let Some(packet) = segment.strip_prefix(XMP_PREFIX) {
+                    is_turned_by_xmp |= xmp::orientation(packet) != Some(Orientation::UPRIGHT);
                 }
                 if exif.is_none() && marker == APP1 && segment.starts_with(exif::PREFIX) {
                     exif = Some(segment);
@@ -213,11 +217,7 @@ fn read_segments_before_scan(reader: &mut (impl BufRead + Seek)) -> io::Result<O
         let tiff = &exif[exif::PREFIX.len()..];
         exif::has_orientation(tiff).then(|| exif::orientation(tiff))
     });
-    let mut in_xmp = details
-        .packets
-        .iter()
-        .map(|packet| xmp::orientation(packet));
-    let is_unclear = orientation.is_none() && in_xmp.any(|it| it != Some(Orientation::UPRIGHT));
+    let is_unclear = orientation.is_none() && is_turned_by_xmp;
     let extra = extra.max(is_unclear.then_some(Extra::UnclearRotation));
     let orientation = orientation.unwrap_or(Orientation::UPRIGHT);
     Ok(
