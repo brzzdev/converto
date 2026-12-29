@@ -58,16 +58,10 @@ pub fn plan(file: ScannedFile, choices: Choices, exists: impl Fn(&Path) -> bool)
 }
 
 fn convertible_image(file: &ScannedFile, choices: Choices) -> Result<Image, SkipReason> {
-    if file.contents == Contents::Unsupported {
-        return Err(SkipReason::Unsupported);
-    }
-    if choices.images.is_none() {
-        return Err(SkipReason::ImagesLeftOut);
-    }
-    if file.extension == Extension::Unfamiliar {
-        return Err(SkipReason::UnfamiliarExtension);
-    }
     match file.contents {
+        Contents::Unsupported => Err(SkipReason::Unsupported),
+        _ if choices.images.is_none() => Err(SkipReason::ImagesLeftOut),
+        _ if file.extension == Extension::Unfamiliar => Err(SkipReason::UnfamiliarExtension),
         Contents::Damaged => Err(SkipReason::Damaged),
         Contents::Image(Image::Jpeg { ink: Ink::Cmyk, .. }) => Err(SkipReason::Cmyk),
         Contents::Image(Image::Png {
@@ -75,7 +69,6 @@ fn convertible_image(file: &ScannedFile, choices: Choices) -> Result<Image, Skip
             ..
         }) => Err(SkipReason::Animated),
         Contents::Image(image) => Ok(image),
-        Contents::Unsupported => Err(SkipReason::Unsupported),
     }
 }
 

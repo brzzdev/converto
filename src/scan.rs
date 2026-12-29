@@ -1,7 +1,7 @@
 use std::ffi::OsStr;
 use std::fs::{self, File, Metadata};
 use std::io::{self, BufReader, ErrorKind, Read, Seek};
-use std::path::{self, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use thiserror::Error;
@@ -147,7 +147,7 @@ pub fn scan(target: &Path) -> Result<ScannedFile, ScanError> {
         },
     };
 
-    let path = follow(target).map_err(unreadable)?;
+    let path = fs::canonicalize(target).map_err(unreadable)?;
     let metadata = fs::metadata(&path).map_err(unreadable)?;
     if metadata.is_dir() {
         return Err(ScanError::Folder(target.to_owned()));
@@ -166,13 +166,6 @@ pub fn scan(target: &Path) -> Result<ScannedFile, ScanError> {
 
 pub fn jpeg_reaches_end_marker(path: &Path) -> io::Result<bool> {
     jpeg::reaches_end_marker(&mut BufReader::new(File::open(path)?))
-}
-
-fn follow(target: &Path) -> io::Result<PathBuf> {
-    if fs::symlink_metadata(target)?.is_symlink() {
-        return fs::canonicalize(target);
-    }
-    path::absolute(target)
 }
 
 fn identify(path: &Path) -> io::Result<Contents> {

@@ -73,7 +73,8 @@ fn encode_and_check(
     };
     let checked = candidate.check(facts)?;
 
-    replace::put_in_place(&checked, &destination).map_err(Failure::NotPutInPlace)?;
+    replace::put_in_place(&checked, &original.path, &destination)
+        .map_err(Failure::NotPutInPlace)?;
     Ok(Outcome::Converted {
         original_size: original.stamp.size,
         result: destination,

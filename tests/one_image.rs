@@ -320,14 +320,42 @@ fn dates_permissions_and_extended_attributes_carry_over() {
 fn a_folder_that_cannot_be_written_to_stops_the_run() {
     let folder = Folder::new();
     let original = folder.png(DETAILED, "photo.png");
-    fs::set_permissions(folder.0.path(), Permissions::from_mode(0o555)).unwrap();
+    let work_folder = folder.path(".converto");
+    let stops = |locked: &Path| {
+        fs::set_permissions(locked, Permissions::from_mode(0o555)).unwrap();
+        let output = converto(&original);
+        fs::set_permissions(locked, Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(text(&output.stderr).contains(".converto"));
+        assert_eq!(text(&output.stdout), "");
+    };
+
+    stops(folder.0.path());
+    fs::create_dir(&work_folder).unwrap();
+    stops(folder.0.path());
+    stops(&work_folder);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn an_acl_that_forbids_deleting_carries_over_and_leaves_nothing_behind() {
+    const RULE: &str = "group:everyone deny delete,writeattr,writeextattr";
+    let folder = Folder::new();
+    let original = folder.png(DETAILED, "photo.png");
+    let result = folder.path("photo (converted).jxl");
+    tool("chmod", &["+a", RULE], &original);
 
     let output = converto(&original);
 
-    fs::set_permissions(folder.0.path(), Permissions::from_mode(0o755)).unwrap();
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
-    assert!(text(&output.stderr).contains(".converto"));
-    assert_eq!(text(&output.stdout), "");
+    let listing = Command::new("ls").arg("-le").arg(&result).output().unwrap();
+    // Otherwise the temporary folder couldn't be deleted either.
+    for file in [&original, &result] {
+        let _ = Command::new("chmod").arg("-N").arg(file).status();
+    }
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let listing = text(&listing.stdout);
+    assert!(listing.contains(RULE), "{listing}");
+    assert_eq!(folder.names(), ["photo (converted).jxl", "photo.png"]);
 }
 
 #[test]
@@ -384,7 +412,7 @@ impl<F: Fn(&Path) + Sync> Exec for DamagedAfterEncoding<F> {
     }
 }
 
-/// Answers `--version` with a line that a real build prints.
+/// Answers `--version` with a line in the form libjxl's `CodecConfigString` gives it.
 struct Reports(&'static str);
 
 impl Exec for Reports {

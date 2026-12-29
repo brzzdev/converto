@@ -26,8 +26,8 @@ fn skip_to_end_marker(reader: &mut (impl BufRead + Seek)) -> io::Result<()> {
 }
 
 fn read_segments_before_scan(reader: &mut (impl BufRead + Seek)) -> io::Result<Option<Image>> {
+    let mut exif = None;
     let mut frame = None;
-    let mut orientation = None;
     loop {
         let marker = next_marker(reader)?;
         if marker == END_OF_IMAGE {
@@ -42,8 +42,8 @@ fn read_segments_before_scan(reader: &mut (impl BufRead + Seek)) -> io::Result<O
                     .by_ref()
                     .take(length.unsigned_abs())
                     .read_to_end(&mut segment)?;
-                if let Some(tiff) = segment.strip_prefix(EXIF_PREFIX) {
-                    orientation = exif::orientation(tiff);
+                if exif.is_none() && segment.starts_with(EXIF_PREFIX) {
+                    exif = Some(segment);
                 }
             }
             // C4, C8, and CC share the frame headers' range but mean something else.
@@ -62,6 +62,7 @@ fn read_segments_before_scan(reader: &mut (impl BufRead + Seek)) -> io::Result<O
         }
     }
 
+    let orientation = exif.and_then(|exif| exif::orientation(&exif[EXIF_PREFIX.len()..]));
     Ok(frame.map(|(stored, components)| Image::Jpeg {
         dimensions: stored.displayed(orientation),
         ink: if components == 4 {

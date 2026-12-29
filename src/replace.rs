@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use rustix::fs::{CWD, RenameFlags, renameat_with};
+use rustix::fs::{Access, CWD, RenameFlags, access, renameat_with};
 use rustix::io::Errno;
 use thiserror::Error;
 
@@ -31,7 +31,7 @@ pub struct WorkFolder {
 impl WorkFolder {
     pub fn open(parent: &Path) -> Result<Self, WorkFolderError> {
         let path = parent.join(WORK_FOLDER_NAME);
-        match create_folder(&path) {
+        match check_writable(parent).and_then(|()| create_folder(&path)) {
             Ok(()) => Ok(Self {
                 files_named: AtomicUsize::new(0),
                 path,
@@ -81,8 +81,27 @@ impl Drop for Unfinished {
 }
 
 /// Moves a result to its destination, and fails if anything is already there.
-pub fn put_in_place(checked: &Checked, destination: &Path) -> io::Result<()> {
-    let result = checked.result();
+#[cfg(not(target_os = "macos"))]
+pub fn put_in_place(checked: &Checked, _: &Path, destination: &Path) -> io::Result<()> {
+    rename_without_overwriting(checked.result(), destination)
+}
+
+/// Moves a result to its destination, and fails if anything is already there.
+///
+/// The original's ACL is copied only after the move, because it can forbid moving or deleting.
+#[cfg(target_os = "macos")]
+pub fn put_in_place(checked: &Checked, original: &Path, destination: &Path) -> io::Result<()> {
+    use rustix::fs::CopyfileFlags;
+
+    let original = File::open(original)?;
+    let result = File::open(checked.result())?;
+    rename_without_overwriting(checked.result(), destination)?;
+    copy_with_copyfile(&original, &result, CopyfileFlags::ACL).inspect_err(|_| {
+        let _ = fs::remove_file(destination);
+    })
+}
+
+fn rename_without_overwriting(result: &Path, destination: &Path) -> io::Result<()> {
     match renameat_with(CWD, result, CWD, destination, RenameFlags::NOREPLACE) {
         Ok(()) => Ok(()),
         Err(error) if is_unsupported(error) => rename_over_placeholder(result, destination),
@@ -90,7 +109,7 @@ pub fn put_in_place(checked: &Checked, destination: &Path) -> io::Result<()> {
     }
 }
 
-/// Copies permissions, dates, and extended attributes, with ACLs and the creation date on macOS.
+/// Copies permissions, dates, and extended attributes, with the creation date on macOS.
 pub fn copy_attributes(original: &Path, result: &Path) -> io::Result<()> {
     let original = File::open(original)?;
     let result = File::options().write(true).open(result)?;
@@ -104,12 +123,16 @@ pub fn copy_attributes(original: &Path, result: &Path) -> io::Result<()> {
     result.set_times(times)
 }
 
+fn check_writable(folder: &Path) -> io::Result<()> {
+    Ok(access(folder, Access::WRITE_OK | Access::EXEC_OK)?)
+}
+
 fn create_folder(path: &Path) -> io::Result<()> {
     match DirBuilder::new().mode(PRIVATE_FOLDER).create(path) {
         Err(error)
             if error.kind() == ErrorKind::AlreadyExists && fs::symlink_metadata(path)?.is_dir() =>
         {
-            Ok(())
+            check_writable(path)
         }
         other => other,
     }
@@ -150,10 +173,18 @@ fn copy_extended_attributes(original: &File, result: &File) -> io::Result<()> {
 
 #[cfg(target_os = "macos")]
 fn copy_extended_attributes(original: &File, result: &File) -> io::Result<()> {
-    use rustix::fs::{CopyfileFlags, copyfile_state_alloc, copyfile_state_free, fcopyfile};
+    copy_with_copyfile(original, result, rustix::fs::CopyfileFlags::XATTR)
+}
+
+#[cfg(target_os = "macos")]
+fn copy_with_copyfile(
+    original: &File,
+    result: &File,
+    flags: rustix::fs::CopyfileFlags,
+) -> io::Result<()> {
+    use rustix::fs::{copyfile_state_alloc, copyfile_state_free, fcopyfile};
 
     let state = copyfile_state_alloc()?;
-    let flags = CopyfileFlags::ACL | CopyfileFlags::XATTR;
     // SAFETY: `state` was allocated above, and is freed once, after its only use.
     let (copied, freed) = unsafe {
         (
