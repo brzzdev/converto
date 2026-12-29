@@ -1293,6 +1293,20 @@ mod tests {
     }
 
     #[test]
+    fn a_run_waits_for_a_preview_to_let_go_of_a_lock_but_not_for_another_run() {
+        let folder = tempfile::tempdir().unwrap();
+        let open = || File::open(folder.path()).unwrap();
+        let preview = open();
+        preview.lock_shared().unwrap();
+
+        let run = open();
+        lock_alone(&run, || preview.unlock().unwrap()).unwrap();
+
+        let refused = lock_alone(&open(), || panic!("it waited for another run"));
+        assert!(matches!(refused, Err(TryLockError::WouldBlock)));
+    }
+
+    #[test]
     fn a_refused_move_leaves_nothing_at_its_destination() {
         let folder = tempfile::tempdir().unwrap();
         let from = folder.path().join("from");

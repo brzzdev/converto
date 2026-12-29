@@ -251,7 +251,7 @@ fn read_output(exec: &impl Exec, tool: Tool, flag: &str) -> Result<String, ToolE
     match ending {
         Err(error) if error.kind() == ErrorKind::NotFound => Err(ToolError::Missing { tool }),
         Err(error) => Err(unusable(error.to_string())),
-        Ok(Ending::Failed { errors }) => Err(unusable(errors)),
+        Ok(Ending::Failed { errors }) => Err(unusable(in_one_line(&errors))),
         Ok(Ending::Stopped) => Err(unusable("it was stopped".to_owned())),
         Ok(Ending::Finished { .. }) => Ok(String::from_utf8_lossy(&output).into_owned()),
     }

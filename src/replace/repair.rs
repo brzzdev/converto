@@ -207,9 +207,12 @@ pub fn find_left_in(folders: &[&Path]) -> Result<Vec<LeftBehind>, WorkFolderErro
         };
         let mut has_others = false;
         for entry in entries {
-            let is_slot = matches!(is_slot(&entry), Ok(true));
+            if !matches!(is_slot(&entry), Ok(true)) {
+                has_others = true;
+                continue;
+            }
             let slot = Slot::at(folder, entry);
-            if !is_slot || !slot.has_record_on_disk() {
+            if !slot.has_record_on_disk() {
                 has_others = true;
                 continue;
             }
