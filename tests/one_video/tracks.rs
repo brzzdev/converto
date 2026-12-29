@@ -504,26 +504,43 @@ fn delay_first_track(video: &Path) {
 }
 
 #[test]
-fn an_mp4_converts_with_a_text_track_that_was_never_filled() {
+fn an_mp4_converts_with_an_empty_text_track_unless_its_text_is_hidden() {
     let folder = Folder::new();
     let unused = folder.path("unused.vtt");
     fs::write(&unused, "WEBVTT\n").unwrap();
-    let clip = |name: &str, tracks: &str| {
-        let path = folder.path(name);
+    let clip = |name: &str, maps: &str| {
+        let path = folder.path(&format!("Clips/{name}.mp4"));
+        let inputs = format!(
+            "-i {} -i {}",
+            unused.display(),
+            subtitles(&folder).display()
+        );
         let format = format!("{H264} -c:s mov_text -movie_timescale 1000");
-        generate(&format!("{CLIP} {tracks} {format}"), &path);
+        generate(&format!("{CLIP} {inputs} {maps} {format}"), &path);
         path
     };
-    let unused = format!("-i {}", unused.display());
-    let delayed = clip("delayed.mp4", &format!("{unused} -map 1 -map 0"));
-    delay_first_track(&delayed);
+    clip("beside", "-map 0 -map 1 -map 2");
+    delay_first_track(&clip("delayed", "-map 1 -map 0"));
+    clip("unused", "-map 0 -map 1");
+    // The first is hidden like the one empty subtitle in the others, and the second ends before any
+    // text is shown.
+    for (name, length) in [("hidden", 0_u32), ("cut", 200)] {
+        let clip = clip(name, "-map 2 -map 0");
+        change_last_edit(&clip, 0, 12, &length.to_be_bytes());
+    }
 
-    let output = super::converto(&delayed, "h265");
+    let output = converto(&folder.path("Clips"));
 
-    assert!(
-        folder.path("delayed (converted).mp4").exists(),
-        "{output:?}"
-    );
+    for (name, converts) in [
+        ("beside", true),
+        ("cut", false),
+        ("delayed", true),
+        ("hidden", false),
+        ("unused", true),
+    ] {
+        let result = folder.path(&format!("Clips (converted)/{name}.mp4"));
+        assert_eq!(result.exists(), converts, "{name}: {output:?}");
+    }
 }
 
 #[test]

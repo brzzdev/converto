@@ -209,15 +209,30 @@ pub fn read_timeline(
     }
 
     let is_delayed = |index| timeline.spans[index].start > 0;
-    if !timeline.texts.keys().any(is_delayed) {
+    let without_texts: BTreeSet<_> = texts
+        .into_iter()
+        .filter(|index| !timeline.texts.contains_key(index))
+        .collect();
+    if without_texts.is_empty() && !timeline.texts.keys().any(is_delayed) {
         return Ok(timeline);
     }
-    // `ffmpeg` 7.1 takes the delay off the length of the last one, unless it ignores all edits.
+    // `ffmpeg` hides an empty subtitle in a track that was never filled, which loses nothing.
+    timeline
+        .hidden
+        .retain(|track, _| !without_texts.contains(track));
+    // Without its edits, a track shows any text that they hide. `ffmpeg` 7.1 also takes a delay off the
+    // length of the last subtitle otherwise.
     let mut command = command(container);
     command.args(["-ignore_editlist", "1", "-select_streams", "s"]);
     read_lines(exec, command, PACKETS, file, |line| {
-        if let Some(packet) = packet(line)
-            && let Some(&length) = text_lengths.get(&(packet.track, packet.position))
+        let Some(packet) = packet(line) else {
+            return;
+        };
+        if packet.size > EMPTY_TEXT && without_texts.contains(&packet.track) {
+            let hidden = timeline.hidden.entry(packet.track).or_default();
+            hidden.packets_before_start += 1;
+        }
+        if let Some(&length) = text_lengths.get(&(packet.track, packet.position))
             && Duration::from_micros(length.abs_diff(packet.duration)) > SUBTITLE_TOLERANCE
         {
             *timeline.without_length.entry(packet.track).or_default() += 1;
