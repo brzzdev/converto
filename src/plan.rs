@@ -548,18 +548,17 @@ enum Sign {
     Here,
     /// It has a name of an original that's only in the cloud, but another date.
     InCloud,
-    /// It has a name and the date of an original that's only in the cloud, whose extension is for
-    /// the other kind.
-    OfOtherKind,
     /// It has a name of the original, and its date.
     SameDate,
+    /// Like `SameDate`, but the name can also be another file's first choice.
+    SameDateOnly,
 }
 
 /// From the surest sign to the weakest. Every file goes by one before any goes by the next, so that
 /// a result keeps its original whatever other files come and go.
 const SIGNS: [(Sign, SkipReason); 4] = [
     (Sign::SameDate, SkipReason::AlreadyConverted),
-    (Sign::OfOtherKind, SkipReason::AlreadyConverted),
+    (Sign::SameDateOnly, SkipReason::AlreadyConverted),
     (Sign::Here, SkipReason::ResultDiffers),
     (Sign::InCloud, SkipReason::ResultDiffers),
 ];
@@ -595,32 +594,30 @@ impl<List: FnMut(&Path) -> Vec<EarlierFile>> Names<'_, List> {
         let is_download = matches!(as_what, Accepted::Download(_));
         let is_for = match sign {
             Sign::Here => !is_download,
-            Sign::InCloud | Sign::OfOtherKind => is_download,
-            Sign::SameDate => true,
+            Sign::InCloud => is_download,
+            Sign::SameDate | Sign::SameDateOnly => true,
         };
         if !is_for || matches!(self.destination, Destination::InPlace { .. }) {
             return false;
         }
-        let kind = match (sign, as_what.kind()) {
-            (Sign::OfOtherKind, Kind::Image) => Kind::Video,
-            (Sign::OfOtherKind, Kind::Video) => Kind::Image,
-            (_, kind) => kind,
-        };
+        let kind = as_what.kind();
         let folder = self.destination.folder_for(&original.path);
         let names = self.destination.names_for(&original.path);
         let first_choice = names.first().cloned();
+        let is_any_name_enough = matches!(sign, Sign::SameDateOnly);
         // The longer name says more about whose result it is, unless it's another's first choice.
         names.into_iter().rev().any(|name| {
             let taken = (folder.clone(), kind, ignoring_case(&name));
-            let is_first_choice = first_choice.as_ref() == Some(&name);
-            if !is_first_choice && self.first_choices.contains(&taken)
+            let is_anothers_choice =
+                first_choice.as_ref() != Some(&name) && self.first_choices.contains(&taken);
+            if is_anothers_choice && !is_any_name_enough
                 || !self.taken.is_free_for(original, &taken)
             {
                 return false;
             }
             let dates = self.earlier_dates(&folder, &name, kind);
             let is_its_own = match sign {
-                Sign::OfOtherKind | Sign::SameDate => dates.contains(&original.stamp.modified),
+                Sign::SameDate | Sign::SameDateOnly => dates.contains(&original.stamp.modified),
                 Sign::Here | Sign::InCloud => !dates.is_empty(),
             };
             if is_its_own {
@@ -1247,7 +1244,6 @@ mod tests {
         };
         let choices = Choices {
             cloud: Some(Cloud::Download),
-            videos: Some(VideoFormat::H265),
             ..CHOICES
         };
 
@@ -1277,11 +1273,11 @@ mod tests {
                 [("a.jxl", 1), ("a.jpg.jxl", 1)],
                 [Some(ALREADY), Some(ALREADY)],
             ),
-            // The clip turned out to be a picture before it went back to the cloud.
+            // Another file had the shorter name when the first was converted.
             (
-                [("a.jpg", IN_CLOUD, 1), ("a.mov", IN_CLOUD, 2)],
-                [("a.jxl", 2), ("other.jxl", 0)],
-                [None, Some(ALREADY)],
+                [("a.jpg", PNG, 1), ("a.jpg.png", PNG, 2)],
+                [("a.jxl", 3), ("a.jpg.jxl", 1)],
+                [Some(ALREADY), None],
             ),
         ] {
             let files = originals.map(|(name, contents, age)| {
