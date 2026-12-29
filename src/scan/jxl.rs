@@ -50,15 +50,25 @@ pub fn metadata_size(reader: &mut (impl Read + Seek)) -> io::Result<u64> {
     Ok(read_boxes(reader)?.metadata_size)
 }
 
-/// Gives nothing if the XMP is compressed.
-pub fn read_plain_xmp(reader: &mut (impl Read + Seek)) -> io::Result<Option<Vec<u8>>> {
-    let Some(place) = read_boxes(reader)?.plain_xmp else {
-        return Ok(None);
-    };
-    let mut xmp = Vec::new();
-    reader.seek(SeekFrom::Start(place.start))?;
-    reader.take(place.end - place.start).read_to_end(&mut xmp)?;
-    Ok(Some(xmp))
+/// Reads the first two packets of XMP. There should be only one. Each comes without its contents if
+/// it's compressed.
+pub fn read_xmp(reader: &mut (impl Read + Seek)) -> io::Result<Vec<Option<Vec<u8>>>> {
+    let boxes = read_boxes(reader)?;
+    let mut packets = Vec::new();
+    for place in boxes.xmp.into_iter().take(2) {
+        let Some(place) = place else {
+            packets.push(None);
+            continue;
+        };
+        let mut packet = Vec::new();
+        reader.seek(SeekFrom::Start(place.start))?;
+        reader
+            .by_ref()
+            .take(place.end - place.start)
+            .read_to_end(&mut packet)?;
+        packets.push(Some(packet));
+    }
+    Ok(packets)
 }
 
 /// Adds a box of XMP just after those that have to come first. Gives nothing if it isn't a container.
@@ -90,8 +100,8 @@ struct Boxes {
     has_gain_map: bool,
     has_restorable_jpeg: bool,
     metadata_size: u64,
-    /// Where any XMP that isn't compressed is.
-    plain_xmp: Option<ops::Range<u64>>,
+    /// Where each packet of XMP is, or nothing for one that's compressed.
+    xmp: Vec<Option<ops::Range<u64>>>,
 }
 
 fn read_boxes(reader: &mut (impl Read + Seek)) -> io::Result<Boxes> {
@@ -124,8 +134,8 @@ fn read_boxes(reader: &mut (impl Read + Seek)) -> io::Result<Boxes> {
             }
             length => start + u64::from(length),
         };
-        let is_plain_xmp = kind == *b"xml ";
-        if kind == *b"brob" {
+        let is_compressed = kind == *b"brob";
+        if is_compressed {
             // A compressed box starts with the kind it had before.
             kind = read_array(reader)?.unwrap_or(kind);
         }
@@ -136,8 +146,8 @@ fn read_boxes(reader: &mut (impl Read + Seek)) -> io::Result<Boxes> {
         if end < contents {
             break;
         }
-        if is_plain_xmp {
-            boxes.plain_xmp = Some(contents..end);
+        if kind == *b"xml " {
+            boxes.xmp.push((!is_compressed).then_some(contents..end));
         }
         match &kind {
             b"Exif" | b"xml " => boxes.metadata_size += end - contents,

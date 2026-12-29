@@ -3,7 +3,6 @@ use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use super::Failure;
-use crate::check::FailedCheck;
 use crate::cli::ImageFormat;
 use crate::exec::Exec;
 use crate::plan::Conversion;
@@ -33,10 +32,16 @@ impl Source {
     pub fn prepare(
         exec: &impl Exec,
         conversion: &Conversion,
+        xmp: Option<JpegXmp>,
         work_folder: &WorkFolder,
     ) -> Result<Self, Failure> {
         let original = &conversion.original.path;
-        let (original_xmp, added_xmp) = jpeg_xmp(conversion)?;
+        let (original_xmp, with_iptc) =
+            xmp.map_or((None, None), |xmp| (xmp.original, xmp.with_iptc.ok()));
+        let added_xmp = with_iptc.flatten().map(|contents| AddedXmp {
+            contents,
+            replaces_original: original_xmp.is_some(),
+        });
         let mut colours = None;
         let (copy, mut metadata) = match (conversion.format, conversion.image) {
             // `gif2webp` finds the metadata by itself.
@@ -173,29 +178,6 @@ fn write_each(
             Ok((kind, file))
         })
         .collect()
-}
-
-/// Gives the XMP that a JPEG has, and what it becomes if fields are added.
-fn jpeg_xmp(conversion: &Conversion) -> Result<(Option<Vec<u8>>, Option<AddedXmp>), Failure> {
-    if !matches!(conversion.image, Image::Jpeg { .. }) {
-        return Ok((None, None));
-    }
-    let JpegXmp {
-        original,
-        with_iptc,
-    } = scan::jpeg_xmp(&conversion.original.path)?;
-    let contents = match with_iptc {
-        Ok(contents) => contents,
-        // The JPEG can be restored with its IPTC as it was.
-        Err(_) if conversion.format == ImageFormat::JxlLossless => None,
-        // The plan would have skipped it.
-        Err(_) => return Err(FailedCheck::OriginalChanged.into()),
-    };
-    let added = contents.map(|contents| AddedXmp {
-        contents,
-        replaces_original: original.is_some(),
-    });
-    Ok((original, added))
 }
 
 /// A GIF or WebP can carry a profile for grey pictures, which `cjxl` refuses beside its RGB pixels

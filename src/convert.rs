@@ -11,7 +11,7 @@ use crate::exec::Exec;
 use crate::plan::{Conversion, SkipReason};
 use crate::replace::{self, Opened, Removal, ReplaceError, Trash, Unfinished, WorkFolder};
 use crate::scan::{
-    self, Compression, Contents, Dimensions, Image, MetadataKind, ScannedFile, Unread,
+    self, Compression, Contents, Dimensions, Image, JpegXmp, MetadataKind, ScannedFile, Unread,
 };
 use crate::tools::download::NotDownloaded;
 use crate::tools::{self, ToolError, ToolFailure, gif, jxl, webp};
@@ -121,11 +121,12 @@ fn encode_and_check(
         Err(unread) => return Ok(Outcome::Skipped(unread.into())),
         Ok(opened) => opened,
     };
-    if let Some(reason) = reason_out_of_sight(exec, &conversion, work_folder)? {
-        return Ok(Outcome::Skipped(reason));
-    }
+    let xmp = match read_jpeg(exec, &conversion, work_folder)? {
+        Err(reason) => return Ok(Outcome::Skipped(reason)),
+        Ok(xmp) => xmp,
+    };
     let original_checksum = removal.map(|_| opened.checksum()).transpose()?;
-    let source = Source::prepare(exec, &conversion, work_folder)?;
+    let source = Source::prepare(exec, &conversion, xmp, work_folder)?;
     let encoded = encode_smallest(exec, &conversion, &source, work_folder)?;
     // Its other files take up space that the checks may need.
     let added_xmp = source.into_added_xmp();
@@ -263,19 +264,16 @@ fn put_in_place(
     })
 }
 
-/// Finds a reason to skip an original that its header didn't show.
-fn reason_out_of_sight(
+/// Reads all of a JPEG, or of the one that a JPEG XL was repacked from. Gives its XMP, or a reason to
+/// skip the original that its header didn't show.
+fn read_jpeg(
     exec: &impl Exec,
     conversion: &Conversion,
     work_folder: &WorkFolder,
-) -> Result<Option<SkipReason>, Failure> {
+) -> Result<Result<Option<JpegXmp>, SkipReason>, Failure> {
     let original = &conversion.original.path;
-    let reason_in = |jpeg: &Path| -> io::Result<_> {
-        Ok(scan::jpeg_extra(jpeg)?
-            .and_then(|extra| SkipReason::for_extra(extra, conversion.format)))
-    };
-    match conversion.image {
-        Image::Jpeg { .. } => Ok(reason_in(original)?),
+    let (extra, xmp) = match conversion.image {
+        Image::Jpeg { .. } => (scan::jpeg_extra(original)?, scan::jpeg_xmp(original)?),
         Image::JpegXl {
             compression: Compression::RepackedJpeg,
             ..
@@ -285,20 +283,24 @@ fn reason_out_of_sight(
                 Err(ToolFailure::Failed { .. }) => {
                     // A damaged file fails here too.
                     jxl::decode(exec, original)?;
-                    Ok(Some(SkipReason::UnrestorableJpeg))
+                    return Ok(Err(SkipReason::UnrestorableJpeg));
                 }
-                Err(failure) => Err(failure.into()),
-                // Only an original that's a JPEG itself has its IPTC looked after.
-                Ok(()) => Ok(reason_in(jpeg.path())?
-                    .filter(|reason| !matches!(reason, SkipReason::IptcUnreadable))),
+                ending => ending?,
             }
+            (
+                scan::jpeg_extra(jpeg.path())?,
+                scan::repacked_jpeg_xmp(jpeg.path(), original)?,
+            )
         }
         Image::Gif { .. }
         | Image::Heic { .. }
         | Image::JpegXl { .. }
         | Image::Png { .. }
-        | Image::WebP { .. } => Ok(None),
-    }
+        | Image::WebP { .. } => return Ok(Ok(None)),
+    };
+    let extra = extra.max(xmp.with_iptc.as_ref().err().copied());
+    let reason = extra.and_then(|extra| SkipReason::for_extra(extra, conversion.format));
+    Ok(reason.map_or(Ok(Some(xmp)), Err))
 }
 
 /// Whether a result has the XMP that was made for it. An exact repack can do without, because the
