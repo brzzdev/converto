@@ -13,21 +13,18 @@ use converto::convert::{Failure, Outcome};
 use converto::exec::{Ending, Exec, Installed};
 use converto::run::{Event, RunError};
 
-use files::{DETAILED, FLAT, Folder, cut_short, text, tool};
+use files::{DETAILED, FLAT, Folder, Without, cut_short, text, tool};
 
 #[path = "support/files.rs"]
 mod files;
 
-const CHOICES: [&str; 8] = [
-    "--only",
-    "images",
-    "--images",
-    "jxl",
-    "--originals",
-    "keep",
-    "--mode",
-    "fast",
-];
+const CHOICES: [&str; 6] = ["--only", "images", "--originals", "keep", "--mode", "fast"];
+
+/// A picture with a red corner at its top left.
+const MARKED: &str = "mandelbrot=size=320x240:start_scale=0.3,drawbox=0:0:64:48:red:fill";
+
+const XMP: &[u8] = b"<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF \
+    xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"/></x:xmpmeta>";
 
 impl Folder {
     fn names(&self) -> Vec<String> {
@@ -41,21 +38,138 @@ impl Folder {
 }
 
 fn converto(target: &Path) -> Output {
+    converto_to("jxl", target)
+}
+
+fn converto_to(format: &str, target: &Path) -> Output {
     Command::new(env!("CARGO_BIN_EXE_converto"))
         .arg(target)
         .args(CHOICES)
+        .args(["--images", format])
         .output()
         .unwrap()
 }
 
-/// Reads the size from the header of a decoded PPM.
-fn displayed_size(result: &Path) -> String {
-    let decoded = result.with_extension("ppm");
-    tool("djxl", &["--quiet", result.to_str().unwrap()], &decoded);
-    let bytes = fs::read(&decoded).unwrap();
-    fs::remove_file(decoded).unwrap();
-    let size = bytes.split(|&byte| byte == b'\n').nth(1).unwrap();
-    text(size).to_owned()
+/// The pixels of a result, turned only as far as its own format says without the help of EXIF.
+struct Decoded {
+    height: usize,
+    pixels: Vec<u8>,
+    width: usize,
+}
+
+impl Decoded {
+    fn new(result: &Path) -> Self {
+        let decoded = result.with_extension("ppm");
+        let name = result.to_str().unwrap();
+        if result.extension().unwrap() == "webp" {
+            tool("dwebp", &["-quiet", name, "-ppm", "-o"], &decoded);
+        } else {
+            tool("djxl", &["--quiet", name], &decoded);
+        }
+        let bytes = fs::read(&decoded).unwrap();
+        fs::remove_file(decoded).unwrap();
+
+        let mut lines = bytes.splitn(4, |&byte| byte == b'\n');
+        assert_eq!(lines.next(), Some(&b"P6"[..]));
+        let (width, height) = text(lines.next().unwrap()).split_once(' ').unwrap();
+        assert_eq!(lines.next(), Some(&b"255"[..]));
+        Self {
+            height: height.parse().unwrap(),
+            pixels: lines.next().unwrap().to_vec(),
+            width: width.parse().unwrap(),
+        }
+    }
+
+    fn size(&self) -> (usize, usize) {
+        (self.width, self.height)
+    }
+
+    fn red_corners(&self) -> Vec<&'static str> {
+        let (right, bottom) = (self.width - 1, self.height - 1);
+        [
+            ("top left", 0, 0),
+            ("top right", right, 0),
+            ("bottom left", 0, bottom),
+            ("bottom right", right, bottom),
+        ]
+        .into_iter()
+        .filter(|&(_, column, row)| {
+            let pixel = &self.pixels[(row * self.width + column) * 3..][..3];
+            pixel[0] > 200 && pixel[1] < 60 && pixel[2] < 60
+        })
+        .map(|(corner, ..)| corner)
+        .collect()
+    }
+}
+
+/// EXIF data with a camera's make and a rotation tag.
+fn exif(orientation: u8) -> Vec<u8> {
+    let mut tiff = b"MM\0*\0\0\0\x08\0\x02\
+        \x01\x0F\0\x02\0\0\0\x04Abc\0\
+        \x01\x12\0\x03\0\0\0\x01\0?\0\0\
+        \0\0\0\0"
+        .to_vec();
+    let value = tiff.iter().position(|&byte| byte == b'?').unwrap();
+    tiff[value] = orientation;
+    tiff
+}
+
+/// Reads EXIF data, XMP, or a colour profile, by the name that `webpmux` gives it.
+fn metadata(result: &Path, kind: &str) -> Vec<u8> {
+    let folder = tempfile::tempdir().unwrap();
+    let png = folder.path().join("metadata.png");
+    let webp = folder.path().join("metadata.webp");
+    let extracted = folder.path().join("metadata");
+    if result.extension().unwrap() == "webp" {
+        fs::copy(result, &webp).unwrap();
+    } else {
+        // A JPEG XL's rotation tag means nothing until `djxl` applies it, so read what comes out.
+        tool("djxl", &["--quiet", result.to_str().unwrap()], &png);
+        let args = ["-quiet", "-metadata", "all", png.to_str().unwrap(), "-o"];
+        tool("cwebp", &args, &webp);
+    }
+    tool(
+        "webpmux",
+        &["-get", kind, webp.to_str().unwrap(), "-o"],
+        &extracted,
+    );
+    let contents = fs::read(extracted).unwrap();
+    contents
+        .strip_prefix(b"Exif\0\0")
+        .unwrap_or(&contents)
+        .to_vec()
+}
+
+fn jpeg_segment(marker: u8, contents: &[&[u8]]) -> Vec<u8> {
+    let contents = contents.concat();
+    let length = u16::try_from(contents.len() + 2).unwrap();
+    [&[0xFF, marker], &length.to_be_bytes()[..], &contents].concat()
+}
+
+/// Puts boxes in a JPEG XL container, each with its kind and contents.
+fn jxl_container(boxes: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+    let mut container = b"\0\0\0\x0CJXL \r\n\x87\n\0\0\0\x14ftypjxl \0\0\0\0jxl ".to_vec();
+    for (kind, contents) in boxes {
+        let length = u32::try_from(contents.len() + 8).unwrap();
+        container.extend([&length.to_be_bytes(), &kind[..], contents].concat());
+    }
+    container
+}
+
+/// Inserts a chunk just after a PNG's header.
+fn insert_png_chunk(png: &Path, kind: &[u8], contents: &[u8]) {
+    const END_OF_HEADER: usize = 33;
+    let checked = [kind, contents].concat();
+    let checksum = !checked.iter().fold(u32::MAX, |checksum, &byte| {
+        (0..8).fold(checksum ^ u32::from(byte), |checksum, _| {
+            (checksum >> 1) ^ (0xEDB8_8320 * (checksum & 1))
+        })
+    });
+    let length = u32::try_from(contents.len()).unwrap();
+    let chunk = [&length.to_be_bytes()[..], &checked, &checksum.to_be_bytes()].concat();
+    let mut bytes = fs::read(png).unwrap();
+    bytes.splice(END_OF_HEADER..END_OF_HEADER, chunk);
+    fs::write(png, bytes).unwrap();
 }
 
 fn insert_after_start(jpeg: &Path, segment: &[u8]) {
@@ -80,7 +194,7 @@ fn an_image_becomes_the_smaller_of_lossy_and_lossless_beside_an_untouched_origin
 
         let stem = original.file_stem().unwrap().to_str().unwrap();
         let result = folder.path(&format!("{stem} (converted).jxl"));
-        assert_eq!(displayed_size(&result), "320 240");
+        assert_eq!(Decoded::new(&result).size(), (320, 240));
         assert_eq!(fs::read(&original).unwrap(), before);
         assert!(text(&output.stdout).contains(&format!("{stem} (converted).jxl")));
         assert_eq!(text(&output.stderr), "");
@@ -117,19 +231,167 @@ fn a_jpeg_that_cannot_be_encoded_as_lossy_is_repacked_exactly() {
 }
 
 #[test]
-fn a_rotated_jpeg_converts_the_right_way_up() {
+fn a_webp_is_the_smaller_of_lossy_and_lossless() {
     let folder = Folder::new();
-    let original = folder.jpeg("2", "photo.jpg");
-    insert_after_start(
-        &original,
-        b"\xFF\xE1\x00\x22Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0",
+    for original in [
+        folder.png(DETAILED, "detailed.png"),
+        folder.png(FLAT, "flat.png"),
+    ] {
+        let output = converto_to("webp", &original);
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+
+        let encoded_size = |settings: &str| {
+            let encoded = folder.path("expected.webp");
+            let args: Vec<_> = settings
+                .split(' ')
+                .chain(["-quiet", original.to_str().unwrap(), "-o"])
+                .collect();
+            tool("cwebp", &args, &encoded);
+            fs::metadata(encoded).unwrap().len()
+        };
+        let lossy = encoded_size("-q 90 -m 6 -sharp_yuv");
+        let lossless = encoded_size("-z 6");
+        let stem = original.file_stem().unwrap().to_str().unwrap();
+        let result = folder.path(&format!("{stem} (converted).webp"));
+        assert_eq!(fs::metadata(result).unwrap().len(), lossy.min(lossless));
+    }
+}
+
+#[test]
+fn lossless_jpeg_xl_keeps_every_pixel_and_a_whole_jpeg() {
+    let folder = Folder::new();
+    let png = folder.png(DETAILED, "from-png.png");
+    let png_name = png.to_str().unwrap();
+    let pixels = folder.path("pixels.webp");
+    tool("cwebp", &["-quiet", "-z", "0", png_name, "-o"], &pixels);
+    let pixels = Decoded::new(&pixels).pixels;
+    let webp = folder.path("from-webp.webp");
+    tool("cwebp", &["-quiet", "-z", "0", png_name, "-o"], &webp);
+    let jpeg = folder.jpeg("2", "from-jpeg.jpg");
+
+    for original in [&png, &webp, &jpeg] {
+        let output = converto_to("jxl-lossless", original);
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+    }
+
+    for result in ["from-png (converted).jxl", "from-webp (converted).jxl"] {
+        assert!(Decoded::new(&folder.path(result)).pixels == pixels);
+    }
+    let restored = folder.path("restored.jpg");
+    let result = folder.path("from-jpeg (converted).jxl");
+    tool("djxl", &["--quiet", result.to_str().unwrap()], &restored);
+    assert_eq!(fs::read(restored).unwrap(), fs::read(jpeg).unwrap());
+}
+
+#[test]
+fn every_route_keeps_metadata_and_turns_a_rotated_picture_upright() {
+    const QUARTER_TURN: u8 = 6;
+
+    let folder = Folder::new();
+    let path = |name: &str| folder.path(name).to_str().unwrap().to_owned();
+
+    let ppm = folder.generate(MARKED, &["-frames:v", "1"], "picture.ppm");
+    let wide_gamut = folder.path("wide-gamut.jxl");
+    let args = ["--quiet", "-d", "0", "-x", "color_space=DisplayP3"];
+    tool(
+        "cjxl",
+        &[&args[..], &[ppm.to_str().unwrap()]].concat(),
+        &wide_gamut,
+    );
+    let png = folder.path("png.png");
+    let profile = folder.path("profile.icc");
+    let icc_out = format!("--icc_out={}", profile.display());
+    tool(
+        "djxl",
+        &["--quiet", &icc_out, wide_gamut.to_str().unwrap()],
+        &png,
+    );
+    let profile = fs::read(profile).unwrap();
+    insert_png_chunk(&png, b"eXIf", &exif(QUARTER_TURN));
+    let itxt = [b"XML:com.adobe.xmp\0\0\0\0\0", XMP].concat();
+    insert_png_chunk(&png, b"iTXt", &itxt);
+
+    let jpeg = folder.generate(
+        MARKED,
+        &["-frames:v", "1", "-q:v", "2", "-update", "1"],
+        "jpeg.jpg",
+    );
+    for segment in [
+        jpeg_segment(0xE2, &[b"ICC_PROFILE\0\x01\x01", &profile]),
+        jpeg_segment(0xE1, &[b"http://ns.adobe.com/xap/1.0/\0", XMP]),
+        jpeg_segment(0xE1, &[b"Exif\0\0", &exif(QUARTER_TURN)]),
+    ] {
+        insert_after_start(&jpeg, &segment);
+    }
+    let args = [
+        "-quiet",
+        "-z",
+        "0",
+        "-metadata",
+        "all",
+        &path("jpeg.jpg"),
+        "-o",
+    ];
+    tool("cwebp", &args, &folder.path("webp.webp"));
+    tool(
+        "cjxl",
+        &["--quiet", &path("jpeg.jpg")],
+        &folder.path("jxl.jxl"),
     );
 
-    let output = converto(&original);
+    for (original, format) in [
+        ("jpeg.jpg", "jxl"),
+        ("jpeg.jpg", "jxl-lossless"),
+        ("jpeg.jpg", "webp"),
+        ("jxl.jxl", "jxl"),
+        ("jxl.jxl", "webp"),
+        ("png.png", "jxl"),
+        ("png.png", "jxl-lossless"),
+        ("png.png", "webp"),
+        ("webp.webp", "jxl"),
+        ("webp.webp", "jxl-lossless"),
+        ("webp.webp", "webp"),
+    ] {
+        let route = format!("{original} to {format}");
+        let output = converto_to(format, &folder.path(original));
+        assert_eq!(output.status.code(), Some(0), "{route}: {output:?}");
+        let stem = original.split('.').next().unwrap();
+        let extension = format.trim_end_matches("-lossless");
+        let result = folder.path(&format!("{stem} (converted).{extension}"));
+        assert!(result.exists(), "{route}: {output:?}");
 
-    assert_eq!(output.status.code(), Some(0), "{output:?}");
-    let result = folder.path("photo (converted).jxl");
-    assert_eq!(displayed_size(&result), "240 320");
+        let decoded = Decoded::new(&result);
+        assert_eq!(decoded.size(), (240, 320), "{route}");
+        assert_eq!(decoded.red_corners(), ["top right"], "{route}");
+        assert_eq!(metadata(&result, "exif"), exif(1), "{route}");
+        assert_eq!(metadata(&result, "icc"), profile, "{route}");
+        assert_eq!(metadata(&result, "xmp"), XMP, "{route}");
+        fs::remove_file(result).unwrap();
+    }
+}
+
+#[test]
+fn every_rotation_tag_is_applied_to_the_pixels_of_a_webp() {
+    let folder = Folder::new();
+    for (tag, corner, size) in [
+        (2, "top right", (320, 240)),
+        (3, "bottom right", (320, 240)),
+        (4, "bottom left", (320, 240)),
+        (5, "top left", (240, 320)),
+        (6, "top right", (240, 320)),
+        (7, "bottom right", (240, 320)),
+        (8, "bottom left", (240, 320)),
+    ] {
+        let original = folder.png(MARKED, &format!("{tag}.png"));
+        insert_png_chunk(&original, b"eXIf", &exif(tag));
+
+        let output = converto_to("webp", &original);
+
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let decoded = Decoded::new(&folder.path(&format!("{tag} (converted).webp")));
+        assert_eq!(decoded.red_corners(), [corner], "tag {tag}");
+        assert_eq!(decoded.size(), size, "tag {tag}");
+    }
 }
 
 #[test]
@@ -177,10 +439,23 @@ fn files_that_cannot_be_converted_are_skipped_with_a_reason() {
         .unwrap();
     bytes[frame + 9] = 4;
     fs::write(&cmyk, bytes).unwrap();
+    // A length of 1 means that a longer one follows, and this one would wrap round to the start.
+    let mut endless = jxl_container(&[]);
+    let back_to_the_start = (endless.len() as u64).wrapping_neg();
+    endless.extend(
+        [
+            &[0, 0, 0, 1],
+            &b"free"[..],
+            &back_to_the_start.to_be_bytes(),
+        ]
+        .concat(),
+    );
+    fs::write(folder.path("endless.jxl"), endless).unwrap();
     let names = folder.names();
 
     for (name, reason) in [
         ("animated.png", "animated"),
+        ("endless.jxl", "damaged"),
         ("linked.jpg", "hard link"),
         ("notes.txt", "kind of file"),
         ("photo.bak", "extension"),
@@ -193,6 +468,66 @@ fn files_that_cannot_be_converted_are_skipped_with_a_reason() {
         assert!(summary.contains(reason), "{summary}");
     }
     assert_eq!(folder.names(), names);
+}
+
+#[test]
+fn files_that_suit_only_some_formats_are_skipped_for_the_others() {
+    let folder = Folder::new();
+    let png = folder.png(DETAILED, "picture.png");
+    let png = png.to_str().unwrap();
+    let clip = "testsrc2=duration=1:rate=5:size=64x64";
+    let gif = folder.generate(clip, &[], "clip.gif");
+    let gif = gif.to_str().unwrap();
+    let wide = folder.generate("color=size=16384x8", &["-frames:v", "1"], "wide.png");
+    let widest = folder.generate("color=size=16383x8", &["-frames:v", "1"], "widest.png");
+    for (name, tool_name, args) in [
+        (
+            "animated.jxl",
+            "cjxl",
+            &["--quiet", "--container=0", gif][..],
+        ),
+        ("animated.webp", "gif2webp", &["-quiet", gif, "-o"]),
+        ("lossless.jxl", "cjxl", &["--quiet", "-d", "0", png]),
+        ("lossy.jxl", "cjxl", &["--quiet", "-d", "1", png]),
+        ("lossy.webp", "cwebp", &["-quiet", png, "-o"]),
+    ] {
+        tool(tool_name, args, &folder.path(name));
+    }
+    let animated = fs::read(folder.path("animated.jxl")).unwrap();
+    let (start, rest) = animated.split_at(3);
+    let parts = [
+        (b"jxlp", &[&[0, 0, 0, 0], start].concat()[..]),
+        (b"jxlp", &[&[0x80, 0, 0, 1], rest].concat()),
+    ];
+    fs::write(folder.path("animated in parts.jxl"), jxl_container(&parts)).unwrap();
+    let names = folder.names();
+
+    for (name, format, reason) in [
+        ("animated in parts.jxl", "webp", "animated"),
+        ("animated.jxl", "jxl", "animated"),
+        ("animated.jxl", "webp", "animated"),
+        ("animated.webp", "jxl", "animated"),
+        ("animated.webp", "webp", "animated"),
+        ("lossless.jxl", "jxl-lossless", "already a JPEG XL"),
+        ("lossy.jxl", "jxl", "efficient lossy format"),
+        ("lossy.jxl", "webp", "efficient lossy format"),
+        ("lossy.webp", "jxl", "efficient lossy format"),
+        ("lossy.webp", "webp", "efficient lossy format"),
+        ("wide.png", "webp", "16,383 pixels"),
+    ] {
+        let output = converto_to(format, &folder.path(name));
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let summary = text(&output.stdout);
+        assert!(summary.contains("skipped"), "{name} to {format}: {summary}");
+        assert!(summary.contains(reason), "{name} to {format}: {summary}");
+    }
+    assert_eq!(folder.names(), names);
+
+    for (original, format) in [(widest, "webp"), (wide, "jxl")] {
+        let output = converto_to(format, &original);
+        let summary = text(&output.stdout);
+        assert!(!summary.contains("skipped"), "{format}: {summary}");
+    }
 }
 
 #[test]
@@ -388,7 +723,7 @@ fn a_target_that_does_not_exist_is_a_mistake_in_the_command() {
     assert!(text(&output.stderr).contains("no-such-file.png doesn't exist"));
 }
 
-/// Runs the real tools, then does some damage after `cjxl` has written its result.
+/// Runs the real tools, then does some damage after an encoder has written its result.
 struct DamagedAfterEncoding<F>(F);
 
 impl<F: Fn(&Path) + Sync> Exec for DamagedAfterEncoding<F> {
@@ -400,7 +735,11 @@ impl<F: Fn(&Path) + Sync> Exec for DamagedAfterEncoding<F> {
                 path.parent()
                     .is_some_and(|folder| folder.ends_with(".converto"))
             })
-            .filter(|_| command.get_program() == "cjxl");
+            .filter(|_| {
+                ["cjxl", "cwebp"]
+                    .iter()
+                    .any(|tool| command.get_program() == *tool)
+            });
         let ending = Installed.run(command, on_output)?;
         if let Some(result) = result {
             self.0(&result);
@@ -409,12 +748,15 @@ impl<F: Fn(&Path) + Sync> Exec for DamagedAfterEncoding<F> {
     }
 }
 
-/// Answers `--version` with a line in the form libjxl's `CodecConfigString` gives it.
+/// Answers a question about a tool's version with what a real build prints.
 struct Reports(&'static str);
 
 impl Exec for Reports {
     fn run(&self, command: Command, on_output: &mut dyn FnMut(&[u8])) -> io::Result<Ending> {
-        if command.get_args().any(|arg| arg == "--version") {
+        if command
+            .get_args()
+            .any(|arg| arg == "--version" || arg == "-version")
+        {
             on_output(self.0.as_bytes());
             return Ok(Ending::Finished);
         }
@@ -422,16 +764,12 @@ impl Exec for Reports {
     }
 }
 
-struct NothingInstalled;
-
-impl Exec for NothingInstalled {
-    fn run(&self, _: Command, _: &mut dyn FnMut(&[u8])) -> io::Result<Ending> {
-        Err(io::ErrorKind::NotFound.into())
-    }
+fn run_with(exec: &impl Exec, original: &Path) -> Result<Outcome, RunError> {
+    run_to("jxl", exec, original)
 }
 
-fn run_with(exec: &impl Exec, original: &Path) -> Result<Outcome, RunError> {
-    let args = ["converto", original.to_str().unwrap()];
+fn run_to(format: &str, exec: &impl Exec, original: &Path) -> Result<Outcome, RunError> {
+    let args = ["converto", original.to_str().unwrap(), "--images", format];
     let cli = Cli::try_parse_from(args.into_iter().chain(CHOICES)).unwrap();
     let (events, received) = mpsc::channel();
     converto::run::run(exec, &cli.target, None, cli.choices().unwrap(), &events)?;
@@ -446,16 +784,18 @@ fn a_result_cut_short_by_a_tool_that_reports_success_fails() {
     let folder = Folder::new();
     let original = folder.png(DETAILED, "photo.png");
 
-    let outcome = run_with(&DamagedAfterEncoding(cut_short), &original).unwrap();
+    for format in ["jxl", "webp"] {
+        let outcome = run_to(format, &DamagedAfterEncoding(cut_short), &original).unwrap();
 
-    assert!(
-        matches!(
-            outcome,
-            Outcome::Failed(Failure::Check(FailedCheck::Unreadable(_)))
-        ),
-        "{outcome:?}"
-    );
-    assert_eq!(folder.names(), ["photo.png"]);
+        assert!(
+            matches!(
+                outcome,
+                Outcome::Failed(Failure::Check(FailedCheck::Unreadable(_)))
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(folder.names(), ["photo.png"]);
+    }
 }
 
 #[test]
@@ -501,22 +841,52 @@ fn a_file_that_takes_the_results_name_is_not_overwritten() {
 }
 
 #[test]
-fn a_missing_or_outdated_tool_stops_the_run() {
+fn a_missing_tool_that_the_format_or_the_original_needs_stops_the_run() {
+    let folder = Folder::new();
+    let png = folder.png(DETAILED, "photo.png");
+    let name = png.to_str().unwrap();
+    let webp = folder.path("photo.webp");
+    tool("cwebp", &["-quiet", "-z", "0", name, "-o"], &webp);
+    let jxl = folder.path("photo.jxl");
+    tool("cjxl", &["--quiet", "-d", "0", "-e", "1", name], &jxl);
+    let names = folder.names();
+
+    for (original, format, tool) in [
+        (&png, "jxl", "cjxl"),
+        (&png, "jxl-lossless", "djxl"),
+        (&png, "webp", "cwebp"),
+        (&png, "webp", "webpmux"),
+        (&webp, "jxl", "dwebp"),
+        (&jxl, "webp", "djxl"),
+    ] {
+        let error = run_to(format, &Without(tool), original).unwrap_err();
+        assert!(matches!(error, RunError::Tool(_)), "{error}");
+        let message = error.to_string();
+        assert!(
+            message.contains(&format!("`{tool}` isn't installed")),
+            "{message}"
+        );
+    }
+    assert_eq!(folder.names(), names);
+}
+
+#[test]
+fn an_outdated_tool_stops_the_run() {
     let folder = Folder::new();
     let original = folder.png(DETAILED, "photo.png");
 
-    let missing = run_with(&NothingInstalled, &original).unwrap_err();
-    let outdated = Reports("cjxl v0.7.0 [AVX2,SSE4,SSSE3,SSE2]\n");
-    let outdated = run_with(&outdated, &original).unwrap_err();
-
-    assert!(matches!(missing, RunError::Tool(_)), "{missing}");
-    assert!(missing.to_string().contains("isn't installed"));
-    assert!(matches!(outdated, RunError::Tool(_)), "{outdated}");
-    let message = outdated.to_string();
-    assert!(
-        message.contains("0.7") && message.contains("0.11"),
-        "{message}"
-    );
+    for (format, reported, found, needed) in [
+        ("jxl", "cjxl v0.7.0 [AVX2,SSE4,SSSE3,SSE2]\n", "0.7", "0.11"),
+        ("webp", "1.3.0\nlibsharpyuv: 0.2.0\n", "1.3", "1.5"),
+    ] {
+        let error = run_to(format, &Reports(reported), &original).unwrap_err();
+        assert!(matches!(error, RunError::Tool(_)), "{error}");
+        let message = error.to_string();
+        assert!(
+            message.contains(found) && message.contains(needed),
+            "{message}"
+        );
+    }
     assert_eq!(folder.names(), ["photo.png"]);
 }
 

@@ -1,16 +1,16 @@
+use std::ffi::OsString;
 use std::path::Path;
 use std::process::Command;
 
+use super::pam::Measure;
 use super::{Tool, ToolFailure, run};
+use crate::cli::ImageFormat;
 use crate::exec::Exec;
-use crate::scan::{Dimensions, Image};
+use crate::scan::{Dimensions, Image, MetadataKind};
 
 pub const TOOLS: [Tool; 2] = [Tool::Cjxl, Tool::Djxl];
 
 const THREADS: &str = "--num_threads=2";
-
-/// Longer than any PAM header `djxl` writes.
-const LONGEST_PAM_HEADER: usize = 256;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Encoding {
@@ -22,10 +22,12 @@ pub enum Encoding {
 
 impl Encoding {
     #[must_use]
-    pub const fn candidates(image: &Image) -> [Self; 2] {
-        match image {
-            Image::Jpeg { .. } => [Self::LossyFromJpeg, Self::ExactRepack],
-            Image::Png { .. } => [Self::Lossy, Self::Lossless],
+    pub const fn candidates(image: &Image, format: ImageFormat) -> &'static [Self] {
+        match (image, format) {
+            (Image::Jpeg { .. }, ImageFormat::JxlLossless) => &[Self::ExactRepack],
+            (Image::Jpeg { .. }, _) => &[Self::LossyFromJpeg, Self::ExactRepack],
+            (_, ImageFormat::JxlLossless) => &[Self::Lossless],
+            _ => &[Self::Lossy, Self::Lossless],
         }
     }
 
@@ -45,17 +47,31 @@ impl Encoding {
     }
 }
 
-pub fn encode(
+/// Encodes a JPEG or PNG file, adding the metadata that `cjxl` wouldn't find in it.
+pub fn encode<'a>(
     exec: &impl Exec,
     encoding: Encoding,
-    original: &Path,
+    source: &Path,
+    metadata: impl IntoIterator<Item = (MetadataKind, &'a Path)>,
     result: &Path,
 ) -> Result<(), ToolFailure> {
     let mut command = Command::new(Tool::Cjxl.command());
     command
-        .args([original, result])
+        .args([source, result])
         .args(encoding.flags())
         .args([THREADS, "--quiet"]);
+    // An exact repack keeps everything already, and couldn't be undone if anything were added.
+    if encoding != Encoding::ExactRepack {
+        for (kind, contents) in metadata {
+            let mut hint = OsString::from(match kind {
+                MetadataKind::ColourProfile => "icc_pathname=",
+                MetadataKind::Exif => "exif=",
+                MetadataKind::Xmp => "xmp=",
+            });
+            hint.push(contents);
+            command.arg("-x").arg(hint);
+        }
+    }
     run(exec, Tool::Cjxl, command, &mut |_| {})
 }
 
@@ -65,50 +81,16 @@ pub fn decode(exec: &impl Exec, result: &Path) -> Result<Option<Dimensions>, Too
     command
         .arg(result)
         .args(["-", "--output_format", "pam", THREADS, "--quiet"]);
-
-    let mut start = Vec::new();
-    let mut length = 0;
-    run(exec, Tool::Djxl, command, &mut |bytes| {
-        let wanted = LONGEST_PAM_HEADER.saturating_sub(start.len());
-        start.extend_from_slice(&bytes[..wanted.min(bytes.len())]);
-        length += bytes.len() as u64;
-    })?;
-
-    Ok(PamHeader::parse(&start)
-        .filter(|header| header.file_length() == length)
-        .map(|header| header.dimensions))
+    let mut measure = Measure::default();
+    run(exec, Tool::Djxl, command, &mut |bytes| measure.add(bytes))?;
+    Ok(measure.dimensions())
 }
 
-struct PamHeader {
-    bytes_per_pixel: u64,
-    dimensions: Dimensions,
-    length: usize,
-}
-
-impl PamHeader {
-    fn parse(start: &[u8]) -> Option<Self> {
-        const END: &[u8] = b"ENDHDR\n";
-        let length = start.windows(END.len()).position(|bytes| bytes == END)? + END.len();
-        let text = str::from_utf8(&start[..length]).ok()?;
-        let value = |name: &str| {
-            text.lines()
-                .find_map(|line| line.strip_prefix(name)?.trim().parse::<u32>().ok())
-        };
-
-        let bytes_per_sample = if value("MAXVAL")? > 255 { 2 } else { 1 };
-        Some(Self {
-            bytes_per_pixel: u64::from(value("DEPTH")?) * bytes_per_sample,
-            dimensions: Dimensions {
-                height: value("HEIGHT")?,
-                width: value("WIDTH")?,
-            },
-            length,
-        })
-    }
-
-    fn file_length(&self) -> u64 {
-        let Dimensions { height, width } = self.dimensions;
-        let pixels = u64::from(height) * u64::from(width);
-        self.length as u64 + pixels * self.bytes_per_pixel
-    }
+/// Decodes to an upright PNG, with its metadata.
+pub fn decode_to_png(exec: &impl Exec, source: &Path, png: &Path) -> Result<(), ToolFailure> {
+    let mut command = Command::new(Tool::Djxl.command());
+    command
+        .args([source, png])
+        .args(["--output_format", "png", THREADS, "--quiet"]);
+    run(exec, Tool::Djxl, command, &mut |_| {})
 }

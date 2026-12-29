@@ -162,11 +162,6 @@ impl Cli {
             (self.cloud == Some(Cloud::Download), "--cloud download"),
             (self.cloud == Some(Cloud::Leave), "--cloud leave"),
             (self.dry_run, "--dry-run"),
-            (
-                self.images == Some(ImageFormat::JxlLossless),
-                "--images jxl-lossless",
-            ),
-            (self.images == Some(ImageFormat::Webp), "--images webp"),
             (self.mode == Some(Mode::Gentle), "--mode gentle"),
             (
                 self.originals == Some(Originals::Delete),
@@ -251,14 +246,6 @@ mod tests {
             (&format!("{complete} --cloud leave"), InvalidValue),
             (
                 "--images jxl --videos h265 --originals keep --dry-run",
-                InvalidValue,
-            ),
-            (
-                "--images webp --videos h265 --originals keep --mode fast",
-                InvalidValue,
-            ),
-            (
-                "--images jxl-lossless --videos h265 --originals keep --mode fast",
                 InvalidValue,
             ),
             (

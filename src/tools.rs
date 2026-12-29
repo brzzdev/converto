@@ -1,12 +1,18 @@
 use std::fmt::{self, Display, Formatter};
 use std::io::{self, ErrorKind};
+use std::path::Path;
 use std::process::Command;
 
 use thiserror::Error;
 
+use crate::cli::ImageFormat;
 use crate::exec::{Ending, Exec};
+use crate::plan::Conversion;
+use crate::scan::{Dimensions, Image};
 
 pub mod jxl;
+mod pam;
+pub mod webp;
 
 #[cfg(not(target_os = "macos"))]
 const INSTALLING: &str = "https://github.com/brzzdev/converto#installing";
@@ -14,14 +20,20 @@ const INSTALLING: &str = "https://github.com/brzzdev/converto#installing";
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Tool {
     Cjxl,
+    Cwebp,
     Djxl,
+    Dwebp,
+    Webpmux,
 }
 
 impl Tool {
     const fn command(self) -> &'static str {
         match self {
             Self::Cjxl => "cjxl",
+            Self::Cwebp => "cwebp",
             Self::Djxl => "djxl",
+            Self::Dwebp => "dwebp",
+            Self::Webpmux => "webpmux",
         }
     }
 
@@ -29,6 +41,7 @@ impl Tool {
     const fn formula(self) -> &'static str {
         match self {
             Self::Cjxl | Self::Djxl => "jpeg-xl",
+            Self::Cwebp | Self::Dwebp | Self::Webpmux => "webp",
         }
     }
 
@@ -58,6 +71,14 @@ impl Tool {
                 major: 0,
                 minor: 11,
             },
+            Self::Cwebp | Self::Dwebp | Self::Webpmux => Version { major: 1, minor: 5 },
+        }
+    }
+
+    const fn version_flag(self) -> &'static str {
+        match self {
+            Self::Cjxl | Self::Djxl => "--version",
+            Self::Cwebp | Self::Dwebp | Self::Webpmux => "-version",
         }
     }
 }
@@ -113,11 +134,37 @@ pub enum ToolFailure {
     NotRun { source: io::Error, tool: Tool },
 }
 
+/// The tools it takes to read every original, and to write its result and read it back.
+#[must_use]
+pub fn needed(conversions: &[Conversion]) -> Vec<Tool> {
+    let any = |is_needed: fn(&Conversion) -> bool| conversions.iter().any(is_needed);
+    let mut tools = Vec::new();
+    if any(|to| to.format != ImageFormat::Webp || matches!(to.image, Image::JpegXl { .. })) {
+        tools.extend(jxl::TOOLS);
+    }
+    if any(|to| to.format == ImageFormat::Webp || matches!(to.image, Image::WebP { .. })) {
+        tools.extend(webp::TOOLS);
+    }
+    tools
+}
+
+/// Decodes a whole result, and gives its size as displayed if every pixel came out.
+pub fn decode(
+    exec: &impl Exec,
+    format: ImageFormat,
+    result: &Path,
+) -> Result<Option<Dimensions>, ToolFailure> {
+    match format {
+        ImageFormat::Jxl | ImageFormat::JxlLossless => jxl::decode(exec, result),
+        ImageFormat::Webp => webp::decode(exec, result),
+    }
+}
+
 pub fn check_installed(exec: &impl Exec, tools: &[Tool]) -> Result<(), ToolError> {
     for &tool in tools {
         let mut output = Vec::new();
         let mut command = Command::new(tool.command());
-        command.arg("--version");
+        command.arg(tool.version_flag());
         let unusable = |reason| ToolError::Unusable { reason, tool };
 
         match exec.run(command, &mut |bytes| output.extend_from_slice(bytes)) {

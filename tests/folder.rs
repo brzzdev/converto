@@ -11,8 +11,9 @@ use clap::Parser;
 use converto::cli::Cli;
 use converto::exec::{Ending, Exec, Installed};
 use converto::replace::WorkFolder;
+use converto::run::RunError;
 
-use files::{DETAILED, FLAT, Folder, cut_short, text};
+use files::{DETAILED, FLAT, Folder, Without, cut_short, text, tool};
 
 #[cfg(target_os = "macos")]
 #[path = "support/disk.rs"]
@@ -21,6 +22,7 @@ mod disk;
 mod files;
 
 const CHOICES: &str = "--images jxl --videos h265 --originals keep --mode fast";
+const WEBP: &str = "--images webp --videos h265 --originals keep --mode fast";
 
 fn converto(target: &Path) -> Output {
     converto_with(target, &[])
@@ -34,6 +36,13 @@ fn converto_with(target: &Path, flags: &[&str]) -> Output {
         .current_dir(target)
         .output()
         .unwrap()
+}
+
+fn run_with(exec: &impl Exec, target: &Path, choices: &str) -> Result<(), RunError> {
+    let args = ["converto", target.to_str().unwrap()];
+    let cli = Cli::try_parse_from(args.into_iter().chain(choices.split(' '))).unwrap();
+    let (events, _received) = mpsc::channel();
+    converto::run::run(exec, &cli.target, None, cli.choices().unwrap(), &events)
 }
 
 fn set_mode(path: &Path, mode: u32) {
@@ -406,6 +415,31 @@ fn raw_photos_and_other_unsupported_images_are_counted_whatever_they_are_called(
     );
 }
 
+#[test]
+fn a_tool_that_only_one_original_needs_is_missed_before_anything_converts() {
+    let folder = Folder::new();
+    let beach = folder.png(DETAILED, "Holiday/beach.png");
+    let sunset = folder.path("Holiday/sunset.jxl");
+    let args = ["--quiet", "-d", "0", "-e", "1", beach.to_str().unwrap()];
+    tool("cjxl", &args, &sunset);
+    let holiday = folder.path("Holiday");
+
+    let error = run_with(&Without("djxl"), &holiday, WEBP).unwrap_err();
+
+    assert!(error.to_string().contains("`djxl` isn't installed"));
+    assert_eq!(
+        tree(folder.0.path()),
+        ["Holiday/beach.png", "Holiday/sunset.jxl"]
+    );
+
+    run_with(&Installed, &holiday, WEBP).unwrap();
+
+    assert_eq!(
+        tree(&folder.path("Holiday (converted)")),
+        ["beach.webp", "sunset.webp"]
+    );
+}
+
 /// Runs the real tools, but holds each `cjxl` back until a number of them are running.
 struct Gathering {
     changed: Condvar,
@@ -459,18 +493,8 @@ fn half_as_many_images_run_at_once_as_there_are_cores() {
         state: Mutex::default(),
     };
     let holiday = folder.path("Holiday");
-    let args = ["converto", holiday.to_str().unwrap()];
-    let cli = Cli::try_parse_from(args.into_iter().chain(CHOICES.split(' '))).unwrap();
-    let (events, _received) = mpsc::channel();
 
-    converto::run::run(
-        &gathering,
-        &cli.target,
-        None,
-        cli.choices().unwrap(),
-        &events,
-    )
-    .unwrap();
+    run_with(&gathering, &holiday, CHOICES).unwrap();
 
     assert_eq!(gathering.state.into_inner().unwrap().most, expected);
     assert_eq!(
