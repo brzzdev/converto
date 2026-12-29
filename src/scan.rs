@@ -599,6 +599,11 @@ pub fn png_marked_as_srgb(path: &Path) -> io::Result<Vec<u8>> {
     Ok(png)
 }
 
+/// Whether a photo has the identifier that Apple gives to both halves of a Live Photo.
+pub fn names_live_photo(photo: &Path) -> io::Result<bool> {
+    Ok(exif::names_live_photo(&fs::read(photo)?))
+}
+
 /// Whether a `.MOV` holds everything that it should, with no detail of this name among it. `ffprobe`
 /// doesn't mention what is missing, and misreads details that several programs have written.
 pub fn mov_lacks(path: &Path, detail: &str) -> io::Result<bool> {
@@ -643,7 +648,7 @@ fn read_file(path: PathBuf, metadata: &Metadata) -> io::Result<ScannedFile> {
     })
 }
 
-fn identify(path: &Path) -> io::Result<Contents> {
+pub fn identify(path: &Path) -> io::Result<Contents> {
     let mut reader = BufReader::new(File::open(path)?);
     let mut header = Vec::new();
     reader

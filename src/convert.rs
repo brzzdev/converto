@@ -64,14 +64,17 @@ pub enum Failure {
     Tool(#[from] ToolFailure),
 }
 
-/// Converts one original, and moves it to the Trash if there's one given.
+/// Converts one original, and moves it to the Trash if there's one given, unless there's a new reason
+/// to skip it by then.
 pub fn convert(
     exec: &impl Exec,
     conversion: Conversion,
     work_folder: &WorkFolder,
     trash: Option<&impl Trash>,
+    reason_since: impl Fn(&ScannedFile) -> Option<SkipReason>,
 ) -> Outcome {
-    encode_and_check(exec, conversion, work_folder, trash).unwrap_or_else(Outcome::Failed)
+    encode_and_check(exec, conversion, work_folder, trash, reason_since)
+        .unwrap_or_else(Outcome::Failed)
 }
 
 fn encode_and_check(
@@ -79,6 +82,7 @@ fn encode_and_check(
     conversion: Conversion,
     work_folder: &WorkFolder,
     trash: Option<&impl Trash>,
+    reason_since: impl Fn(&ScannedFile) -> Option<SkipReason>,
 ) -> Result<Outcome, Failure> {
     let opened = match open_original(&conversion.original)? {
         Err(unread) => return Ok(Outcome::Skipped(unread.into())),
@@ -133,6 +137,9 @@ fn encode_and_check(
     };
     let checked = candidate.check(facts)?;
 
+    if let Some(reason) = trash.and_then(|_| reason_since(&original)) {
+        return Ok(skipped_unless_interrupted(exec, reason));
+    }
     put_in_place(
         exec,
         trash,
@@ -170,6 +177,14 @@ fn finish_writing(
         replace::write_to_disk(result)?;
     }
     Ok(attributes_copied)
+}
+
+/// An interruption can stop the tool that was looking for the reason.
+fn skipped_unless_interrupted(exec: &impl Exec, reason: SkipReason) -> Outcome {
+    if exec.interruption().is_some() {
+        return Outcome::NotReached;
+    }
+    Outcome::Skipped(reason)
 }
 
 /// Puts a result in the place its original leaves for the Trash, or else beside or apart from it.

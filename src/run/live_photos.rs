@@ -9,7 +9,7 @@ use unicode_normalization::UnicodeNormalization;
 use super::work_together;
 use crate::exec::Exec;
 use crate::plan::SkipReason;
-use crate::scan::{self, Contents, Extension, Kind, ScannedFile, Unread};
+use crate::scan::{self, Container, Contents, Extension, Kind, ScannedFile, Unread};
 use crate::tools::live_photo::{CONTENT_IDENTIFIER, is_half};
 
 /// What `icloudpd`, which downloads from iCloud Photos, adds to the name of a HEIC's video.
@@ -31,20 +31,21 @@ pub fn find(
 ) -> BTreeMap<PathBuf, SkipReason> {
     let mut folders: HashMap<&Path, Vec<&ScannedFile>> = HashMap::new();
     for file in files {
-        let folder = file.path.parent().unwrap_or(Path::new("/"));
-        folders.entry(folder).or_default().push(file);
+        folders.entry(folder_of(file)).or_default().push(file);
     }
     let mut halves = BTreeMap::new();
     let mut pairs = Vec::new();
     for (folder, files) in folders {
-        if let Ok(listed) = list(folder) {
+        if let Ok(listed) = list(folder, |_| true) {
             pairs.extend(find_pairs(&listed, &files));
             continue;
         }
         halves.extend(
             files
                 .into_iter()
-                .filter(|file| file.contents.is_picture() || is_movie(&file.path))
+                .filter(|file| {
+                    file.contents.is_picture() || is_movie(&file.path, Some(file.contents))
+                })
                 .map(|file| (file.path.clone(), SkipReason::PossibleLivePhotoUnread)),
         );
     }
@@ -63,6 +64,33 @@ pub fn find(
     halves.into_inner().expect("adding to a map doesn't panic")
 }
 
+/// Looks again beside one file, whose other half may have arrived since.
+pub fn find_beside(exec: &impl Exec, file: &ScannedFile) -> Option<SkipReason> {
+    let name_of_file = name(&file.path);
+    let name_of_file = without_suffix(&name_of_file);
+    let shares_name = |path: &Path| without_suffix(&name(path)) == name_of_file;
+    let mut looked_at = Vec::new();
+    loop {
+        let Ok(mut listed) = list(folder_of(file), shares_name) else {
+            return Some(SkipReason::PossibleLivePhotoUnread);
+        };
+        listed.sort_unstable();
+        let reason = find_pairs(&listed, &[file])
+            .iter()
+            .filter_map(|pair| reason_to_leave_alone(exec, pair))
+            .min();
+        // An original with the same name can go to the Trash while it's being read here.
+        if reason != Some(SkipReason::PossibleLivePhotoUnread) || listed == looked_at {
+            return reason;
+        }
+        looked_at = listed;
+    }
+}
+
+fn folder_of(file: &ScannedFile) -> &Path {
+    file.path.parent().unwrap_or(Path::new("/"))
+}
+
 /// Pairs scanned files with those listed beside them. A disk can list a file in another case or form
 /// of Unicode than the target was given in, so both of its paths count.
 fn find_pairs(listed: &[PathBuf], files: &[&ScannedFile]) -> Vec<Namesakes> {
@@ -71,16 +99,19 @@ fn find_pairs(listed: &[PathBuf], files: &[&ScannedFile]) -> Vec<Namesakes> {
         .map(|file| (&file.path, file.contents))
         .collect();
     let paths: HashSet<_> = scanned.keys().copied().chain(listed).collect();
+    let (movies, others): (Vec<_>, Vec<_>) = paths
+        .into_iter()
+        .partition(|path| is_movie(path, scanned.get(path).copied()));
 
     let mut names: HashMap<_, Namesakes> = HashMap::new();
-    for &movie in paths.iter().filter(|path| is_movie(path)) {
+    for movie in movies {
         let name = name(movie);
         let name_of_photo = name.strip_suffix(ICLOUDPD_SUFFIX).map(str::to_owned);
         for name in name_of_photo.into_iter().chain([name]) {
             names.entry(name).or_default().movies.insert(movie.clone());
         }
     }
-    for &path in paths.iter().filter(|path| !is_movie(path)) {
+    for path in others {
         let Some(namesakes) = names.get_mut(&name(path)) else {
             continue;
         };
@@ -105,14 +136,24 @@ fn find_pairs(listed: &[PathBuf], files: &[&ScannedFile]) -> Vec<Namesakes> {
 /// Gives a name without its extension, in one case and form of Unicode.
 fn name(path: &Path) -> String {
     let name = path.file_stem().unwrap_or_default().to_string_lossy();
+    if name.is_ascii() {
+        return name.to_ascii_uppercase();
+    }
     // Unlike lowercase, uppercase is the same for every form of a letter, such as a Greek sigma.
     name.to_uppercase().nfc().collect()
 }
 
-fn list(folder: &Path) -> io::Result<Vec<PathBuf>> {
+fn without_suffix(name: &str) -> &str {
+    name.strip_suffix(ICLOUDPD_SUFFIX).unwrap_or(name)
+}
+
+fn list(folder: &Path, is_wanted: impl Fn(&Path) -> bool) -> io::Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     for entry in fs::read_dir(folder)? {
         let entry = entry?;
+        if !is_wanted(Path::new(&entry.file_name())) {
+            continue;
+        }
         let kind = entry.file_type()?;
         // Opening a pipe would wait for ever.
         if kind.is_file() || (kind.is_symlink() && entry.path().is_file()) {
@@ -130,11 +171,15 @@ fn is_picture(path: &Path) -> bool {
     ) && scan::is_picture(path).unwrap_or_default()
 }
 
-fn is_movie(path: &Path) -> bool {
-    path.extension()
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("mov"))
+fn is_movie(path: &Path, scanned: Option<Contents>) -> bool {
+    match scanned {
+        Some(Contents::Video(_)) => true,
+        Some(contents) if contents.is_picture() => false,
+        _ => Extension::of(path) == Extension::Common(Kind::Video),
+    }
 }
 
+/// Goes by whether either half has the identifier that Apple gives to both.
 fn reason_to_leave_alone(exec: &impl Exec, pair: &Namesakes) -> Option<SkipReason> {
     for half in pair.movies.iter().chain(&pair.photos) {
         match Unread::check(half) {
@@ -143,15 +188,33 @@ fn reason_to_leave_alone(exec: &impl Exec, pair: &Namesakes) -> Option<SkipReaso
             Err(_) => return Some(SkipReason::PossibleLivePhotoUnread),
         }
     }
+    for photo in &pair.photos {
+        match scan::names_live_photo(photo) {
+            Ok(false) => {}
+            Ok(true) => return Some(SkipReason::LivePhoto),
+            Err(_) => return Some(SkipReason::PossibleLivePhotoUnread),
+        }
+    }
     pair.movies
         .iter()
-        .filter_map(|movie| match is_half(exec, movie) {
-            Ok(Some(true)) => Some(SkipReason::LivePhoto),
-            Ok(Some(false)) if scan::mov_lacks(movie, CONTENT_IDENTIFIER).unwrap_or_default() => {
-                None
-            }
-            Ok(None) => Some(SkipReason::PossibleLivePhotoWithoutFfprobe),
-            Ok(Some(false)) | Err(_) => Some(SkipReason::PossibleLivePhotoUnread),
-        })
+        .filter_map(|movie| reason_in_movie(exec, movie))
         .min()
+}
+
+fn reason_in_movie(exec: &impl Exec, movie: &Path) -> Option<SkipReason> {
+    let container = match scan::identify(movie) {
+        Ok(Contents::Video(container)) => container,
+        Ok(_) => Container::Mp4,
+        Err(_) => return Some(SkipReason::PossibleLivePhotoUnread),
+    };
+    let lacks_identifier = || {
+        container != Container::Mp4
+            || scan::mov_lacks(movie, CONTENT_IDENTIFIER).unwrap_or_default()
+    };
+    match is_half(exec, container, movie) {
+        Ok(Some(true)) => Some(SkipReason::LivePhoto),
+        Ok(Some(false)) if lacks_identifier() => None,
+        Ok(None) => Some(SkipReason::PossibleLivePhotoWithoutFfprobe),
+        Ok(Some(false)) | Err(_) => Some(SkipReason::PossibleLivePhotoUnread),
+    }
 }

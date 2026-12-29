@@ -154,18 +154,19 @@ pub fn run(
     }
     let work_folder = WorkFolder::open(destination.folder(), destination.originals())?;
     found.into_iter().for_each(send);
+    let reason_since = |original: &ScannedFile| live_photos::find_beside(exec, original);
     thread::scope(|scope| {
         scope.spawn(|| {
             for conversion in plan.video_conversions {
                 let path = conversion.original.path.clone();
-                let convert = || convert_video(exec, conversion, &work_folder, trash);
+                let convert = || convert_video(exec, conversion, &work_folder, trash, reason_since);
                 let outcome = unless_interrupted(exec, convert);
                 send(Event::Ended { outcome, path });
             }
         });
         work_together(plan.conversions, images_at_once(cores), |conversion| {
             let path = conversion.original.path.clone();
-            let convert = || convert(exec, conversion, &work_folder, trash);
+            let convert = || convert(exec, conversion, &work_folder, trash, reason_since);
             let outcome = unless_interrupted(exec, convert);
             send(Event::Ended { outcome, path });
         });
