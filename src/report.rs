@@ -1,7 +1,7 @@
 use std::io::{self, Write};
 use std::path::Path;
 use std::sync::mpsc::Receiver;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::cli::Choices;
 use crate::convert::{Failure, Outcome};
@@ -10,6 +10,7 @@ use crate::offer::{Found, LowSpace};
 use crate::replace::{LeftBehind, Repair};
 use crate::run::{Event, FoundFolder};
 use crate::scan::{Kind, UnreadableFolder};
+use crate::terminal::Clock;
 use crate::terminal::text::printable;
 
 mod drawing;
@@ -48,7 +49,7 @@ pub fn summarise(
     let mut is_target_lost = false;
     let mut not_repaired = 0;
     let mut is_trash_needed = false;
-    let mut started = None;
+    let mut clock = None;
     let mut notice = |text: &str| {
         // Losing it is better than losing the summary.
         let _ = notices.write_all(format!("{text}\n").as_bytes());
@@ -70,7 +71,7 @@ pub fn summarise(
             }
             Event::FolderScanned(found) => folder = Some(found),
             Event::Interrupted(cause) => interruption = Some(cause),
-            Event::Planned { .. } => started = Some(Instant::now()),
+            Event::Planned { .. } => clock = Some(Clock::start()),
             Event::Progressed { .. } | Event::Started { .. } => {}
             Event::Repaired(repair) => {
                 not_repaired += usize::from(!repair.is_made());
@@ -110,7 +111,7 @@ pub fn summarise(
         interruption,
         is_trash_needed,
         lost_folder,
-        time_taken: started.map(|started| started.elapsed()),
+        time_taken: clock.map(|clock| clock.elapsed()),
     };
     for line in run.summary(look()) {
         writeln!(output, "{line}")?;

@@ -15,7 +15,7 @@ use crate::convert::Stage;
 use crate::run::Event;
 use crate::scan::Kind;
 use crate::terminal::text::{Paint, Style, fit, spinner, width, wrap};
-use crate::terminal::{LONGEST_WAIT, Region, Size, pauses};
+use crate::terminal::{Clock, LONGEST_WAIT, Region, Size};
 
 const BETWEEN_FLUSHES: Duration = Duration::from_millis(100);
 const BETWEEN_FRAMES: Duration = Duration::from_millis(100);
@@ -164,7 +164,7 @@ impl Drawing {
     }
 
     pub fn follow(&mut self, event: &Event) {
-        let now = self.clock.now();
+        let now = self.clock.elapsed();
         if let &Event::Planned { images, videos } = event {
             let painter = Painter::start(Arc::clone(&self.canvas));
             // Leaves out any time spent on questions.
@@ -192,41 +192,13 @@ impl Drawing {
     }
 
     fn draw(&mut self) {
-        let now = self.clock.now();
+        let now = self.clock.elapsed();
         if let Some((painter, progress)) = &self.started {
             let size = Size::of(&self.canvas.terminal);
             let lines = lines(progress, now, size, self.canvas.paint);
             let _ = painter.frames.try_send(Frame { lines, size });
         }
         self.next_frame = Instant::now() + BETWEEN_FRAMES;
-    }
-}
-
-/// Measures how long a run has been working, leaving out its pauses.
-struct Clock {
-    pauses: usize,
-    read_at: Instant,
-    working: Duration,
-}
-
-impl Clock {
-    fn start() -> Self {
-        Self {
-            pauses: pauses(),
-            read_at: Instant::now(),
-            working: Duration::ZERO,
-        }
-    }
-
-    fn now(&mut self) -> Duration {
-        let now = Instant::now();
-        let pauses = pauses();
-        if pauses == self.pauses {
-            self.working += now - self.read_at;
-        }
-        self.pauses = pauses;
-        self.read_at = now;
-        self.working
     }
 }
 

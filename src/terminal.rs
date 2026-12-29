@@ -7,9 +7,11 @@ use std::time::Duration;
 
 use rustix::termios::tcgetwinsize;
 
+mod clock;
 mod keyboard;
 pub mod text;
 
+pub use clock::Clock;
 pub use keyboard::{Key, Keyboard, Press, pauses, release, release_around, release_on_panic};
 
 /// How long a terminal can take to show something before converto ends without it.

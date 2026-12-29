@@ -11,6 +11,8 @@ use rustix::termios::{
     tcgetpgrp, tcsetattr,
 };
 
+use super::clock::stop_clocks_around;
+
 /// The modes to put back once keys are no longer read.
 static CHANGED_FROM: Mutex<Option<Termios>> = Mutex::new(None);
 static HAS_PANICKED: AtomicBool = AtomicBool::new(false);
@@ -154,7 +156,7 @@ pub fn release_around(pause: impl FnOnce()) {
     if let Some(before) = changed_from.take() {
         let _ = set_modes(&before);
     }
-    pause();
+    stop_clocks_around(pause);
 }
 
 /// How often converto was paused. A shell writes on the terminal each time.
