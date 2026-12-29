@@ -11,7 +11,8 @@ use crate::exec::Exec;
 use crate::plan::{Conversion, SkipReason};
 use crate::replace::{self, Opened, Removal, ReplaceError, Trash, Unfinished, WorkFolder};
 use crate::scan::{
-    self, Compression, Contents, Dimensions, Image, JpegXmp, MetadataKind, ScannedFile, Unread,
+    self, Compression, Contents, Dimensions, Image, JpegXmp, JxlReading, MetadataKind, ScannedFile,
+    Unread,
 };
 use crate::tools::download::NotDownloaded;
 use crate::tools::{self, ToolError, ToolFailure, gif, jxl, webp};
@@ -145,8 +146,14 @@ fn encode_and_check(
     };
 
     let result_checksum = replace::checksum(result)?;
-    let compared = source.compare(exec, result)?;
-    // Its other files take up space that the checks may need.
+    let compared =
+        encoded
+            .converted
+            .as_ref()
+            .unwrap_or(&source)
+            .compare(exec, result, work_folder)?;
+    // Their other files take up space that the checks may need.
+    drop(encoded.converted);
     let added_xmp = source.into_added_xmp();
     let (animations, colours, result_dimensions) = if is_gif_to_webp {
         let (animations, dimensions) =
@@ -358,7 +365,24 @@ fn read_back_from_gif(
     Ok((Some(animations), decoded))
 }
 
+/// A file that could be the result, unless another turns out smaller.
+struct Attempt {
+    /// What it was made from instead of the source, if macOS would have misread that.
+    converted: Option<Source>,
+    file: Unfinished,
+}
+
+impl Attempt {
+    const fn from_source(file: Unfinished) -> Self {
+        Self {
+            converted: None,
+            file,
+        }
+    }
+}
+
 struct Encoded {
+    converted: Option<Source>,
     file: Unfinished,
     /// Why another encoding of the same original failed, if it shouldn't have.
     other_failure: Option<Failure>,
@@ -374,8 +398,10 @@ fn encode_smallest(
     match (conversion.format, conversion.image) {
         (format, image) if conversion.is_gif_to_webp() => smallest(
             gif::Encoding::candidates(format),
-            |_| false,
-            |encoding, result| Ok(gif::encode_as_webp(exec, encoding, source.path(), result)?),
+            |encoding, file| {
+                gif::encode_as_webp(exec, encoding, source.path(), file.path())?;
+                Ok(Some(Attempt::from_source(file)))
+            },
             |file| {
                 if !image.is_animated_gif() {
                     return Ok(None);
@@ -386,47 +412,95 @@ fn encode_smallest(
         ),
         (ImageFormat::Jxl | ImageFormat::JxlLossless, _) => smallest(
             jxl::Encoding::candidates(&conversion.image, conversion.format),
-            jxl::Encoding::may_be_refused,
-            |encoding, result| {
-                jxl::encode(
-                    exec,
-                    encoding,
-                    source.path(),
-                    source.colour_space(),
-                    source.metadata(),
-                    if source.added_xmp().is_some() {
-                        jxl::MetadataStorage::Plain
-                    } else {
-                        jxl::MetadataStorage::Compressed
-                    },
-                    result,
-                )?;
-                match source.added_xmp() {
-                    Some(xmp) if encoding == jxl::Encoding::ExactRepack => {
-                        add_xmp_if_still_exact(exec, source.path(), xmp, result, work_folder)
-                    }
-                    _ => Ok(()),
-                }
-            },
+            |encoding, file| encode_as_jxl(exec, encoding, source, file, work_folder),
             |_| Ok(()),
             work_folder,
         ),
         (ImageFormat::Webp, _) => smallest(
             &webp::Encoding::CANDIDATES,
-            |_| false,
-            |encoding, result| {
-                Ok(webp::encode(
+            |encoding, file| {
+                webp::encode(
                     exec,
                     encoding,
                     source.path(),
                     source.metadata(),
-                    result,
-                )?)
+                    file.path(),
+                )?;
+                Ok(Some(Attempt::from_source(file)))
             },
             |_| Ok(()),
             work_folder,
         ),
     }
+}
+
+/// Gives nothing if `cjxl` refuses the encoding, or if macOS wouldn't show the original's colours.
+fn encode_as_jxl(
+    exec: &impl Exec,
+    encoding: jxl::Encoding,
+    source: &Source,
+    file: Unfinished,
+    work_folder: &WorkFolder,
+) -> Result<Option<Attempt>, Failure> {
+    let storage = if source.added_xmp().is_some() {
+        jxl::MetadataStorage::Plain
+    } else {
+        jxl::MetadataStorage::Compressed
+    };
+    let encode = |encoding, source: &Source, result: &Unfinished| {
+        jxl::encode(
+            exec,
+            encoding,
+            source.path(),
+            source.colour_space(),
+            source.metadata(),
+            storage,
+            result.path(),
+        )
+    };
+    match encode(encoding, source, &file) {
+        Err(_) if encoding.may_be_refused() => return Ok(None),
+        ending => ending?,
+    }
+    if let Some(xmp) = source.added_xmp()
+        && encoding == jxl::Encoding::ExactRepack
+    {
+        add_xmp_if_still_exact(exec, source.path(), xmp, file.path(), work_folder)?;
+    }
+    if !encoding.is_lossy() {
+        return Ok(Some(Attempt::from_source(file)));
+    }
+
+    let (coordinates, gamma) = match source.reading_of(file.path())? {
+        Some(JxlReading::DependsOnProfile) => {
+            let profile = source::read_profile(exec, file.path(), work_folder)?;
+            let is_black = scan::has_flat_start(&profile);
+            return Ok((!is_black).then(|| Attempt::from_source(file)));
+        }
+        Some(JxlReading::Misread { coordinates, gamma }) => (coordinates, gamma),
+        Some(JxlReading::ReadProperly) => return Ok(Some(Attempt::from_source(file))),
+        _ => return Ok(None),
+    };
+    let decodable = source.encode_for_djxl(exec, work_folder)?;
+    let profile = source::read_profile(exec, decodable.path(), work_folder)?;
+    if scan::has_lightened_curve(&profile) {
+        let is_lightened = scan::jxl_colours(file.path())?.is_some_and(|it| it.are_lightened());
+        return Ok(is_lightened.then(|| Attempt::from_source(file)));
+    }
+    let converted = source.convert_from_gamma(
+        exec,
+        gamma,
+        coordinates,
+        decodable.path(),
+        file,
+        work_folder,
+    )?;
+    let file = work_folder.create_unfinished()?;
+    encode(jxl::Encoding::Lossy, &converted, &file)?;
+    Ok(Some(Attempt {
+        converted: Some(converted),
+        file,
+    }))
 }
 
 /// Adds XMP to an exact repack of a JPEG, unless the JPEG couldn't be restored from it any more.
@@ -457,41 +531,43 @@ fn add_xmp_if_still_exact(
     Ok(())
 }
 
-/// Finds the smallest file, out of those with the same `trait_to_match` as the first.
+/// Finds the smallest file, out of those with the same `trait_to_match` as the first. At least one
+/// encoding has to give a file or a failure.
 fn smallest<E: Copy, T: PartialEq>(
     encodings: &[E],
-    may_be_refused: impl Fn(E) -> bool,
-    encode: impl Fn(E, &Path) -> Result<(), Failure>,
+    encode: impl Fn(E, Unfinished) -> Result<Option<Attempt>, Failure>,
     trait_to_match: impl Fn(&Path) -> io::Result<T>,
     work_folder: &WorkFolder,
 ) -> Result<Encoded, Failure> {
-    let mut smallest: Option<(Unfinished, u64)> = None;
+    let mut smallest: Option<(Attempt, u64)> = None;
     let mut first = None;
     let mut other_failure = None;
     for &encoding in encodings {
-        let file = work_folder.create_unfinished()?;
-        if let Err(failure) = encode(encoding, file.path()) {
-            if !may_be_refused(encoding) {
+        let attempt = match encode(encoding, work_folder.create_unfinished()?) {
+            Err(failure) => {
                 other_failure = Some(failure);
+                continue;
             }
-            continue;
-        }
-        let found = trait_to_match(file.path())?;
+            Ok(None) => continue,
+            Ok(Some(attempt)) => attempt,
+        };
+        let found = trait_to_match(attempt.file.path())?;
         if first.as_ref().is_some_and(|first| *first != found) {
             continue;
         }
         first.get_or_insert(found);
-        let size = fs::metadata(file.path())?.len();
+        let size = fs::metadata(attempt.file.path())?.len();
         if smallest.as_ref().is_none_or(|(_, other)| size < *other) {
-            smallest = Some((file, size));
+            smallest = Some((attempt, size));
         }
     }
 
-    let Some((file, size)) = smallest else {
+    let Some((Attempt { converted, file }, size)) = smallest else {
         return Err(other_failure
-            .expect("the first file matches itself, and one encoding can't be refused"));
+            .expect("the first file matches itself, and one encoding gives a file or a failure"));
     };
     Ok(Encoded {
+        converted,
         file,
         other_failure,
         size,

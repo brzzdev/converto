@@ -2,8 +2,8 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::ops;
 
 use super::{
-    Compression, Coordinates, Dimensions, Extra, Features, Image, MetadataKind, Motion,
-    NAMED_PRIMARIES, NAMED_WHITES, Orientation, Range, read_array,
+    Compression, Coordinates, DIGITAL_CINEMA_GAMMA, Dimensions, Extra, Features, Image, JxlColours,
+    JxlCurve, MetadataKind, Motion, NAMED_PRIMARIES, NAMED_WHITES, Orientation, Range, read_array,
 };
 
 const CODESTREAM_SIGNATURE: [u8; 2] = [0xFF, 0x0A];
@@ -26,6 +26,9 @@ const COLOUR_FILTER: u32 = 5;
 const FLOATING_POINT: u32 = 32;
 
 const GREY: u32 = 1;
+const DIGITAL_CINEMA_CURVE: u32 = 17;
+/// BT.709's, linear, PQ, and HLG.
+const OTHER_CURVES: [u32; 4] = [1, 8, 16, 18];
 const SRGB_CURVE: u32 = 13;
 /// As close to sRGB's curve as a gamma can be, in ten-millionths.
 const SRGB_GAMMA: u32 = 4_545_455;
@@ -43,12 +46,10 @@ pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>>
     Ok(boxes.image().map(|(image, _)| image))
 }
 
-/// Gives nothing for grey, or for another curve.
-pub fn read_coordinates_on_srgb_curve(
-    reader: &mut (impl Read + Seek),
-) -> io::Result<Option<Coordinates>> {
+/// Gives nothing for a description that converto doesn't know.
+pub fn read_colours(reader: &mut (impl Read + Seek)) -> io::Result<Option<JxlColours>> {
     let boxes = read_boxes(reader)?;
-    Ok(boxes.image().and_then(|(_, coordinates)| coordinates))
+    Ok(boxes.image().and_then(|(_, colours)| colours))
 }
 
 /// Adds up the boxes that hold metadata every result keeps.
@@ -133,7 +134,7 @@ struct Boxes {
 }
 
 impl Boxes {
-    fn image(&self) -> Option<(Image, Option<Coordinates>)> {
+    fn image(&self) -> Option<(Image, Option<JxlColours>)> {
         let header = self.codestream.strip_prefix(&CODESTREAM_SIGNATURE)?;
         Bits::new(header).image(self)
     }
@@ -212,16 +213,15 @@ struct Bits<'a> {
 
 struct Colours {
     compression: Compression,
-    /// Only on sRGB's curve.
-    coordinates: Option<Coordinates>,
+    described: Option<JxlColours>,
     features: Features,
     is_grey_with_transparency: bool,
 }
 
 /// What a file says about its colours.
 struct Description {
-    /// Only on sRGB's curve.
-    coordinates: Option<Coordinates>,
+    /// Nothing if converto doesn't know it.
+    colours: Option<JxlColours>,
     is_grey: bool,
     loses_colours_as_webp: bool,
     /// How bright they can be.
@@ -268,11 +268,11 @@ impl<'a> Bits<'a> {
         self.number(bits).map(|number| offset + number)
     }
 
-    fn image(&mut self, boxes: &Boxes) -> Option<(Image, Option<Coordinates>)> {
+    fn image(&mut self, boxes: &Boxes) -> Option<(Image, Option<JxlColours>)> {
         let stored = self.size()?;
         let mut colours = Colours {
             compression: Compression::Lossy,
-            coordinates: Some(Coordinates::SRGB),
+            described: Some(JxlColours::SRGB),
             features: Features::PLAIN,
             is_grey_with_transparency: false,
         };
@@ -297,6 +297,7 @@ impl<'a> Bits<'a> {
         // An animation's own fields come next, and nothing after them is needed.
         if motion == Motion::Animated {
             colours.compression = Compression::PossiblyLossless;
+            colours.described = None;
         } else if !all_default {
             colours = self.colours()?;
         }
@@ -314,7 +315,7 @@ impl<'a> Bits<'a> {
             is_grey_with_transparency: colours.is_grey_with_transparency,
             motion,
         };
-        Some((image, colours.coordinates))
+        Some((image, colours.described))
     }
 
     fn size(&mut self) -> Option<Dimensions> {
@@ -378,7 +379,7 @@ impl<'a> Bits<'a> {
         // Only lossy encoding turns the colours into XYB.
         let is_xyb = self.flag()?;
         let Description {
-            coordinates,
+            colours,
             is_grey,
             loses_colours_as_webp,
             range,
@@ -389,7 +390,7 @@ impl<'a> Bits<'a> {
             } else {
                 Compression::PossiblyLossless
             },
-            coordinates,
+            described: colours,
             features: Features {
                 bits_per_channel,
                 extra,
@@ -416,7 +417,7 @@ impl<'a> Bits<'a> {
         let all_default = self.flag()?;
         if all_default {
             return Some(Description {
-                coordinates: Some(Coordinates::SRGB),
+                colours: Some(JxlColours::SRGB),
                 is_grey: false,
                 loses_colours_as_webp: false,
                 range: Range::Standard,
@@ -427,23 +428,28 @@ impl<'a> Bits<'a> {
         let is_grey = space == GREY;
         if has_profile || space == XYB {
             return Some(Description {
-                coordinates: None,
+                colours: has_profile.then_some(JxlColours::Profile),
                 is_grey,
                 loses_colours_as_webp: has_profile && is_grey,
                 range: Range::Standard,
             });
         }
         let white = self.points(NAMED_WHITES)?;
-        let primaries = if is_grey {
+        let coordinates = if is_grey {
             None
         } else {
-            Some(self.points(NAMED_PRIMARIES)?)
+            let primaries = self.points(NAMED_PRIMARIES)?;
+            Some(Coordinates { primaries, white })
         };
+        let is_known =
+            white != [0; 2] && coordinates.is_none_or(|points| points.primaries != [0; 6]);
+        let described = |curve| is_known.then_some(JxlColours::Described { coordinates, curve });
         let is_gamma = self.flag()?;
         if is_gamma {
             let gamma = self.number(24)?;
             return Some(Description {
-                coordinates: None,
+                // It's stored in ten-millionths.
+                colours: described(JxlCurve::Gamma((gamma + 50) / 100)),
                 is_grey,
                 loses_colours_as_webp: gamma.abs_diff(SRGB_GAMMA) > SRGB_GAMMA / 20,
                 range: Range::Standard,
@@ -451,16 +457,20 @@ impl<'a> Bits<'a> {
         }
         let curve = self.one_of(NAMED)?;
         Some(Description {
-            coordinates: primaries
-                .filter(|_| curve == SRGB_CURVE)
-                .map(|primaries| Coordinates { primaries, white }),
+            colours: match curve {
+                DIGITAL_CINEMA_CURVE => described(JxlCurve::Gamma(DIGITAL_CINEMA_GAMMA)),
+                SRGB_CURVE => described(JxlCurve::Srgb),
+                curve if OTHER_CURVES.contains(&curve) => described(JxlCurve::Other),
+                _ => None,
+            },
             is_grey,
             loses_colours_as_webp: curve != SRGB_CURVE,
             range: Range::of_curve(curve),
         })
     }
 
-    /// Reads a white point or primary colours. An unknown name gives zeros, which match nothing real.
+    /// Reads a white point or primary colours. An unknown name or a negative coordinate gives zeros,
+    /// which match nothing real.
     fn points<const N: usize>(&mut self, named: [(u32, [u32; N]); 3]) -> Option<[u32; N]> {
         let name = self.one_of(NAMED)?;
         if name != CUSTOM {
@@ -468,17 +478,14 @@ impl<'a> Bits<'a> {
             return Some(points.map_or([0; N], |(_, points)| points));
         }
         let mut points = [0; N];
+        let mut has_negative = false;
         for point in &mut points {
             // In millionths, with the lowest bit for the sign.
             let stored = self.one_of(COORDINATE)?;
-            let is_negative = stored % 2 == 1;
-            *point = if is_negative {
-                0
-            } else {
-                (stored / 2 + 5) / 10
-            };
+            has_negative |= stored % 2 == 1;
+            *point = (stored / 2 + 5) / 10;
         }
-        Some(points)
+        Some(if has_negative { [0; N] } else { points })
     }
 
     fn extra_channel(&mut self) -> Option<ExtraChannel> {

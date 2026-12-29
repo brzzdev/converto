@@ -68,6 +68,27 @@ impl Folder {
         path
     }
 
+    /// Makes an ICC profile for colours that are named as `cjxl` does.
+    fn profile(&self, colours: &str) -> Vec<u8> {
+        let grey = colours.starts_with("Gra");
+        let format = if grey { "gray" } else { "rgb24" };
+        let white = format!("color=white:s=64x64,format={format}");
+        let white = self.generate(&white, &["-frames:v", "1", "-f", "image2"], "white.png");
+        let encoded = self.path("white.jxl");
+        let colours = format!("color_space={colours}");
+        let args = ["--quiet", "-x", &colours, white.to_str().unwrap()];
+        tool("cjxl", &args, &encoded);
+        let profile = self.path("white.icc");
+        let icc_out = format!("--icc_out={}", profile.display());
+        let args = ["--quiet", &icc_out, encoded.to_str().unwrap()];
+        tool("djxl", &args, &white);
+        let contents = fs::read(&profile).unwrap();
+        for file in [white, encoded, profile] {
+            fs::remove_file(file).unwrap();
+        }
+        contents
+    }
+
     fn names(&self) -> Vec<String> {
         let mut names: Vec<_> = fs::read_dir(self.0.path())
             .unwrap()
@@ -969,11 +990,41 @@ fn a_png_with_only_the_gamma_of_srgb_becomes_a_jpeg_xl_that_names_srgb() {
     assert_eq!(described.matches("sRGB").count(), 2, "{described}");
 }
 
+/// Writes a profile's gamma in the other way that ICC has. macOS draws dark levels lighter with the way
+/// that `cjxl` writes it.
+fn with_true_dark_levels(mut profile: Vec<u8>) -> Vec<u8> {
+    const EXPONENT_ALONE: &[u8] = b"para\0\0\0\0\0\0\0\0";
+    const ONE_LEVEL: &[u8] = b"curv\0\0\0\0\0\0\0\x01";
+    let start = profile
+        .windows(EXPONENT_ALONE.len())
+        .position(|part| part == EXPONENT_ALONE)
+        .unwrap();
+    let curve = &mut profile[start..][..16];
+    let exponent = [curve[13], curve[14], 0, 0];
+    curve.copy_from_slice(&[ONE_LEVEL, &exponent].concat());
+    profile
+}
+
+/// What macOS 27.3.1 draws for a level with a gamma of 0.5, which a profile calls 2.
+fn shown_for_gamma_of_half(level: u8) -> f64 {
+    match level {
+        8 => 3.2,
+        20 => 18.1,
+        32 => 33.9,
+        64 => 71.0,
+        128 => 137.5,
+        200 => 205.7,
+        _ => panic!("{level} wasn't measured"),
+    }
+}
+
 /// Four patches of colour from left to right, each with its own opacity, as a decoder writes them.
 struct Patches {
     channels: usize,
     largest: u16,
     name: &'static str,
+    /// How many rows at the top have noise, which makes a lossless result larger than a lossy one.
+    noisy_rows: usize,
 }
 
 impl Patches {
@@ -1002,7 +1053,13 @@ impl Patches {
             Self::SIDE
         );
         let pam = folder.path("patches.pam");
-        fs::write(&pam, [header.as_bytes(), &row.repeat(Self::SIDE)].concat()).unwrap();
+        let mut pixels = row.repeat(Self::SIDE);
+        let mut random = 1_u32;
+        for level in &mut pixels[..row.len() * self.noisy_rows] {
+            random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *level ^= random.to_be_bytes()[0] % 8;
+        }
+        fs::write(&pam, [header.as_bytes(), &pixels].concat()).unwrap();
         let png = folder.path(&format!("{}.png", self.name));
         // Not compressed, so that any result is smaller.
         let args = [
@@ -1054,15 +1111,6 @@ impl Patches {
 fn a_png_with_a_gamma_that_macos_misreads_looks_the_same_as_a_jpeg_xl() {
     const GAMMA: u32 = 50_000;
     const QUARTER_TURN: u8 = 6;
-    /// What macOS 27.3.1 draws for the levels of a PNG with that gamma.
-    const SHOWN: [(u8, f64); 6] = [
-        (8, 3.2),
-        (20, 18.1),
-        (32, 33.9),
-        (64, 71.0),
-        (128, 137.5),
-        (200, 205.7),
-    ];
 
     let folder = Folder::new();
     let gamma = GAMMA.to_be_bytes();
@@ -1090,6 +1138,7 @@ fn a_png_with_a_gamma_that_macos_misreads_looks_the_same_as_a_jpeg_xl() {
             channels,
             largest,
             name,
+            noisy_rows: 0,
         };
         let mut chunks = vec![
             (&b"eXIf"[..], &exif_data[..]),
@@ -1139,10 +1188,202 @@ fn a_png_with_a_gamma_that_macos_misreads_looks_the_same_as_a_jpeg_xl() {
             }
             for (channel, level) in levels.iter().take(3).enumerate() {
                 let original = Patches::COLOURS[number][if channels < 3 { 0 } else { channel }];
-                let (_, shown) = SHOWN.iter().find(|(level, _)| *level == original).unwrap();
+                let shown = shown_for_gamma_of_half(original);
                 assert!((level - shown).abs() <= 1.0, "{name}: {number} {levels:?}");
             }
         }
+    }
+}
+
+/// Makes a photo in every format with a gamma of 0.5 in its profile, turned by a tag.
+fn write_photos_with_gamma(folder: &Folder) {
+    const QUARTER_TURN: u8 = 6;
+
+    let exif_data = exif(QUARTER_TURN);
+    let path = |name: &str| folder.path(name).to_str().unwrap().to_owned();
+    let [grey, monitor, wide] = [
+        "Gra_D65_Rel_g0.5",
+        "RGB_D65_0.655;0.332;0.29;0.62;0.149;0.055_Rel_g0.5",
+        "RGB_D65_DCI_Rel_g0.5",
+    ]
+    .map(|colours| with_true_dark_levels(folder.profile(colours)));
+    let itxt = [b"XML:com.adobe.xmp\0\0\0\0\0", XMP].concat();
+    for (name, channels, largest, profile) in [
+        ("deep", 3, u16::MAX, &wide),
+        ("grey", 1, 255, &grey),
+        ("monitor", 3, 255, &monitor),
+        ("png", 3, 255, &wide),
+        ("see-through", 4, 255, &wide),
+    ] {
+        let patches = Patches {
+            channels,
+            largest,
+            name,
+            noisy_rows: if channels == 4 { 8 } else { 0 },
+        };
+        let chunks = [
+            (&b"eXIf"[..], &exif_data[..]),
+            (b"iCCP", &png_profile(profile)),
+            (b"iTXt", &itxt),
+        ];
+        patches.png(folder, &chunks);
+    }
+    let bare = Patches {
+        channels: 3,
+        largest: 255,
+        name: "bare",
+        noisy_rows: 0,
+    };
+    let bare = bare.png(folder, &[]);
+    let jpeg = folder.path("jpeg.jpg");
+    let args = [
+        "-v",
+        "error",
+        "-i",
+        bare.to_str().unwrap(),
+        "-q:v",
+        "1",
+        "-update",
+        "1",
+    ];
+    tool("ffmpeg", &args, &jpeg);
+    for segment in [
+        jpeg_segment(0xE2, &[b"ICC_PROFILE\0\x01\x01", &wide]),
+        jpeg_segment(0xE1, &[b"http://ns.adobe.com/xap/1.0/\0", XMP]),
+        jpeg_segment(0xE1, &[b"Exif\0\0", &exif_data]),
+    ] {
+        insert_after_start(&jpeg, &segment);
+    }
+    folder.heic(&[], &[&jpeg], "heic.heic");
+    let args = [
+        "-quiet",
+        "-z",
+        "0",
+        "-metadata",
+        "all",
+        &path("jpeg.jpg"),
+        "-o",
+    ];
+    tool("cwebp", &args, &folder.path("webp.webp"));
+}
+
+/// Whether `jxlinfo` says so, in the words of 0.11 or 0.13.
+fn names_srgb_curve(described: &str) -> bool {
+    ["sRGB transfer function", "Transfer function: sRGB"]
+        .iter()
+        .any(|words| described.contains(words))
+}
+
+#[test]
+fn a_photo_with_a_profile_that_macos_misreads_looks_the_same_as_a_jpeg_xl() {
+    let folder = Folder::new();
+    write_photos_with_gamma(&folder);
+    for (original, channels) in [
+        ("deep.png", 3),
+        ("grey.png", 3),
+        ("heic.heic", 3),
+        ("jpeg.jpg", 3),
+        ("monitor.png", 3),
+        ("png.png", 3),
+        ("see-through.png", 4),
+        ("webp.webp", 3),
+    ] {
+        let output = converto(&folder.path(original));
+        assert_eq!(output.status.code(), Some(0), "{original}: {output:?}");
+
+        let (name, _) = original.split_once('.').unwrap();
+        let result = folder.path(&format!("{name} (converted).jxl"));
+        let described = Command::new("jxlinfo").arg(&result).output().unwrap();
+        let described = text(&described.stdout);
+        assert!(described.contains("lossy"), "{original}: {described}");
+        assert!(names_srgb_curve(described), "{original}: {described}");
+        assert_eq!(metadata(&result, "exif"), exif(1), "{original}");
+        assert_eq!(metadata(&result, "xmp"), XMP, "{original}");
+
+        for (number, levels) in Patches::from_result(&result, u16::MAX)
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(levels.len(), channels, "{original}");
+            if let Some(alpha) = levels.get(3) {
+                assert_eq!(*alpha, f64::from(Patches::ALPHAS[number]), "{original}");
+            }
+            for (channel, level) in levels.iter().take(3).enumerate() {
+                let channel = if name == "grey" { 0 } else { channel };
+                let original_level = Patches::COLOURS[number][channel];
+                // Lossy encoding moves a dark level that's beside bright ones.
+                if original_level < 32 {
+                    continue;
+                }
+                let shown = shown_for_gamma_of_half(original_level);
+                assert!(
+                    (level - shown).abs() <= 2.0,
+                    "{original}: {number} {levels:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_photo_whose_profile_macos_draws_black_in_a_lossy_jpeg_xl_becomes_a_lossless_one() {
+    /// The gamma, scale, offset, slope of the straight part, and where that ends, in 65,536ths.
+    const PURE_GAMMA_OF_1_2: [u32; 5] = [0x1_3333, 0x1_0000, 0, 0, 0];
+    const WITH_STRAIGHT_PART: &[u8] = b"para\0\0\0\0\0\x03\0\0";
+
+    let folder = Folder::new();
+    let mut profile = folder.profile("RGB_D65_DCI_Rel_SRG");
+    let position = |wanted: &[u8]| {
+        let mut parts = profile.windows(wanted.len());
+        parts.position(|part| part == wanted).unwrap()
+    };
+    let curve = position(WITH_STRAIGHT_PART);
+    let name_of_colours = position(b"cicp");
+    let pure_gamma = PURE_GAMMA_OF_1_2.map(u32::to_be_bytes);
+    profile[curve + WITH_STRAIGHT_PART.len()..][..20].copy_from_slice(pure_gamma.as_flattened());
+    // It would count instead of the curve, so it gets a name that means nothing.
+    profile[name_of_colours..][..4].copy_from_slice(b"none");
+    // `cjxl` keeps only a profile whose primary colours, here before the curve, don't quite add up.
+    profile[curve - 1] ^= 0x40;
+    let patches = Patches {
+        channels: 3,
+        largest: 255,
+        name: "photo",
+        noisy_rows: 8,
+    };
+    let png = patches.png(&folder, &[(b"iCCP", &png_profile(&profile))]);
+
+    assert_eq!(converto(&png).status.code(), Some(0));
+
+    let result = folder.path("photo (converted).jxl");
+    let described = Command::new("jxlinfo").arg(&result).output().unwrap();
+    let described = text(&described.stdout);
+    assert!(described.contains("lossless"), "{described}");
+}
+
+/// Only the colours of a JPEG XL whose primary colours have no name are drawn in the same way.
+#[test]
+fn a_png_with_a_profile_whose_dark_levels_macos_lightens_keeps_its_gamma() {
+    let folder = Folder::new();
+    for (name, colours, channels, is_lossy) in [
+        ("grey", "Gra_D65_Rel_g0.41667", 1, true),
+        ("wide", "RGB_D65_DCI_Rel_g0.41667", 3, false),
+    ] {
+        let profile = folder.profile(colours);
+        let patches = Patches {
+            channels,
+            largest: 255,
+            name,
+            noisy_rows: 8,
+        };
+        let png = patches.png(&folder, &[(b"iCCP", &png_profile(&profile))]);
+        assert_eq!(converto(&png).status.code(), Some(0), "{name}");
+
+        let result = folder.path(&format!("{name} (converted).jxl"));
+        let described = Command::new("jxlinfo").arg(&result).output().unwrap();
+        let described = text(&described.stdout);
+        assert_eq!(described.contains("lossy"), is_lossy, "{described}");
+        assert!(!names_srgb_curve(described), "{described}");
     }
 }
 
@@ -1156,26 +1397,7 @@ fn a_grey_png_with_transparency_becomes_a_jpeg_xl_with_colours() {
     const QUARTER_TURN: u8 = 6;
 
     let folder = Folder::new();
-    let white = folder.generate(
-        "color=white:s=64x64,format=gray",
-        &["-frames:v", "1"],
-        "white.pgm",
-    );
-    let grey = folder.path("grey.jxl");
-    let args = ["--quiet", "-d", "0", "-x", "color_space=Gra_D65_Rel_g0.5"];
-    tool(
-        "cjxl",
-        &[&args[..], &[white.to_str().unwrap()]].concat(),
-        &grey,
-    );
-    let profile = folder.path("grey.icc");
-    let icc_out = format!("--icc_out={}", profile.display());
-    tool(
-        "djxl",
-        &["--quiet", &icc_out, grey.to_str().unwrap()],
-        &folder.path("grey.pgm"),
-    );
-    let mut profile = fs::read(profile).unwrap();
+    let mut profile = folder.profile("Gra_D65_Rel_g0.5");
     profile[CLASS].copy_from_slice(b"prtr");
     let profile = png_profile(&profile);
 
@@ -1199,6 +1421,7 @@ fn a_grey_png_with_transparency_becomes_a_jpeg_xl_with_colours() {
             channels,
             largest,
             name,
+            noisy_rows: 0,
         };
         let mut chunks = vec![(&b"eXIf"[..], &exif[..])];
         chunks.extend(more);
@@ -1307,12 +1530,26 @@ fn a_png_with_a_gamma_is_skipped_only_if_macos_would_misread_it_even_so() {
 
 #[test]
 fn a_result_whose_gamma_was_not_converted_properly_fails() {
+    const WITH_GAMMA: &str = "RGB_D65_DCI_Rel_g0.41667";
+
     let folder = Folder::new();
     let unmarked = folder.png(FLAT, "unmarked.png");
     let original = folder.path("photo.png");
     fs::copy(&unmarked, &original).unwrap();
     insert_png_chunk(&original, b"cHRM", &points(DISPLAY_P3));
     insert_png_chunk(&original, b"gAMA", &41_667_u32.to_be_bytes());
+    let has_profile = folder.generate(
+        FLAT,
+        &["-frames:v", "1", "-q:v", "2", "-update", "1"],
+        "profile.jpg",
+    );
+    let profile = with_true_dark_levels(folder.profile(WITH_GAMMA));
+    let segment = jpeg_segment(0xE2, &[b"ICC_PROFILE\0\x01\x01", &profile]);
+    insert_after_start(&has_profile, &segment);
+    let darker = folder.png("testsrc2=size=320x240,eq=brightness=-0.1", "darker.png");
+    insert_png_chunk(&darker, b"iCCP", &png_profile(&profile));
+    let names = folder.names();
+
     let encode_again = |source: &Path, colours: &str, result: &Path| {
         let colours = format!("color_space={colours}");
         let source = source.to_str().unwrap();
@@ -1323,7 +1560,7 @@ fn a_result_whose_gamma_was_not_converted_properly_fails() {
         );
     };
     let keep_the_gamma = |result: &Path| {
-        encode_again(&unmarked, "RGB_D65_DCI_Rel_g0.41667", result);
+        encode_again(&unmarked, WITH_GAMMA, result);
     };
     let leave_the_pixels = |result: &Path| {
         encode_again(&unmarked, "DisplayP3", result);
@@ -1334,13 +1571,40 @@ fn a_result_whose_gamma_was_not_converted_properly_fails() {
         encode_again(&pixels, "sRGB", result);
         fs::remove_file(pixels).unwrap();
     };
+    let description = |result: &Path| {
+        let described = Command::new("jxlinfo").arg(result).output().unwrap();
+        text(&described.stdout).to_owned()
+    };
+    let leave_the_pixels_of_a_profile = |result: &Path| {
+        if names_srgb_curve(&description(result)) {
+            leave_the_pixels(result);
+        }
+    };
+    // The file that the pixels are converted from is lossless, but isn't the JPEG repacked.
+    let convert_other_pixels = |result: &Path| {
+        let described = description(result);
+        if described.contains("lossless") && !described.contains("JPEG bitstream") {
+            let darker = darker.to_str().unwrap();
+            tool("cjxl", &["--quiet", "-d", "0", darker], result);
+        }
+    };
 
-    for (mistake, damage) in [
-        ("keep the gamma", &keep_the_gamma as &(dyn Fn(&Path) + Sync)),
-        ("leave the pixels", &leave_the_pixels),
-        ("lose the primaries", &lose_the_primaries),
+    for (mistake, original, damage) in [
+        (
+            "keep the gamma",
+            &original,
+            &keep_the_gamma as &(dyn Fn(&Path) + Sync),
+        ),
+        ("leave the pixels", &original, &leave_the_pixels),
+        ("lose the primaries", &original, &lose_the_primaries),
+        (
+            "leave the pixels of a profile",
+            &has_profile,
+            &leave_the_pixels_of_a_profile,
+        ),
+        ("convert other pixels", &has_profile, &convert_other_pixels),
     ] {
-        let outcome = run_with(&DamagedAfterEncoding(damage), &original).unwrap();
+        let outcome = run_with(&DamagedAfterEncoding(damage), original).unwrap();
 
         assert!(
             matches!(
@@ -1349,7 +1613,7 @@ fn a_result_whose_gamma_was_not_converted_properly_fails() {
             ),
             "{mistake}: {outcome:?}"
         );
-        assert_eq!(folder.names(), ["photo.png", "unmarked.png"]);
+        assert_eq!(folder.names(), names);
     }
 }
 

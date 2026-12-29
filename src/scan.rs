@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::{self, File, Metadata};
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Seek};
+use std::ops::RangeInclusive;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -334,9 +335,12 @@ impl ImageColours {
     }
 }
 
-/// How macOS would read a PNG's pixels from a JPEG XL.
+/// How macOS would read a picture's pixels from a JPEG XL.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum JxlReading {
+    /// Only a result shows how `cjxl` describes a profile, and only the profile how macOS reads a
+    /// result that keeps it.
+    DependsOnProfile,
     Misread {
         coordinates: Coordinates,
         /// In hundred-thousandths.
@@ -352,12 +356,98 @@ pub enum JxlReading {
 }
 
 impl JxlReading {
+    /// Goes by where macOS draws it more than one step out of 255 away. Grey has no coordinates.
     #[must_use]
-    pub const fn coordinates_to_keep(&self) -> Option<Coordinates> {
-        match self {
-            Self::Misread { coordinates, .. } => Some(*coordinates),
-            _ => None,
+    pub fn of(curve: JxlCurve, coordinates: Option<Coordinates>) -> Self {
+        const READ_AS_1_8: RangeInclusive<u32> = 55_472..=55_712;
+
+        let mut name_of_primaries = None;
+        if let Some(coordinates) = coordinates {
+            let Coordinates { primaries, white } = coordinates;
+            name_of_primaries = points_with_name(NAMED_PRIMARIES, &primaries);
+            let as_named = Coordinates {
+                primaries: name_of_primaries.unwrap_or(primaries),
+                white: points_with_name(NAMED_WHITES, &white).unwrap_or(white),
+            };
+            // macOS goes by the name of the primary colours alone.
+            let ignores_white = name_of_primaries.is_some() && as_named.white != D65;
+            if ignores_white || !coordinates.look_the_same_as(&as_named) {
+                return Self::MisreadWithCoordinates;
+            }
         }
+        let JxlCurve::Gamma(gamma) = curve else {
+            return Self::ReadProperly;
+        };
+        let is_read_properly = READ_AS_1_8.contains(&gamma)
+            // Without a name, only the darkest tones of a steep curve change.
+            || (gamma > *READ_AS_1_8.end() && name_of_primaries.is_none());
+        if is_read_properly {
+            return Self::ReadProperly;
+        }
+        Self::Misread {
+            // Grey stays grey, whatever its coordinates.
+            coordinates: coordinates.unwrap_or(Coordinates::SRGB),
+            gamma,
+        }
+    }
+}
+
+/// How a JPEG XL describes its colours.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum JxlColours {
+    Described {
+        /// Nothing for grey.
+        coordinates: Option<Coordinates>,
+        curve: JxlCurve,
+    },
+    Profile,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum JxlCurve {
+    /// In hundred-thousandths.
+    Gamma(u32),
+    Other,
+    Srgb,
+}
+
+impl JxlColours {
+    pub const SRGB: Self = Self::Described {
+        coordinates: Some(Coordinates::SRGB),
+        curve: JxlCurve::Srgb,
+    };
+
+    /// Whether macOS draws dark levels lighter, as [`has_lightened_curve`] says of a profile.
+    #[must_use]
+    pub fn are_lightened(&self) -> bool {
+        match self {
+            Self::Described {
+                coordinates,
+                curve: JxlCurve::Gamma(gamma),
+            } => {
+                *gamma != DIGITAL_CINEMA_GAMMA
+                    && coordinates.is_none_or(|Coordinates { primaries, .. }| {
+                        points_with_name(NAMED_PRIMARIES, &primaries).is_none()
+                    })
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether they're what `cjxl` makes of the Adobe RGB (1998) profile.
+    #[must_use]
+    pub fn are_adobe_rgb(&self) -> bool {
+        const COORDINATES: Coordinates = Coordinates {
+            primaries: [64_000, 33_000, 21_000, 71_000, 15_000, 6_000],
+            white: D65,
+        };
+        /// The profile gives 563/256 instead of 2.2.
+        const GAMMA: u32 = 45_471;
+        matches!(
+            self,
+            Self::Described { coordinates: Some(coordinates), curve: JxlCurve::Gamma(GAMMA) }
+                if coordinates.look_the_same_as(&COORDINATES)
+        )
     }
 }
 
@@ -399,6 +489,8 @@ impl Coordinates {
 }
 
 const D65: [u32; 2] = [31_270, 32_900];
+/// In hundred-thousandths, for the curve that `cjxl` names after it.
+const DIGITAL_CINEMA_GAMMA: u32 = 38_462;
 /// The points that `cjxl` has names for, with the number that a JPEG XL gives each.
 const NAMED_PRIMARIES: [(u32, [u32; 6]); 3] = [
     (1, Coordinates::SRGB.primaries),
@@ -407,6 +499,16 @@ const NAMED_PRIMARIES: [(u32, [u32; 6]); 3] = [
 ];
 const NAMED_WHITES: [(u32, [u32; 2]); 3] =
     [(1, D65), (10, [33_333, 33_333]), (11, [31_400, 35_100])];
+
+/// Gives the points that `cjxl` would name, and so use, in place of these.
+fn points_with_name<const N: usize>(
+    named: [(u32, [u32; N]); 3],
+    points: &[u32; N],
+) -> Option<[u32; N]> {
+    const FARTHEST: u32 = 100;
+    let mut named = named.into_iter().map(|(_, named)| named);
+    named.find(|named| are_near(points, named, FARTHEST))
+}
 
 fn are_near(points: &[u32], others: &[u32], tolerance: u32) -> bool {
     let mut pairs = points.iter().zip(others);
@@ -816,9 +918,9 @@ pub fn repacked_jpeg_xmp(jpeg: &Path, jxl: &Path) -> io::Result<JpegXmp> {
     jpeg::read_xmp(&mut BufReader::new(File::open(jpeg)?), packets)
 }
 
-/// Finds where a JPEG XL's colours are, if it's an RGB picture on sRGB's curve.
-pub fn jxl_coordinates_on_srgb_curve(path: &Path) -> io::Result<Option<Coordinates>> {
-    jxl::read_coordinates_on_srgb_curve(&mut BufReader::new(File::open(path)?))
+/// Reads how a JPEG XL describes its colours. Gives nothing if converto doesn't know.
+pub fn jxl_colours(path: &Path) -> io::Result<Option<JxlColours>> {
+    jxl::read_colours(&mut BufReader::new(File::open(path)?))
 }
 
 /// Reads the metadata of a JPEG XL that was encoded without compressing it.
@@ -891,6 +993,16 @@ pub fn describes_rgb(profile: &[u8]) -> bool {
 #[must_use]
 pub fn grey_profile_as_rgb(profile: &[u8]) -> Option<Vec<u8>> {
     icc::grey_as_rgb(profile)
+}
+
+#[must_use]
+pub fn has_flat_start(profile: &[u8]) -> bool {
+    icc::has_flat_start(profile)
+}
+
+#[must_use]
+pub fn has_lightened_curve(profile: &[u8]) -> bool {
+    icc::has_lightened_curve(profile)
 }
 
 pub fn webp_metadata(path: &Path) -> io::Result<Vec<(MetadataKind, Vec<u8>)>> {

@@ -38,6 +38,36 @@ pub fn grey_as_rgb(profile: &[u8]) -> Option<Vec<u8>> {
     write(header, &tags)
 }
 
+/// Whether macOS draws a lossy JPEG XL that keeps the profile black, because its curve has an almost flat
+/// part at the start, even one that ends at zero.
+pub fn has_flat_start(profile: &[u8]) -> bool {
+    /// In 65,536ths. macOS copes with ten of them, but not with two.
+    const LEAST_SLOPE: i32 = 64;
+    curves(profile).any(|curve| {
+        let slope = curve.get(24..28).and_then(<[u8]>::as_array);
+        let has_part_at_start = [b"para\0\0\0\0\0\x03", b"para\0\0\0\0\0\x04"]
+            .iter()
+            .any(|kind| curve.starts_with(*kind));
+        has_part_at_start && slope.is_some_and(|slope| i32::from_be_bytes(*slope) < LEAST_SLOPE)
+    })
+}
+
+/// Whether macOS draws dark levels lighter than the profile says. It makes the curve at least as steep as
+/// a sixteenth if that's written as an exponent alone, unless it's exactly 2.2.
+pub fn has_lightened_curve(profile: &[u8]) -> bool {
+    const EXEMPT: [u8; 4] = [0, 2, 0x33, 0x33];
+    const EXPONENT_ALONE: &[u8] = b"para\0\0\0\0\0\0\0\0";
+    curves(profile)
+        .filter_map(|curve| curve.strip_prefix(EXPONENT_ALONE))
+        .any(|exponent| !exponent.starts_with(&EXEMPT))
+}
+
+fn curves(profile: &[u8]) -> impl Iterator<Item = &[u8]> {
+    [*b"bTRC", *b"gTRC", *b"kTRC", *b"rTRC"]
+        .into_iter()
+        .filter_map(|name| tag(profile, name))
+}
+
 /// Passes over a tag too short to say its own type, because macOS opens no picture whose profile has one.
 fn tag(profile: &[u8], name: [u8; 4]) -> Option<&[u8]> {
     const SHORTEST: usize = 8;

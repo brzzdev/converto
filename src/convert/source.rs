@@ -9,7 +9,8 @@ use crate::exec::Exec;
 use crate::plan::Conversion;
 use crate::replace::{Unfinished, WorkFolder};
 use crate::scan::{
-    self, Coordinates, Image, ImageColours, JpegXmp, JxlReading, MetadataKind, Orientation,
+    self, Coordinates, Image, ImageColours, JpegXmp, JxlColours, JxlCurve, JxlReading,
+    MetadataKind, Orientation,
 };
 use crate::tools::pam::{Comparison, Converter};
 use crate::tools::{Tool, ToolFailure, heif, jxl, webp};
@@ -20,12 +21,70 @@ pub struct Source {
     added_xmp: Option<AddedXmp>,
     /// The name of its colours, if the copy may not describe them.
     colour_space: Option<String>,
-    /// Where its colours are, if its pixels were converted to sRGB's curve.
-    converted_coordinates: Option<Coordinates>,
+    /// Nothing if its pixels weren't converted to sRGB's curve.
+    converted: Option<Converted>,
     copy: Option<Unfinished>,
+    description: Description,
     /// Metadata that the encoder wouldn't find by itself, each in a file of its own.
     metadata: Vec<(MetadataKind, Unfinished)>,
     original: PathBuf,
+}
+
+struct Converted {
+    coordinates: Coordinates,
+    /// The result that macOS would misread, if that's what showed that they had to be converted.
+    misread: Option<Unfinished>,
+}
+
+impl Converted {
+    /// Only a gamma that a PNG gives by itself is known to be misread before there's any result.
+    const fn before(jxl_reading: JxlReading) -> Option<Self> {
+        match jxl_reading {
+            JxlReading::Misread { coordinates, .. } => Some(Self {
+                coordinates,
+                misread: None,
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// What describes the colours that a lossy JPEG XL is made from.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Description {
+    /// One for grey, turned into one for RGB.
+    GreyProfile,
+    Other,
+    /// Or nothing, if they're sRGB.
+    Profile,
+}
+
+impl Description {
+    fn of(image: Image, original: &Path) -> io::Result<Self> {
+        let has_profile = match image {
+            Image::Gif { .. } | Image::Jpeg { .. } | Image::WebP { .. } => true,
+            Image::Heic { colours, .. } => colours == ImageColours::Profile,
+            Image::JpegXl {
+                is_grey_with_transparency: true,
+                ..
+            } => return Ok(Self::GreyProfile),
+            // macOS misreads any gamma in the original as well.
+            Image::JpegXl { .. } => scan::jxl_colours(original)? == Some(JxlColours::Profile),
+            Image::Png { jxl_reading, .. } => match jxl_reading {
+                JxlReading::Unseen(ImageColours::Profile)
+                    if scan::png_chunks(original)?.contains(b"iCCP") =>
+                {
+                    return Ok(Self::GreyProfile);
+                }
+                reading => reading == JxlReading::DependsOnProfile,
+            },
+        };
+        Ok(if has_profile {
+            Self::Profile
+        } else {
+            Self::Other
+        })
+    }
 }
 
 pub struct AddedXmp {
@@ -54,7 +113,7 @@ impl Source {
             replaces_original: original_xmp.is_some(),
         });
         let mut colour_space = None;
-        let mut converted_coordinates = None;
+        let mut converted = None;
         let (copy, mut metadata) = match (conversion.format, conversion.image) {
             // `gif2webp` finds the metadata by itself.
             _ if conversion.is_gif_to_webp() => (None, Vec::new()),
@@ -126,7 +185,7 @@ impl Source {
                 (Some(png), without_grey_profile(metadata))
             }
             (ImageFormat::Jxl | ImageFormat::JxlLossless, Image::Png { jxl_reading, .. }) => {
-                converted_coordinates = jxl_reading.coordinates_to_keep();
+                converted = Converted::before(jxl_reading);
                 colour_space = colour_space_of_png(jxl_reading);
                 prepare_png(exec, original, jxl_reading, work_folder)?
             }
@@ -142,8 +201,9 @@ impl Source {
         Ok(Self {
             added_xmp,
             colour_space,
-            converted_coordinates,
+            converted,
             copy,
+            description: Description::of(conversion.image, original)?,
             metadata: write_each(metadata, work_folder)?,
             original: original.clone(),
         })
@@ -171,13 +231,91 @@ impl Source {
             .map(|(kind, file)| (*kind, file.path()))
     }
 
-    /// Decodes a whole result and compares it with the pixels it was made from, if they had to be
-    /// converted first.
-    pub fn compare(&self, exec: &impl Exec, result: &Path) -> Result<Option<Compared>, Failure> {
-        let Some(coordinates) = &self.converted_coordinates else {
+    /// Tells how macOS reads a lossy JPEG XL made from this, or gives nothing if it's described in a
+    /// way that converto doesn't know.
+    pub fn reading_of(&self, result: &Path) -> io::Result<Option<JxlReading>> {
+        if self.description == Description::Other {
+            return Ok(Some(JxlReading::ReadProperly));
+        }
+        let colours = scan::jxl_colours(result)?;
+        Ok(colours.map(|colours| match colours {
+            // Only its darkest tones change.
+            _ if self.description == Description::Profile && colours.are_adobe_rgb() => {
+                JxlReading::ReadProperly
+            }
+            JxlColours::Described { coordinates, curve } => JxlReading::of(curve, coordinates),
+            JxlColours::Profile => JxlReading::DependsOnProfile,
+        }))
+    }
+
+    /// Makes a file without losing anything, for `djxl` to decode.
+    pub fn encode_for_djxl(
+        &self,
+        exec: &impl Exec,
+        work_folder: &WorkFolder,
+    ) -> Result<Unfinished, Failure> {
+        encode_for_djxl(
+            exec,
+            self.path(),
+            self.colour_space(),
+            self.metadata(),
+            work_folder,
+        )
+    }
+
+    /// Copies the pixels to sRGB's curve. They have the gamma, in hundred-thousandths, that a result
+    /// made from them does.
+    pub fn convert_from_gamma(
+        &self,
+        exec: &impl Exec,
+        gamma: u32,
+        coordinates: Coordinates,
+        decodable: &Path,
+        misread: Unfinished,
+        work_folder: &WorkFolder,
+    ) -> Result<Self, Failure> {
+        let copying = Copying::FromGamma(gamma);
+        let (copy, metadata) = copy_as_rgb(exec, decodable, copying, work_folder)?;
+        Ok(Self {
+            added_xmp: None,
+            colour_space: Some(jxl::colour_space_with_srgb_curve(&coordinates)),
+            converted: Some(Converted {
+                coordinates,
+                misread: Some(misread),
+            }),
+            copy,
+            description: Description::Other,
+            metadata: write_each(metadata, work_folder)?,
+            original: self.original.clone(),
+        })
+    }
+
+    /// Decodes a whole result and compares its pixels, if they had to be converted to sRGB's curve.
+    /// `djxl` converts the misread result by itself, so a mistake in converto's own conversion shows.
+    pub fn compare(
+        &self,
+        exec: &impl Exec,
+        result: &Path,
+        work_folder: &WorkFolder,
+    ) -> Result<Option<Compared>, Failure> {
+        let Some(Converted {
+            coordinates,
+            misread,
+        }) = &self.converted
+        else {
             return Ok(None);
         };
-        let mut comparison = Comparison::new(BufReader::new(File::open(self.path())?))?;
+        let mut converted_by_djxl = None;
+        if let Some(misread) = misread {
+            let pam = work_folder.create_unfinished()?;
+            let colour_space = jxl::colour_space_with_srgb_curve(coordinates);
+            jxl::decode_to_pam_with_colours(exec, misread.path(), &colour_space, pam.path())?;
+            converted_by_djxl = Some(pam);
+        }
+        let expected = converted_by_djxl
+            .as_ref()
+            .map_or(self.path(), Unfinished::path);
+        let mut comparison = Comparison::new(BufReader::new(File::open(expected)?))?;
         let mut read = Ok(());
         let decoded = jxl::decode_to_pam(exec, result, &mut |bytes| {
             if read.is_ok() {
@@ -185,9 +323,12 @@ impl Source {
             }
         });
         read?;
-        let described = scan::jxl_coordinates_on_srgb_curve(result)?;
-        let is_same = comparison.matches()
-            && described.is_some_and(|described| described.look_the_same_as(coordinates));
+        let has_coordinates = matches!(
+            scan::jxl_colours(result)?,
+            Some(JxlColours::Described { coordinates: Some(described), curve: JxlCurve::Srgb })
+                if described.look_the_same_as(coordinates)
+        );
+        let is_same = comparison.matches() && has_coordinates;
         Ok(Some(Compared {
             colours: if is_same {
                 Colours::Same
@@ -236,7 +377,8 @@ fn prepare_jpeg_xl(
     let png = work_folder.create_unfinished()?;
     jxl::decode_to_png(exec, &conversion.original.path, png.path())?;
     if conversion.is_unseen_unless_rgb() {
-        return copy_as_rgb(exec, png.path(), Copying::WithProfile, work_folder);
+        let decodable = encode_for_djxl(exec, png.path(), None, [], work_folder)?;
+        return copy_as_rgb(exec, decodable.path(), Copying::WithProfile, work_folder);
     }
     Ok((Some(png), Vec::new()))
 }
@@ -265,7 +407,9 @@ fn prepare_png(
 ) -> Result<Prepared, Failure> {
     let copying = match reading {
         JxlReading::Misread { gamma, .. } => Copying::FromGamma(gamma),
-        JxlReading::MisreadWithCoordinates | JxlReading::ReadProperly => {
+        JxlReading::DependsOnProfile
+        | JxlReading::MisreadWithCoordinates
+        | JxlReading::ReadProperly => {
             return Ok((None, Vec::new()));
         }
         JxlReading::OfSrgb => {
@@ -277,7 +421,8 @@ fn prepare_png(
         }
         JxlReading::Unseen(_) => Copying::Unchanged,
     };
-    copy_as_rgb(exec, original, copying, work_folder)
+    let decodable = encode_for_djxl(exec, original, None, [], work_folder)?;
+    copy_as_rgb(exec, decodable.path(), copying, work_folder)
 }
 
 #[derive(Clone, Copy)]
@@ -289,26 +434,46 @@ enum Copying {
     WithProfile,
 }
 
-/// Copies a PNG's pixels as red, green, and blue, the right way up, and finds the metadata to go with
-/// them.
-fn copy_as_rgb(
+/// Turns a GIF, JPEG, PAM, or PNG into a file that keeps everything. Only `cjxl` reads every kind of PNG
+/// without applying the gamma or losing depth.
+fn encode_for_djxl<'a>(
     exec: &impl Exec,
-    original: &Path,
-    copying: Copying,
+    source: &Path,
+    colour_space: Option<&str>,
+    metadata: impl IntoIterator<Item = (MetadataKind, &'a Path)>,
     work_folder: &WorkFolder,
-) -> Result<Prepared, Failure> {
-    // Only `cjxl` reads every kind of PNG without applying the gamma or losing depth.
+) -> Result<Unfinished, Failure> {
     let decodable = work_folder.create_unfinished()?;
     jxl::encode(
         exec,
         jxl::Encoding::Intermediate,
-        original,
-        None,
-        [],
+        source,
+        colour_space,
+        metadata,
         jxl::MetadataStorage::Plain,
         decodable.path(),
     )?;
+    Ok(decodable)
+}
 
+/// Reads the profile that a JPEG XL keeps.
+pub fn read_profile(
+    exec: &impl Exec,
+    jxl: &Path,
+    work_folder: &WorkFolder,
+) -> Result<Vec<u8>, Failure> {
+    let profile = work_folder.create_unfinished()?;
+    jxl::decode_to_pam_and_profile(exec, jxl, profile.path(), &mut |_| {})?;
+    Ok(fs::read(profile.path())?)
+}
+
+/// Copies the pixels as red, green, and blue, the right way up, and finds the metadata to go with them.
+fn copy_as_rgb(
+    exec: &impl Exec,
+    decodable: &Path,
+    copying: Copying,
+    work_folder: &WorkFolder,
+) -> Result<Prepared, Failure> {
     let pam = work_folder.create_unfinished()?;
     let output = BufWriter::new(File::create(pam.path())?);
     let gamma = match copying {
@@ -325,11 +490,11 @@ fn copy_as_rgb(
     let mut profile = None;
     if matches!(copying, Copying::WithProfile) {
         let grey = work_folder.create_unfinished()?;
-        jxl::decode_to_pam_and_profile(exec, decodable.path(), grey.path(), &mut on_pam)?;
+        jxl::decode_to_pam_and_profile(exec, decodable, grey.path(), &mut on_pam)?;
         let rgb = scan::grey_profile_as_rgb(&fs::read(grey.path())?);
         profile = Some(rgb.ok_or(Failure::GreyProfile)?);
     } else {
-        jxl::decode_to_pam(exec, decodable.path(), &mut on_pam)?;
+        jxl::decode_to_pam(exec, decodable, &mut on_pam)?;
     }
     written?;
     if converter.finish()?.is_none() {
@@ -340,7 +505,7 @@ fn copy_as_rgb(
         .into());
     }
 
-    let mut metadata = scan::jxl_metadata(decodable.path())?;
+    let mut metadata = scan::jxl_metadata(decodable)?;
     reset_orientation(&mut metadata);
     metadata.extend(profile.map(|profile| (MetadataKind::ColourProfile, profile)));
     Ok((Some(pam), metadata))
