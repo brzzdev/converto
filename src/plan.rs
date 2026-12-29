@@ -161,9 +161,9 @@ fn is_considered(file: &ScannedFile, choices: Choices) -> bool {
 
 struct Names<'a, List> {
     destination: &'a Destination,
-    earlier: HashMap<PathBuf, HashMap<String, Vec<SystemTime>>>,
+    earlier: HashMap<PathBuf, HashMap<OsString, Vec<SystemTime>>>,
     list: List,
-    taken: HashSet<(PathBuf, String)>,
+    taken: HashSet<(PathBuf, OsString)>,
 }
 
 impl<List: FnMut(&Path) -> Vec<EarlierFile>> Names<'_, List> {
@@ -206,8 +206,9 @@ impl<List: FnMut(&Path) -> Vec<EarlierFile>> Names<'_, List> {
 }
 
 /// Many disks take names that differ only in case as the same.
-fn ignoring_case(name: &OsStr) -> String {
-    name.to_string_lossy().to_lowercase()
+fn ignoring_case(name: &OsStr) -> OsString {
+    name.to_str()
+        .map_or_else(|| name.to_owned(), |name| name.to_lowercase().into())
 }
 
 fn convertible_image(file: &ScannedFile, choices: Choices) -> Result<Image, SkipReason> {

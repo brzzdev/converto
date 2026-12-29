@@ -124,7 +124,15 @@ pub fn holds_results(folder: &Path) -> io::Result<bool> {
     let Some(parent) = folder.parent() else {
         return Ok(false);
     };
-    Ok(results_folder(parent)? == folder)
+    // Compared as files, because a disk can store a name in another Unicode form.
+    match fs::symlink_metadata(results_folder(parent)?) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+        Ok(results) => {
+            let folder = fs::symlink_metadata(folder)?;
+            Ok((results.dev(), results.ino()) == (folder.dev(), folder.ino()))
+        }
+    }
 }
 
 fn results_folder(originals: &Path) -> io::Result<PathBuf> {
