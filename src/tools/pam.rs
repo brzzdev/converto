@@ -1,7 +1,7 @@
 use std::io::{self, BufRead, ErrorKind, Write};
 
 use crate::random::Random;
-use crate::scan::{Dimensions, Orientation};
+use crate::scan::{Dimensions, MisreadCurve, Orientation};
 
 mod exact;
 
@@ -224,21 +224,21 @@ impl Pixels {
 }
 
 /// Turns a decoder's grey output into red, green, and blue as it arrives, because macOS shows nothing of
-/// a transparent grey JPEG XL. It can also convert a gamma to sRGB's curve, with 16 bits a channel.
+/// a transparent grey JPEG XL. It can also convert another curve to sRGB's, with 16 bits a channel.
 pub struct Converter<W> {
+    /// Nothing if no levels are to change.
+    curve: Option<MisreadCurve>,
     /// What each level becomes.
-    curve: Vec<u16>,
-    /// In hundred-thousandths, if it's to be converted.
-    gamma: Option<u32>,
+    levels: Vec<u16>,
     output: W,
     pixels: Pixels,
 }
 
 impl<W: Write> Converter<W> {
-    pub fn new(gamma: Option<u32>, output: W) -> Self {
+    pub fn new(curve: Option<MisreadCurve>, output: W) -> Self {
         Self {
-            curve: Vec::new(),
-            gamma,
+            curve,
+            levels: Vec::new(),
             output,
             pixels: Pixels::default(),
         }
@@ -249,14 +249,14 @@ impl<W: Write> Converter<W> {
         let Some(header) = &self.pixels.header else {
             return Ok(());
         };
-        let largest = if self.gamma.is_some() {
+        let largest = if self.curve.is_some() {
             u16::MAX
         } else {
             header.largest
         };
-        if self.curve.is_empty() {
-            self.curve = match self.gamma {
-                Some(gamma) => levels_on_srgb_curve(header.largest, gamma),
+        if self.levels.is_empty() {
+            self.levels = match self.curve {
+                Some(curve) => levels_on_srgb_curve(header.largest, curve),
                 None => (0..=largest).collect(),
             };
             header.write_as_rgb(largest, &mut self.output)?;
@@ -270,7 +270,7 @@ impl<W: Write> Converter<W> {
                     self.output.write_all(&alpha.to_be_bytes()[unused..])?;
                     continue;
                 }
-                let converted = self.curve[usize::from(level)].to_be_bytes();
+                let converted = self.levels[usize::from(level)].to_be_bytes();
                 for _ in 0..copies {
                     self.output.write_all(&converted[unused..])?;
                 }
@@ -287,12 +287,11 @@ impl<W: Write> Converter<W> {
 }
 
 /// Gives what every level becomes, up to the largest.
-fn levels_on_srgb_curve(largest: u16, gamma: u32) -> Vec<u16> {
+fn levels_on_srgb_curve(largest: u16, curve: MisreadCurve) -> Vec<u16> {
     const LINEAR_BELOW: f64 = 0.003_130_8;
-    let exponent = 100_000.0 / f64::from(gamma);
     let mut nearest = 0_u16;
     let levels = (0..=largest).map(|level| {
-        let light = (f64::from(level) / f64::from(largest)).powf(exponent);
+        let light = light_on(curve, f64::from(level) / f64::from(largest));
         let encoded = if light <= LINEAR_BELOW {
             12.92 * light
         } else {
@@ -304,6 +303,14 @@ fn levels_on_srgb_curve(largest: u16, gamma: u32) -> Vec<u16> {
         nearest
     });
     levels.collect()
+}
+
+fn light_on(curve: MisreadCurve, level: f64) -> f64 {
+    match curve {
+        MisreadCurve::Bt709 if level < 0.081 => level / 4.5,
+        MisreadCurve::Bt709 => ((level + 0.099) / 1.099).powf(1.0 / 0.45),
+        MisreadCurve::Gamma(gamma) => level.powf(100_000.0 / f64::from(gamma)),
+    }
 }
 
 /// Tells whether every part of a result has the colours and the opacity of the pixels it was made from.

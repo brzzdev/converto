@@ -161,7 +161,7 @@ impl Conversion {
     }
 
     /// One as it's stored and one with 16 bits a channel, in case macOS would misread the original's
-    /// gamma. `cjxl` shows that only once it has encoded a profile.
+    /// curve. `cjxl` shows that only once it has encoded a profile.
     fn copies_to_convert(&self) -> u64 {
         if self.image.features().bits_per_channel > 8 {
             2
@@ -297,6 +297,8 @@ pub enum SkipReason {
     Cmyk,
     #[error("its colours or HDR details change partway, or are given in two different ways")]
     ColoursDiffer,
+    #[error("macOS ignores how it describes its colours, so a JPEG XL would look different")]
+    ColoursIgnored,
     #[error("it doesn't say what its colours are, so converto can't be sure of keeping them")]
     ColoursUnknown,
     #[error("its colours are described in a way that the chosen format can't store")]
@@ -305,6 +307,8 @@ pub enum SkipReason {
     CompressedDescription,
     #[error("its cover art is in a format that converto can't copy")]
     CoverArtFormat,
+    #[error("it has a brightness curve that macOS would misread in a lossless JPEG XL")]
+    CurveForLosslessJxl,
     #[error("it's damaged")]
     Damaged,
     #[error("it's in a kind of Dolby Vision that would be lost")]
@@ -329,8 +333,6 @@ pub enum SkipReason {
         "it has a gamma and unusual primary colours or white, which macOS would misread in a JPEG XL"
     )]
     GammaAndCoordinates,
-    #[error("it has a gamma that macOS would misread in a lossless JPEG XL")]
-    GammaForLosslessJxl,
     #[error("it's HDR, which a WebP can't store")]
     HdrForWebP,
     #[error("an edit cuts into its sound, subtitles, or chapters in a way that a copy can't keep")]
@@ -377,6 +379,8 @@ pub enum SkipReason {
     PossibleLivePhotoWithoutFfprobe,
     #[error("its colours are stored already multiplied by their opacity, and would get darker")]
     PremultipliedOpacity,
+    #[error("it has a colour profile that macOS can't open in a JPEG XL")]
+    ProfileForJxl,
     #[error("a result with a different modification date is already there")]
     ResultDiffers,
     #[error("it has several hard links, so converting it would free no space")]
@@ -926,7 +930,11 @@ fn reason_against_jxl(image: &Image, format: ImageFormat) -> Option<SkipReason> 
         Image::Png {
             jxl_reading: JxlReading::Misread { .. },
             ..
-        } if format == ImageFormat::JxlLossless => Some(SkipReason::GammaForLosslessJxl),
+        } if format == ImageFormat::JxlLossless => Some(SkipReason::CurveForLosslessJxl),
+        Image::Png {
+            jxl_reading: JxlReading::MisreadOriginal,
+            ..
+        } => Some(SkipReason::ColoursIgnored),
         _ => None,
     }
 }
@@ -1009,6 +1017,7 @@ mod tests {
             width: 1,
         },
         features: Features::PLAIN,
+        has_needless_numbers: false,
         jxl_reading: JxlReading::ReadProperly,
         motion: Motion::Still,
         orientation: Orientation::UPRIGHT,
@@ -1053,6 +1062,7 @@ mod tests {
         let png = |orientation| Image::Png {
             dimensions,
             features: Features::PLAIN,
+            has_needless_numbers: false,
             jxl_reading: JxlReading::ReadProperly,
             motion: Motion::Still,
             orientation,

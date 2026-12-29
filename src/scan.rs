@@ -233,6 +233,8 @@ pub enum Image {
     Png {
         dimensions: Dimensions,
         features: Features,
+        /// Whether it has numbers for its colours that say nothing more than the rest of it.
+        has_needless_numbers: bool,
         jxl_reading: JxlReading,
         motion: Motion,
         orientation: Orientation,
@@ -344,9 +346,10 @@ pub enum JxlReading {
     DependsOnProfile,
     Misread {
         coordinates: Coordinates,
-        /// In hundred-thousandths.
-        gamma: u32,
+        curve: MisreadCurve,
     },
+    /// Its original has numbers for its colours that macOS ignores, though not in a JPEG XL.
+    MisreadOriginal,
     /// Its coordinates would be ignored, replaced, or refused, whatever its curve.
     MisreadWithCoordinates,
     /// It has the gamma that stands for sRGB, which macOS reads properly only by name.
@@ -376,21 +379,49 @@ impl JxlReading {
                 return Self::MisreadWithCoordinates;
             }
         }
-        let JxlCurve::Gamma(gamma) = curve else {
-            return Self::ReadProperly;
+        let curve = match curve {
+            JxlCurve::Bt709 if coordinates.is_some() => MisreadCurve::Bt709,
+            JxlCurve::Gamma(gamma) => MisreadCurve::Gamma(gamma),
+            _ => return Self::ReadProperly,
         };
-        let is_read_properly = READ_AS_1_8.contains(&gamma)
-            // Without a name, only the darkest tones of a steep curve change.
-            || (gamma > *READ_AS_1_8.end() && name_of_primaries.is_none());
-        if is_read_properly {
+        if let MisreadCurve::Gamma(gamma) = curve
+            && (READ_AS_1_8.contains(&gamma)
+                // Without a name, only the darkest tones of a steep curve change.
+                || (gamma > *READ_AS_1_8.end() && name_of_primaries.is_none()))
+        {
             return Self::ReadProperly;
         }
         Self::Misread {
             // Grey stays grey, whatever its coordinates.
             coordinates: coordinates.unwrap_or(Coordinates::SRGB),
-            gamma,
+            curve,
         }
     }
+}
+
+/// A brightness curve that has to be converted to sRGB's.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MisreadCurve {
+    /// As the standard has it.
+    Bt709,
+    /// In hundred-thousandths.
+    Gamma(u32),
+}
+
+impl MisreadCurve {
+    /// What macOS makes of BT.709's curve if it knows it by name: a gamma of 2.4.
+    pub const BT_709_AS_DRAWN: Self = Self::Gamma(41_667);
+}
+
+/// How macOS draws a picture whose profile `cjxl` describes with a curve that's misread.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProfileReading {
+    AsWritten,
+    /// With [`MisreadCurve::BT_709_AS_DRAWN`].
+    ByName,
+    /// With dark levels lighter than the profile says.
+    Lightened,
+    Unknown,
 }
 
 /// How a JPEG XL describes its colours.
@@ -406,6 +437,7 @@ pub enum JxlColours {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum JxlCurve {
+    Bt709,
     /// In hundred-thousandths.
     Gamma(u32),
     Other,
@@ -418,21 +450,22 @@ impl JxlColours {
         curve: JxlCurve::Srgb,
     };
 
-    /// Whether macOS draws dark levels lighter, as [`has_lightened_curve`] says of a profile.
+    /// Whether macOS draws them as it draws an original whose profile it reads in this way.
     #[must_use]
-    pub fn are_lightened(&self) -> bool {
-        match self {
-            Self::Described {
-                coordinates,
-                curve: JxlCurve::Gamma(gamma),
-            } => {
-                *gamma != DIGITAL_CINEMA_GAMMA
-                    && coordinates.is_none_or(|Coordinates { primaries, .. }| {
-                        points_with_name(NAMED_PRIMARIES, &primaries).is_none()
-                    })
-            }
-            _ => false,
-        }
+    pub fn are_drawn_as(&self, reading: ProfileReading) -> bool {
+        let Self::Described { coordinates, curve } = self else {
+            return false;
+        };
+        let has_named_primaries = coordinates.is_some_and(|Coordinates { primaries, .. }| {
+            points_with_name(NAMED_PRIMARIES, &primaries).is_some()
+        });
+        let drawn_as = match curve {
+            _ if has_named_primaries => return false,
+            JxlCurve::Bt709 if coordinates.is_some() => ProfileReading::ByName,
+            JxlCurve::Gamma(gamma) if *gamma != DIGITAL_CINEMA_GAMMA => ProfileReading::Lightened,
+            _ => return false,
+        };
+        drawn_as == reading
     }
 
     /// Whether they're what `cjxl` makes of the Adobe RGB (1998) profile.
@@ -460,6 +493,10 @@ pub struct Coordinates {
 }
 
 impl Coordinates {
+    pub const BT_2020: Self = Self {
+        primaries: [70_800, 29_200, 17_000, 79_700, 13_100, 4_600],
+        white: D65,
+    };
     /// How far off they can be before any colour looks different.
     const ROUNDING: u32 = 2;
     pub const SRGB: Self = Self {
@@ -495,7 +532,7 @@ const DIGITAL_CINEMA_GAMMA: u32 = 38_462;
 /// The points that `cjxl` has names for, with the number that a JPEG XL gives each.
 const NAMED_PRIMARIES: [(u32, [u32; 6]); 3] = [
     (1, Coordinates::SRGB.primaries),
-    (9, [70_800, 29_200, 17_000, 79_700, 13_100, 4_600]),
+    (9, Coordinates::BT_2020.primaries),
     (11, [68_000, 32_000, 26_500, 69_000, 15_000, 6_000]),
 ];
 const NAMED_WHITES: [(u32, [u32; 2]); 3] =
@@ -977,14 +1014,29 @@ pub fn png_marked_as_srgb(path: &Path) -> io::Result<Vec<u8>> {
     Ok(png)
 }
 
-/// Reads a whole PNG without its `sBIT` chunk, or gives nothing if it has none. The chunk only says how
-/// many bits a picture had before it became a PNG, but `cjxl` cuts every channel to that many.
-pub fn png_with_every_bit(path: &Path) -> io::Result<Option<Vec<u8>>> {
+/// Reads a whole PNG without the chunks that `cjxl` makes too much of, or gives nothing if it has none.
+pub fn png_for_jxl(path: &Path, image: Image) -> io::Result<Option<Vec<u8>>> {
+    /// It only says how many bits a picture had before it became a PNG, but `cjxl` cuts every channel to
+    /// that many.
     const BITS: [u8; 4] = *b"sBIT";
-    if !png_chunks(path)?.contains(&BITS) {
+    const NUMBERS: [u8; 4] = *b"cICP";
+    let has_needless_numbers = matches!(
+        image,
+        Image::Png {
+            has_needless_numbers: true,
+            ..
+        }
+    );
+    let unwanted = if has_needless_numbers {
+        &[BITS, NUMBERS][..]
+    } else {
+        &[BITS]
+    };
+    let chunks = png_chunks(path)?;
+    if !unwanted.iter().any(|kind| chunks.contains(kind)) {
         return Ok(None);
     }
-    Ok(Some(png::without_chunks(&fs::read(path)?, BITS)))
+    Ok(Some(png::without_chunks(&fs::read(path)?, unwanted)))
 }
 
 /// Whether a photo has the identifier that Apple gives to both halves of a Live Photo.
@@ -1012,13 +1064,18 @@ pub fn grey_profile_as_rgb(profile: &[u8]) -> Option<Vec<u8>> {
 }
 
 #[must_use]
+pub fn profile_can_be_kept_in_jxl(profile: &[u8]) -> bool {
+    icc::can_be_kept_in_jxl(profile)
+}
+
+#[must_use]
 pub fn has_flat_start(profile: &[u8]) -> bool {
     icc::has_flat_start(profile)
 }
 
 #[must_use]
-pub fn has_lightened_curve(profile: &[u8]) -> bool {
-    icc::has_lightened_curve(profile)
+pub fn reading_of_profile(profile: &[u8], described: MisreadCurve) -> ProfileReading {
+    icc::reading(profile, described)
 }
 
 pub fn webp_metadata(path: &Path) -> io::Result<Vec<(MetadataKind, Vec<u8>)>> {

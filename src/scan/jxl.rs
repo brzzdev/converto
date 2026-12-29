@@ -26,9 +26,10 @@ const COLOUR_FILTER: u32 = 5;
 const FLOATING_POINT: u32 = 32;
 
 const GREY: u32 = 1;
+const BT_709_CURVE: u32 = 1;
 const DIGITAL_CINEMA_CURVE: u32 = 17;
-/// BT.709's, linear, PQ, and HLG.
-const OTHER_CURVES: [u32; 4] = [1, 8, 16, 18];
+/// Linear, PQ, and HLG.
+const OTHER_CURVES: [u32; 3] = [8, 16, 18];
 const SRGB_CURVE: u32 = 13;
 /// As close to sRGB's curve as a gamma can be, in ten-millionths.
 const SRGB_GAMMA: u32 = 4_545_455;
@@ -469,6 +470,7 @@ impl<'a> Bits<'a> {
         let curve = self.one_of(NAMED)?;
         Some(Description {
             colours: match curve {
+                BT_709_CURVE => described(JxlCurve::Bt709),
                 DIGITAL_CINEMA_CURVE => described(JxlCurve::Gamma(DIGITAL_CINEMA_GAMMA)),
                 SRGB_CURVE => described(JxlCurve::Srgb),
                 curve if OTHER_CURVES.contains(&curve) => described(JxlCurve::Other),
