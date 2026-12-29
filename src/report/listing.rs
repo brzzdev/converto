@@ -6,8 +6,8 @@ use super::summary::{
     NOTHING, not_opened, nothing_found, write_not_opened, write_unreadable_folders,
 };
 use super::{
-    describe_found, describe_left_behind, describe_low_space, file_name, files, name_in,
-    on_one_line,
+    describe_found, describe_left_behind, describe_low_memory, describe_low_space, file_name,
+    files, name_in, on_one_line,
 };
 use crate::cli::Originals;
 use crate::cli::estimating::{Estimating, LITTLE_OR_NOTHING, Shown};
@@ -21,6 +21,7 @@ pub fn describe_notice(notice: &Notice) -> String {
     match notice {
         Notice::Found(found) => format!("{}.", describe_found(found)),
         Notice::LeftBehind(left) => on_one_line(describe_left_behind(left), left.waiting()),
+        Notice::MemoryIsLow(low) => describe_low_memory(low),
         Notice::SpaceIsLow(low) => describe_low_space(low),
     }
 }

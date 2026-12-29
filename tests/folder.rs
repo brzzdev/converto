@@ -12,8 +12,9 @@ use std::time::{Duration, SystemTime};
 use clap::Parser;
 use converto::cli::Cli;
 use converto::exec::{Ending, Exec, Installed};
+use converto::memory::Memory;
 use converto::replace::{SystemTrash, WorkFolder};
-use converto::run::RunError;
+use converto::run::{Event, RunError};
 use converto::scan::Kind;
 
 use crate::files::{DETAILED, FLAT, Folder, cut_short, text, tool};
@@ -35,6 +36,7 @@ mod progress;
 mod space;
 
 const CHOICES: &str = "--images jxl --videos h265 --originals keep --mode fast";
+const PLENTY: Memory = Memory { installed: 1 << 40 };
 const WEBP: &str = "--images webp --videos h265 --originals keep --mode fast";
 
 fn converto(target: &Path) -> Output {
@@ -52,17 +54,29 @@ fn converto_with(target: &Path, flags: &[&str]) -> Output {
 }
 
 fn run_with(exec: &impl Exec, target: &Path, choices: &str) -> Result<(), RunError> {
+    run_with_memory(exec, target, choices, PLENTY).map(drop)
+}
+
+fn run_with_memory(
+    exec: &impl Exec,
+    target: &Path,
+    choices: &str,
+    memory: Memory,
+) -> Result<Vec<Event>, RunError> {
     let args = ["converto", target.to_str().unwrap()];
     let cli = Cli::try_parse_from(args.into_iter().chain(choices.split(' '))).unwrap();
-    let (events, _received) = mpsc::channel();
+    let (events, received) = mpsc::channel();
     converto::run::run(
         exec,
         &SystemTrash::new(Arc::default(), None, None),
         &cli.target,
         None,
+        memory,
         cli.choices().unwrap(),
         &events,
-    )
+    )?;
+    drop(events);
+    Ok(received.into_iter().collect())
 }
 
 /// Puts stand-ins for some tools first on the path. Each runs some shell commands, which can use
@@ -659,6 +673,8 @@ struct Gathering {
 struct Gathered {
     images: Running,
     is_over: bool,
+    /// Whether an image and a video were ever being encoded at the same time.
+    is_shared: bool,
     videos: Running,
 }
 
@@ -701,6 +717,7 @@ impl Exec for Gathering {
         let running = state.running(kind);
         running.now += 1;
         running.most = running.most.max(running.now);
+        state.is_shared |= state.images.now > 0 && state.videos.now > 0;
         state.is_over |= state.images.most >= self.images_expected && state.videos.most >= 1;
         self.changed.notify_all();
         let (mut state, _) = self
@@ -743,6 +760,53 @@ fn one_video_is_encoded_at_a_time_beside_half_as_many_images_as_there_are_cores(
         tree(&folder.path("Holiday (converted)")).len(),
         expected * 2 + 2
     );
+}
+
+#[test]
+fn images_wait_while_a_video_needs_the_memory_and_every_result_is_the_same() {
+    const TOO_LITTLE: Memory = Memory { installed: 3 << 30 };
+    let folder = Folder::new();
+    let first = folder.png(DETAILED, "Holiday/0.png");
+    for number in 1..8 {
+        fs::copy(&first, folder.path(&format!("Holiday/{number}.png"))).unwrap();
+    }
+    let h264: Vec<_> = H264.split(' ').collect();
+    for name in ["Holiday/a.mp4", "Holiday/b.mp4"] {
+        folder.generate(CLIP, &h264, name);
+    }
+    let holiday = folder.path("Holiday");
+    let results = folder.path("Holiday (converted)");
+
+    for videos in ["av1", "h265"] {
+        let choices = format!("--images jxl --videos {videos} --originals keep --mode fast");
+        let convert = |memory| {
+            let gathering = Gathering {
+                changed: Condvar::new(),
+                images_expected: 0,
+                state: Mutex::new(Gathered {
+                    is_over: true,
+                    ..Gathered::default()
+                }),
+            };
+            let events = run_with_memory(&gathering, &holiday, &choices, memory).unwrap();
+            let warnings = events
+                .iter()
+                .filter(|event| matches!(event, Event::MemoryIsLow(_)));
+            let names = tree(&results).into_iter();
+            let bytes: Vec<_> = names
+                .map(|name| (fs::read(results.join(&name)).unwrap(), name))
+                .collect();
+            fs::remove_dir_all(&results).unwrap();
+            let is_shared = gathering.state.into_inner().unwrap().is_shared;
+            (warnings.count(), is_shared, bytes)
+        };
+
+        let (warnings, _, with_plenty) = convert(PLENTY);
+        assert_eq!((warnings, with_plenty.len()), (0, 10));
+        let (warnings, is_shared, with_little) = convert(TOO_LITTLE);
+        assert_eq!((warnings, is_shared), (1, false));
+        assert!(with_little == with_plenty, "{videos}");
+    }
 }
 
 #[test]

@@ -4,7 +4,7 @@ use std::path::Path;
 use super::estimating::{Estimating, Shown};
 use super::{Cloud, Flags, ImageFormat, Mode, Only, Originals, VideoFormat};
 use crate::offer::{Offer, Purpose, Tally};
-use crate::report::{bytes, describe_in_cloud, files};
+use crate::report::{bytes, describe_in_cloud, describe_low_memory, files};
 use crate::run::RunError;
 use crate::scan::Kind;
 use crate::tools::ToolError;
@@ -105,6 +105,8 @@ pub struct Choice {
     pub detail: String,
     pub estimate: Option<Shown>,
     pub label: String,
+    /// What to say while it's highlighted, and once it's chosen.
+    pub warning: Option<String>,
 }
 
 impl Choice {
@@ -114,6 +116,7 @@ impl Choice {
             detail: detail.into(),
             estimate: None,
             label: answer.name().to_owned(),
+            warning: None,
         }
     }
 
@@ -123,6 +126,7 @@ impl Choice {
             detail: "Nothing is converted or deleted".to_owned(),
             estimate: None,
             label: "Stop, and leave everything as it is".to_owned(),
+            warning: None,
         }
     }
 
@@ -203,9 +207,10 @@ impl Question {
         let mut choices = self.choices.iter();
         let chosen = choices.find(|choice| choice.answer == Some(answer));
         let estimate = chosen.and_then(|choice| choice.estimate.as_ref());
+        let warning = chosen.and_then(|choice| choice.warning.clone());
         Answered {
             answer,
-            notes: self.notes,
+            notes: self.notes.into_iter().chain(warning).collect(),
             saving: estimate.and_then(Shown::saving),
             subject: self.subject,
         }
@@ -397,13 +402,15 @@ fn videos(so_far: Flags, offer: &Offer) -> Result<Next, RunError> {
         _ => ("Videos", "Which format for the videos?"),
     };
     let checked = formats.into_iter().map(|format| {
-        let choice = Choice::new(
-            Answer::Videos(format),
-            match format {
-                VideoFormat::Av1 => "Similar size, much faster to convert, needs newer devices",
-                VideoFormat::H265 => "Plays on almost any recent device",
-            },
-        );
+        let low_memory = (offer.find_low_memory)(format);
+        let detail = match format {
+            VideoFormat::Av1 => "Similar size, much faster to convert, needs newer devices",
+            VideoFormat::H265 => "Plays on almost any recent device",
+        };
+        let choice = Choice {
+            warning: low_memory.map(|low| describe_low_memory(&low)),
+            ..Choice::new(Answer::Videos(format), detail)
+        };
         (choice, (offer.check_video_tools)(format))
     });
     let offered = Offered::new(checked);
@@ -620,6 +627,7 @@ mod tests {
 
     use super::*;
     use crate::exec::Installed;
+    use crate::memory::LowMemory;
     use crate::offer::{Choose, Found, Tally};
     use crate::replace::WorkFolderError;
     use crate::scan::Subfolders;
@@ -652,6 +660,7 @@ mod tests {
             count_images: &|_| SOME,
             estimate_images: &|_, _, _| None,
             exec,
+            find_low_memory: &|_| None,
             found,
             is_for_one_file: false,
             keeping: Ok(()),
@@ -744,6 +753,41 @@ mod tests {
             ..NONE
         };
         assert_eq!(videos(only_images, &none).unwrap(), Next::LeaveOut);
+    }
+
+    #[test]
+    fn low_memory_is_warned_about_only_beside_the_format_that_needs_too_much() {
+        const GIB: u64 = 1 << 30;
+        let exec = Installed::default();
+        let offer = Offer {
+            find_low_memory: &|format| {
+                (format == VideoFormat::H265).then_some(LowMemory {
+                    format,
+                    installed: 8 * GIB,
+                    needed: 7 * GIB + 1,
+                    needed_by_av1: Some(4 * GIB),
+                })
+            },
+            ..offer(BOTH, &exec)
+        };
+        let warning = "Memory is low: the largest video needs about 8 GB for H.265, and this \
+            computer has 8 GB in all. It may be very slow. AV1 needs about 4 GB.";
+
+        let Ok(Next::Ask(question)) = videos(NONE, &offer) else {
+            panic!("both formats can be chosen");
+        };
+        let answered = |format| question.clone().answered(Answer::Videos(format)).notes;
+        assert_eq!(answered(VideoFormat::H265), [warning]);
+        assert_eq!(answered(VideoFormat::Av1), [""; 0]);
+
+        let h265 = Flags {
+            videos: Some(VideoFormat::H265),
+            ..NONE
+        };
+        let Ok(Next::Answered(given)) = videos(h265, &offer) else {
+            panic!("the format is given");
+        };
+        assert_eq!(given.notes, [warning]);
     }
 
     #[test]

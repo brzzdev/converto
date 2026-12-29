@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::mpsc::Sender;
+use std::sync::{Mutex, RwLock};
 use std::{fs, io, mem, thread};
 
 use thiserror::Error;
@@ -10,6 +10,7 @@ use crate::convert::{Failure, Outcome, PatchSearches, Stage, convert, convert_vi
 use crate::exec::{Exec, Interruption, Watched};
 use crate::known_folder::KnownFolder;
 use crate::measure::Estimator;
+use crate::memory::{LowMemory, Memory};
 use crate::offer::{Choose, Found, LowSpace, Offer, Purpose, Tally};
 use crate::plan::{Destination, EarlierFile, Plan, SkipReason, Taken};
 use crate::replace::{
@@ -34,7 +35,7 @@ mod prospects;
 use arrivals::{Arrivals, Planned};
 use planner::{Planner, Toolbox};
 pub use preview::{Fate, Listing, Notice, Preview, preview};
-use prospects::{Places, Prospects};
+use prospects::{Places, Prospects, largest};
 
 const THREADS_PER_IMAGE: usize = 2;
 
@@ -52,6 +53,8 @@ pub enum Event {
     Found(Found),
     /// Sent last.
     Interrupted(Interruption),
+    /// Sent once a run is ready to convert.
+    MemoryIsLow(LowMemory),
     /// Sent once a run is ready to convert, which it isn't if there's nothing to.
     Planned {
         /// The kinds with files that are only in the cloud, whose turns come after the others.
@@ -156,12 +159,14 @@ pub enum RunError {
 }
 
 /// Repairs what a crash left, makes whatever choices are left, then converts the target, given the
-/// user's home folder. Sends events as it goes, but none about files if it stops before converting.
+/// user's home folder and the computer's memory. Sends events as it goes, but none about files if it
+/// stops before converting.
 pub fn run(
     exec: &impl Exec,
     trash: &impl Trash,
     target: &Path,
     home: Option<&Path>,
+    memory: Memory,
     mut choose: impl Choose,
     events: &Sender<Event>,
 ) -> Result<(), RunError> {
@@ -194,6 +199,7 @@ pub fn run(
         home,
         known_folder,
         known_results,
+        memory,
         purpose: Purpose::Convert,
         removing,
         results,
@@ -212,6 +218,7 @@ pub fn run(
         destination,
         folder,
         mut location,
+        low_memory,
         mut plan,
         unreadable_files,
         ..
@@ -220,14 +227,7 @@ pub fn run(
     let taken = mem::take(&mut plan.taken);
     let skipped = mem::take(&mut plan.skipped);
     let (images, videos) = turns(plan);
-    let batches = [(Kind::Image, &images), (Kind::Video, &videos)];
-    let batches = batches.into_iter();
-    let to_download = batches.filter(|(_, turns)| turns.iter().any(Turn::is_download));
-    let planned = Event::Planned {
-        downloads: to_download.map(|(kind, _)| kind).collect(),
-        images: batch(Kind::Image, &images, &unreadable_files),
-        videos: batch(Kind::Video, &videos, &unreadable_files),
-    };
+    let planned = describe_batches(&images, &videos, &unreadable_files);
     let mut found: Vec<_> = folder.map(Event::FolderScanned).into_iter().collect();
     found.extend(unreadable_files.into_iter().flat_map(fail_unread));
     found.extend(skipped.into_iter().map(|(path, reason)| Event::Ended {
@@ -249,16 +249,17 @@ pub fn run(
     if choices.originals == Originals::Keep && location.results.is_none() {
         location.results = Some(KnownFolder::new(destination.folder()));
     }
+    low_memory.map(Event::MemoryIsLow).map(send);
     send(planned);
     found.into_iter().for_each(send);
-    let space = Space::new(destination.folder());
+    let shared = Shared::new(memory, destination.folder());
     let arrivals = Arrivals::new(&tools, choices, &destination, taken);
     convert_all(
         &arrivals,
         &location,
         (images, videos),
         removal(choices.originals, trash).as_ref(),
-        &space,
+        &shared,
         &work_folder,
         send,
     );
@@ -269,19 +270,49 @@ pub fn run(
     Ok(())
 }
 
+/// What files share while they're converted.
+struct Shared<'a> {
+    /// Held by every image, or alone by a video that needs the memory they'd take.
+    converting_images: RwLock<()>,
+    encoding_video: Mutex<()>,
+    memory: Memory,
+    space: Space<'a>,
+}
+
+impl<'a> Shared<'a> {
+    fn new(memory: Memory, results: &'a Path) -> Self {
+        Self {
+            converting_images: RwLock::default(),
+            encoding_video: Mutex::default(),
+            memory,
+            space: Space::new(results),
+        }
+    }
+
+    /// Whether a file is a video that needs the memory that images would take.
+    fn has_to_be_alone(&self, planned: &Planned) -> bool {
+        let Planned::Video(video) = planned else {
+            return false;
+        };
+        let pixels = video.pixels();
+        let encoder = self.memory.encoder(video.format, pixels);
+        let images = images_at_once(cores());
+        !self.memory.fits_beside_images(encoder, pixels, images)
+    }
+}
+
 /// Takes the turns of the images several at a time, and those of the videos one by one beside them.
 fn convert_all<E: Exec, T: Trash>(
     arrivals: &Arrivals<E>,
     location: &Location,
     (images, videos): (Vec<Turn>, Vec<Turn>),
     removal: Option<&Removal<T>>,
-    space: &Space,
+    shared: &Shared,
     work_folder: &WorkFolder,
     send: impl Fn(Event) + Copy + Send + Sync,
 ) {
     let exec = arrivals.exec;
     let reason_since = |original: &ScannedFile| live_photos::find_beside(exec, original);
-    let encoding_video = Mutex::new(());
     let patch_searches = PatchSearches::default();
     let take = |kind, turn: Turn| {
         let original = turn.original();
@@ -299,17 +330,26 @@ fn convert_all<E: Exec, T: Trash>(
         let outcome = unless_interrupted(exec, location, || {
             let planned = match turn {
                 Turn::Convert(planned) => *planned,
-                Turn::Download(file) => match arrivals.bring(space, file, start, move_on) {
+                Turn::Download(file) => match arrivals.bring(&shared.space, file, start, move_on) {
                     Err(outcome) => return outcome,
                     Ok(planned) => planned,
                 },
             };
             // A download can turn out to be a video that was named as an image.
             let _only_video = matches!(planned, Planned::Video(_)).then(|| {
-                let turn = encoding_video.lock();
+                let turn = shared.encoding_video.lock();
                 turn.expect("converting a video doesn't panic")
             });
-            let set_aside = space.set_aside(planned.space_needed());
+            // Waited for before any space is set aside, which the files it waits for may need.
+            let _beside_images = matches!(planned, Planned::Image(_)).then(|| {
+                let turn = shared.converting_images.read();
+                turn.expect("converting a file doesn't panic")
+            });
+            let _alone = shared.has_to_be_alone(&planned).then(|| {
+                let turn = shared.converting_images.write();
+                turn.expect("converting a file doesn't panic")
+            });
+            let set_aside = shared.space.set_aside(planned.space_needed());
             if is_here {
                 start();
             }
@@ -329,7 +369,16 @@ fn convert_all<E: Exec, T: Trash>(
                     reason_since,
                 ),
                 Planned::Video(video) => {
-                    convert_video(exec, video, work_folder, removal, reason_since, &move_on)
+                    let encoder = shared.memory.encoder(video.format, video.pixels());
+                    convert_video(
+                        exec,
+                        video,
+                        encoder,
+                        work_folder,
+                        removal,
+                        reason_since,
+                        &move_on,
+                    )
                 }
             }
         });
@@ -393,6 +442,7 @@ struct Setting<'a> {
     known_folder: KnownFolder,
     /// Nothing if originals won't be kept, or until it's there.
     known_results: Option<KnownFolder>,
+    memory: Memory,
     purpose: Purpose,
     /// How originals can give up their places. Not looked into if they're kept anyway.
     removing: Option<Result<Originals, WorkFolderError>>,
@@ -410,6 +460,7 @@ struct Prepared<'a, E> {
     /// Nothing if the target is a file.
     folder: Option<FoundFolder>,
     location: Location,
+    low_memory: Option<LowMemory>,
     plan: Plan,
     unreadable_files: Vec<UnreadableFile>,
 }
@@ -427,6 +478,7 @@ fn prepare<'a, E: Exec>(
         home,
         known_folder,
         known_results,
+        memory,
         purpose,
         removing,
         results,
@@ -449,13 +501,13 @@ fn prepare<'a, E: Exec>(
     };
     let known_results = find_results(known_results, flags.originals, &places.results);
     let planner = Planner::new(tools, &files, cores()).around(&waiting_repairs);
-    let ways = Ways {
+    let terms = Terms {
         keeping: check_keeping(flags.originals, &files, &places, home),
+        memory,
+        purpose,
         removing,
     };
-    let made = make_choices(
-        choose, &planner, &places, &location, ways, purpose, on_found,
-    );
+    let made = make_choices(choose, &planner, &places, &location, terms, on_found);
     let Some((choices, estimator)) = unless_lost(&location, made)? else {
         return Ok(None);
     };
@@ -472,6 +524,9 @@ fn prepare<'a, E: Exec>(
     if plan.has_conversions() {
         check_destination(&destination, &files, home)?;
     }
+    let low_memory = choices
+        .videos
+        .and_then(|format| memory.shortage(format, largest(&plan.video_conversions)));
     let (folder, unreadable_files) = scanned_folder
         .map(|folder| FoundFolder::new(folder, choices, places.results))
         .unzip();
@@ -481,15 +536,19 @@ fn prepare<'a, E: Exec>(
         estimator,
         folder,
         location,
+        low_memory,
         plan,
         unreadable_files: unreadable_files.unwrap_or_default(),
     }))
 }
 
-/// How originals can be kept, or give up their places.
-struct Ways {
+/// What the choices depend on, apart from the files.
+struct Terms {
+    /// Whether originals can be kept.
     keeping: Result<(), RunError>,
-    /// Not looked into if originals are kept anyway.
+    memory: Memory,
+    purpose: Purpose,
+    /// How originals can give up their places. Not looked into if originals are kept anyway.
     removing: Option<Result<Originals, WorkFolderError>>,
 }
 
@@ -500,10 +559,15 @@ fn make_choices<'a, E: Exec>(
     planner: &Planner<'a, '_, E>,
     places: &Places,
     location: &Location,
-    Ways { keeping, removing }: Ways,
-    purpose: Purpose,
+    terms: Terms,
     on_found: impl FnOnce(Found, Option<LowSpace>),
 ) -> Result<Option<(Choices, Estimator<'a, E>)>, RunError> {
+    let Terms {
+        keeping,
+        memory,
+        purpose,
+        removing,
+    } = terms;
     let flags = choose.flags();
     let can_remove = matches!(removing, Some(Ok(_)));
     let ways = match (flags.originals, &removing) {
@@ -535,6 +599,7 @@ fn make_choices<'a, E: Exec>(
         count_images: &|format| prospects.count_images(format),
         estimate_images: &|formats, seed, stop| estimator.estimate(formats, seed, stop),
         exec: planner.exec,
+        find_low_memory: &|format| memory.shortage(format, prospects.largest_video(format)),
         found,
         is_for_one_file: places.is_for_one_file,
         keeping: if can_remove { keeping } else { Ok(keeping?) },
@@ -763,6 +828,20 @@ fn fail_unread(file: UnreadableFile) -> [Event; 2] {
             path,
         },
     ]
+}
+
+fn describe_batches(
+    images: &[Turn],
+    videos: &[Turn],
+    unreadable_files: &[UnreadableFile],
+) -> Event {
+    let batches = [(Kind::Image, images), (Kind::Video, videos)].into_iter();
+    let to_download = batches.filter(|(_, turns)| turns.iter().any(Turn::is_download));
+    Event::Planned {
+        downloads: to_download.map(|(kind, _)| kind).collect(),
+        images: batch(Kind::Image, images, unreadable_files),
+        videos: batch(Kind::Video, videos, unreadable_files),
+    }
 }
 
 fn batch(kind: Kind, turns: &[Turn], unreadable_files: &[UnreadableFile]) -> Tally {

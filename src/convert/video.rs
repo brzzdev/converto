@@ -12,6 +12,7 @@ use super::{
 use crate::check::{Candidate, Efficiency, FailedCheck, SampleSizes, VideoFacts};
 use crate::cli::VideoFormat;
 use crate::exec::Exec;
+use crate::memory::Encoder;
 use crate::plan::video::ResultContainer;
 use crate::plan::{self, SkipReason, VideoConversion};
 use crate::replace::{self, Opened, Removal, Trash, Unfinished, WorkFolder};
@@ -30,6 +31,7 @@ const SHORTEST_SAMPLED: Duration = Duration::from_secs(20);
 pub fn convert_video(
     exec: &impl Exec,
     conversion: VideoConversion,
+    encoder: Encoder,
     work_folder: &WorkFolder,
     removal: Option<&Removal<'_, impl Trash>>,
     reason_since: impl Fn(&ScannedFile) -> Option<SkipReason>,
@@ -38,6 +40,7 @@ pub fn convert_video(
     encode_and_check(
         exec,
         conversion,
+        encoder,
         work_folder,
         removal,
         reason_since,
@@ -49,6 +52,7 @@ pub fn convert_video(
 fn encode_and_check(
     exec: &impl Exec,
     conversion: VideoConversion,
+    encoder: Encoder,
     work_folder: &WorkFolder,
     removal: Option<&Removal<'_, impl Trash>>,
     reason_since: impl Fn(&ScannedFile) -> Option<SkipReason>,
@@ -82,7 +86,7 @@ fn encode_and_check(
     let original_checksum = removal.map(|_| opened.checksum()).transpose()?;
     let samples = encode_samples(
         exec,
-        format,
+        encoder,
         picture,
         container,
         &original.path,
@@ -105,7 +109,7 @@ fn encode_and_check(
         &Request {
             container,
             cover_art: &cover_art.iter().map(Unfinished::path).collect::<Vec<_>>(),
-            format,
+            encoder,
             largest_size: efficiency.largest_result(original_size),
             original: &original.path,
             picture,
@@ -310,7 +314,7 @@ fn extract_cover_art(
 /// what's wrong with it, if anything.
 fn encode_samples(
     exec: &impl Exec,
-    format: VideoFormat,
+    encoder: Encoder,
     picture: Picture,
     container: Container,
     original: &Path,
@@ -327,7 +331,7 @@ fn encode_samples(
         let start = shown.start + length * percentage / 100;
         let sample = ffmpeg::encode_sample(
             exec,
-            format,
+            encoder,
             picture,
             container,
             original,

@@ -10,6 +10,7 @@ use super::{
 use crate::check::{PIXEL_FORMAT, SampleSizes};
 use crate::cli::VideoFormat;
 use crate::exec::Exec;
+use crate::memory::{Encoder, MemoryUse};
 use crate::plan::video::ResultContainer;
 use crate::scan::{AudioTrack, Colours, Container, CoverArt, Video};
 
@@ -53,7 +54,17 @@ impl VideoFormat {
         }
     }
 
-    const fn name(self) -> &'static str {
+    /// None of them changes the result.
+    const fn memory_flags(self, memory_use: MemoryUse) -> &'static [&'static str] {
+        match (self, memory_use) {
+            // How many frames it works on at once, from 1 to 6.
+            (Self::Av1, MemoryUse::Sparing) => &["-svtav1-params", "lp=2"],
+            _ => &[],
+        }
+    }
+
+    #[must_use]
+    pub const fn name(self) -> &'static str {
         match self {
             Self::Av1 => "AV1",
             Self::H265 => "H.265",
@@ -185,7 +196,7 @@ pub struct Request<'a> {
     pub container: Container,
     /// Files of the video's cover art, in the same order. Only an MKV needs them.
     pub cover_art: &'a [&'a Path],
-    pub format: VideoFormat,
+    pub encoder: Encoder,
     /// In bytes.
     pub largest_size: u64,
     pub original: &'a Path,
@@ -212,7 +223,7 @@ pub fn encode(
     let Request {
         container,
         cover_art,
-        format,
+        encoder,
         largest_size,
         original,
         picture,
@@ -222,11 +233,11 @@ pub fn encode(
     } = *request;
     let mut command = strict_command();
     command.args(["-progress", "pipe:1"]);
-    read_from(&mut command, container, original);
+    read_to_encode(&mut command, encoder, container, original);
     command.args([
         "-map", "0:V:0", "-map", "0:a?", "-map", "0:s?", "-c", "copy",
     ]);
-    encode_picture(&mut command, format, picture);
+    encode_picture(&mut command, encoder, picture);
     command
         // Changes nothing, but otherwise `ffmpeg` marks a track of each kind as the one to play.
         .args(["-disposition:v:0", "+0"])
@@ -245,7 +256,7 @@ pub fn encode(
     add_names(&mut command, "s", subtitles);
     match result_container {
         ResultContainer::Mkv => add_mkv_flags(&mut command, video, cover_art),
-        ResultContainer::Mp4 => add_mp4_flags(&mut command, video, format),
+        ResultContainer::Mp4 => add_mp4_flags(&mut command, video, encoder.format),
     }
     command.arg(result);
 
@@ -276,7 +287,7 @@ pub fn encode(
 /// nothing if there's nothing to compare, such as where no frame starts.
 pub fn encode_sample(
     exec: &impl Exec,
-    format: VideoFormat,
+    encoder: Encoder,
     picture: Picture,
     container: Container,
     original: &Path,
@@ -286,7 +297,7 @@ pub fn encode_sample(
     let read_sample = || {
         let mut command = command();
         command.args(["-ss", &start.as_secs_f64().to_string()]);
-        read_from(&mut command, container, original);
+        read_to_encode(&mut command, encoder, container, original);
         command
             .args(["-map", "0:V:0"])
             .args(["-t", &length.as_secs_f64().to_string()])
@@ -294,7 +305,7 @@ pub fn encode_sample(
         command
     };
     let mut encode = read_sample();
-    encode_picture(&mut encode, format, picture);
+    encode_picture(&mut encode, encoder, picture);
     // Keeps the encoder's description of itself out of the picture, as in an MP4.
     encode.args(["-flags", "+global_header"]);
     // Not in the same command, which would hold every packet from the last key frame to the sample
@@ -302,9 +313,9 @@ pub fn encode_sample(
     let mut copy = read_sample();
     copy.args(["-c", "copy"]);
 
-    let mut encoded = Vec::new();
-    read_packets(exec, encode, |packet| encoded.push(packet))?;
-    let Some(first) = encoded.iter().map(|packet| packet.time).min() else {
+    let mut results = Vec::new();
+    read_packets(exec, encode, |packet| results.push(packet))?;
+    let Some(first) = results.iter().map(|packet| packet.time).min() else {
         return Ok(None);
     };
     let mut copied = Vec::new();
@@ -313,7 +324,7 @@ pub fn encode_sample(
             copied.push(packet);
         }
     })?;
-    Ok(sample_sizes(&encoded, &copied))
+    Ok(sample_sizes(&results, &copied))
 }
 
 /// Ignores errors that don't stop `ffmpeg`: a sound video can give some when read from partway.
@@ -417,11 +428,21 @@ fn read_from(command: &mut Command, container: Container, original: &Path) {
         .arg(original);
 }
 
+/// Decodes in one thread to save memory, which can slow the encoder down.
+fn read_to_encode(command: &mut Command, encoder: Encoder, container: Container, original: &Path) {
+    if encoder.memory_use == MemoryUse::Sparing {
+        command.args(["-threads", "1"]);
+    }
+    read_from(command, container, original);
+}
+
 /// Encodes the first track of a result, which may have cover art too.
-fn encode_picture(command: &mut Command, format: VideoFormat, picture: Picture) {
+fn encode_picture(command: &mut Command, encoder: Encoder, picture: Picture) {
+    let Encoder { format, memory_use } = encoder;
     command
         .args(["-c:v:0", format.encoder()])
         .args(format.flags())
+        .args(format.memory_flags(memory_use))
         .args(["-pix_fmt:v:0", PIXEL_FORMAT])
         // Keeps the time of every frame, for a variable frame rate.
         .args(["-fps_mode:v:0", "passthrough"])

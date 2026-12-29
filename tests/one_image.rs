@@ -13,6 +13,7 @@ use converto::check::FailedCheck;
 use converto::cli::Cli;
 use converto::convert::{Failure, Outcome};
 use converto::exec::{Ending, Exec, Installed, Interruption};
+use converto::memory::Memory;
 use converto::plan::SkipReason;
 use converto::replace::SystemTrash;
 use converto::run::{Event, RunError};
@@ -3073,6 +3074,7 @@ fn run_to(format: &str, exec: &impl Exec, original: &Path) -> Result<Outcome, Ru
         &SystemTrash::new(Arc::default(), None, None),
         &cli.target,
         None,
+        Memory::of_this_computer(),
         cli.choices().unwrap(),
         &events,
     )?;

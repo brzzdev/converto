@@ -12,6 +12,7 @@ use std::thread;
 use clap::Parser;
 use converto::cli::{Cli, Conversation};
 use converto::exec::{Exec, Installed, Signals};
+use converto::memory::Memory;
 use converto::offer::Choose;
 use converto::replace::SystemTrash;
 use converto::report::{Canvas, Look, Totals, conclude, describe_notice, list, summarise};
@@ -152,6 +153,7 @@ impl Start<'_> {
                 &self.trash,
                 self.target,
                 self.home,
+                Memory::of_this_computer(),
                 self.choose,
                 &events,
             );
@@ -167,6 +169,7 @@ impl Start<'_> {
             &self.trash,
             self.target,
             self.home,
+            Memory::of_this_computer(),
             self.choose,
             // Losing one is better than losing the list.
             |notice| drop(writeln!(self.notices, "{}", describe_notice(&notice))),

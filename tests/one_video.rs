@@ -11,6 +11,7 @@ use clap::Parser;
 use converto::cli::Cli;
 use converto::convert::{Outcome, Stage};
 use converto::exec::{Ending, Exec, Installed};
+use converto::memory::Memory;
 use converto::replace::SystemTrash;
 use converto::run::Event;
 
@@ -978,6 +979,7 @@ fn a_video_that_would_not_shrink_enough_is_given_up_on_early() {
             &SystemTrash::new(Arc::default(), None, None),
             &cli.target,
             None,
+            Memory::of_this_computer(),
             cli.choices().unwrap(),
             &events,
         )

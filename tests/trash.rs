@@ -14,6 +14,7 @@ use converto::check::{Candidate, Checked, Efficiency, Facts, Likeness};
 use converto::cli::Cli;
 use converto::convert::{Failure, Outcome};
 use converto::exec::{Ending, Exec, Installed, Interruption, Watched};
+use converto::memory::Memory;
 use converto::replace::{
     Displaced, Opened, Removal, Repair, ReplaceError, Trash, WorkFolder, WorkFolderError, checksum,
     repair_left_in, replace,
@@ -144,6 +145,7 @@ fn run_choosing(
         trash,
         &cli.target,
         None,
+        Memory::of_this_computer(),
         cli.choices().unwrap(),
         &events,
     )?;

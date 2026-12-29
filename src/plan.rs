@@ -182,6 +182,14 @@ pub struct VideoConversion {
 }
 
 impl VideoConversion {
+    /// How many are in each frame, or none if there's no telling.
+    #[must_use]
+    pub fn pixels(&self) -> u64 {
+        let track = self.video.video_tracks.first();
+        let dimensions = track.and_then(|track| track.dimensions);
+        dimensions.map_or(0, Dimensions::pixels)
+    }
+
     /// How much space to have free before starting. Encoding stops before a result gets as large as
     /// this, and samples are never written to the disk.
     #[must_use]

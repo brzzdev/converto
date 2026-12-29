@@ -183,7 +183,8 @@ impl Page {
                 self.beside_rail(&format!("{INDENT}{line}"))
             }));
         }
-        for note in &question.notes {
+        let warning = question.choices[highlighted].warning.iter();
+        for note in question.notes.iter().chain(warning) {
             lines.push(self.rail());
             let note = wrap(note, self.columns);
             let note = note
@@ -249,6 +250,7 @@ mod tests {
             detail: "Smallest, and opens in Safari".to_owned(),
             estimate: Some(estimate),
             label: label.to_owned(),
+            warning: None,
         };
         let range = Shown::Range {
             saving: "saves 75 to 85%".to_owned(),
@@ -293,6 +295,7 @@ mod tests {
             detail: detail.to_owned(),
             estimate: None,
             label: label.to_owned(),
+            warning: None,
         };
         let question = Question {
             about_estimates: None,
