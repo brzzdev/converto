@@ -1,6 +1,3 @@
-/// Enough of a file for `is_image`, with room for a long list of brands.
-pub const HEADER_LENGTH: u64 = 256;
-
 const TIFF_SIGNATURES: [&[u8]; 4] = [b"II*\0", b"II+\0", b"MM\0*", b"MM\0+"];
 /// Those of raw photos that aren't stored as TIFF or in boxes.
 const RAW_SIGNATURES: [&[u8]; 8] = [

@@ -3,14 +3,15 @@ use std::path::Path;
 use std::time::Duration;
 
 use super::tags::add_details;
-use super::{Failure, Outcome, keep_original};
+use super::{Failure, Outcome, SideEffects, keep_original};
 use crate::check::{Candidate, Efficiency, FailedCheck, SampleSizes, VideoFacts};
 use crate::cli::VideoFormat;
 use crate::exec::Exec;
-use crate::plan::{self, VideoConversion};
-use crate::replace::{self, WorkFolder};
-use crate::scan::{self, Container, Stamp, Unread};
-use crate::tools::ffmpeg::{self, Encoding};
+use crate::plan::video::ResultContainer;
+use crate::plan::{self, SkipReason, VideoConversion};
+use crate::replace::{self, Unfinished, WorkFolder};
+use crate::scan::{self, Container, Stamp, Timeline, Unread, Video};
+use crate::tools::ffmpeg::{self, Encoding, Request};
 use crate::tools::{ToolFailure, ffprobe};
 
 /// Codecs that already compress well, so encoding again has to save more to be worth its loss.
@@ -34,84 +35,161 @@ fn encode_and_check(
     conversion: VideoConversion,
     work_folder: &WorkFolder,
 ) -> Result<Outcome, Failure> {
+    let timeline = match read_original(exec, &conversion)? {
+        Err(reason) => return Ok(Outcome::Skipped(reason)),
+        Ok(timeline) => timeline,
+    };
     let VideoConversion {
         container,
         format,
         original,
         result: destination,
+        result_container,
         video,
     } = conversion;
-    // It may have changed since the scan.
-    if let Some(unread) = Unread::check(&original.path)? {
-        return Ok(Outcome::Skipped(unread.into()));
-    }
-    if scan::video_is_cut_short(&original.path, container)? {
-        return Err(FailedCheck::OriginalCutShort.into());
-    }
-    let track = video
-        .video_tracks
-        .first()
-        .expect("only a video with one video track is planned");
-    let codec = track.codec.as_deref();
-    let frames = ffprobe::read_frames(exec, container, &original.path)?;
-    if let Err(reason) = plan::video::accept_frames(track, &frames.kinds) {
-        return Ok(Outcome::Skipped(reason));
-    }
 
     let original_size = original.stamp.size;
+    let codec = video
+        .video_tracks
+        .first()
+        .and_then(|track| track.codec.as_deref());
     let efficiency = if codec.is_some_and(|codec| EFFICIENT_CODECS.contains(&codec)) {
         Efficiency::Efficient
     } else {
         Efficiency::Ordinary
     };
+    let picture = timeline.frame_times;
+    let picture_start = picture.first.abs_diff(timeline.start(&video));
     let samples = encode_samples(
         exec,
         format,
         container,
         &original.path,
-        frames.times.first_to_last,
+        Duration::from_micros(picture_start),
+        picture.first_to_last,
     )?;
     if samples.is_some_and(|sizes| sizes.rule_out(efficiency)) {
         return Ok(Outcome::Dropped { original_size });
     }
 
+    let cover_art = match result_container {
+        ResultContainer::Mkv => {
+            extract_cover_art(exec, container, &original.path, &video, work_folder)?
+        }
+        ResultContainer::Mp4 => Vec::new(),
+    };
     let unfinished = work_folder.create_unfinished()?;
     let result = unfinished.path();
     let encoding = ffmpeg::encode(
         exec,
-        format,
-        container,
-        &original.path,
-        &video,
-        result,
-        efficiency.largest_result(original_size),
+        &Request {
+            container,
+            cover_art: &cover_art.iter().map(Unfinished::path).collect::<Vec<_>>(),
+            format,
+            largest_size: efficiency.largest_result(original_size),
+            original: &original.path,
+            result,
+            result_container,
+            video: &video,
+        },
     )?;
     if let Encoding::TooLarge = encoding {
         return Ok(Outcome::Dropped { original_size });
     }
-    add_details(&original.path, container, result, &video.tags)?;
+    if result_container == ResultContainer::Mp4 {
+        add_details(&original.path, container, result, &video.tags)?;
+    }
     let result_size = fs::metadata(result)?.len();
     let Some(candidate) = Candidate::new(result, result_size, original_size, efficiency) else {
         return Ok(Outcome::Dropped { original_size });
     };
 
-    let read_back = ffprobe::read(exec, Container::Mp4, result)
-        .and_then(|video| {
-            let frame_times = ffprobe::read_frame_times(exec, Container::Mp4, result)?;
-            Ok((video, frame_times))
-        })
-        .map_err(|failure| failure.to_string());
+    let read_back = ffprobe::read(exec, result_container.into(), result).and_then(|video| {
+        let timeline = ffprobe::read_timeline(exec, result_container.into(), result, &video)?;
+        Ok((video, timeline))
+    });
+    let side_effects = SideEffects {
+        became_mkv: result_container == ResultContainer::Mkv && container != Container::Matroska,
+        // An MP4 gets a new track for its timecode, so not every one is lost.
+        lost_hidden_data: read_back
+            .as_ref()
+            .is_ok_and(|(result, _)| result.hidden_tracks < video.hidden_tracks),
+    };
     let attributes_copied =
         replace::copy_attributes(&original.path, result).map_err(|error| error.to_string());
     let checked = candidate.check_video(VideoFacts {
         attributes_copied,
         codec: format.codec(),
-        original: (video, frames.times),
+        original: (video, timeline),
         original_is_unchanged: Stamp::read(&original.path)? == original.stamp,
-        result: read_back,
+        result: read_back.map_err(|failure| failure.to_string()),
     })?;
 
-    keep_original(&checked, &original, destination, result_size)
+    keep_original(&checked, &original, destination, result_size, side_effects)
+}
+
+/// Reads all of a video to find when everything is played, or why it can't be converted.
+fn read_original(
+    exec: &impl Exec,
+    conversion: &VideoConversion,
+) -> Result<Result<Timeline, SkipReason>, Failure> {
+    let VideoConversion {
+        container,
+        original,
+        result_container,
+        video,
+        ..
+    } = conversion;
+    // It may have changed since the scan.
+    if let Some(unread) = Unread::check(&original.path)? {
+        return Ok(Err(unread.into()));
+    }
+    if scan::video_is_cut_short(&original.path, *container)? {
+        return Err(FailedCheck::OriginalCutShort.into());
+    }
+    let timeline = ffprobe::read_timeline(exec, *container, &original.path, video)?;
+    if let Err(reason) =
+        plan::video::accept_timeline(video, &timeline, *container, *result_container)
+    {
+        return Ok(Err(reason));
+    }
+    let track = video
+        .video_tracks
+        .first()
+        .expect("only a video with one video track is planned");
+    let frames = ffprobe::read_frames(exec, *container, &original.path)?;
+    if let Err(reason) = plan::video::accept_frames(track, &frames.kinds) {
+        return Ok(Err(reason));
+    }
+    for track in &video.audio_tracks {
+        if track.codec.as_deref() == Some("aac")
+            && ffmpeg::aac_changes(exec, *container, &original.path, track)?
+        {
+            return Ok(Err(SkipReason::AudioFormatChanges));
+        }
+    }
+    Ok(Ok(Timeline {
+        frame_times: frames.times.unwrap_or(timeline.frame_times),
+        ..timeline
+    }))
+}
+
+fn extract_cover_art(
+    exec: &impl Exec,
+    container: Container,
+    original: &Path,
+    video: &Video,
+    work_folder: &WorkFolder,
+) -> Result<Vec<Unfinished>, Failure> {
+    video
+        .cover_art
+        .iter()
+        .map(|cover| {
+            let file = work_folder.create_unfinished()?;
+            ffmpeg::extract_cover_art(exec, container, original, cover, file.path())?;
+            Ok(file)
+        })
+        .collect()
 }
 
 /// Gives nothing for a short video, or one that can't be sampled. Encoding that in full finds out
@@ -121,6 +199,7 @@ fn encode_samples(
     format: VideoFormat,
     container: Container,
     original: &Path,
+    picture_start: Duration,
     duration: Duration,
 ) -> Result<Option<SampleSizes>, ToolFailure> {
     if duration < SHORTEST_SAMPLED {
@@ -128,7 +207,7 @@ fn encode_samples(
     }
     let mut total = SampleSizes::default();
     for percentage in SAMPLE_PERCENTAGES {
-        let start = duration * percentage / 100;
+        let start = picture_start + duration * percentage / 100;
         let sample = ffmpeg::encode_sample(exec, format, container, original, start, SAMPLE_LENGTH);
         let sizes = match sample {
             Err(ToolFailure::Failed { .. }) | Ok(None) => return Ok(None),

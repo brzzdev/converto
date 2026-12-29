@@ -14,7 +14,7 @@ use crate::tools::{jxl, webp};
 
 pub mod video;
 
-const MP4_EXTENSION: &str = "mp4";
+use video::ResultContainer;
 
 /// What a run does with every file it considers, by name.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -51,6 +51,7 @@ pub struct VideoConversion {
     pub format: VideoFormat,
     pub original: ScannedFile,
     pub result: PathBuf,
+    pub result_container: ResultContainer,
     pub video: Video,
 }
 
@@ -128,12 +129,18 @@ pub enum SkipReason {
     AlreadyLossy,
     #[error("it's animated, and the animation would be lost")]
     Animated,
-    #[error("its audio isn't AAC, which is all that converto can keep so far")]
+    #[error("its audio is in a format that converto can't copy")]
     AudioFormat,
+    #[error("its audio changes its format partway, which a copy can't follow")]
+    AudioFormatChanges,
+    #[error("it has closed captions inside its picture, which would be lost")]
+    ClosedCaptions,
     #[error("it's a CMYK JPEG, which neither image encoder can read")]
     Cmyk,
     #[error("it describes its tracks in a compressed form, which converto can't check for edits")]
     CompressedDescription,
+    #[error("its cover art is in a format that converto can't copy")]
+    CoverArtFormat,
     #[error("it's damaged")]
     Damaged,
     #[error("it's in Dolby Vision, which converto can't keep yet")]
@@ -148,6 +155,8 @@ pub enum SkipReason {
     ExtraPicture,
     #[error("it's HDR, which a WebP can't store")]
     HdrForWebP,
+    #[error("an edit hides some of its sound or subtitles, which would come back")]
+    HiddenByEdit,
     #[error("it's in HDR, which converto can't keep yet")]
     HighDynamicRange,
     #[error("it's an image, and this run only converts videos")]
@@ -166,8 +175,6 @@ pub enum SkipReason {
     OddSizeForH265,
     #[error("it's only in the cloud")]
     OnlyInCloud,
-    #[error("it has subtitles, chapters, cover art, or hidden data, which converto can't keep yet")]
-    OtherTracks,
     #[error("its picture size changes partway")]
     PictureSizeChanges,
     #[error("its colours aren't stored as 8-bit 4:2:0")]
@@ -182,6 +189,8 @@ pub enum SkipReason {
         "its picture is transparent, stereo, 360°, or special in another way that would be lost"
     )]
     SpecialPicture,
+    #[error("its subtitles are in a format that converto can't copy")]
+    SubtitleFormat,
     #[error("it has more than the 8 bits a channel that a WebP can store")]
     TooDeepForWebP,
     #[error("it's over 16,383 pixels a side, which is the most a WebP can store")]
@@ -192,12 +201,16 @@ pub enum SkipReason {
     UndecodableVideo,
     #[error("its extension isn't a common one for images or videos")]
     UnfamiliarExtension,
+    #[error("it has a track that ffmpeg can't identify")]
+    UnidentifiedTrack,
     #[error("ffprobe can't read it, so it may be damaged")]
     UnreadableVideo,
     #[error("the JPEG inside it can't be restored, so converto can't tell what would be lost")]
     UnrestorableJpeg,
     #[error("converto can't convert this kind of file")]
     Unsupported,
+    #[error("its audio is for an unusual set of speakers, which a copy wouldn't say")]
+    UnusualSpeakers,
     #[error("it's a video, and this run only converts images")]
     VideosLeftOut,
 }
@@ -474,13 +487,14 @@ fn plan_video<List: FnMut(&Path) -> Vec<EarlierFile>>(
     let format = choices.videos.ok_or(SkipReason::VideosLeftOut)?;
     check_extension(file, names.destination)?;
     let video = read_video(&file.path, container).ok_or(SkipReason::UnreadableVideo)?;
-    video::accept(&video, format)?;
-    let result = names.assign(file, Kind::Video, MP4_EXTENSION)?;
+    let result_container = video::accept(&video, container, format)?;
+    let result = names.assign(file, Kind::Video, result_container.extension())?;
     Ok(VideoConversion {
         container,
         format,
         original: file.clone(),
         result,
+        result_container,
         video,
     })
 }

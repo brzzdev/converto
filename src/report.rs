@@ -3,10 +3,13 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 
-use crate::convert::{Failure, Outcome};
+use crate::convert::{Failure, Outcome, SideEffects};
 use crate::plan::SkipReason;
 use crate::run::{Event, FoundFolder};
 use crate::scan::{Kind, UnreadableFolder};
+
+const HIDDEN_DATA: &str = "a hidden data track, such as motion data";
+const MKV: &str = "MKV, which QuickTime can't open";
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Totals {
@@ -40,10 +43,12 @@ pub fn summarise(events: Receiver<Event>, output: &mut impl Write) -> io::Result
 }
 
 struct FolderSummary<'a> {
+    became_mkv: usize,
     converted: usize,
     dropped: Vec<(u64, PathBuf)>,
     failed: Vec<(PathBuf, Failure)>,
     folder: &'a FoundFolder,
+    lost_hidden_data: usize,
     original_size: u64,
     result_size: u64,
     skipped: BTreeMap<SkipReason, usize>,
@@ -52,10 +57,12 @@ struct FolderSummary<'a> {
 impl<'a> FolderSummary<'a> {
     fn new(folder: &'a FoundFolder, ended: Vec<(PathBuf, Outcome)>) -> Self {
         let mut summary = Self {
+            became_mkv: 0,
             converted: 0,
             dropped: Vec::new(),
             failed: Vec::new(),
             folder,
+            lost_hidden_data: 0,
             original_size: 0,
             result_size: 0,
             skipped: BTreeMap::new(),
@@ -65,9 +72,12 @@ impl<'a> FolderSummary<'a> {
                 Outcome::Converted {
                     original_size,
                     result_size,
+                    side_effects,
                     ..
                 } => {
+                    summary.became_mkv += usize::from(side_effects.became_mkv);
                     summary.converted += 1;
+                    summary.lost_hidden_data += usize::from(side_effects.lost_hidden_data);
                     summary.original_size += original_size;
                     summary.result_size += result_size;
                 }
@@ -171,6 +181,14 @@ impl<'a> FolderSummary<'a> {
                 file_name(&self.folder.results),
             )?;
         }
+        if self.lost_hidden_data > 0 {
+            let videos = videos(self.lost_hidden_data);
+            writeln!(output, "{videos} lost {HIDDEN_DATA}.")?;
+        }
+        if self.became_mkv > 0 {
+            let videos = videos(self.became_mkv);
+            writeln!(output, "{videos} became {MKV}.")?;
+        }
         writeln!(
             output,
             "{} converted, {} left as they were, {} failed, {skipped} skipped.",
@@ -196,6 +214,13 @@ impl<'a> FolderSummary<'a> {
     }
 }
 
+fn videos(count: usize) -> String {
+    match count {
+        1 => "1 video".to_owned(),
+        _ => format!("{count} videos"),
+    }
+}
+
 fn smaller(original_size: u64, result_size: u64) -> String {
     let saved = original_size - result_size;
     format!(
@@ -212,13 +237,25 @@ fn describe(path: &Path, outcome: &Outcome) -> String {
             original_size,
             result,
             result_size,
+            side_effects:
+                SideEffects {
+                    became_mkv,
+                    lost_hidden_data,
+                },
         } => {
-            format!(
-                "{name} became “{}” beside it, which is {}.\n\
-                 The original is still there, so nothing is freed yet.",
+            let mut lines = vec![format!(
+                "{name} became “{}” beside it, which is {}.",
                 file_name(result),
                 smaller(*original_size, *result_size),
-            )
+            )];
+            if *lost_hidden_data {
+                lines.push(format!("It lost {HIDDEN_DATA}."));
+            }
+            if *became_mkv {
+                lines.push(format!("It became {MKV}."));
+            }
+            lines.push("The original is still there, so nothing is freed yet.".to_owned());
+            lines.join("\n")
         }
         Outcome::Dropped { .. } => format!(
             "{name} was left as it was, because the result wasn't enough smaller.\nNothing saved."
@@ -275,6 +312,7 @@ mod tests {
             original_size,
             result: "/Holiday (converted)/a.jxl".into(),
             result_size,
+            side_effects: SideEffects::default(),
         };
         let (events, received) = mpsc::channel();
         for event in [

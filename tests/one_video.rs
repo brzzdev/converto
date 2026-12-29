@@ -13,11 +13,13 @@ use converto::convert::Outcome;
 use converto::exec::{Ending, Exec, Installed};
 use converto::run::Event;
 
-use files::{FLAT, Folder, cut_short, text, tool};
+use files::{Folder, cut_short, text, tool};
 use videos::{CLIP, H264};
 
 #[path = "support/files.rs"]
 mod files;
+#[path = "one_video/tracks.rs"]
+mod tracks;
 #[path = "support/videos.rs"]
 mod videos;
 
@@ -103,22 +105,17 @@ fn frame_times(video: &Path) -> Vec<String> {
         .collect()
 }
 
-/// A hash of each audio track's packets, which change if it's encoded again.
-fn audio(video: &Path) -> String {
-    let video = video.to_str().unwrap();
-    let args = [
-        "-v",
-        "error",
-        "-i",
-        video,
-        "-map",
-        "0:a",
-        "-c",
-        "copy",
-        "-f",
-        "streamhash",
-    ];
-    report("ffmpeg", &args, Path::new("-"))
+/// A hash of the packets in each track of a kind, which change if it's encoded again.
+fn hashes(kind: &str, video: &Path) -> Vec<String> {
+    let args = ["-v", "error", "-i", video.to_str().unwrap()];
+    let map = format!("0:{kind}");
+    let copy = ["-map", &map, "-c", "copy", "-f", "streamhash"];
+    report("ffmpeg", &[&args[..], &copy].concat(), Path::new("-"))
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        // A transport stream has numbers of its own after the hash.
+        .map(|line| line.split(", S=").next().unwrap().to_owned())
+        .collect()
 }
 
 /// Puts a box at the end of the one that a path of kinds leads to.
@@ -140,10 +137,14 @@ fn insert(video: &Path, path: &[&str], new: &[u8]) {
     fs::write(video, bytes).unwrap();
 }
 
-/// Overwrites part of the first list of edits, counting back from its end.
-fn change_last_edit(video: &Path, from_end: usize, new: &[u8]) {
+/// Overwrites part of the list of edits of a track, counting back from its end.
+fn change_last_edit(video: &Path, track: usize, from_end: usize, new: &[u8]) {
     let mut bytes = fs::read(video).unwrap();
-    let list = bytes.windows(4).position(|name| name == b"elst").unwrap();
+    let lists = bytes.windows(4).enumerate();
+    let (list, _) = lists
+        .filter(|(_, name)| name == b"elst")
+        .nth(track)
+        .unwrap();
     let size = u32::from_be_bytes(bytes[list - 4..list].try_into().unwrap());
     let start = list - 4 + size as usize - from_end;
     bytes[start..start + new.len()].copy_from_slice(new);
@@ -232,7 +233,7 @@ fn a_video_keeps_its_audio_and_details_in_either_format() {
         let bytes = fs::read(&result).unwrap();
         assert!(bytes.windows(12).any(|name| name == b"meta\0\0\0\x21hdlr"));
         assert_eq!(frame_times(&result), frame_times(&original));
-        assert_eq!(audio(&result), audio(&original));
+        assert_eq!(hashes("a", &result), hashes("a", &original));
         assert_eq!(fs::read(&original).unwrap(), before);
         assert!(!folder.path(".converto").exists());
         fs::remove_file(result).unwrap();
@@ -357,18 +358,6 @@ fn details_kept_in_less_common_places_survive() {
 fn a_video_that_would_lose_something_is_skipped_with_the_reason() {
     let folder = Folder::new();
     let clip = |args: &str, name: &str| folder.clip(args, &format!("Clips/{name}"));
-    let subtitles = folder.path("subtitles.srt");
-    fs::write(&subtitles, "1\n00:00:00,000 --> 00:00:01,000\nHello\n").unwrap();
-    let chapters = folder.path("chapters.txt");
-    fs::write(
-        &chapters,
-        ";FFMETADATA1\n[CHAPTER]\nSTART=0\nEND=500000000\n",
-    )
-    .unwrap();
-    let cover = folder.png(FLAT, "cover.png");
-    let [subtitles, chapters, cover] =
-        [&subtitles, &chapters, &cover].map(|path| path.to_str().unwrap());
-
     clip(
         &format!("-vf format=yuv420p10le,setparams=color_trc=smpte2084 {X265}"),
         "pq.mp4",
@@ -389,23 +378,6 @@ fn a_video_that_would_lose_something_is_skipped_with_the_reason() {
     clip("-c:v libx264 -pix_fmt yuv422p", "422.mp4");
     clip("-c:v libx264 -pix_fmt yuv420p10le", "10-bit.mp4");
     clip(&format!("-map 0 -map 0 {H264}"), "two-pictures.mp4");
-    clip(
-        &format!("-i {subtitles} {H264} -c:s mov_text"),
-        "subtitles.mp4",
-    );
-    clip(
-        &format!("-i {chapters} -map_metadata 1 {H264}"),
-        "chapters.mp4",
-    );
-    clip(
-        &format!("-i {cover} -map 0 -map 1 {H264} -c:v:1 png -disposition:v:1 attached_pic"),
-        "cover.mp4",
-    );
-    clip(&format!("-timecode 01:00:00:00 {H264}"), "data.mov");
-    clip(
-        &format!("-f lavfi -i sine=duration=1 {H264} -c:a ac3"),
-        "ac3.mp4",
-    );
     clip("-vf scale=127:96 -c:v mpeg4", "odd.mp4");
     clip("-f lavfi -i sine=duration=1 -map 1 -c:a aac", "sound.mp4");
     rename_codec(&clip(H264, "undecodable.mp4"));
@@ -446,8 +418,7 @@ fn a_video_that_would_lose_something_is_skipped_with_the_reason() {
         "1 because it's interlaced",
         "3 because its colours aren't stored as 8-bit 4:2:0",
         "1 because it has several video tracks",
-        "5 because it has subtitles, chapters, cover art, or hidden data",
-        "1 because its audio isn't AAC",
+        "1 because it has closed captions inside its picture",
         "1 because its width or height is odd, which H.265 can't store but AV1 can",
         "1 because it has no video track",
         "1 because its picture size changes partway",
@@ -468,19 +439,24 @@ fn a_video_is_skipped_if_its_edits_would_be_lost() {
     let sound = format!("-f lavfi -i sine=duration=1 -map 1 -map 0 -c:a aac {H264}");
     // An edit ends with its speed, after where it starts. One that only waits starts at -1.
     let slowed = folder.clip(&sound, "slowed.mp4");
-    change_last_edit(&slowed, 4, &[0, 0, 0x80, 0]);
+    change_last_edit(&slowed, 0, 4, &[0, 0, 0x80, 0]);
+    let commentary = folder.clip(
+        &format!("-f lavfi -i sine=duration=1 -map 0 -map 1 -map 1 -c:a aac {H264}"),
+        "commentary.mp4",
+    );
+    change_last_edit(&commentary, 2, 4, &[0, 0, 0x80, 0]);
     let late = |name: &str| folder.clip(&format!("-itsoffset 0.5 {sound}"), name);
     let joined = late("joined.mp4");
-    change_last_edit(&joined, 20, &[0; 4]);
+    change_last_edit(&joined, 0, 20, &[0; 4]);
     let delayed_and_cut = late("delayed-and-cut.mp4");
-    change_last_edit(&delayed_and_cut, 8, &10_000_i32.to_be_bytes());
+    change_last_edit(&delayed_and_cut, 0, 8, &10_000_i32.to_be_bytes());
     let waits_at_end = late("waits-at-end.mp4");
-    change_last_edit(&waits_at_end, 20, &[0; 4]);
-    change_last_edit(&waits_at_end, 8, &(-1_i32).to_be_bytes());
+    change_last_edit(&waits_at_end, 0, 20, &[0; 4]);
+    change_last_edit(&waits_at_end, 0, 8, &(-1_i32).to_be_bytes());
     let only_late = late("only-late.mp4");
 
     assert!(text(&converto(&only_late, "h265").stdout).contains("became"));
-    for original in [slowed, joined, delayed_and_cut, waits_at_end] {
+    for original in [slowed, commentary, joined, delayed_and_cut, waits_at_end] {
         let output = converto(&original, "h265");
         assert!(
             text(&output.stdout).contains("skipped: an editing app changed its speed"),
