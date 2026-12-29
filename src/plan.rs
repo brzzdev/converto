@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -397,10 +397,12 @@ pub fn plan(
         destination,
         earlier: HashMap::new(),
         list,
+        first_choices: HashSet::new(),
         taken,
     };
     let mut plan = Plan::default();
     let mut accepted = Vec::new();
+    let is_in_place = matches!(destination, Destination::InPlace { .. });
     for file in files {
         if !destination.is_for_one_file() && !is_considered(&file, choices) {
             continue;
@@ -413,19 +415,24 @@ pub fn plan(
             Err(reason) => plan.skipped.push((file.path, reason)),
         }
     }
-    // These come first, so that a result keeps its original whatever other files come and go.
-    accepted.retain(|(file, as_what)| {
-        let is_converted = names.claim_earlier_result(file, as_what.kind());
-        if is_converted {
-            let skipped = (file.path.clone(), SkipReason::AlreadyConverted);
-            plan.skipped.push(skipped);
-        }
-        !is_converted
-    });
+    names.add_first_choices(&accepted);
+    for (sign, reason) in SIGNS {
+        accepted.retain(|(file, as_what)| {
+            let has_result = names.claim_earlier_result(file, as_what, sign);
+            if has_result {
+                plan.skipped.push((file.path.clone(), reason));
+            }
+            !has_result
+        });
+    }
     // A file that's only in the cloud gets a name even if it's left there, or another could have a
     // different name once it's downloaded.
     for (file, as_what) in accepted {
-        let name = match names.assign(&file, as_what.kind(), &as_what.extensions()) {
+        let assigned = names.assign(&file, as_what.kind(), &as_what.extensions());
+        let is_download = matches!(as_what, Accepted::Download(_));
+        let name = match assigned {
+            // What it becomes may still have a name of its own, which is known once it's here.
+            Err(SkipReason::NamesTaken) if is_download && is_in_place => PathBuf::new(),
             Err(reason) => {
                 plan.skipped.push((file.path, reason));
                 continue;
@@ -534,28 +541,88 @@ fn is_considered(file: &ScannedFile, choices: Choices) -> bool {
     }
 }
 
+/// What tells that an earlier run made a result from an original.
+#[derive(Clone, Copy)]
+enum Sign {
+    /// It has a name of an original that's here, but another date.
+    Here,
+    /// It has a name of an original that's only in the cloud, but another date.
+    InCloud,
+    /// It has a name and the date of an original that's only in the cloud, whose extension is for
+    /// the other kind.
+    OfOtherKind,
+    /// It has a name of the original, and its date.
+    SameDate,
+}
+
+/// From the surest sign to the weakest. Every file goes by one before any goes by the next, so that
+/// a result keeps its original whatever other files come and go.
+const SIGNS: [(Sign, SkipReason); 4] = [
+    (Sign::SameDate, SkipReason::AlreadyConverted),
+    (Sign::OfOtherKind, SkipReason::AlreadyConverted),
+    (Sign::Here, SkipReason::ResultDiffers),
+    (Sign::InCloud, SkipReason::ResultDiffers),
+];
+
 struct Names<'a, List> {
     destination: &'a Destination,
     earlier: HashMap<PathBuf, HashMap<OsString, Vec<EarlierFile>>>,
     list: List,
+    /// The first choice of each file that has yet to be named.
+    first_choices: HashSet<Name>,
     taken: Taken,
 }
 
 impl<List: FnMut(&Path) -> Vec<EarlierFile>> Names<'_, List> {
-    /// Gives an original the name of the result that an earlier run made from it, if there is one.
-    /// The longer name comes first, because it's hardly ever another original's.
-    fn claim_earlier_result(&mut self, original: &ScannedFile, kind: Kind) -> bool {
-        if matches!(self.destination, Destination::InPlace { .. }) {
+    fn add_first_choices(&mut self, accepted: &[(ScannedFile, Accepted)]) {
+        for (file, as_what) in accepted {
+            let folder = self.destination.folder_for(&file.path);
+            let names = self.destination.names_for(&file.path);
+            let first = names.first().map(|name| ignoring_case(name));
+            self.first_choices
+                .extend(first.map(|name| (folder, as_what.kind(), name)));
+        }
+    }
+
+    /// Gives an original the name of a result that an earlier run seems to have made from it, if
+    /// there is one that no other original has.
+    fn claim_earlier_result(
+        &mut self,
+        original: &ScannedFile,
+        as_what: &Accepted,
+        sign: Sign,
+    ) -> bool {
+        let is_download = matches!(as_what, Accepted::Download(_));
+        let is_for = match sign {
+            Sign::Here => !is_download,
+            Sign::InCloud | Sign::OfOtherKind => is_download,
+            Sign::SameDate => true,
+        };
+        if !is_for || matches!(self.destination, Destination::InPlace { .. }) {
             return false;
         }
+        let kind = match (sign, as_what.kind()) {
+            (Sign::OfOtherKind, Kind::Image) => Kind::Video,
+            (Sign::OfOtherKind, Kind::Video) => Kind::Image,
+            (_, kind) => kind,
+        };
         let folder = self.destination.folder_for(&original.path);
         let names = self.destination.names_for(&original.path);
+        let first_choice = names.first().cloned();
+        // The longer name says more about whose result it is, unless it's another's first choice.
         names.into_iter().rev().any(|name| {
             let taken = (folder.clone(), kind, ignoring_case(&name));
-            let is_its_own = self.taken.is_free_for(original, &taken)
-                && self
-                    .earlier_dates(&folder, &name, kind)
-                    .contains(&original.stamp.modified);
+            let is_first_choice = first_choice.as_ref() == Some(&name);
+            if !is_first_choice && self.first_choices.contains(&taken)
+                || !self.taken.is_free_for(original, &taken)
+            {
+                return false;
+            }
+            let dates = self.earlier_dates(&folder, &name, kind);
+            let is_its_own = match sign {
+                Sign::OfOtherKind | Sign::SameDate => dates.contains(&original.stamp.modified),
+                Sign::Here | Sign::InCloud => !dates.is_empty(),
+            };
             if is_its_own {
                 self.taken.0.insert(taken, original.path.clone());
             }
@@ -583,7 +650,11 @@ impl<List: FnMut(&Path) -> Vec<EarlierFile>> Names<'_, List> {
         });
         let (name, taken) = free.ok_or(SkipReason::NamesTaken)?;
         self.taken.0.insert(taken, original.path.clone());
-        if !self.earlier_dates(&folder, &name, kind).is_empty() {
+        let dates = self.earlier_dates(&folder, &name, kind);
+        if dates.contains(&original.stamp.modified) {
+            return Err(SkipReason::AlreadyConverted);
+        }
+        if !dates.is_empty() {
             return Err(SkipReason::ResultDiffers);
         }
         Ok(folder.join(name))
@@ -1163,6 +1234,84 @@ mod tests {
             ]
             .map(|(name, reason)| (in_cloud(name).path, reason))
         );
+    }
+
+    #[test]
+    fn an_earlier_result_stays_with_the_original_it_seems_to_be_from() {
+        const ALREADY: SkipReason = SkipReason::AlreadyConverted;
+        const DIFFERS: SkipReason = SkipReason::ResultDiffers;
+        let date = |age| SystemTime::UNIX_EPOCH + Duration::from_secs(age);
+        let destination = Destination::Separate {
+            originals: "/Holiday".into(),
+            results: "/Holiday (converted)".into(),
+        };
+        let choices = Choices {
+            cloud: Some(Cloud::Download),
+            videos: Some(VideoFormat::H265),
+            ..CHOICES
+        };
+
+        // Each has the ages of its files and results, and what's expected of the files in turn. None
+        // stands for one that isn't skipped.
+        for (originals, results, expected) in [
+            // The photo was edited, and the cloud's is new.
+            (
+                [("a.heic", IN_CLOUD, 1), ("a.jpg", PNG, 9)],
+                [("a.jxl", 2), ("other.jxl", 0)],
+                [None, Some(DIFFERS)],
+            ),
+            (
+                [("a.heic", IN_CLOUD, 1), ("a.jpg", PNG, 9)],
+                [("a.jpg.jxl", 2), ("other.jxl", 0)],
+                [None, Some(DIFFERS)],
+            ),
+            // The second photo is new.
+            (
+                [("a.heic", PNG, 1), ("a.jpg", PNG, 2)],
+                [("a.jxl", 2), ("other.jxl", 0)],
+                [None, Some(ALREADY)],
+            ),
+            // The longer name of one is the shorter name of the other.
+            (
+                [("a.jpg", PNG, 1), ("a.jpg.png", PNG, 1)],
+                [("a.jxl", 1), ("a.jpg.jxl", 1)],
+                [Some(ALREADY), Some(ALREADY)],
+            ),
+            // The clip turned out to be a picture before it went back to the cloud.
+            (
+                [("a.jpg", IN_CLOUD, 1), ("a.mov", IN_CLOUD, 2)],
+                [("a.jxl", 2), ("other.jxl", 0)],
+                [None, Some(ALREADY)],
+            ),
+        ] {
+            let files = originals.map(|(name, contents, age)| {
+                let mut file = file(name, contents, Extension::of(Path::new(name)));
+                file.stamp.modified = date(age);
+                file
+            });
+            let list = |_: &Path| {
+                let results = results.iter().map(|&(name, age)| EarlierFile {
+                    modified: date(age),
+                    name: name.into(),
+                });
+                results.collect()
+            };
+            let paths = files.clone().map(|file| file.path);
+            let plan = plan(
+                files.to_vec(),
+                choices,
+                &BTreeMap::new(),
+                &destination,
+                Taken::default(),
+                list,
+                |_, _| None,
+            );
+            let reason = |path: &PathBuf| {
+                let mut skipped = plan.skipped.iter();
+                skipped.find_map(|(skipped, reason)| (skipped == path).then_some(*reason))
+            };
+            assert_eq!(paths.each_ref().map(reason), expected, "{originals:?}");
+        }
     }
 
     #[test]

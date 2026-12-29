@@ -166,17 +166,21 @@ impl BatchProgress {
     /// Goes by how fast the videos before arrived, and those that are left are all to be downloaded
     /// once one has been.
     fn time_left_to_download(&self, now: Duration) -> Duration {
-        let is_downloading = |file: &&ActiveFile| matches!(file.stage, Some(Stage::Downloading));
-        let arrived = self.active.iter().filter(|file| !is_downloading(file));
-        let behind = self.ended_bytes + arrived.map(|file| file.size).sum::<u64>();
-        let left = u128::from(self.planned.bytes.saturating_sub(behind));
-        let time = (self.download_time.as_millis() * left)
-            .checked_div(self.downloaded_bytes.into())
-            .and_then(|time| u64::try_from(time).ok())
-            .map_or(Duration::ZERO, Duration::from_millis);
-        let downloading = self.active.iter().filter(is_downloading);
-        let spent = downloading.map(|file| now.saturating_sub(file.started));
-        time.saturating_sub(spent.sum())
+        let time_for = |bytes: u64| {
+            (self.download_time.as_millis() * u128::from(bytes))
+                .checked_div(self.downloaded_bytes.into())
+                .and_then(|time| u64::try_from(time).ok())
+                .map_or(Duration::ZERO, Duration::from_millis)
+        };
+        let active_bytes: u64 = self.active.iter().map(|file| file.size).sum();
+        let not_started = self
+            .planned
+            .bytes
+            .saturating_sub(self.ended_bytes + active_bytes);
+        let downloading = self.active.iter().filter(|file| file.is_downloading());
+        downloading
+            .map(|file| time_for(file.size).saturating_sub(now.saturating_sub(file.started)))
+            .fold(time_for(not_started), Duration::saturating_add)
     }
 
     /// Takes each video that's yet to be encoded to need as long before that as the others did.
@@ -189,7 +193,12 @@ impl BatchProgress {
             .saturating_sub(self.ended + self.active.len());
         let active = self.active.iter().filter(|file| file.is_yet_to_encode());
         active
-            .map(|file| each.saturating_sub(now.saturating_sub(file.started)))
+            .map(|file| {
+                if file.is_downloading() {
+                    return each;
+                }
+                each.saturating_sub(now.saturating_sub(file.started))
+            })
             .fold(
                 each.saturating_mul(u32::try_from(not_started).unwrap_or(u32::MAX)),
                 Duration::saturating_add,
@@ -290,6 +299,10 @@ pub struct ActiveFile {
 }
 
 impl ActiveFile {
+    const fn is_downloading(&self) -> bool {
+        matches!(self.stage, Some(Stage::Downloading))
+    }
+
     /// Images don't say, so it's true of them until they end.
     const fn is_yet_to_encode(&self) -> bool {
         matches!(
@@ -443,6 +456,17 @@ mod tests {
 
         // The other is twice as large, so it takes 1000 seconds to download, and 200 to encode.
         assert_eq!(progress.time_left(seconds(600)), Some(seconds(1200)));
+
+        let dropped = Outcome::Dropped {
+            original_size: 100,
+            result_size: None,
+        };
+        progress.end(video, &dropped, seconds(600));
+        progress.start(Kind::Video, "b.mov".into(), 200, seconds(600));
+        progress.move_on(Path::new("b.mov"), Stage::Downloading, seconds(600));
+        assert_eq!(progress.time_left(seconds(900)), Some(seconds(900)));
+        // It takes longer than expected, but encoding it still comes after.
+        assert_eq!(progress.time_left(seconds(2000)), Some(seconds(200)));
     }
 
     #[test]
