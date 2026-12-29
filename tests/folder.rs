@@ -362,6 +362,39 @@ fn a_closed_folder_or_anything_inside_it_is_refused_as_a_target() {
     assert_eq!(tree(folder.0.path()), before);
 }
 
+#[test]
+fn a_link_cannot_lead_results_into_a_closed_folder() {
+    for link in ["Trip (converted)", "Trip (converted)/day"] {
+        let folder = Folder::new();
+        folder.png(DETAILED, "Trip/day/morning/a.png");
+        folder.png(DETAILED, "Photos.photoslibrary/originals/b.png");
+        let link = folder.path(link);
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        symlink(folder.path("Photos.photoslibrary/originals"), link).unwrap();
+        let before = tree(folder.0.path());
+
+        let output = converto(&folder.path("Trip"));
+
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        let error = text(&output.stderr);
+        assert!(error.contains("Photos.photoslibrary belong to"), "{error}");
+        assert_eq!(tree(folder.0.path()), before);
+    }
+}
+
+#[test]
+fn a_link_can_lead_results_to_an_ordinary_folder() {
+    let folder = Folder::new();
+    folder.png(DETAILED, "Trip/day/a.png");
+    fs::create_dir(folder.path("Elsewhere")).unwrap();
+    symlink(folder.path("Elsewhere"), folder.path("Trip (converted)")).unwrap();
+
+    let output = converto(&folder.path("Trip"));
+
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(tree(&folder.path("Elsewhere")), ["day/a.jxl"]);
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn cloud_folders_work_as_targets_but_closed_folders_inside_them_are_left_alone() {

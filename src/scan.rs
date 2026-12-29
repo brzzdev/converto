@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs::{self, File, Metadata};
 use std::io::{self, BufReader, ErrorKind, Read, Seek};
@@ -38,6 +39,8 @@ const VIDEO_EXTENSIONS: [&str; 18] = [
 pub enum ScanError {
     #[error("{} can't be the target, because the files in {} belong to an app, a disc, or a camcorder", target.display(), closed.display())]
     Closed { closed: PathBuf, target: PathBuf },
+    #[error("results can't go in {}, because the files in {} belong to an app, a disc, or a camcorder", results.display(), closed.display())]
+    ClosedResults { closed: PathBuf, results: PathBuf },
     #[error("{} holds the results of an earlier run, and its originals are still there", .0.display())]
     HoldsResults(PathBuf),
     #[error("{} doesn't exist", .0.display())]
@@ -87,6 +90,10 @@ pub enum Unread {
 }
 
 impl Unread {
+    pub fn check(path: &Path) -> io::Result<Option<Self>> {
+        Ok(Self::of(&fs::metadata(path)?))
+    }
+
     fn of(metadata: &Metadata) -> Option<Self> {
         if metadata.nlink() > 1 {
             Some(Self::SeveralHardLinks)
@@ -375,9 +382,23 @@ pub fn scan(
         .map_err(unreadable)
 }
 
-/// Whether opening a file would download it.
-pub fn is_only_in_cloud(path: &Path) -> io::Result<bool> {
-    Ok(system::is_only_in_cloud(&fs::metadata(path)?))
+/// Fails if a result written to any of these folders would end up in a closed folder.
+pub fn check_results(folders: &BTreeSet<PathBuf>, home: Option<&Path>) -> Result<(), ScanError> {
+    let closed_folders = ClosedFolders::new(home);
+    for folder in folders {
+        // A folder that doesn't exist yet is created inside the nearest one that does.
+        let mut above = folder.ancestors();
+        let Some(real) = above.find_map(|folder| fs::canonicalize(folder).ok()) else {
+            continue;
+        };
+        if let Some(closed) = closed_folders.around(&real) {
+            return Err(ScanError::ClosedResults {
+                closed: closed.to_owned(),
+                results: folder.clone(),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Reads a whole JPEG for anything besides its main picture and thumbnails, because its header

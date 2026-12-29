@@ -11,7 +11,7 @@ use crate::convert::{Failure, Outcome, convert};
 use crate::exec::Exec;
 use crate::plan::{Conversion, Destination, EarlierFile, plan};
 use crate::replace::{WorkFolder, WorkFolderError};
-use crate::scan::{ScanError, Scanned, UnreadableFolder, scan};
+use crate::scan::{ScanError, Scanned, UnreadableFolder, check_results, scan};
 use crate::tools::{ToolError, check_installed, needed};
 
 const THREADS_PER_IMAGE: usize = 2;
@@ -86,6 +86,10 @@ pub fn run(
             (folder.files, destination)
         }
     };
+
+    let results = files.iter().map(|file| destination.folder_for(&file.path));
+    let folders = results.chain([destination.folder().to_owned()]).collect();
+    check_results(&folders, home)?;
 
     let plan = plan(files, choices, &destination, files_in);
     found.extend(plan.skipped.into_iter().map(|(path, reason)| Event::Ended {

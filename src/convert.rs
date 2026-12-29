@@ -9,7 +9,7 @@ use crate::cli::ImageFormat;
 use crate::exec::Exec;
 use crate::plan::{Conversion, SkipReason};
 use crate::replace::{self, Unfinished, WorkFolder};
-use crate::scan::{self, Compression, Image, Stamp};
+use crate::scan::{self, Compression, Image, Stamp, Unread};
 use crate::tools::{self, ToolFailure, jxl, webp};
 
 mod source;
@@ -51,9 +51,9 @@ fn encode_and_check(
     conversion: Conversion,
     work_folder: &WorkFolder,
 ) -> Result<Outcome, Failure> {
-    // It may have been moved there since the scan.
-    if scan::is_only_in_cloud(&conversion.original.path)? {
-        return Ok(Outcome::Skipped(SkipReason::OnlyInCloud));
+    // This may have changed since the scan.
+    if let Some(unread) = Unread::check(&conversion.original.path)? {
+        return Ok(Outcome::Skipped(unread.into()));
     }
     if let Some(reason) = reason_out_of_sight(exec, &conversion, work_folder)? {
         return Ok(Outcome::Skipped(reason));
