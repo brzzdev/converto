@@ -385,7 +385,9 @@ impl<R: BufRead> Comparison<R> {
         const BRIGHTNESS: f64 = 5.0 / 255.0;
         const RED_AGAINST_GREEN: f64 = 1.0 / 255.0;
         const BLUE: f64 = 8.0 / 255.0;
-        self.opacity_matches
+        let has_compared_all = self.compared as u64 == self.expected_header.dimensions.pixels();
+        has_compared_all
+            && self.opacity_matches
             && self.blocks.iter().all(|block| {
                 let [reddish, greenish, blueish] = block.mixes.map(|total| total / block.pixels);
                 reddish.abs().max(greenish.abs()) <= BRIGHTNESS

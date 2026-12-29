@@ -47,6 +47,11 @@ impl Encoding {
         }
     }
 
+    #[must_use]
+    pub const fn is_lossy(self) -> bool {
+        matches!(self, Self::Lossy | Self::LossyFromJpeg)
+    }
+
     /// Whether `cjxl` refuses this encoding for some undamaged files.
     #[must_use]
     pub const fn may_be_refused(self) -> bool {
@@ -84,7 +89,7 @@ pub fn colour_space(primaries: u16, curve: u16) -> Option<String> {
     Some(format!("RGB_D65_{primaries}_Rel_{curve}"))
 }
 
-/// Names a PNG's colours as `cjxl` does, but with sRGB's curve instead of the gamma.
+/// Names colours as `cjxl` does, but with sRGB's curve instead of the gamma.
 #[must_use]
 pub fn colour_space_with_srgb_curve(coordinates: &Coordinates) -> String {
     let points = |points: &[u32]| {
@@ -150,6 +155,22 @@ pub fn decode_to_pam(
     on_pam: &mut dyn FnMut(&[u8]),
 ) -> Result<(), ToolFailure> {
     run(exec, Tool::Djxl, decoding_to_pam(source), on_pam)
+}
+
+/// Decodes a lossy file to a PAM, with its colours converted to those named. `djxl` before 0.12 only
+/// does that for a lossy one.
+pub fn decode_to_pam_with_colours(
+    exec: &impl Exec,
+    source: &Path,
+    colour_space: &str,
+    pam: &Path,
+) -> Result<(), ToolFailure> {
+    let mut command = Command::new(Tool::Djxl.command());
+    command
+        .args([source, pam])
+        .args(["--output_format", "pam", THREADS, "--quiet"])
+        .args(["--color_space", colour_space]);
+    run(exec, Tool::Djxl, command, &mut |_| {})
 }
 
 /// As [`decode_to_pam`], and writes a profile of the colours that the file holds.

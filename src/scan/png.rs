@@ -3,8 +3,8 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::RangeInclusive;
 
 use super::{
-    Coordinates, D65, Dimensions, Features, Image, ImageColours, JxlReading, Motion,
-    NAMED_PRIMARIES, NAMED_WHITES, Orientation, Range, are_near, exif, read_array,
+    Coordinates, D65, Dimensions, Features, Image, ImageColours, JxlCurve, JxlReading, Motion,
+    Orientation, Range, are_near, exif, read_array,
 };
 
 pub const SIGNATURE: [u8; 8] = *b"\x89PNG\r\n\x1A\n";
@@ -62,10 +62,12 @@ impl Colours {
         /// `cjxl` refuses any less, and calls those just above linear.
         const KEPT: RangeInclusive<u32> = 13..=99_899;
         const NAMED_AS_DIGITAL_CINEMA: RangeInclusive<u32> = 38_362..=38_561;
-        const READ_AS_1_8: RangeInclusive<u32> = 55_472..=55_712;
         const READ_AS_SRGB: RangeInclusive<u32> = 45_445..=45_464;
 
-        let is_described_otherwise = self.has_profile || self.is_srgb || !self.numbers.is_empty();
+        if self.has_profile && self.numbers.is_empty() {
+            return JxlReading::DependsOnProfile;
+        }
+        let is_described_otherwise = self.is_srgb || !self.numbers.is_empty();
         if is_described_otherwise || self.gammas.is_empty() {
             return JxlReading::ReadProperly;
         }
@@ -83,39 +85,16 @@ impl Colours {
             return JxlReading::ReadProperly;
         };
 
-        let name_of_primaries = if is_grey {
-            None
-        } else {
-            points_with_name(NAMED_PRIMARIES, &primaries)
-        };
-        let name_of_white = points_with_name(NAMED_WHITES, &white);
-        let as_named = Coordinates {
-            primaries: name_of_primaries.unwrap_or(primaries),
-            white: name_of_white.unwrap_or(white),
-        };
-        // macOS goes by the name of the primary colours alone.
-        let ignores_white = name_of_primaries.is_some() && as_named.white != D65;
-        let is_kept = coordinates.are_possible() && coordinates.look_the_same_as(&as_named);
-        if !is_grey && (ignores_white || !is_kept) {
+        if !is_grey && !coordinates.are_possible() {
             return JxlReading::MisreadWithCoordinates;
         }
-
-        let is_read_properly = !KEPT.contains(&gamma)
-            || NAMED_AS_DIGITAL_CINEMA.contains(&gamma)
-            || READ_AS_1_8.contains(&gamma)
-            // Without a name, only the darkest tones of a steep curve change.
-            || (gamma > *READ_AS_1_8.end() && name_of_primaries.is_none());
-        if is_read_properly {
-            return JxlReading::ReadProperly;
-        }
-        JxlReading::Misread {
-            // Grey stays grey, whatever its coordinates.
-            coordinates: if is_grey {
-                Coordinates::SRGB
-            } else {
-                coordinates
-            },
-            gamma,
+        match JxlReading::of(JxlCurve::Gamma(gamma), (!is_grey).then_some(coordinates)) {
+            JxlReading::Misread { .. }
+                if !KEPT.contains(&gamma) || NAMED_AS_DIGITAL_CINEMA.contains(&gamma) =>
+            {
+                JxlReading::ReadProperly
+            }
+            reading => reading,
         }
     }
 
@@ -146,16 +125,6 @@ impl Colours {
 /// Goes by the difference that `cwebp` ignores.
 fn is_gamma_of_srgb(gamma: u32) -> bool {
     gamma.abs_diff(SRGB_GAMMA) <= SRGB_GAMMA / 20
-}
-
-/// Gives the points that `cjxl` would name, and so use, in place of these.
-fn points_with_name<const N: usize>(
-    named: [(u32, [u32; N]); 3],
-    points: &[u32; N],
-) -> Option<[u32; N]> {
-    const FARTHEST: u32 = 100;
-    let mut named = named.into_iter().map(|(_, named)| named);
-    named.find(|named| are_near(points, named, FARTHEST))
 }
 
 /// They start with white.

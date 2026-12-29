@@ -131,24 +131,42 @@ impl Conversion {
                 | Image::Png { orientation, .. }
                 | Image::WebP { orientation, .. },
             ) if orientation != Orientation::UPRIGHT => 2,
-            // One as it's stored, and one with 16 bits a channel.
             (
                 ImageFormat::Jxl,
                 Image::Png {
-                    features,
-                    jxl_reading: JxlReading::Misread { .. },
+                    jxl_reading: JxlReading::DependsOnProfile | JxlReading::Misread { .. },
                     ..
-                },
-            ) => {
-                if features.bits_per_channel > 8 {
-                    2
-                } else {
-                    3
                 }
-            }
+                | Image::Gif { .. }
+                | Image::Jpeg { .. },
+            ) => self.copies_to_convert(),
+            // One that `cjxl` can read as well.
+            (
+                ImageFormat::Jxl,
+                Image::Heic {
+                    colours: ImageColours::Profile,
+                    ..
+                }
+                | Image::JpegXl { .. }
+                | Image::Png {
+                    jxl_reading: JxlReading::Unseen(ImageColours::Profile),
+                    ..
+                }
+                | Image::WebP { .. },
+            ) => 1 + self.copies_to_convert(),
             // Grey ones take half as much as one with red, green, and blue.
             _ if self.is_unseen_unless_rgb() => 2,
             _ => 1,
+        }
+    }
+
+    /// One as it's stored and one with 16 bits a channel, in case macOS would misread the original's
+    /// gamma. `cjxl` shows that only once it has encoded a profile.
+    fn copies_to_convert(&self) -> u64 {
+        if self.image.features().bits_per_channel > 8 {
+            2
+        } else {
+            3
         }
     }
 }
@@ -1049,8 +1067,9 @@ mod tests {
             (png(Orientation::UPRIGHT), ImageFormat::Webp, PIXELS * 4),
             (png(sideways), ImageFormat::Jxl, PIXELS * 4),
             (png(sideways), ImageFormat::Webp, 2 * PIXELS * 4),
-            (heic(8), ImageFormat::Jxl, PIXELS * 4),
-            (heic(10), ImageFormat::Jxl, PIXELS * 4 * 2),
+            (heic(8), ImageFormat::Webp, PIXELS * 4),
+            (heic(8), ImageFormat::Jxl, 4 * PIXELS * 4),
+            (heic(10), ImageFormat::Jxl, 3 * PIXELS * 4 * 2),
         ] {
             let mut original = file("photo", Contents::Image(image), Extension::Missing);
             original.stamp.size = ORIGINAL;
