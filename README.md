@@ -29,7 +29,7 @@ See what converto would try with each file, without changing anything. It can't 
 converto ~/Pictures/Holiday --dry-run
 ```
 
-If it asked you any questions, it also prints a command. That's for a real run, so running it does convert your files.
+It may ask what to do with your files, as a real run would, but your answers change nothing. It then prints a command with those answers. That's for a real run, so running it does convert your files.
 
 Then convert the folder but keep the originals. The results go in a folder beside it, `Holiday (converted)`, so you can compare them:
 
@@ -92,11 +92,11 @@ From videos:
 
 Some videos also hold a hidden track of data, such as a phone's motion readings. That's dropped too, and the summary says how many videos lost one.
 
-**Names can change.** `beach.jpg` becomes `beach.jxl`, for example. Anything that refers to the original by its name isn't updated and may stop finding it. That includes video projects, links, and the `beach.jpg.xmp` files that some photo editors make.
+**Names can change.** `beach.jpg` becomes `beach.jxl`, for example. Anything that refers to the original by its name isn't updated and may stop finding it. That includes video projects, links, the `beach.jpg.xmp` files that some photo editors make, and catalogues such as Lightroom Classic's.
 
 ### What converto never touches
 
-- **Libraries that belong to an app:** Photos, iMovie, Final Cut, Lightroom, Logic, and similar. Your Photos library is safe even if it's inside the folder you choose.
+- **Libraries that belong to an app:** Photos, iMovie, Final Cut, Lightroom, Logic, and similar. Your Photos library is safe even if it's inside the folder you choose. Photos that an app keeps in ordinary folders aren't protected, though, as with Lightroom Classic. Don't use converto on those folders.
 - **Live Photos.** A Live Photo is a photo and a short video with the same name, and both are left alone. converto finds them by their names and by a mark that Apple puts inside them. It can't recognise one if the two files have different names, are in different folders, or have both lost the mark.
 - **Folders from discs and camcorders**, such as `VIDEO_TS`, `BDMV`, and `AVCHD`.
 - **Apps, and your home `Library` folder** on a Mac. Folders from iCloud Drive, Dropbox, and similar are the exception, and you can choose those.
@@ -154,7 +154,7 @@ sudo mkdir -p /usr/local/bin &&
 sudo install converto /usr/local/bin/
 ```
 
-On Linux:
+On Linux, where you may need to install `curl` first, with `sudo apt install curl` on Debian or Ubuntu:
 
 ```sh
 cd "$(mktemp -d)" &&
@@ -169,7 +169,7 @@ To check that it worked, run `converto --version`.
 ### Build from source
 
 1. Install [the tools converto needs](#the-tools-converto-needs).
-2. Install Git and a C compiler. On a Mac, run `xcode-select --install`. On Debian or Ubuntu, run `sudo apt install gcc git`. Other Linux systems have packages with the same names.
+2. Install `curl`, Git, and a C compiler. On a Mac, run `xcode-select --install`, which is all you need. On Debian or Ubuntu, run `sudo apt install curl gcc git`. Other Linux systems have packages with the same names.
 3. Install Rust with the command on [rustup.rs](https://rustup.rs), and then open a new terminal.
 4. Run:
 
@@ -205,7 +205,7 @@ On any other system, install these versions or later:
 | `cwebp`, `dwebp`, `gif2webp`, and `webpmux` | 1.5 | WebP, and animated GIFs |
 | `heif-dec` | 1.21, with support for reading HEIC | HEIC photos |
 
-If a tool is missing or too old, converto says which one before it converts anything.
+If a tool is missing or too old, converto says which one before it converts anything. The exception is `ffprobe` when you convert only photos. Without it, converto skips any photo that has the same name as a video, because the two might be a Live Photo.
 
 ## Using converto
 
@@ -234,7 +234,7 @@ Each question can also be answered in advance, with an option after the folder:
 
 | Option | Choices |
 | --- | --- |
-| `--only` | `images` or `videos`. Without it, converto converts both |
+| `--only` | `images` or `videos`. In a script, converto converts both if you leave this out |
 | `--cloud` | `leave` or `download`. Whether to download files that are only in the cloud. converto doesn't remove them from your Mac afterwards. Mac only |
 | `--images` | `jxl`, `webp`, or `jxl-lossless`. See [Formats](#formats) |
 | `--videos` | `h265` or `av1`. See [Formats](#formats) |
