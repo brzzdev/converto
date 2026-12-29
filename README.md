@@ -266,7 +266,9 @@ converto reads these files:
 
 Converting videos can take hours. `fast` finishes soonest, but may slow down other heavy work. `gentle` lets other programs go first, and took about three to four times as long in tests on a Mac. The results are the same.
 
-On Linux, `gentle` doesn't help other people who are logged in separately, such as someone using the desktop while you run converto over SSH.
+On Linux, `gentle` doesn't help across separate logins, such as when someone uses the desktop while you run converto over SSH. It may not help programs in your other terminal windows either.
+
+On a Mac, `gentle` doesn't work with tools that need a setting whose name starts with `DYLD_`. The ones from Homebrew don't need one. If a tool doesn't start, use `fast`.
 
 ### Stopping and running again
 
