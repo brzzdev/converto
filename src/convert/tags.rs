@@ -262,7 +262,7 @@ fn repeats_in_a_language(name: &str, tags: &BTreeMap<String, String>) -> bool {
 /// The name Apple's software knows a tag by, for those that older cameras and Android phones write
 /// under others.
 fn apple_name(name: &str) -> &str {
-    match name {
+    match name.to_ascii_lowercase().as_str() {
         "location" => "com.apple.quicktime.location.ISO6709",
         "make" => "com.apple.quicktime.make",
         "model" => "com.apple.quicktime.model",

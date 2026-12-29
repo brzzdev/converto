@@ -12,6 +12,8 @@ pub struct Video {
     pub chapters: usize,
     pub cover_art: Vec<CoverArt>,
     pub edits: Edits,
+    /// Whether an edit starts partway through the chapters, which leaves one with no length.
+    pub has_cut_chapters: bool,
     /// How many tracks hold other data that no player shows, such as a phone's motion.
     pub hidden_tracks: usize,
     pub subtitle_tracks: Vec<SubtitleTrack>,
@@ -158,6 +160,8 @@ pub struct Span {
 pub struct Hidden {
     /// Whether any packets are left out after the first one that's played.
     pub has_later_packets: bool,
+    /// Whether the start is left out of sound that a track also waits to play.
+    pub is_delayed: bool,
     /// How many whole packets are left out before the first one that's played.
     pub packets_before_start: usize,
     /// How much sound is left out at the start, which can end inside a packet. The unit is the track's

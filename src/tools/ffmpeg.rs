@@ -107,7 +107,7 @@ pub fn aac_changes(
     });
     match ending {
         Err(ToolFailure::Failed { errors, .. }) if errors.contains(CHANGE) => Ok(true),
-        other => other.map(|()| length_changes(&lengths)),
+        other => other.map(|()| length_changes(&lengths, container)),
     }
 }
 
@@ -119,11 +119,15 @@ fn frame_length(line: &[u8]) -> Option<u64> {
 }
 
 /// Whether AAC goes between its ordinary and high-efficiency kinds, which decode to frames of
-/// different lengths. An edit can cut the first and last frames short.
-fn length_changes(lengths: &[u64]) -> bool {
-    match lengths {
-        [_, middle @ .., _] => middle.windows(2).any(|pair| pair[0] != pair[1]),
-        _ => false,
+/// different lengths. Some containers can cut the first and last frames short.
+fn length_changes(lengths: &[u64], container: Container) -> bool {
+    let differ = |lengths: &[u64]| lengths.windows(2).any(|pair| pair[0] != pair[1]);
+    match (container, lengths) {
+        (Container::Matroska | Container::Mp4 | Container::WebM, [first, middle @ .., last]) => {
+            let is_longer = |usual| first.max(last) > usual;
+            differ(middle) || middle.first().is_some_and(is_longer)
+        }
+        _ => differ(lengths),
     }
 }
 
@@ -424,15 +428,16 @@ mod tests {
     /// Recorded, because the only encoder of high-efficiency AAC is Apple's.
     #[test]
     fn aac_that_becomes_high_efficiency_partway_is_noticed() {
-        let changes = |report: &str| {
+        let changes = |container, report: &str| {
             let lengths: Vec<_> = report
                 .lines()
                 .filter_map(|line| frame_length(line.as_bytes()))
                 .collect();
-            length_changes(&lengths)
+            length_changes(&lengths, container)
         };
 
         assert!(!changes(
+            Container::Mp4,
             "#sample_rate 0: 48000\n\
              0,          0,          0,      896,     3584, 0x7cc5e918\n\
              0,        896,        896,     1024,     4096, 0xb265d8fd\n\
@@ -440,11 +445,21 @@ mod tests {
              0,      80768,      80768,      832,     3328, 0x06fc873c\n"
         ));
         assert!(changes(
+            Container::MpegTs,
             "#sample_rate 0: 48000\n\
              0,          0,          0,     1024,     4096, 0x36cbf8f9\n\
              0,      48128,      48128,     1024,     4096, 0x42be36aa\n\
              0,      49152,      49152,     2048,     8192, 0xb285e7a9\n\
              0,      51072,      51072,     2048,     8192, 0xd31d99fb\n"
         ));
+        // Only the first frame is high-efficiency, which no trim would lengthen.
+        for container in [Container::Mp4, Container::MpegTs] {
+            assert!(changes(
+                container,
+                "0,          0,          0,     2048,     8192, 0xb285e7a9\n\
+                 0,       2048,       2048,     1024,     4096, 0x36cbf8f9\n\
+                 0,       3072,       3072,     1024,     4096, 0x42be36aa\n"
+            ));
+        }
     }
 }

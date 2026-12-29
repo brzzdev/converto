@@ -2,7 +2,10 @@ use std::collections::BTreeSet;
 
 use super::SkipReason;
 use crate::cli::VideoFormat;
-use crate::scan::{AudioTrack, Container, Edits, FrameKind, Storage, Timeline, Video, VideoTrack};
+use crate::scan::{
+    AudioTrack, Container, Edits, FrameKind, Hidden, Storage, SubtitleTrack, Timeline, Video,
+    VideoTrack,
+};
 
 /// 8-bit 4:2:0, with either range of brightness.
 const PIXEL_FORMATS: [&str; 2] = ["yuv420p", "yuvj420p"];
@@ -150,6 +153,9 @@ pub fn accept(
     if video.unidentified_tracks > 0 {
         return Err(SkipReason::UnidentifiedTrack);
     }
+    if video.has_cut_chapters {
+        return Err(SkipReason::HiddenByEdit);
+    }
     let result = choose_container(video, container)?;
     let loses_speakers = |track: &AudioTrack| {
         // Other audio says which speakers it's for itself, and an MP4 only says it for several.
@@ -181,28 +187,27 @@ pub fn accept_timeline(
     if timeline.track_count > video.track_count {
         return Err(SkipReason::UnidentifiedTrack);
     }
-    // Only an MP4 can leave out the start again. Nothing can leave out a later part. In another
-    // original, what's left out belongs to the codec, which any result leaves out too.
-    let keeps_start = original != Container::Mp4 || result == ResultContainer::Mp4;
-    let is_kept = |index: usize, padding: &[u64]| {
-        let hidden = timeline.hidden.get(&index).copied().unwrap_or_default();
+    let hidden = |index: usize| timeline.hidden.get(&index).copied().unwrap_or_default();
+    let is_sound_kept = |track: &AudioTrack| {
+        let hidden = hidden(track.index);
+        // Only an MP4 can leave out the start again. Nothing can leave out a later part. In another
+        // original, what's left out belongs to the codec, which any result leaves out too.
+        let keeps_start =
+            original != Container::Mp4 || (result == ResultContainer::Mp4 && !hidden.is_delayed);
+        let padding = ENCODER_PADDING
+            .iter()
+            .find(|(codec, _)| track.codec.as_deref() == Some(codec))
+            .map_or(&[][..], |(_, samples)| samples);
         let is_only_padding = match hidden.samples_before_start {
             0 => hidden.packets_before_start == 0,
             samples => padding.contains(&samples),
         };
         !hidden.has_later_packets && (keeps_start || is_only_padding)
     };
-    let is_sound_kept = |track: &AudioTrack| {
-        let padding = ENCODER_PADDING
-            .iter()
-            .find(|(codec, _)| track.codec.as_deref() == Some(codec));
-        is_kept(track.index, padding.map_or(&[], |(_, samples)| samples))
-    };
+    // `ffmpeg` leaves out the whole of a subtitle that an edit starts partway through.
+    let are_subtitles_kept = |track: &SubtitleTrack| hidden(track.index) == Hidden::default();
     if !video.audio_tracks.iter().all(is_sound_kept)
-        || !video
-            .subtitle_tracks
-            .iter()
-            .all(|track| is_kept(track.index, &[]))
+        || !video.subtitle_tracks.iter().all(are_subtitles_kept)
     {
         return Err(SkipReason::HiddenByEdit);
     }
@@ -316,7 +321,6 @@ fn are_among<'a>(mut codecs: impl Iterator<Item = &'a Option<String>>, accepted:
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scan::Hidden;
 
     #[test]
     fn sound_that_an_edit_hides_never_comes_back() {

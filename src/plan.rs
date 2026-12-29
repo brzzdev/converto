@@ -155,7 +155,7 @@ pub enum SkipReason {
     ExtraPicture,
     #[error("it's HDR, which a WebP can't store")]
     HdrForWebP,
-    #[error("an edit hides some of its sound or subtitles, which would come back")]
+    #[error("an edit cuts into its sound, subtitles, or chapters in a way that a copy can't keep")]
     HiddenByEdit,
     #[error("it's in HDR, which converto can't keep yet")]
     HighDynamicRange,

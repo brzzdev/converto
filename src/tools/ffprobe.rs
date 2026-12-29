@@ -37,7 +37,7 @@ const HIDDEN_DATA_CODECS: [&str; 5] = ["dvd_nav_packet", "epg", "klv", "scte_35"
 const DISPLAY_MATRIX: &str = "Display Matrix";
 /// How a square pixel is written, or one whose shape isn't known.
 const ORDINARY_PIXEL_SHAPES: [&str; 2] = ["0:1", "1:1"];
-const WANTED: &str = "chapter=id\
+const WANTED: &str = "chapter=start_time\
     :format_tags\
     :stream=channel_layout,channels,codec_name,codec_tag_string,codec_type,color_transfer,field_order,height,\
 index,pix_fmt,sample_aspect_ratio,sample_rate,view_ids_available,width\
@@ -198,6 +198,8 @@ fn add_packet(timeline: &mut Timeline, packet: &Packet) {
     let hidden = timeline.hidden.entry(packet.track).or_default();
     if span.is_none() {
         hidden.samples_before_start += packet.hidden_samples;
+        // Otherwise, what's left out comes before the start of the video.
+        hidden.is_delayed |= packet.hidden_samples > 0 && packet.start > 0;
     }
     if packet.is_hidden {
         if span.is_some() {
@@ -263,11 +265,16 @@ fn command(container: Container) -> Command {
 #[derive(Deserialize)]
 struct Report {
     #[serde(default)]
-    chapters: Vec<serde::de::IgnoredAny>,
+    chapters: Vec<Chapter>,
     #[serde(default)]
     format: Format,
     #[serde(default)]
     streams: Vec<Stream>,
+}
+
+#[derive(Deserialize)]
+struct Chapter {
+    start_time: String,
 }
 
 #[derive(Default, Deserialize)]
@@ -337,10 +344,15 @@ impl Report {
     fn into_video(self) -> Video {
         let mut video = Video {
             chapters: self.chapters.len(),
+            has_cut_chapters: self
+                .chapters
+                .iter()
+                .any(|chapter| chapter.start_time.starts_with('-')),
             tags: self.format.tags,
             track_count: self.streams.len(),
             ..Video::default()
         };
+        let mut chapter_tracks: usize = 0;
         for stream in self.streams {
             // Some cameras give the date only to the tracks.
             if let Some(created) = &stream.tags.creation_time {
@@ -357,7 +369,9 @@ impl Report {
                     video.audio_tracks.push(stream.into_audio_track());
                 }
                 Some("data") | None if stream.is_hidden_data() => video.hidden_tracks += 1,
-                Some("data") if video.chapters > 0 && stream.has_tag(CHAPTER_TITLES) => {}
+                Some("data") if video.chapters > 0 && stream.has_tag(CHAPTER_TITLES) => {
+                    chapter_tracks += 1;
+                }
                 Some("subtitle") => video.subtitle_tracks.push(stream.into_subtitle_track()),
                 Some("video") if stream.is_cover_art() => {
                     video.cover_art.push(stream.into_cover_art());
@@ -366,6 +380,8 @@ impl Report {
                 _ => video.unidentified_tracks += 1,
             }
         }
+        // `ffprobe` only gives the chapters of one of them.
+        video.unidentified_tracks += chapter_tracks.saturating_sub(1);
         video
     }
 }

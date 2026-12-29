@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::Output;
 
 use super::files::{FLAT, Folder, text, tool};
-use super::{H264, frame_times, hashes, insert, probe, report};
+use super::{H264, change_last_edit, frame_times, hashes, insert, probe, report};
 
 const MPEG2: &str = "-c:v mpeg2video -q:v 1";
 const CLIP: &str = "-f lavfi -i testsrc2=duration=1:rate=10:size=128x96";
@@ -340,23 +340,6 @@ fn a_track_that_a_result_cannot_hold_rules_a_video_out() {
         "song.mp4",
     );
     clip(&format!("{SOUND} -c:a aac -brand isom -f mp4"), "music.m4a");
-    // An MKV would play the half a second of sound that this hides.
-    let whole = folder.path("whole.mp4");
-    generate(&format!("{CLIP} {SOUND} {H264} -c:a libmp3lame"), &whole);
-    clip(
-        &format!("-ss 0.5 -i {} -c copy", whole.display()),
-        "trimmed.mp4",
-    );
-    // Shorter than a packet, and than the silence that some encoders add.
-    let whole = folder.path("whole.mov");
-    generate(
-        &format!("{CLIP} {SOUND} -map 0 -map 1 -map 1 {H264} -c:a:0 pcm_s16le -c:a:1 libmp3lame"),
-        &whole,
-    );
-    clip(
-        &format!("-ss 0.001 -i {} -map 0 -c copy", whole.display()),
-        "barely-trimmed.mov",
-    );
     // Players would guess that the third speaker of a copy is a subwoofer.
     clip(
         &format!("{CLIP} {SOUND} {H264} -c:a pcm_s32le -af aformat=channel_layouts=3.0"),
@@ -400,10 +383,63 @@ fn a_track_that_a_result_cannot_hold_rules_a_video_out() {
         "1 because its subtitles are in a format that converto can't copy",
         "1 because it has no video track",
         "2 because it has a track that ffmpeg can't identify",
-        "2 because an edit hides some of its sound or subtitles, which would come back",
     ] {
         assert!(summary.contains(reason), "{reason}: {summary}");
     }
-    assert_eq!(summary.matches(" because ").count(), 7, "{summary}");
+    assert_eq!(summary.matches(" because ").count(), 6, "{summary}");
     assert!(!folder.path("Clips (converted)").exists());
+}
+
+#[test]
+fn a_video_is_skipped_if_an_edit_cuts_into_a_track_that_a_copy_would_change() {
+    let folder = Folder::new();
+    let [subtitles, chapters] = [subtitles(&folder), chapters(&folder)];
+    let [subtitles, chapters] = [&subtitles, &chapters].map(|path| path.to_str().unwrap());
+    let clip = |args: &str, name: &str| generate(args, &folder.path(&format!("Clips/{name}")));
+
+    // An MKV would play the half a second of sound that this hides.
+    let whole = folder.path("whole.mp4");
+    generate(&format!("{CLIP} {SOUND} {H264} -c:a libmp3lame"), &whole);
+    clip(
+        &format!("-ss 0.5 -i {} -c copy", whole.display()),
+        "trimmed.mp4",
+    );
+    // Shorter than a packet, and than the silence that some encoders add.
+    let whole = folder.path("whole.mov");
+    generate(
+        &format!("{CLIP} {SOUND} -map 0 -map 1 -map 1 {H264} -c:a:0 pcm_s16le -c:a:1 libmp3lame"),
+        &whole,
+    );
+    clip(
+        &format!("-ss 0.001 -i {} -map 0 -c copy", whole.display()),
+        "barely-trimmed.mov",
+    );
+    // Edits that start partway through the first subtitle, the first chapter, and late sound.
+    let whole = folder.path("subtitled.mp4");
+    generate(
+        &format!("{CLIP} {SOUND} -i {subtitles} {H264} -c:a aac -c:s mov_text"),
+        &whole,
+    );
+    clip(
+        &format!("-ss 0.3 -i {} -map 0 -c copy", whole.display()),
+        "trimmed-subtitle.mp4",
+    );
+    clip(
+        &format!("{CLIP} {SOUND} -i {chapters} {H264} -c:a aac"),
+        "trimmed-chapter.mp4",
+    );
+    let instant = 100_i32.to_be_bytes();
+    change_last_edit(&folder.path("Clips/trimmed-chapter.mp4"), 2, 8, &instant);
+    clip(
+        &format!("{CLIP} -itsoffset 0.2 {SOUND} {H264} -c:a pcm_s16le"),
+        "late-and-trimmed.mov",
+    );
+    let short = 3_000_i32.to_be_bytes();
+    change_last_edit(&folder.path("Clips/late-and-trimmed.mov"), 1, 8, &short);
+
+    let output = converto(&folder.path("Clips"));
+
+    let summary = text(&output.stdout);
+    let reason = "5 because an edit cuts into its sound, subtitles, or chapters";
+    assert!(summary.contains(reason), "{summary}");
 }
