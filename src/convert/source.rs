@@ -346,11 +346,7 @@ fn write_each(
 ) -> io::Result<Vec<(MetadataKind, Unfinished)>> {
     metadata
         .into_iter()
-        .map(|(kind, contents)| {
-            let file = work_folder.create_unfinished()?;
-            fs::write(file.path(), contents)?;
-            Ok((kind, file))
-        })
+        .map(|(kind, contents)| Ok((kind, write(&contents, work_folder)?)))
         .collect()
 }
 
@@ -405,15 +401,20 @@ fn prepare_png(
     reading: JxlReading,
     work_folder: &WorkFolder,
 ) -> Result<Prepared, Failure> {
+    let with_every_bit = scan::png_with_every_bit(original)?
+        .map(|png| write(&png, work_folder))
+        .transpose()?;
+    let original = with_every_bit.as_ref().map_or(original, Unfinished::path);
     let copying = match reading {
         JxlReading::Misread { gamma, .. } => Copying::FromGamma(gamma),
         JxlReading::DependsOnProfile
         | JxlReading::MisreadWithCoordinates
         | JxlReading::ReadProperly => {
-            return Ok((None, Vec::new()));
+            return Ok((with_every_bit, Vec::new()));
         }
         JxlReading::OfSrgb => {
-            let copy = copy_marked_as_srgb(original, work_folder)?;
+            // macOS shows a JPEG XL too bright if it holds sRGB's gamma instead of its name.
+            let copy = write(&scan::png_marked_as_srgb(original)?, work_folder)?;
             return Ok((Some(copy), Vec::new()));
         }
         JxlReading::Unseen(ImageColours::Profile | ImageColours::Undescribed) => {
@@ -519,11 +520,10 @@ fn reset_orientation(metadata: &mut Metadata) {
     }
 }
 
-/// macOS shows a JPEG XL too bright if it holds sRGB's gamma instead of its name.
-fn copy_marked_as_srgb(original: &Path, work_folder: &WorkFolder) -> io::Result<Unfinished> {
-    let copy = work_folder.create_unfinished()?;
-    fs::write(copy.path(), scan::png_marked_as_srgb(original)?)?;
-    Ok(copy)
+fn write(contents: &[u8], work_folder: &WorkFolder) -> io::Result<Unfinished> {
+    let file = work_folder.create_unfinished()?;
+    fs::write(file.path(), contents)?;
+    Ok(file)
 }
 
 /// Copies the pixels the right way up, and resets the rotation tag, because some browsers ignore

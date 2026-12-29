@@ -145,6 +145,22 @@ pub fn mark_as_srgb(png: &mut Vec<u8>) {
     png.splice(end..end, CHUNK);
 }
 
+pub fn without_chunks(png: &[u8], unwanted: [u8; 4]) -> Vec<u8> {
+    const LENGTH_KIND_AND_CHECKSUM: usize = 12;
+    let (signature, mut chunks) = png.split_at(SIGNATURE.len().min(png.len()));
+    let mut kept = signature.to_vec();
+    while let Some(&[l1, l2, l3, l4, ref kind @ ..]) = chunks.first_chunk::<8>() {
+        let length = u32::from_be_bytes([l1, l2, l3, l4]) as usize;
+        let end = (length + LENGTH_KIND_AND_CHECKSUM).min(chunks.len());
+        let (chunk, rest) = chunks.split_at(end);
+        if *kind != unwanted {
+            kept.extend_from_slice(chunk);
+        }
+        chunks = rest;
+    }
+    kept
+}
+
 /// Adds up the chunks that hold metadata every result keeps.
 pub fn metadata_size(reader: &mut (impl Read + Seek)) -> io::Result<u64> {
     let mut size = 0;

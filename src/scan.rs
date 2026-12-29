@@ -971,6 +971,16 @@ pub fn png_marked_as_srgb(path: &Path) -> io::Result<Vec<u8>> {
     Ok(png)
 }
 
+/// Reads a whole PNG without its `sBIT` chunk, or gives nothing if it has none. The chunk only says how
+/// many bits a picture had before it became a PNG, but `cjxl` cuts every channel to that many.
+pub fn png_with_every_bit(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    const BITS: [u8; 4] = *b"sBIT";
+    if !png_chunks(path)?.contains(&BITS) {
+        return Ok(None);
+    }
+    Ok(Some(png::without_chunks(&fs::read(path)?, BITS)))
+}
+
 /// Whether a photo has the identifier that Apple gives to both halves of a Live Photo.
 pub fn names_live_photo(photo: &Path) -> io::Result<bool> {
     Ok(exif::names_live_photo(&fs::read(photo)?))

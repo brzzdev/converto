@@ -419,6 +419,7 @@ fn a_webp_is_the_smaller_of_lossy_and_lossless() {
 fn lossless_jpeg_xl_keeps_every_pixel_and_a_whole_jpeg() {
     let folder = Folder::new();
     let png = folder.png(DETAILED, "from-png.png");
+    insert_png_chunk(&png, b"sBIT", &[5, 6, 5]);
     let png_name = png.to_str().unwrap();
     let pixels = folder.path("pixels.webp");
     tool("cwebp", &["-quiet", "-z", "0", png_name, "-o"], &pixels);
@@ -1413,6 +1414,7 @@ fn a_grey_png_with_transparency_becomes_a_jpeg_xl_with_colours() {
             Some((b"tRNS", clear_and_deep)),
         ),
         ("deep", 2, u16::MAX, None),
+        ("fewer bits named", 2, 255, Some((b"sBIT", &[5, 5]))),
         ("plain", 2, 255, None),
         ("profile", 2, 255, Some((b"iCCP", &profile))),
     ] {
