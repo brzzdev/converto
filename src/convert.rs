@@ -5,12 +5,16 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 use crate::check::{Candidate, Facts, FailedCheck};
+use crate::cli::ImageFormat;
 use crate::exec::Exec;
 use crate::plan::{Conversion, SkipReason};
 use crate::replace::{self, Unfinished, WorkFolder};
 use crate::scan::{self, Image, Stamp};
-use crate::tools::ToolFailure;
-use crate::tools::jxl::{self, Encoding};
+use crate::tools::{self, ToolFailure, jxl, webp};
+
+mod source;
+
+use source::Source;
 
 #[derive(Debug)]
 pub enum Outcome {
@@ -47,16 +51,17 @@ fn encode_and_check(
     conversion: Conversion,
     work_folder: &WorkFolder,
 ) -> Result<Outcome, Failure> {
+    // It may have been moved there since the scan.
+    if scan::is_only_in_cloud(&conversion.original.path)? {
+        return Ok(Outcome::Skipped(SkipReason::OnlyInCloud));
+    }
+    let encoded = encode_smallest(exec, &conversion, work_folder)?;
     let Conversion {
+        format,
         image,
         original,
         result: destination,
     } = conversion;
-    // It may have been moved there since the scan.
-    if scan::is_only_in_cloud(&original.path)? {
-        return Ok(Outcome::Skipped(SkipReason::OnlyInCloud));
-    }
-    let encoded = encode_smallest(exec, &image, &original.path, work_folder)?;
     let result = encoded.file.path();
     let Some(candidate) = Candidate::new(result, encoded.size, original.stamp.size) else {
         return Ok(Outcome::Dropped {
@@ -64,10 +69,11 @@ fn encode_and_check(
         });
     };
 
-    let result_dimensions = jxl::decode(exec, result).map_err(|failure| failure.to_string());
+    let result_dimensions =
+        tools::decode(exec, format, result).map_err(|failure| failure.to_string());
     let original_is_complete = match image {
         Image::Jpeg { .. } => scan::jpeg_reaches_end_marker(&original.path)?,
-        Image::Png { .. } => true,
+        Image::JpegXl { .. } | Image::Png { .. } | Image::WebP { .. } => true,
     };
     let attributes_copied =
         replace::copy_attributes(&original.path, result).map_err(|error| error.to_string());
@@ -99,16 +105,42 @@ struct Encoded {
 
 fn encode_smallest(
     exec: &impl Exec,
-    image: &Image,
-    original: &Path,
+    conversion: &Conversion,
+    work_folder: &WorkFolder,
+) -> Result<Encoded, Failure> {
+    let source = Source::prepare(exec, conversion, work_folder)?;
+    match conversion.format {
+        ImageFormat::Jxl | ImageFormat::JxlLossless => smallest(
+            &jxl::Encoding::candidates(&conversion.image, conversion.format),
+            jxl::Encoding::may_be_refused,
+            |encoding, result| {
+                jxl::encode(exec, encoding, source.path(), source.metadata(), result)
+            },
+            work_folder,
+        ),
+        ImageFormat::Webp => smallest(
+            &webp::Encoding::CANDIDATES,
+            |_| false,
+            |encoding, result| {
+                webp::encode(exec, encoding, source.path(), source.metadata(), result)
+            },
+            work_folder,
+        ),
+    }
+}
+
+fn smallest<E: Copy>(
+    encodings: &[E],
+    may_be_refused: impl Fn(E) -> bool,
+    encode: impl Fn(E, &Path) -> Result<(), ToolFailure>,
     work_folder: &WorkFolder,
 ) -> Result<Encoded, Failure> {
     let mut smallest: Option<(Unfinished, u64)> = None;
     let mut other_failure = None;
-    for encoding in Encoding::candidates(image) {
+    for &encoding in encodings {
         let file = work_folder.create_unfinished()?;
-        if let Err(failure) = jxl::encode(exec, encoding, original, file.path()) {
-            if !encoding.may_be_refused() {
+        if let Err(failure) = encode(encoding, file.path()) {
+            if !may_be_refused(encoding) {
                 other_failure = Some(failure);
             }
             continue;

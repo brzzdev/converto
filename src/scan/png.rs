@@ -1,15 +1,29 @@
 use std::io::{self, Read, Seek, SeekFrom};
 
-use super::{Dimensions, Image, Motion, exif};
+use super::{Dimensions, Image, Motion, Orientation, exif, read_array};
 
 pub const SIGNATURE: [u8; 8] = *b"\x89PNG\r\n\x1A\n";
 
 const CHECKSUM_LENGTH: i64 = 4;
 
+pub fn read_exif(reader: &mut (impl Read + Seek)) -> io::Result<Option<Vec<u8>>> {
+    reader.seek(SeekFrom::Start(SIGNATURE.len() as u64))?;
+    while let Some([l1, l2, l3, l4, kind @ ..]) = read_array::<8>(reader)? {
+        let length = u32::from_be_bytes([l1, l2, l3, l4]);
+        if kind == *b"eXIf" {
+            let mut tiff = Vec::new();
+            reader.take(length.into()).read_to_end(&mut tiff)?;
+            return Ok(Some(tiff));
+        }
+        reader.seek_relative(i64::from(length) + CHECKSUM_LENGTH)?;
+    }
+    Ok(None)
+}
+
 pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>> {
     let mut stored = None;
     let mut frames = 0;
-    let mut orientation = None;
+    let mut orientation = Orientation::UPRIGHT;
     let mut reached_pixels = false;
 
     reader.seek(SeekFrom::Start(SIGNATURE.len() as u64))?;
@@ -58,15 +72,6 @@ pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>>
         } else {
             Motion::Still
         },
+        orientation,
     }))
-}
-
-/// Gives nothing where the file ends first.
-fn read_array<const N: usize>(reader: &mut impl Read) -> io::Result<Option<[u8; N]>> {
-    let mut bytes = [0; N];
-    match reader.read_exact(&mut bytes) {
-        Ok(()) => Ok(Some(bytes)),
-        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(None),
-        Err(error) => Err(error),
-    }
 }

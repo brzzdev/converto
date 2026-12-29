@@ -1,7 +1,6 @@
 use std::ffi::OsStr;
 use std::fs::{self, File, Metadata};
 use std::io::{self, BufReader, ErrorKind, Read, Seek};
-use std::ops::RangeInclusive;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -11,12 +10,14 @@ use thiserror::Error;
 mod closed;
 mod exif;
 mod jpeg;
+mod jxl;
 mod png;
 #[cfg_attr(target_os = "linux", path = "scan/linux.rs")]
 #[cfg_attr(target_os = "macos", path = "scan/macos.rs")]
 mod system;
 mod unsupported;
 mod walk;
+mod webp;
 
 use closed::ClosedFolders;
 pub use walk::{RESULTS_SUFFIX, ScannedFolder, UnreadableFile, UnreadableFolder};
@@ -99,10 +100,23 @@ pub enum Image {
     Jpeg {
         dimensions: Dimensions,
         ink: Ink,
+        orientation: Orientation,
+    },
+    JpegXl {
+        compression: Compression,
+        dimensions: Dimensions,
+        motion: Motion,
     },
     Png {
         dimensions: Dimensions,
         motion: Motion,
+        orientation: Orientation,
+    },
+    WebP {
+        compression: Compression,
+        dimensions: Dimensions,
+        motion: Motion,
+        orientation: Orientation,
     },
 }
 
@@ -111,9 +125,19 @@ impl Image {
     #[must_use]
     pub const fn dimensions(&self) -> Dimensions {
         match self {
-            Self::Jpeg { dimensions, .. } | Self::Png { dimensions, .. } => *dimensions,
+            Self::Jpeg { dimensions, .. }
+            | Self::JpegXl { dimensions, .. }
+            | Self::Png { dimensions, .. }
+            | Self::WebP { dimensions, .. } => *dimensions,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Compression {
+    Lossy,
+    /// The header doesn't say that anything was lost, but can't rule it out.
+    PossiblyLossless,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -168,17 +192,60 @@ pub struct Dimensions {
 }
 
 impl Dimensions {
-    fn displayed(self, orientation: Option<u16>) -> Self {
-        const ON_ITS_SIDE: RangeInclusive<u16> = 5..=8;
-
-        match orientation {
-            Some(orientation) if ON_ITS_SIDE.contains(&orientation) => Self {
+    /// The size once stored pixels are turned upright.
+    #[must_use]
+    pub const fn displayed(self, orientation: Orientation) -> Self {
+        if orientation.swaps_sides() {
+            return Self {
                 height: self.width,
                 width: self.height,
-            },
-            _ => self,
+            };
         }
+        self
     }
+}
+
+/// How stored pixels have to turn to be upright, numbered as in EXIF's rotation tag.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Orientation(u8);
+
+impl Orientation {
+    pub const UPRIGHT: Self = Self(1);
+
+    fn from_tag(tag: u32) -> Option<Self> {
+        let number = u8::try_from(tag).ok()?;
+        matches!(number, 1..=8).then_some(Self(number))
+    }
+
+    const fn swaps_sides(self) -> bool {
+        matches!(self.0, 5..=8)
+    }
+
+    /// Finds the stored pixel, as its column and row, that belongs at a place in the upright
+    /// picture.
+    #[must_use]
+    pub const fn stored_pixel(self, column: u32, row: u32, stored: Dimensions) -> (u32, u32) {
+        let (mut column, mut row) = if self.swaps_sides() {
+            (row, column)
+        } else {
+            (column, row)
+        };
+        if matches!(self.0, 2 | 3 | 7 | 8) {
+            column = stored.width - 1 - column;
+        }
+        if matches!(self.0, 3 | 4 | 6 | 7) {
+            row = stored.height - 1 - row;
+        }
+        (column, row)
+    }
+}
+
+/// Something stored beside a picture's pixels that every result keeps.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MetadataKind {
+    ColourProfile,
+    Exif,
+    Xmp,
 }
 
 /// What changes when a file is written to.
@@ -254,6 +321,23 @@ pub fn jpeg_reaches_end_marker(path: &Path) -> io::Result<bool> {
     jpeg::reaches_end_marker(&mut BufReader::new(File::open(path)?))
 }
 
+pub fn jpeg_xmp(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    jpeg::read_xmp(&mut BufReader::new(File::open(path)?))
+}
+
+pub fn png_exif(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    png::read_exif(&mut BufReader::new(File::open(path)?))
+}
+
+pub fn webp_metadata(path: &Path) -> io::Result<Vec<(MetadataKind, Vec<u8>)>> {
+    webp::read_metadata(&mut BufReader::new(File::open(path)?))
+}
+
+/// Makes EXIF data say that its picture is upright.
+pub fn reset_orientation(exif: &mut [u8]) {
+    exif::reset_orientation(exif);
+}
+
 fn read_file(path: PathBuf, metadata: &Metadata) -> io::Result<ScannedFile> {
     Ok(ScannedFile {
         contents: match Unread::of(metadata) {
@@ -277,12 +361,26 @@ fn identify(path: &Path) -> io::Result<Contents> {
 
     let image = if header.starts_with(&jpeg::SIGNATURE) {
         jpeg::read_header(&mut reader)?
+    } else if jxl::is_signature(&header) {
+        jxl::read_header(&mut reader)?
     } else if header.starts_with(&png::SIGNATURE) {
         png::read_header(&mut reader)?
+    } else if webp::is_signature(&header) {
+        webp::read_header(&mut reader)?
     } else if unsupported::is_image(&header) {
         return Ok(Contents::UnsupportedImage);
     } else {
         return Ok(Contents::Unsupported);
     };
     Ok(image.map_or(Contents::Damaged, Contents::Image))
+}
+
+/// Gives nothing where the file ends first.
+fn read_array<const N: usize>(reader: &mut impl Read) -> io::Result<Option<[u8; N]>> {
+    let mut bytes = [0; N];
+    match reader.read_exact(&mut bytes) {
+        Ok(()) => Ok(Some(bytes)),
+        Err(error) if error.kind() == ErrorKind::UnexpectedEof => Ok(None),
+        Err(error) => Err(error),
+    }
 }

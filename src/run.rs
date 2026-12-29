@@ -12,7 +12,7 @@ use crate::exec::Exec;
 use crate::plan::{Conversion, Destination, EarlierFile, plan};
 use crate::replace::{WorkFolder, WorkFolderError};
 use crate::scan::{ScanError, Scanned, UnreadableFolder, scan};
-use crate::tools::{ToolError, check_installed, jxl};
+use crate::tools::{ToolError, check_installed, needed};
 
 const THREADS_PER_IMAGE: usize = 2;
 
@@ -101,7 +101,7 @@ pub fn run(
         return Ok(());
     }
 
-    check_installed(exec, &jxl::TOOLS)?;
+    check_installed(exec, &needed(&plan.conversions))?;
     let work_folder = WorkFolder::open(destination.folder(), destination.originals())?;
     found.into_iter().for_each(send);
     let cores = thread::available_parallelism().map_or(1, usize::from);

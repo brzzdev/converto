@@ -5,12 +5,12 @@ use std::time::SystemTime;
 
 use thiserror::Error;
 
-use crate::cli::Choices;
+use crate::cli::{Choices, ImageFormat};
 use crate::scan::{
-    Contents, Extension, Image, Ink, Kind, Motion, RESULTS_SUFFIX, ScannedFile, Unread,
+    Compression, Contents, Dimensions, Extension, Image, Ink, Kind, Motion, RESULTS_SUFFIX,
+    ScannedFile, Unread,
 };
-
-const JPEG_XL_EXTENSION: &str = "jxl";
+use crate::tools::webp;
 
 /// What a run does with every file it considers, by name.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -21,6 +21,7 @@ pub struct Plan {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Conversion {
+    pub format: ImageFormat,
     pub image: Image,
     pub original: ScannedFile,
     pub result: PathBuf,
@@ -93,6 +94,10 @@ pub struct EarlierFile {
 pub enum SkipReason {
     #[error("it's already converted")]
     AlreadyConverted,
+    #[error("it's already a JPEG XL")]
+    AlreadyJpegXl,
+    #[error("it's already in an efficient lossy format")]
+    AlreadyLossy,
     #[error("it's animated, and the animation would be lost")]
     Animated,
     #[error("it's a CMYK JPEG, which cjxl can't read")]
@@ -111,6 +116,8 @@ pub enum SkipReason {
     ResultDiffers,
     #[error("it has several hard links, so converting it would free no space")]
     SeveralHardLinks,
+    #[error("it's over 16,383 pixels a side, which is the most a WebP can store")]
+    TooLargeForWebP,
     #[error("its extension isn't a common one for images or videos")]
     UnfamiliarExtension,
     #[error("converto can't convert this kind of file")]
@@ -142,10 +149,12 @@ pub fn plan(
                 continue;
             }
         }
-        let planned = convertible_image(&file, choices)
-            .and_then(|image| Ok((image, names.assign(&file, JPEG_XL_EXTENSION)?)));
+        let planned = convertible_image(&file, choices).and_then(|(image, format)| {
+            Ok((image, format, names.assign(&file, extension(format))?))
+        });
         match planned {
-            Ok((image, result)) => plan.conversions.push(Conversion {
+            Ok((image, format, result)) => plan.conversions.push(Conversion {
+                format,
                 image,
                 original: file,
                 result,
@@ -221,28 +230,74 @@ fn ignoring_case(name: &OsStr) -> OsString {
         .map_or_else(|| name.to_owned(), |name| name.to_lowercase().into())
 }
 
-fn convertible_image(file: &ScannedFile, choices: Choices) -> Result<Image, SkipReason> {
-    match file.contents {
-        Contents::Unread(Unread::OnlyInCloud) => Err(SkipReason::OnlyInCloud),
-        Contents::Unread(Unread::SeveralHardLinks) => Err(SkipReason::SeveralHardLinks),
-        Contents::Unsupported | Contents::UnsupportedImage => Err(SkipReason::Unsupported),
-        _ if choices.images.is_none() => Err(SkipReason::ImagesLeftOut),
-        _ if file.extension == Extension::Unfamiliar => Err(SkipReason::UnfamiliarExtension),
+fn convertible_image(
+    file: &ScannedFile,
+    choices: Choices,
+) -> Result<(Image, ImageFormat), SkipReason> {
+    let image = match file.contents {
         Contents::Damaged => Err(SkipReason::Damaged),
-        Contents::Image(Image::Jpeg { ink: Ink::Cmyk, .. }) => Err(SkipReason::Cmyk),
-        Contents::Image(Image::Png {
+        Contents::Image(image) => Ok(image),
+        Contents::Unread(Unread::OnlyInCloud) => return Err(SkipReason::OnlyInCloud),
+        Contents::Unread(Unread::SeveralHardLinks) => return Err(SkipReason::SeveralHardLinks),
+        Contents::Unsupported | Contents::UnsupportedImage => return Err(SkipReason::Unsupported),
+    };
+    let Some(format) = choices.images else {
+        return Err(SkipReason::ImagesLeftOut);
+    };
+    if file.extension == Extension::Unfamiliar {
+        return Err(SkipReason::UnfamiliarExtension);
+    }
+    let image = image?;
+    match reason_to_skip(&image, format) {
+        Some(reason) => Err(reason),
+        None => Ok((image, format)),
+    }
+}
+
+fn reason_to_skip(image: &Image, format: ImageFormat) -> Option<SkipReason> {
+    match image {
+        Image::Jpeg { ink: Ink::Cmyk, .. } => return Some(SkipReason::Cmyk),
+        Image::JpegXl { .. } if format == ImageFormat::JxlLossless => {
+            return Some(SkipReason::AlreadyJpegXl);
+        }
+        Image::JpegXl {
             motion: Motion::Animated,
             ..
-        }) => Err(SkipReason::Animated),
-        Contents::Image(image) => Ok(image),
+        }
+        | Image::Png {
+            motion: Motion::Animated,
+            ..
+        }
+        | Image::WebP {
+            motion: Motion::Animated,
+            ..
+        } => return Some(SkipReason::Animated),
+        Image::JpegXl {
+            compression: Compression::Lossy,
+            ..
+        }
+        | Image::WebP {
+            compression: Compression::Lossy,
+            ..
+        } => return Some(SkipReason::AlreadyLossy),
+        _ => {}
+    }
+    let Dimensions { height, width } = image.dimensions();
+    let fits_in_webp = height.max(width) <= webp::LONGEST_SIDE;
+    (format == ImageFormat::Webp && !fits_in_webp).then_some(SkipReason::TooLargeForWebP)
+}
+
+const fn extension(format: ImageFormat) -> &'static str {
+    match format {
+        ImageFormat::Jxl | ImageFormat::JxlLossless => "jxl",
+        ImageFormat::Webp => "webp",
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::ImageFormat;
-    use crate::scan::{Dimensions, Stamp, Subfolders};
+    use crate::scan::{Orientation, Stamp, Subfolders};
 
     const CHOICES: Choices = Choices {
         images: Some(ImageFormat::Jxl),
@@ -256,6 +311,7 @@ mod tests {
             width: 1,
         },
         motion: Motion::Still,
+        orientation: Orientation::UPRIGHT,
     });
 
     fn file(name: &str, contents: Contents, extension: Extension) -> ScannedFile {
