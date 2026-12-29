@@ -66,9 +66,11 @@ impl Screen {
         let stream = || OwnedFd::from(inside.try_clone().unwrap());
         command.stdin(stream()).stdout(stream()).stderr(stream());
         command.env("TERM", "xterm-256color").env_remove("NO_COLOR");
-        // SAFETY: both only make system calls, which are allowed between a fork and an exec.
+        // A shell script that starts the tests with `&` makes them ignore Ctrl+C.
+        // SAFETY: these only make system calls, which are allowed between a fork and an exec.
         unsafe {
             command.pre_exec(|| {
+                libc::signal(libc::SIGINT, libc::SIG_DFL);
                 setsid()?;
                 Ok(ioctl_tiocsctty(std::io::stdin())?)
             });
