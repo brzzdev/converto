@@ -30,7 +30,7 @@ See what converto would try with each file, without changing anything:
 converto ~/Pictures/Holiday --dry-run
 ```
 
-It can't know in advance which results will save enough space. It may ask questions, but your answers change nothing. If it then prints a command, that's for a real run, which does convert your files.
+It can't know in advance which results will save enough space, or find every damaged file. It may ask questions, but your answers change nothing. If it then prints a command, that's for a real run, which does convert your files.
 
 Next, convert the folder but keep the originals. The results go in a folder beside it, `Holiday (converted)`, so you can compare them:
 
@@ -46,7 +46,7 @@ converto ~/Pictures/Holiday --originals keep
 - **An original isn't moved or deleted until its result has passed every check.** A photo's result has to open in full, at the same size and the same way up. A video's has to have the same size and length, and all the sound and subtitles. When a JPEG, PNG, or WebP becomes a JPEG XL lossless, converto also checks that nothing in the picture has changed.
 - **If there's any doubt, the original is left alone.** The summary at the end says why, and the other files carry on.
 - **Stopping early is safe.** Press Ctrl+C at any time, and converto tidies up after itself. Files that it has already converted stay converted.
-- **After a crash, run converto on the same folder again before you empty the Trash.** A dry run doesn't repair anything. Until then, the only copy of a file may be in the Trash, or in a hidden folder called `.converto`. Before it asks anything, converto finishes or undoes whatever was cut short, which can include deleting an original as you told the earlier run to. If it can't repair something, do what it says before you empty the Trash or delete that folder.
+- **After a crash, run converto on the same folder again before you empty the Trash.** Until then, the only copy of a file may be in the Trash, or in a hidden folder called `.converto`. Before it asks anything, converto finishes or undoes whatever was cut short, which can include deleting an original as you told the earlier run to. A dry run doesn't repair anything. If converto can't repair something, do what it says before you empty the Trash or delete that folder.
 
 A result keeps its original's modification date, its permissions where the disk allows, and on a Mac its creation date, Finder tags, and Finder comments. When and where a photo was taken, and most other details inside it, are kept too, apart from [the ones listed below](#what-can-be-lost).
 
@@ -203,7 +203,7 @@ It then asks only the questions that matter for your files. Use the up and down 
 
 | Question | Option | Answers |
 | --- | --- | --- |
-| What to convert | `--only` | Both, `images`, or `videos`. For both, leave the option out |
+| What to convert | `--only` | Both, `images`, or `videos`. There's no option for both, but converto doesn't ask if you give both `--images` and `--videos` |
 | Files that are only in the cloud, on a Mac | `--cloud` | `leave` or `download`. converto doesn't remove the downloaded copies afterwards |
 | Format for photos | `--images` | `jxl`, `webp`, or `jxl-lossless`. See [Formats](#formats) |
 | Format for videos | `--videos` | `h265` or `av1`. See [Formats](#formats) |
@@ -248,7 +248,7 @@ On Linux, `gentle` doesn't help across separate logins, such as when someone use
 
 - **Ctrl+C** stops converto. **Ctrl+Z** pauses it, and typing `fg` carries on.
 - **converto tries to keep a Mac awake while it converts files.** It still sleeps if you close the lid. Linux may go to sleep if it's set to.
-- **Run the same command again to do the rest.** If you didn't keep the originals, converto passes over most converted photos, but tries videos again. It converts one a second time only if that halves its size, which loses a little more detail.
+- **Run the same command again to do the rest.** If you didn't keep the originals, converto passes over most converted photos, but tries videos again. It converts a video a second time only if that halves its size, which loses a little more detail. It also tries files again if they didn't shrink enough last time.
 - **If you kept the originals**, converto passes over the ones it has already converted, even if you've edited them since. Their results are then out of date, so don't delete an original that you've edited. To convert it again, or to try another format, move the earlier results somewhere else first.
 
 ## More details
