@@ -336,7 +336,7 @@ pub fn read_exif_as_text(reader: &mut (impl Read + Seek)) -> io::Result<Option<V
     while let Some([l1, l2, l3, l4, kind @ ..]) = read_array::<8>(reader)? {
         let length = u32::from_be_bytes([l1, l2, l3, l4]);
         reached_pixels |= kind == *b"IDAT";
-        if !matches!(&kind, b"tEXt" | b"zTXt") || length > LONGEST_TEXT_CHUNK {
+        if !matches!(&kind, b"iTXt" | b"tEXt" | b"zTXt") || length > LONGEST_TEXT_CHUNK {
             reader.seek_relative(i64::from(length) + CHECKSUM_LENGTH)?;
             continue;
         }
@@ -364,17 +364,39 @@ pub fn read_exif_as_text(reader: &mut (impl Read + Seek)) -> io::Result<Option<V
 /// lines of any length.
 fn decode_exif_text(kind: [u8; 4], chunk: &[u8], decompressed: &mut Vec<u8>) -> Option<Vec<u8>> {
     const DEFLATE: u8 = 0;
-    const METHOD_AND_END: usize = 2;
-    const LONGEST: usize = LONGEST_TEXT_CHUNK as usize - EXIF_KEYWORD.len() - METHOD_AND_END;
+    const END: usize = 1;
 
-    let mut text = chunk.strip_prefix(EXIF_KEYWORD)?;
-    if kind == *b"zTXt" {
+    let contents = chunk.strip_prefix(EXIF_KEYWORD)?;
+    let (compression, mut text) = match &kind {
+        b"iTXt" => {
+            let (&[is_compressed, method], contents) = contents.split_first_chunk()?;
+            let compression = match is_compressed {
+                0 => None,
+                1 => Some(method),
+                _ => return None,
+            };
+            let mut parts = contents.splitn(3, |&byte| byte == b'\0');
+            let (_language, _translated_keyword) = (parts.next()?, parts.next()?);
+            (compression, parts.next()?)
+        }
+        b"zTXt" => {
+            let (&method, text) = contents.split_first()?;
+            (Some(method), text)
+        }
+        _ => (None, contents),
+    };
+    if let Some(method) = compression {
+        if method != DEFLATE {
+            return None;
+        }
+        let before_text = chunk.len() - text.len();
+        let longest = (LONGEST_TEXT_CHUNK as usize).saturating_sub(before_text + END);
         decompressed.clear();
-        let length = ZlibDecoder::new(text.strip_prefix(&[DEFLATE])?)
-            .take(LONGEST as u64 + 1)
+        let length = ZlibDecoder::new(text)
+            .take(longest as u64 + 1)
             .read_to_end(decompressed)
             .ok()?;
-        if length > LONGEST {
+        if length > longest {
             return None;
         }
         text = decompressed;
@@ -491,7 +513,7 @@ pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>>
                     .unwrap_or(i64::MAX);
                 orientation = exif::orientation(&tiff);
             }
-            b"tEXt" | b"zTXt" => has_text = true,
+            b"iTXt" | b"tEXt" | b"zTXt" => has_text = true,
             _ => {}
         }
         reader.seek_relative(i64::from(length) - read + CHECKSUM_LENGTH)?;

@@ -229,6 +229,7 @@ pub enum Image {
         has_premultiplied_opacity: bool,
         is_grey_with_transparency: bool,
         motion: Motion,
+        orientation: Orientation,
     },
     Png {
         dimensions: Dimensions,
@@ -258,6 +259,18 @@ impl Image {
             | Self::JpegXl { dimensions, .. }
             | Self::Png { dimensions, .. }
             | Self::WebP { dimensions, .. } => *dimensions,
+        }
+    }
+
+    /// How its stored pixels have to turn. Those of a GIF or HEIC count as upright.
+    #[must_use]
+    pub const fn orientation(&self) -> Orientation {
+        match self {
+            Self::Gif { .. } | Self::Heic { .. } => Orientation::UPRIGHT,
+            Self::Jpeg { orientation, .. }
+            | Self::JpegXl { orientation, .. }
+            | Self::Png { orientation, .. }
+            | Self::WebP { orientation, .. } => *orientation,
         }
     }
 
@@ -993,6 +1006,11 @@ pub fn png_exif(path: &Path) -> io::Result<Option<Vec<u8>>> {
 /// Gives nothing for a PNG that has none in a text chunk, even if it has some elsewhere.
 pub fn png_exif_as_text(path: &Path) -> io::Result<Option<Vec<u8>>> {
     png::read_exif_as_text(&mut BufReader::new(File::open(path)?))
+}
+
+/// Changes the rotation tag in a WebP, if there is one, to say that the picture is upright.
+pub fn reset_webp_orientation(path: &Path) -> io::Result<()> {
+    webp::reset_orientation(&mut File::options().read(true).write(true).open(path)?)
 }
 
 /// How many bytes hold metadata that every result keeps, in an original or in the PNG that a HEIC was

@@ -9,9 +9,10 @@ const ORIENTATION: [u16; 2] = [0x0112, 3];
 /// What marks EXIF data in a JPEG, and in a WebP from some encoders.
 pub const PREFIX: &[u8] = b"Exif\0\0";
 
-/// Reads the rotation tag from the TIFF structure that EXIF data is stored in.
+/// Reads the rotation tag from the TIFF structure that EXIF data is stored in. One that's cut short
+/// counts for nothing.
 pub fn orientation(tiff: &[u8]) -> Orientation {
-    orientation_value(tiff)
+    whole_orientation_value(tiff)
         .and_then(|(order, value)| order.read_u16(tiff, value.start))
         .and_then(|tag| Orientation::from_tag(tag.into()))
         .unwrap_or(Orientation::UPRIGHT)
@@ -19,19 +20,22 @@ pub fn orientation(tiff: &[u8]) -> Orientation {
 
 /// Whether there's a rotation tag that isn't cut short, whatever it says.
 pub fn has_orientation(tiff: &[u8]) -> bool {
-    orientation_value(tiff).is_some_and(|(_, value)| tiff.len() >= value.start + 4)
+    whole_orientation_value(tiff).is_some()
 }
 
-/// Changes the rotation tag, if there is one, to say that the picture is upright.
+/// Changes every rotation tag to say that the picture is upright.
 pub fn reset_orientation(tiff: &mut [u8]) {
-    let Some((order, value)) = orientation_value(tiff) else {
+    let Some((order, values)) = orientation_values(tiff) else {
         return;
     };
-    if let Some(value) = tiff.get_mut(value) {
-        value.copy_from_slice(&match order {
-            ByteOrder::Big => 1_u16.to_be_bytes(),
-            ByteOrder::Little => 1_u16.to_le_bytes(),
-        });
+    let values: Vec<_> = values.collect();
+    for value in values {
+        if let Some(value) = tiff.get_mut(value) {
+            value.copy_from_slice(&match order {
+                ByteOrder::Big => 1_u16.to_be_bytes(),
+                ByteOrder::Little => 1_u16.to_le_bytes(),
+            });
+        }
     }
 }
 
@@ -63,23 +67,34 @@ pub fn is_exif(tiff: &[u8]) -> bool {
     ByteOrder::of(tiff).is_some()
 }
 
-fn orientation_value(tiff: &[u8]) -> Option<(ByteOrder, Range<usize>)> {
-    let order = ByteOrder::of(tiff)?;
-    let [tag, kind] = ORIENTATION;
-    let entry = find_entry(tiff, tag)?;
-    let is_one_number =
-        order.read_u16(tiff, entry + 2) == Some(kind) && order.read_u32(tiff, entry + 4) == Some(1);
-    is_one_number.then_some((order, entry + 8..entry + 10))
+/// macOS follows the last one, if there are several.
+fn whole_orientation_value(tiff: &[u8]) -> Option<(ByteOrder, Range<usize>)> {
+    let (order, values) = orientation_values(tiff)?;
+    let value = values.last()?;
+    (tiff.len() >= value.start + 4).then_some((order, value))
 }
 
-/// Finds where a tag's entry starts in the first directory of a TIFF structure.
-pub fn find_entry(tiff: &[u8], tag: u16) -> Option<usize> {
+fn orientation_values(tiff: &[u8]) -> Option<(ByteOrder, impl Iterator<Item = Range<usize>>)> {
+    let order = ByteOrder::of(tiff)?;
+    let [tag, kind] = ORIENTATION;
+    let values = find_entries(tiff, tag)?
+        .filter(move |entry| {
+            order.read_u16(tiff, entry + 2) == Some(kind)
+                && order.read_u32(tiff, entry + 4) == Some(1)
+        })
+        .map(|entry| entry + 8..entry + 10);
+    Some((order, values))
+}
+
+/// Finds where each of a tag's entries starts in the first directory of a TIFF structure.
+pub fn find_entries(tiff: &[u8], tag: u16) -> Option<impl Iterator<Item = usize>> {
     let order = ByteOrder::of(tiff)?;
     let directory = usize::try_from(order.read_u32(tiff, 4)?).ok()?;
     let entries = usize::from(order.read_u16(tiff, directory)?);
-    (0..entries)
-        .map(|index| directory + 2 + index * ENTRY_LENGTH)
-        .find(|&entry| order.read_u16(tiff, entry) == Some(tag))
+    let entries = (0..entries)
+        .map(move |index| directory + 2 + index * ENTRY_LENGTH)
+        .filter(move |&entry| order.read_u16(tiff, entry) == Some(tag));
+    Some(entries)
 }
 
 #[derive(Clone, Copy)]

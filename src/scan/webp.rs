@@ -1,4 +1,4 @@
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 
 use super::{
     AnimatedWebp, Animation, Compression, Dimensions, Image, MetadataKind, Motion, Orientation,
@@ -134,6 +134,20 @@ pub fn read_metadata(reader: &mut (impl Read + Seek)) -> io::Result<Vec<(Metadat
         }
     }
     Ok(found)
+}
+
+pub fn reset_orientation(file: &mut (impl Read + Seek + Write)) -> io::Result<()> {
+    for chunk in read_chunks(file)? {
+        if chunk.kind != *b"EXIF" {
+            continue;
+        }
+        let mut contents = chunk.read(file)?;
+        let tiff = contents.len() - without_prefix(&contents).len();
+        exif::reset_orientation(&mut contents[tiff..]);
+        file.seek(SeekFrom::Start(chunk.start))?;
+        file.write_all(&contents)?;
+    }
+    Ok(())
 }
 
 fn without_prefix(exif: &[u8]) -> &[u8] {

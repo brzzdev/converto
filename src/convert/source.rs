@@ -3,13 +3,13 @@ use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use super::{Decoded, Failure};
-use crate::check::Likeness;
+use crate::check::{FailedCheck, Likeness};
 use crate::cli::ImageFormat;
 use crate::exec::Exec;
 use crate::plan::Conversion;
 use crate::replace::{Unfinished, WorkFolder};
 use crate::scan::{
-    self, Coordinates, Image, ImageColours, JpegXmp, JxlColours, JxlCurve, JxlReading,
+    self, Contents, Coordinates, Image, ImageColours, JpegXmp, JxlColours, JxlCurve, JxlReading,
     MetadataKind, MisreadCurve, Orientation,
 };
 use crate::tools::pam::{self, Comparison, Converter, ExactComparison, Measure};
@@ -27,6 +27,8 @@ pub struct Source {
     description: Description,
     /// Metadata that the encoder wouldn't find by itself, each in a file of its own.
     metadata: Vec<(MetadataKind, Unfinished)>,
+    /// How a result made from this has to be turned.
+    orientation: Orientation,
     original: PathBuf,
 }
 
@@ -172,8 +174,7 @@ impl Source {
                     None => scan::png_exif(original)?,
                     exif => exif,
                 };
-                if let Some(mut exif) = exif {
-                    scan::reset_orientation(&mut exif);
+                if let Some(exif) = exif {
                     metadata.retain(|(kind, _)| *kind != MetadataKind::Exif);
                     metadata.push((MetadataKind::Exif, exif));
                 }
@@ -210,6 +211,7 @@ impl Source {
             copy,
             description: Description::of(conversion.image, original)?,
             metadata: write_each(metadata, work_folder)?,
+            orientation: orientation_in_result(conversion.format, conversion.image),
             original: original.clone(),
         })
     }
@@ -264,6 +266,7 @@ impl Source {
             self.path(),
             self.colour_space(),
             self.metadata(),
+            self.orientation,
             work_folder,
         )
     }
@@ -290,6 +293,7 @@ impl Source {
             copy,
             description: Description::Other,
             metadata: write_each(metadata, work_folder)?,
+            orientation: Orientation::UPRIGHT,
             original: self.original.clone(),
         })
     }
@@ -312,6 +316,10 @@ impl Source {
             let length = bytes.len();
             copy.consume(length);
         }
+    }
+
+    pub fn compare_orientation(&self, result: &Path) -> io::Result<Likeness> {
+        has_orientation(result, self.orientation).map(Likeness::of)
     }
 
     /// Decodes a whole result, and compares it with any pixels given and any that were converted to
@@ -382,6 +390,30 @@ impl Source {
     }
 }
 
+/// Only `cjxl` is given pixels that aren't upright, and it stores how to turn them.
+const fn orientation_in_result(format: ImageFormat, original: Image) -> Orientation {
+    match (format, original) {
+        (ImageFormat::Webp, _)
+        // `djxl` turns these when they're copied.
+        | (
+            _,
+            Image::JpegXl { .. }
+            | Image::Png {
+                jxl_reading: JxlReading::Misread { .. } | JxlReading::Unseen(_),
+                ..
+            },
+        ) => Orientation::UPRIGHT,
+        _ => original.orientation(),
+    }
+}
+
+fn has_orientation(encoded: &Path, expected: Orientation) -> io::Result<bool> {
+    Ok(matches!(
+        scan::identify(encoded)?,
+        Contents::Image(image) if image.orientation() == expected
+    ))
+}
+
 /// Reads the pixels that a lossless JPEG XL should have, if its original is a PNG or WebP. They come
 /// from the original itself, so that nothing lost in making a copy goes unnoticed.
 pub fn expected_pixels(
@@ -442,7 +474,14 @@ fn prepare_jpeg_xl(
     let png = work_folder.create_unfinished()?;
     jxl::decode_to_png(exec, &conversion.original.path, png.path())?;
     if conversion.is_unseen_unless_rgb() {
-        let decodable = encode_for_djxl(exec, png.path(), None, [], work_folder)?;
+        let decodable = encode_for_djxl(
+            exec,
+            png.path(),
+            None,
+            [],
+            Orientation::UPRIGHT,
+            work_folder,
+        )?;
         return copy_as_rgb(exec, decodable.path(), Copying::WithProfile, work_folder);
     }
     Ok((Some(png), Vec::new()))
@@ -498,7 +537,8 @@ fn prepare_png(
     };
     let metadata = write_each(metadata, work_folder)?;
     let metadata = metadata.iter().map(|(kind, file)| (*kind, file.path()));
-    let decodable = encode_for_djxl(exec, original, None, metadata, work_folder)?;
+    let orientation = conversion.image.orientation();
+    let decodable = encode_for_djxl(exec, original, None, metadata, orientation, work_folder)?;
     copy_as_rgb(exec, decodable.path(), copying, work_folder)
 }
 
@@ -518,6 +558,7 @@ fn encode_for_djxl<'a>(
     source: &Path,
     colour_space: Option<&str>,
     metadata: impl IntoIterator<Item = (MetadataKind, &'a Path)>,
+    orientation: Orientation,
     work_folder: &WorkFolder,
 ) -> Result<Unfinished, Failure> {
     let decodable = work_folder.create_unfinished()?;
@@ -530,6 +571,9 @@ fn encode_for_djxl<'a>(
         jxl::MetadataStorage::Plain,
         decodable.path(),
     )?;
+    if !has_orientation(decodable.path(), orientation)? {
+        return Err(FailedCheck::Turned.into());
+    }
     Ok(decodable)
 }
 
@@ -621,17 +665,13 @@ fn copy_as_rgb(
     }
 
     let mut metadata = scan::jxl_metadata(decodable)?;
-    reset_orientation(&mut metadata);
-    metadata.extend(profile.map(|profile| (MetadataKind::ColourProfile, profile)));
-    Ok((Some(pam), metadata))
-}
-
-fn reset_orientation(metadata: &mut Metadata) {
-    for (kind, contents) in metadata {
+    for (kind, contents) in &mut metadata {
         if *kind == MetadataKind::Exif {
             scan::reset_orientation(contents);
         }
     }
+    metadata.extend(profile.map(|profile| (MetadataKind::ColourProfile, profile)));
+    Ok((Some(pam), metadata))
 }
 
 fn write(contents: &[u8], work_folder: &WorkFolder) -> io::Result<Unfinished> {
@@ -640,8 +680,8 @@ fn write(contents: &[u8], work_folder: &WorkFolder) -> io::Result<Unfinished> {
     Ok(file)
 }
 
-/// Copies the pixels the right way up, and resets the rotation tag, because some browsers ignore
-/// that tag in a WebP. An original that's already upright needs no copy.
+/// Copies the pixels the right way up, because some browsers ignore a WebP's rotation tag. An
+/// original that's already upright needs no copy.
 fn turn_upright(
     exec: &impl Exec,
     original: &Path,
@@ -666,7 +706,5 @@ fn turn_upright(
     picture.write_upright(orientation, &mut output)?;
     output.flush()?;
 
-    let mut metadata = scan::webp_metadata(unturned.path())?;
-    reset_orientation(&mut metadata);
-    Ok((Some(upright), metadata))
+    Ok((Some(upright), scan::webp_metadata(unturned.path())?))
 }

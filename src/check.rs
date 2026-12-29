@@ -77,6 +77,9 @@ impl Candidate {
                 result,
             });
         }
+        if facts.orientation == Likeness::Different {
+            return Err(FailedCheck::Turned);
+        }
         if facts.colours == Likeness::Different {
             return Err(FailedCheck::Colours);
         }
@@ -129,6 +132,8 @@ pub struct Facts {
     pub original_dimensions: Dimensions,
     pub original_is_complete: bool,
     pub original_is_unchanged: bool,
+    /// How the result says to turn its pixels, compared with how they need to be.
+    pub orientation: Likeness,
     /// Compared only for some lossless results.
     pub pixels: Likeness,
     /// Compared only for exact repacks.
@@ -255,6 +260,7 @@ pub enum FailedCheck {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scan::Orientation;
 
     #[test]
     fn a_result_may_be_at_most_90_percent_of_its_original_or_half_of_an_efficient_one() {
@@ -290,6 +296,7 @@ mod tests {
             original_dimensions: size,
             original_is_complete: true,
             original_is_unchanged: true,
+            orientation: Likeness::Same,
             pixels: Likeness::Same,
             restored_jpeg: Likeness::Same,
             result_checksum: 0,
@@ -362,10 +369,7 @@ mod tests {
                 ..sound.clone()
             },
             Facts {
-                result_dimensions: Ok(Some(Dimensions {
-                    height: 3,
-                    width: 2,
-                })),
+                result_dimensions: Ok(Some(size.displayed(Orientation::QUARTER_TURN))),
                 ..sound.clone()
             },
         ] {

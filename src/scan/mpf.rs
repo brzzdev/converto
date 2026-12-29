@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use super::exif::{ByteOrder, find_entry};
+use super::exif::{ByteOrder, find_entries};
 
 const ENTRIES: u16 = 0xB002;
 const ENTRY_LENGTH: usize = 16;
@@ -17,7 +17,7 @@ pub struct Listed {
 /// Reads the index that the MPF standard defines. Gives nothing if it can't be read.
 pub fn read_index(index: &[u8]) -> Option<Vec<Listed>> {
     let order = ByteOrder::of(index)?;
-    let entry = find_entry(index, ENTRIES)?;
+    let entry = find_entries(index, ENTRIES)?.next()?;
     let length = usize::try_from(order.read_u32(index, entry + 4)?).ok()?;
     let start = usize::try_from(order.read_u32(index, entry + 8)?).ok()?;
     index

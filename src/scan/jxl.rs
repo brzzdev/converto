@@ -348,6 +348,7 @@ impl<'a> Bits<'a> {
             has_premultiplied_opacity: colours.has_premultiplied_opacity,
             is_grey_with_transparency: colours.is_grey_with_transparency,
             motion,
+            orientation,
         };
         Some((image, colours.described))
     }
