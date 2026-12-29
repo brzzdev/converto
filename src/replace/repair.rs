@@ -17,6 +17,16 @@ use super::{
 use crate::exec::Exec;
 use crate::scan::is_only_in_cloud;
 
+/// What the Trash may have that an original still needs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InTrash {
+    Nothing,
+    OnlyGoodCopy,
+    /// The same file as an original that's in its place, as a power cut can leave on FAT and exFAT.
+    /// Emptying the Trash would then damage it.
+    SameFile,
+}
+
 /// What was done about something that an earlier run left in its work folder.
 #[derive(Debug)]
 pub enum Repair {
@@ -27,16 +37,18 @@ pub enum Repair {
     /// A power cut left one file with two names, so that deleting either could damage the other.
     /// Everything stays where it is.
     ListedTwice {
-        /// Whether the original isn't known to be whole, in its place or in the work folder.
-        may_be_in_trash: bool,
+        in_trash: InTrash,
         original: PathBuf,
         places: [PathBuf; 2],
     },
+    /// The original is in its place, but the Trash may have the same file.
+    MayShareTrash {
+        original: PathBuf,
+    },
     /// Everything stays where it is.
     NotMade {
+        in_trash: InTrash,
         kept: Vec<PathBuf>,
-        /// Whether an original isn't known to be whole, in its place or in the work folder.
-        may_be_in_trash: bool,
         /// Nothing if there's no telling which original it was.
         original: Option<PathBuf>,
         reason: io::Error,
@@ -68,19 +80,17 @@ impl Repair {
         !matches!(self, Self::ListedTwice { .. } | Self::NotMade { .. })
     }
 
-    /// Whether the Trash may have the only good copy of an original.
     #[must_use]
-    pub const fn may_need_trash(&self) -> bool {
-        matches!(
-            self,
-            Self::ListedTwice {
-                may_be_in_trash: true,
-                ..
-            } | Self::NotMade {
-                may_be_in_trash: true,
-                ..
-            }
-        )
+    pub const fn in_trash(&self) -> InTrash {
+        match self {
+            Self::ListedTwice { in_trash, .. } | Self::NotMade { in_trash, .. } => *in_trash,
+            Self::MayShareTrash { .. } => InTrash::SameFile,
+            Self::Cleared { .. }
+            | Self::OriginalDeleted { .. }
+            | Self::OriginalPutBack { .. }
+            | Self::ResultDiscarded { .. }
+            | Self::ResultPutInPlace { .. } => InTrash::Nothing,
+        }
     }
 
     /// Gives nothing if there's no telling which original it was, or there were several.
@@ -89,6 +99,7 @@ impl Repair {
         match self {
             Self::Cleared { .. } => None,
             Self::ListedTwice { original, .. }
+            | Self::MayShareTrash { original }
             | Self::OriginalDeleted { original, .. }
             | Self::OriginalPutBack { original }
             | Self::ResultDiscarded { original }
@@ -171,8 +182,8 @@ pub fn repair_left_in(
             continue;
         }
         on_repair(Repair::NotMade {
+            in_trash: InTrash::OnlyGoodCopy,
             kept: vec![path],
-            may_be_in_trash: true,
             original: None,
             reason: io::Error::other(error),
             result: None,
@@ -254,7 +265,7 @@ fn repair_all(exec: &impl Exec, work_folder: &WorkFolder, on_repair: &mut impl F
         match is_slot(&entry) {
             Ok(true) => {}
             Ok(false) => {
-                on_repair(unfamiliar(entry, true));
+                on_repair(unfamiliar(entry, InTrash::OnlyGoodCopy));
                 continue;
             }
             Err(error) => {
@@ -274,25 +285,25 @@ fn repair_all(exec: &impl Exec, work_folder: &WorkFolder, on_repair: &mut impl F
             None => {}
         }
         if is_done && !matches!(is_there(slot.path()), Ok(false)) {
-            on_repair(unfamiliar(slot.path().to_owned(), false));
+            on_repair(unfamiliar(slot.path().to_owned(), InTrash::Nothing));
         }
     }
 }
 
 fn unread(kept: PathBuf, reason: io::Error) -> Repair {
     Repair::NotMade {
+        in_trash: InTrash::OnlyGoodCopy,
         kept: vec![kept],
-        may_be_in_trash: true,
         original: None,
         reason,
         result: None,
     }
 }
 
-fn unfamiliar(kept: PathBuf, may_be_in_trash: bool) -> Repair {
+fn unfamiliar(kept: PathBuf, in_trash: InTrash) -> Repair {
     Repair::NotMade {
+        in_trash,
         kept: vec![kept],
-        may_be_in_trash,
         original: None,
         reason: unfamiliar_contents(),
         result: None,
@@ -338,7 +349,7 @@ fn repair(slot: &Slot, work_folder: &Path) -> Option<Repair> {
         if kept.is_empty() {
             kept.push(slot.path().to_owned());
         }
-        let may_be_in_trash = may_be_in_trash(slot, record.as_ref());
+        let in_trash = in_trash(slot, record.as_ref(), || may_list_twice(slot));
         let is_kept = is_left(slot.result());
         let is_lost = !is_left(slot.path());
         let (original, result) = record
@@ -353,8 +364,8 @@ fn repair(slot: &Slot, work_folder: &Path) -> Option<Repair> {
             })
             .unzip();
         Some(Repair::NotMade {
+            in_trash,
             kept,
-            may_be_in_trash,
             original,
             reason,
             result: result.flatten(),
@@ -382,7 +393,7 @@ fn repair(slot: &Slot, work_folder: &Path) -> Option<Repair> {
         Ok(None) => {}
         Ok(Some(places)) => {
             return Some(Repair::ListedTwice {
-                may_be_in_trash: may_be_in_trash(slot, Some(&record)),
+                in_trash: in_trash(slot, Some(&record), || true),
                 original: record.original,
                 places,
             });
@@ -399,12 +410,30 @@ fn repair(slot: &Slot, work_folder: &Path) -> Option<Repair> {
 }
 
 /// A record doesn't say how its original was to give up its place, so any that's missing may be there.
-fn may_be_in_trash(slot: &Slot, record: Option<&Record>) -> bool {
+fn in_trash(
+    slot: &Slot,
+    record: Option<&Record>,
+    may_be_listed_twice: impl FnOnce() -> bool,
+) -> InTrash {
     let is_whole_at =
-        |record: &Record, path: &Path| matches!(record.has_original_at(path), Ok(true));
-    !record.is_some_and(|record| {
-        is_whole_at(record, &record.original) || is_whole_at(record, &slot.original())
-    })
+        |path: &Path| record.is_some_and(|record| matches!(record.has_original_at(path), Ok(true)));
+    if is_whole_at(&slot.original()) {
+        return InTrash::Nothing;
+    }
+    if !record.is_some_and(|record| is_whole_at(&record.original)) {
+        return InTrash::OnlyGoodCopy;
+    }
+    if may_be_listed_twice() {
+        InTrash::SameFile
+    } else {
+        InTrash::Nothing
+    }
+}
+
+/// Whether a power cut may leave the slot's disk listing one file in two places. This misses FAT and
+/// exFAT on Linux, which need no placeholders.
+fn may_list_twice(slot: &Slot) -> bool {
+    slot.needs_placeholders().unwrap_or(true)
 }
 
 /// Finds a file that has two of the names it could be moved between. Disks such as FAT and exFAT
@@ -446,7 +475,11 @@ fn put_right(slot: &Slot, record: &Record) -> io::Result<Option<Repair>> {
         // An earlier repair may have failed to flush what it moved there.
         if record.has_result_at(&record.destination)? {
             write_folder_above_to_disk(&record.destination)?;
-            return Ok(None);
+            let may_share_trash = matches!(record.has_original_at(&record.original), Ok(true))
+                && may_list_twice(slot);
+            return Ok(may_share_trash.then(|| Repair::MayShareTrash {
+                original: record.original.clone(),
+            }));
         }
         if record.has_original_at(&record.original)? {
             write_folder_above_to_disk(&record.original)?;
@@ -462,7 +495,8 @@ fn put_right(slot: &Slot, record: &Record) -> io::Result<Option<Repair>> {
             "the folder it was in is gone, or leads somewhere else now",
         ));
     }
-    if slot.needs_placeholders()? {
+    let needs_placeholders = slot.needs_placeholders()?;
+    if needs_placeholders {
         for place in places {
             remove_placeholder(place)?;
         }
@@ -476,8 +510,11 @@ fn put_right(slot: &Slot, record: &Record) -> io::Result<Option<Repair>> {
     }
     if record.has_original_at(&record.original)? {
         check_result_unedited(slot, record)?;
-        return Ok(Some(Repair::ResultDiscarded {
-            original: record.original.clone(),
+        let original = record.original.clone();
+        return Ok(Some(if needs_placeholders {
+            Repair::MayShareTrash { original }
+        } else {
+            Repair::ResultDiscarded { original }
         }));
     }
     if is_there(&record.original)? {
@@ -497,7 +534,7 @@ fn put_right(slot: &Slot, record: &Record) -> io::Result<Option<Repair>> {
     }))
 }
 
-/// Whether [`repair`] would have more to do than clear the slot. Fails if the repair would, as far as
+/// Whether [`repair`] may have more to do than clear the slot. Fails if the repair would, as far as
 /// that shows without changing anything. An empty file in either place counts as someone's, though it
 /// only claims a name on a disk that needs those.
 fn foresee(slot: &Slot, record: &Record) -> io::Result<bool> {
@@ -547,7 +584,10 @@ fn foresee(slot: &Slot, record: &Record) -> io::Result<bool> {
         slot.result()
     };
     if !has_original && !has_result && !is_result_aside {
-        if !has_aside && (has_whole_result(destination)? || has_whole_original(original)?) {
+        if !has_aside && has_whole_result(destination)? {
+            return has_whole_original(original);
+        }
+        if !has_aside && has_whole_original(original)? {
             return Ok(false);
         }
         return Err(unfamiliar_contents());

@@ -32,12 +32,39 @@ pub struct FinishedRun {
     /// Nothing if the target is a file.
     pub folder: Option<FoundFolder>,
     pub interruption: Option<Interruption>,
-    /// Whether the Trash may have the only good copy of an original that an earlier run left.
-    pub is_trash_needed: bool,
     /// The target's folder, if that or the target had disappeared by the end.
     pub lost_folder: Option<PathBuf>,
     /// Nothing if it didn't get as far as converting.
     pub time_taken: Option<Duration>,
+    pub trash_risk: TrashRisk,
+}
+
+/// What emptying the Trash could do to originals, apart from those of the run's results.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TrashRisk {
+    /// Whether the Trash may have the only good copy of an original.
+    pub may_have_only_copy: bool,
+    /// Whether an original that's in its place may share its contents with a file in the Trash.
+    pub may_share_original: bool,
+}
+
+impl TrashRisk {
+    /// Says what to do before emptying the Trash, if anything.
+    const fn precaution(self) -> Option<&'static str> {
+        match (self.may_have_only_copy, self.may_share_original) {
+            (false, false) => None,
+            (true, false) => {
+                Some("take out any originals of the files that failed or couldn't be repaired")
+            }
+            (false, true) => {
+                Some("copy any originals that are back in their places to another folder")
+            }
+            (true, true) => Some(
+                "copy any originals that are back in their places to another folder, and take out any originals of the \
+                 files that failed or couldn't be repaired",
+            ),
+        }
+    }
 }
 
 impl FinishedRun {
@@ -47,7 +74,7 @@ impl FinishedRun {
             let summary = FolderSummary::new(
                 folder,
                 self.ended,
-                self.is_trash_needed,
+                self.trash_risk,
                 self.lost_folder.as_deref(),
             );
             summary.write(&mut page, self.interruption, self.time_taken);
@@ -100,7 +127,7 @@ impl FinishedRun {
                 }
                 let lost_folder = self.lost_folder.as_deref();
                 sentences.extend(next_steps(None, lost_folder, AGAIN));
-                sentences.push(converted.describe_space(self.is_trash_needed, lost_folder));
+                sentences.push(converted.describe_space(self.trash_risk, lost_folder));
                 page.say_wrapped(0, None, &sentences.join(" "));
                 return;
             }
@@ -149,14 +176,13 @@ struct FolderSummary<'a> {
     dropped: Vec<DroppedFile>,
     failed: Vec<(PathBuf, Failure)>,
     folder: &'a FoundFolder,
-    /// Whether the Trash may have the only good copy of an original.
-    is_trash_needed: bool,
     lost_folder: Option<&'a Path>,
     lost_hidden_data: usize,
     no_room: Vec<PathBuf>,
     not_reached: usize,
     /// Includes those there was no room for.
     skipped: BTreeMap<SkipReason, usize>,
+    trash_risk: TrashRisk,
 }
 
 struct Converted {
@@ -176,7 +202,7 @@ impl<'a> FolderSummary<'a> {
     fn new(
         folder: &'a FoundFolder,
         mut ended: Vec<(PathBuf, Outcome)>,
-        is_trash_needed: bool,
+        trash_risk: TrashRisk,
         lost_folder: Option<&'a Path>,
     ) -> Self {
         ended.sort_by(|(one, _), (other, _)| one.cmp(other));
@@ -187,12 +213,12 @@ impl<'a> FolderSummary<'a> {
             dropped: Vec::new(),
             failed: Vec::new(),
             folder,
-            is_trash_needed,
             lost_folder,
             lost_hidden_data: 0,
             no_room: Vec::new(),
             not_reached: 0,
             skipped: BTreeMap::new(),
+            trash_risk,
         };
         for (path, outcome) in ended {
             match outcome {
@@ -224,7 +250,7 @@ impl<'a> FolderSummary<'a> {
                     result_size,
                 }),
                 Outcome::Failed(Failure::NotReplaced(ReplaceError::Displaced(displaced))) => {
-                    summary.is_trash_needed = true;
+                    summary.trash_risk.may_have_only_copy = true;
                     summary.displaced.push((path, displaced));
                 }
                 Outcome::Failed(failure) => summary.failed.push((path, failure)),
@@ -302,7 +328,7 @@ impl<'a> FolderSummary<'a> {
         if let Some(converted) = &self.converted {
             converted.write_saving(page, time_taken);
             let sizes = converted.describe_sizes(&self.folder.results);
-            let space = converted.describe_space(self.is_trash_needed, self.lost_folder);
+            let space = converted.describe_space(self.trash_risk, self.lost_folder);
             page.say_wrapped(0, None, &format!("{sizes} {space}"));
             return;
         }
@@ -413,7 +439,7 @@ impl Converted {
     }
 
     /// Says what became of the space that the originals took up.
-    fn describe_space(&self, is_trash_needed: bool, lost_folder: Option<&Path>) -> String {
+    fn describe_space(&self, trash_risk: TrashRisk, lost_folder: Option<&Path>) -> String {
         let text = match (self.original_place, self.files) {
             (OriginalPlace::Deleted, 1) => "The original was deleted, so its space is free now.",
             (OriginalPlace::Deleted, _) => {
@@ -423,8 +449,6 @@ impl Converted {
             (OriginalPlace::Kept, _) => "The originals were kept, so nothing is freed yet.",
             (OriginalPlace::Trash, _) => {
                 let size = bytes(self.original_size);
-                let failed =
-                    "take out any originals of the files that failed or couldn't be repaired";
                 // Its disk may have lost the last results, or it may be in the Trash itself.
                 let wait = lost_folder.map(file_name).map(|folder| {
                     format!(
@@ -432,14 +456,14 @@ impl Converted {
                          result in it. It may be in the Trash itself."
                     )
                 });
-                return match (wait, is_trash_needed) {
-                    (None, false) => format!("Empty the Trash to free {size}."),
-                    (None, true) => {
-                        format!("Before you empty the Trash to free {size}, {failed}.")
+                return match (wait, trash_risk.precaution()) {
+                    (None, None) => format!("Empty the Trash to free {size}."),
+                    (None, Some(precaution)) => {
+                        format!("Before you empty the Trash to free {size}, {precaution}.")
                     }
-                    (Some(wait), false) => format!("{wait} Emptying that will then free {size}."),
-                    (Some(wait), true) => {
-                        format!("{wait} Before you empty that to free {size}, {failed}.")
+                    (Some(wait), None) => format!("{wait} Emptying that will then free {size}."),
+                    (Some(wait), Some(precaution)) => {
+                        format!("{wait} Before you empty that to free {size}, {precaution}.")
                     }
                 };
             }
@@ -753,9 +777,9 @@ mod tests {
                 unreadable_folders: Vec::new(),
             }),
             interruption: None,
-            is_trash_needed: false,
             lost_folder: None,
             time_taken: Some(Duration::from_mins(123)),
+            trash_risk: TrashRisk::default(),
         }
     }
 
@@ -984,10 +1008,11 @@ Saved 2.0 kB (66%) in 2 h 3 min
 
     #[test]
     fn a_single_file_gets_a_line_or_two() {
-        for (outcome, is_trash_needed, interruption, summary) in [
+        let safe = TrashRisk::default();
+        for (outcome, trash_risk, interruption, summary) in [
             (
                 converted(OriginalPlace::Trash, 3000, 1000),
-                false,
+                safe,
                 None,
                 "\
 Saved 2.0 kB (66%) in 12 s
@@ -995,7 +1020,21 @@ Saved 2.0 kB (66%) in 12 s
             ),
             (
                 converted(OriginalPlace::Trash, 3000, 1000),
-                true,
+                TrashRisk {
+                    may_share_original: true,
+                    ..safe
+                },
+                None,
+                "\
+Saved 2.0 kB (66%) in 12 s
+  beach.png became “beach.jxl”, which takes up 1.0 kB. Before you empty the Trash to free 3.0 kB, copy any originals that are back in their places to another folder.",
+            ),
+            (
+                converted(OriginalPlace::Trash, 3000, 1000),
+                TrashRisk {
+                    may_have_only_copy: true,
+                    ..safe
+                },
                 None,
                 "\
 Saved 2.0 kB (66%) in 12 s
@@ -1003,7 +1042,7 @@ Saved 2.0 kB (66%) in 12 s
             ),
             (
                 converted(OriginalPlace::Kept, 3000, 1000),
-                false,
+                safe,
                 Some(Interruption::TargetLost),
                 "\
 The result is 2.0 kB smaller (66%) in 12 s
@@ -1011,7 +1050,7 @@ The result is 2.0 kB smaller (66%) in 12 s
             ),
             (
                 dropped(1000, 1030),
-                false,
+                safe,
                 None,
                 "\
 Nothing saved
@@ -1019,7 +1058,7 @@ Nothing saved
             ),
             (
                 Outcome::NotReached,
-                false,
+                safe,
                 Some(Interruption::TerminalClosed),
                 "\
 Stopped early, because the terminal was closed
@@ -1027,7 +1066,7 @@ Stopped early, because the terminal was closed
             ),
             (
                 Outcome::Failed(Failure::NotReplaced(ReplaceError::Displaced(edited()))),
-                false,
+                safe,
                 Some(Interruption::AskedToQuit),
                 "\
 Stopped early, because converto was asked to quit
@@ -1038,10 +1077,10 @@ Stopped early, because converto was asked to quit
                 ended: vec![("/Holiday/beach.png".into(), outcome)],
                 folder: None,
                 interruption,
-                is_trash_needed,
                 lost_folder: (interruption == Some(Interruption::TargetLost))
                     .then(|| "/Holiday".into()),
                 time_taken: Some(Duration::from_secs(12)),
+                trash_risk,
             };
             assert_eq!(run.summary(Look::Plain).join("\n"), summary);
         }
