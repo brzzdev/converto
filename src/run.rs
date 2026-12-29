@@ -28,7 +28,6 @@ pub enum RunError {
     WorkFolder(#[from] WorkFolderError),
 }
 
-/// Converts the target, and sends an event as each file ends.
 pub fn run(
     exec: &impl Exec,
     target: &Path,

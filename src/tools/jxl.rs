@@ -21,7 +21,6 @@ pub enum Encoding {
 }
 
 impl Encoding {
-    /// The encodings to choose the smallest result from.
     #[must_use]
     pub const fn candidates(image: &Image) -> [Self; 2] {
         match image {

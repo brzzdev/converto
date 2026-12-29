@@ -10,7 +10,6 @@ pub struct Totals {
     pub failed: usize,
 }
 
-/// Writes the summary of a run from its events.
 pub fn summarise(events: Receiver<Event>, output: &mut impl Write) -> io::Result<Totals> {
     let mut totals = Totals::default();
     for Event::Ended { outcome, path } in events {
@@ -56,7 +55,7 @@ fn file_name(path: &Path) -> String {
         .into_owned()
 }
 
-/// Writes a size to three figures in decimal units, as Finder does.
+/// Writes a size in decimal units, as Finder does.
 fn bytes(size: u64) -> String {
     const UNITS: [(u64, &str); 4] = [
         (1_000_000_000_000, "TB"),

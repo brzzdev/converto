@@ -1,6 +1,7 @@
 use std::ffi::OsStr;
 use std::fs::{self, File, Metadata};
 use std::io::{self, BufReader, ErrorKind, Read, Seek};
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -108,8 +109,10 @@ pub struct Dimensions {
 
 impl Dimensions {
     fn displayed(self, orientation: Option<u16>) -> Self {
+        const ON_ITS_SIDE: RangeInclusive<u16> = 5..=8;
+
         match orientation {
-            Some(5..=8) => Self {
+            Some(orientation) if ON_ITS_SIDE.contains(&orientation) => Self {
                 height: self.width,
                 width: self.height,
             },
