@@ -125,13 +125,15 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # apt gives up on a silent mirror but not on a slow one, so a slow Azure mirror is dropped for the next.
+      # apt gives up on a silent mirror but not on a slow one, so a slow Azure mirror is dropped for the next,
+      # along with the lists and packages it sent.
       - id: tools
         run: |
           packages=(ffmpeg libjxl-tools webp libheif-examples libheif-plugin-libde265)
-          if ! { sudo timeout 1m apt-get update &&
-            sudo timeout 2m apt-get install --download-only --yes "${packages[@]}"; }; then
+          if ! { sudo timeout 15s apt-get update &&
+            sudo timeout 30s apt-get install --download-only --yes "${packages[@]}"; }; then
             sudo sed --in-place /azure/d /etc/apt/apt-mirrors.txt
+            sudo apt-get distclean
             sudo apt-get update
           fi
           sudo apt-get install --yes "${packages[@]}"
