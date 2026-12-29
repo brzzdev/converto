@@ -1,31 +1,57 @@
 # converto
 
-converto makes a folder of photos and videos take up less space. It converts each file to a newer format that needs fewer bytes for much the same picture, and keeps the new file only if it's enough smaller.
+converto helps a folder of photos and videos take up less space. It converts each file to a newer format that needs fewer bytes for much the same picture, and keeps the new file only if it saves enough space to be worth it.
 
-It runs in the terminal, on macOS and Linux. You give it a folder or a single file:
+It runs in the terminal, on macOS and Linux. You give it a folder, or a single file, and it asks a few questions before it starts:
 
 ```sh
 converto ~/Pictures/Holiday
 ```
 
-It says what it found, asks a few questions, and then starts. To see what it would do first, without changing anything, add `--dry-run`.
+How much you save depends on your files. converto leaves many files alone, including your Photos library, and many photos that come straight from a recent phone.
 
 Below, an **original** is your file as it was, and a **result** is the new file made from it.
 
 ## What happens to your files
 
-**Most conversions lose a little detail.** The JPEG XL, WebP, H.265, and AV1 settings aim for high quality, but the results aren't exact copies, and you may see a difference in some files. How much space you save depends on your files, and some won't shrink at all. Try converto on a copy of a few files first, and look closely at the results.
+In short:
 
-Only one choice keeps every pixel of your photos: lossless JPEG XL. Videos always lose a little detail.
+- **Most conversions lose a little detail**, and some details inside files are dropped. Both are explained below.
+- **Your originals go to the Trash** unless you choose otherwise, and stay there until you empty it.
+- **If a result fails any check, its original is left alone.**
+- **Back up anything you couldn't bear to lose** before you start, as you would with any program that changes your files.
+
+### Try it safely first
+
+See what converto would try with each file, without changing anything. It can't know in advance which results will save enough space, or notice everything that would make it skip a file:
+
+```sh
+converto ~/Pictures/Holiday --dry-run
+```
+
+It also prints a command. That's for a real run, so running it does convert your files.
+
+Then convert the folder but keep the originals. The results go in a new folder beside it, `Holiday (converted)`, so you can compare them:
+
+```sh
+converto ~/Pictures/Holiday --originals keep
+```
+
+### How the results look
+
+The JPEG XL and WebP settings for photos, and the H.265 and AV1 settings for videos, aim for high quality. The results still aren't exact copies, and you may see a difference in some files. Look closely at a few before you get rid of any originals.
+
+Only one choice keeps every pixel of your photos: JPEG XL lossless. Videos always lose a little detail.
 
 ### What converto promises
 
-- **Nothing is overwritten.** If another file already has the name a result would get, converto uses a different name or leaves the original alone.
-- **Your original stays where it is until its result has passed every check.** For example, the result has to open in full, be the right size, and, for a video, have the same length and the same sound and subtitle tracks.
+- **Nothing is overwritten.** If another file already has the name a result would get, converto uses a different name or leaves the original alone. Don't let other programs change files in the folder while converto is working on it.
+- **An original isn't moved or deleted until its result has passed every check.** For example, a photo's result has to open in full, and have the same width and height. A video's result has to have the same width, height, and length, and all the sound and subtitle tracks.
 - **If there's any doubt, the original is left alone.** The summary at the end says why, and the other files carry on.
-- **Stopping early is safe.** You can press Ctrl+C at any time, and converto tidies up after itself. If it crashes, run it on the same folder again. It starts by finishing or undoing whatever was cut short.
+- **Stopping early is safe.** You can press Ctrl+C at any time, and converto tidies up after itself. If converto crashes, run it again on the same folder. Before it asks anything, it finishes or undoes whatever was cut short. That can include deleting an original that the earlier run was told to delete, even if you'd choose to keep originals now. With `--dry-run`, it repairs nothing, and only says that something was left behind.
+- **After a crash, run converto again before you empty the Trash.** Until then, the only copy of a file may be in the Trash, or in a hidden folder called `.converto`. Don't delete that folder yourself.
 
-A result keeps its original's modification date, permissions, and extended attributes, which include Finder tags and comments on a Mac. On a Mac it keeps the creation date too. Details inside the file, such as when and where a photo was taken, are kept as well, apart from [the ones listed below](#what-can-be-lost).
+A result keeps its original's modification date and permissions, and on a Mac its creation date, Finder tags, and comments. The usual details inside the file, such as when and where a photo was taken, are kept as well, apart from [the ones listed below](#what-can-be-lost).
 
 ### What happens to the originals
 
@@ -37,58 +63,69 @@ converto asks what to do with them. You can also choose with `--originals`.
 | `keep` | Originals stay where they are. Results go in a new folder beside yours, such as `Holiday (converted)`, or beside a single file as `clip (converted).mp4` | Only once you delete the originals yourself |
 | `delete` | Each original is deleted for good, and its result takes its place | Straight away |
 
-- **`delete` can't be undone.** If a result turns out to have lost something you wanted, the original is gone. converto offers it only on disks that have no Trash, such as some USB sticks and network drives. It never deletes originals on a disk that has a Trash.
-- **Read the summary before you empty the Trash.** In rare cases, a file fails after its original has moved there, so the Trash may hold the only copy. The summary says so if that happens.
+- **To get an original back**, move it out of the Trash. Its result stays until you delete it.
+- **`delete` can't be undone.** If a result turns out to have lost something you wanted, the original is gone. converto offers it only where it can't use a Trash, as on some USB sticks and network drives.
+- **Read the summary before you empty the Trash.** In rare cases, an original has moved to the Trash but its result couldn't be put in its place. The summary says so, and tells you where both are. Take that original out before you empty the Trash.
+- **If your disk is nearly full**, convert one folder at a time. Check the results, and then empty the Trash before the next. converto leaves some space free, and skips any file that might not fit.
+- **In iCloud Drive, Dropbox, and similar**, the changes reach your other devices, and anyone you share the folder with.
 
 ### What can be lost
 
-**Damage can go unnoticed.** converto leaves a photo or video alone if it's cut short, or if the tools that read it report an error. Some damaged photos and videos still open without an error, though, and converto can't tell. The result then has the same damage. If you keep the original, or it's still in the Trash, you've lost nothing. If it was deleted, its exact contents are gone, and so is any chance of repairing them.
+**Damage can go unnoticed.** converto leaves a photo or video alone if it can see that it's cut short, or if the tools that read it report an error. Some damaged photos and videos still open without an error, though, and converto can't tell. The result then has the same damage. If you kept the original, or it's still in the Trash, you've lost nothing. If it was deleted, its exact contents are gone, and so is any chance of repairing them.
 
-**Some details inside files can be dropped, and converto doesn't tell you:**
+**Some details inside files can be dropped, and converto doesn't tell you.** From photos:
 
-- **Captions stored as IPTC**, an older way of adding a caption to a JPEG, when the JPEG becomes a WebP or an ordinary JPEG XL. Many apps store the same caption in a newer way too, and that copy is kept.
-- **Comments and text notes** inside PNGs and GIFs, and inside JPEGs that become a WebP or an ordinary JPEG XL.
-- **Content credentials**, which record how a photo or video was made or edited. Only a JPEG that becomes a lossless JPEG XL is sure to keep them.
-- **Unusual private data** that some apps and cameras add to videos.
-- **A camera's own private data** when a MOV becomes an MKV. The date, the place, and the make and model of the camera are kept.
-- **A few rarely used HDR details** in videos, such as how bright the room should be.
-- **The names of sound and subtitle tracks** in MP4 and MOV files, if you have `ffmpeg` 7.1. Newer versions keep them.
+- **Captions stored as IPTC**, an older way of adding a caption to a JPEG. They can be lost if you choose WebP or JPEG XL, but not JPEG XL lossless. Many apps store the same caption in a newer way too, and that copy is kept.
+- **Comments and text notes** inside PNGs and GIFs, and inside JPEGs unless you choose JPEG XL lossless.
+- **Content credentials**, a record of how a photo was made or edited. Only a JPEG that becomes a JPEG XL lossless is sure to keep them.
+- **The print resolution (DPI)**, which matters most for scans. It's kept if the photo's EXIF details include it, as they do in most photos from cameras. JPEG XL lossless keeps it for every JPEG.
+- **Very large details**, of several megabytes.
+
+From videos:
+
+- **Content credentials**, and unusual private data that some apps and cameras add.
+- **A camera's own private data**, if a MOV becomes an MKV. The [Formats](#formats) section says when that happens. The date, the place, and the make and model of the camera are kept.
+- **The names of sound and subtitle tracks** in MP4 and MOV files, if converto uses version 7.1 of `ffmpeg`. Newer versions keep them.
+- **A few rare kinds of HDR details**, including HDR10+ if it's stored in an unusual way.
 
 Some videos also hold a hidden track of data, such as a phone's motion readings. That's dropped too, and the summary says how many videos lost one.
 
-**Names change.** `beach.jpg` becomes `beach.jxl`, for example. Anything that refers to the original by its name, such as a video project, a link, or a `beach.jpg.xmp` file from a photo editor, isn't updated and may stop finding it.
+**Names change.** `beach.jpg` becomes `beach.jxl`, for example. Anything that refers to the original by its name isn't updated and may stop finding it. That includes video projects, links, and the `beach.jpg.xmp` files that some photo editors make.
 
 ### What converto never touches
 
 - **Libraries that belong to an app:** Photos, iMovie, Final Cut, Lightroom, Logic, and similar. Your Photos library is safe even if it's inside the folder you choose.
-- **Live Photos.** A Live Photo is a photo and a short `.MOV` video with the same name, and both are left alone. converto can't recognise one if the two files have different names, are in different folders, or have a video that isn't a `.MOV`.
+- **Live Photos.** A Live Photo is a photo and a short video with the same name, and both are left alone. converto finds them by their names and by a mark that Apple puts inside them. It can't recognise one if the two files have different names, are in different folders, or have both lost the mark.
 - **Folders from discs and camcorders**, such as `VIDEO_TS`, `BDMV`, and `AVCHD`.
-- **Apps, and your home `Library` folder** on a Mac. Folders from iCloud Drive, Dropbox, and similar are fine to choose.
+- **Apps, and your home `Library` folder** on a Mac. Folders from iCloud Drive, Dropbox, and similar are the exception, and you can choose those.
 - **Hidden files and folders**, unless you choose one yourself.
-- **Links**, and files that have more than one name on the disk (hard links).
+- **Links inside the folder you choose**, and files that have more than one name on the disk (hard links). If you choose a link itself, converto follows it.
 - **Other disks** that show up inside the folder you choose.
-- **Git repositories** inside the folder you choose.
+- **Git repositories** inside the folder you choose, where programmers keep their work.
 - **Raw photos, TIFF, BMP, and AVIF.**
 
 ### What converto skips
 
-converto leaves a file alone if converting it would lose something that matters. The summary counts these files and gives the reason. The most common are:
+converto also leaves a file alone if converting it would lose something that matters. The summary counts these files and gives the reasons. The most common are:
 
 - **Photos that hold more than one picture**, such as brightness data for HDR screens or depth data from portrait mode. Many photos from recent phones do.
 - **Motion photos**, which are photos with a short video hidden inside, as some Android phones save.
-- **HDR photos, and some with unusual colours**, if you chose WebP, which can't store them.
+- **HDR photos, and some with unusual colours**, if you choose WebP, which can't store them.
 - **Animated pictures**, except GIFs, which become animated WebPs.
-- **Photos that are already WebP or JPEG XL** and have already lost detail that way.
-- **Videos with interlaced, transparent, or 3D pictures**, HDR10+, or some kinds of Dolby Vision. Ordinary HDR, and the Dolby Vision that iPhones record, are kept.
+- **WebP and most JPEG XL photos** that have already lost some detail to save space.
+- **Some unusual videos**, such as ProRes, HDR10+, 3D, and interlaced ones, which older camcorders and TV recordings use. Ordinary HDR, and the kind of Dolby Vision that iPhones record, are kept.
 
-A result also has to be enough smaller to be worth it. It must take up at most 90% of the original's size, or at most half if the original is already in an efficient format: H.265, AV1, VP9, or HEIC. Otherwise the original stays, and the summary lists it by name.
+A result also has to save enough space. It must take up at most 90% of the original's size, or at most half if the original is already in an efficient format: H.265, AV1, VP9, or HEIC. Otherwise the original stays, and the summary lists it by name.
 
 ## Installing
 
 > [!NOTE]
-> converto hasn't been released yet, so for now you can only [build it from source](#build-from-source). It also hasn't been tried on many real photos and videos from phones and cameras.
+> converto hasn't been released yet, so the Homebrew and download steps below don't work. For now, you have to [build it from source](#build-from-source). It has also hardly been tried on real photos and videos from phones and cameras, so keep your originals.
 
-You need a Mac with Apple silicon (M1 or later) and macOS 15 or later, or a Linux computer with an arm64 or x86-64 processor. Intel Macs aren't supported.
+You need one of these:
+
+- **A Mac with Apple silicon** (M1 or later) and macOS 15 or later. To check, open the Apple menu and choose About This Mac. Intel Macs aren't supported.
+- **A Linux computer with an arm64 or x86-64 processor.** To check, run `uname -m`. It should say `aarch64` or `x86_64`.
 
 ### Homebrew
 
@@ -98,11 +135,11 @@ This is the easiest way, on both macOS and Linux. If you don't have Homebrew, [i
 brew install brzzdev/tap/converto
 ```
 
-This also installs [the tools converto needs](#the-tools-converto-needs), so there's nothing else to do.
+This also installs the tools that converto needs, so there's nothing else to do.
 
 ### Download
 
-First install [the tools converto needs](#the-tools-converto-needs). Then run the commands for your system. They ask for your password, because they put converto where every user can run it.
+First install [the tools converto needs](#the-tools-converto-needs). Then run the commands for your system. They ask for your password, because they put converto where every user can run it. Nothing appears while you type it.
 
 On a Mac:
 
@@ -129,21 +166,26 @@ To check that it worked, run `converto --version`.
 
 ### Build from source
 
-First install [the tools converto needs](#the-tools-converto-needs), [Rust](https://rustup.rs), and a C compiler. On a Mac, `xcode-select --install` installs the compiler. On Linux, it's usually the `gcc` package. Then run:
+1. Install [the tools converto needs](#the-tools-converto-needs).
+2. Install Git and a C compiler. On a Mac, run `xcode-select --install`. On Debian or Ubuntu, run `sudo apt install gcc git`. Other Linux systems have packages with the same names.
+3. Install Rust with the command on [rustup.rs](https://rustup.rs), and then open a new terminal.
+4. Run:
 
-```sh
-git clone https://github.com/brzzdev/converto.git
-cd converto
-cargo install --locked --path .
-```
+   ```sh
+   git clone https://github.com/brzzdev/converto.git
+   cd converto
+   cargo install --locked --path .
+   ```
+
+To check that it worked, run `converto --version`.
 
 ### The tools converto needs
 
-converto doesn't convert files itself. It runs other programs that do, and Homebrew installs them for you if you use the command above. Otherwise, install them with the command for your system:
+converto runs other programs to do the converting. If you didn't install it with Homebrew, install them with the command for your system:
 
 | System | Command |
 | --- | --- |
-| Any, with Homebrew | `brew install ffmpeg jpeg-xl libheif webp` |
+| Mac, or Linux with [Homebrew](https://brew.sh) | `brew install ffmpeg jpeg-xl libheif webp` |
 | Debian 13, Ubuntu 26.04, or later | `sudo apt install ffmpeg libjxl-tools webp libheif-examples libheif-plugin-libde265` |
 | Fedora 44 or later, with [RPM Fusion](https://rpmfusion.org/Configuration) turned on | `sudo dnf install --allowerasing ffmpeg libjxl-utils libwebp-tools libheif-tools libheif-freeworld` |
 | Arch | `sudo pacman -S ffmpeg libjxl libwebp-utils libheif` |
@@ -156,18 +198,101 @@ On any other system, install these versions or later:
 
 | Tool | Oldest version | Needed for |
 | --- | --- | --- |
-| `ffmpeg` and `ffprobe` | 7.1, with `libx265` for H.265 and `libsvtav1` for AV1 | Videos, and checking for Live Photos |
+| `ffmpeg` and `ffprobe` | 7.1, with `libx265` for H.265 and `libsvtav1` for AV1 | Videos. `ffprobe` also checks for Live Photos |
 | `cjxl` and `djxl` | 0.11 | JPEG XL |
 | `cwebp`, `dwebp`, `gif2webp`, and `webpmux` | 1.5 | WebP, and animated GIFs |
 | `heif-dec` | 1.21, with support for reading HEIC | HEIC photos |
 
-If a tool is missing or too old, converto says which one before it changes anything.
+If a tool is missing or too old, converto says which one before it converts anything.
+
+## Using converto
+
+Type `converto` and a space, drag a folder from your file manager into the terminal, and press Enter. converto includes the folders inside it.
+
+It then asks only the questions that matter for your files. Use the arrow keys to move between the answers, and press Enter to pick one. Pressing Enter picks the first answer:
+
+| Question | First answer |
+| --- | --- |
+| What to convert | Photos and videos |
+| Files that are only in the cloud | Leave them there |
+| Format for photos | JPEG XL |
+| Format for videos | H.265 |
+| Originals | Move them to the Trash, or keep them if the disk has no Trash |
+| Mode | Fast |
+
+If a disk has no Trash and there's nowhere to keep the originals, the only answer left is to delete them for good. If you don't want that, press Ctrl+C instead of Enter. None of your files have been converted at that point.
+
+After the questions, converto prints your choices as a single command, so that you can run it again without being asked. That includes deleting originals, if that's what you chose.
+
+### Options
+
+Each question can also be answered in advance, with an option after the folder:
+
+| Option | Choices |
+| --- | --- |
+| `--only` | `images` or `videos`. Without it, converto converts both |
+| `--cloud` | `leave` or `download`. Whether to download files that are only in the cloud. They stay on your Mac afterwards. Mac only |
+| `--images` | `jxl`, `webp`, or `jxl-lossless`. See [Formats](#formats) |
+| `--videos` | `h265` or `av1`. See [Formats](#formats) |
+| `--originals` | `trash`, `keep`, or `delete`. See [What happens to the originals](#what-happens-to-the-originals) |
+| `--mode` | `fast` or `gentle`. See [Fast and gentle](#fast-and-gentle) |
+
+Two more options are never asked about:
+
+| Option | What it does |
+| --- | --- |
+| `--no-subfolders` | Leaves out the folders inside the one you chose |
+| `--dry-run` | Lists what converto would try with each file, and changes nothing |
+
+### Formats
+
+| Photos | |
+| --- | --- |
+| `jxl` | JPEG XL. Opens in Apple's own apps and most new browsers, but not in many other apps yet |
+| `webp` | WebP. Opens almost everywhere |
+| `jxl-lossless` | JPEG XL lossless. Keeps every pixel exactly, but usually saves less |
+
+| Videos | |
+| --- | --- |
+| `h265` | H.265, also called HEVC. Plays on almost any recent device |
+| `av1` | AV1. Much faster to convert and often about the same size, but needs a newer device to play well |
+
+converto reads these files:
+
+- **Photos:** JPEG, PNG, GIF, WebP, HEIC, and JPEG XL. Animated GIFs become animated WebPs, whichever format you choose.
+- **Videos:** MP4, MOV, MKV, WebM, AVI, WMV, FLV, 3GP, and MPEG. A video becomes an MP4 if that can hold all its sound, subtitles, and cover art, which are copied unchanged. Otherwise it becomes an MKV, which QuickTime can't open. If neither can hold them, the video is skipped. An MKV stays an MKV.
+
+### Fast and gentle
+
+Converting videos can take hours. `fast` finishes soonest, but may slow down other heavy work. `gentle` lets other programs go first, and took about three to four times as long in tests on a Mac. The results are the same.
+
+On Linux, `gentle` doesn't help other people who are logged in separately, such as someone using the desktop while you run converto over SSH.
+
+### Stopping and running again
+
+- **Ctrl+C** stops converto. **Ctrl+Z** pauses it, and typing `fg` carries on.
+- **A Mac stays awake while converto runs**, unless you close the lid. Linux may go to sleep if it's set to.
+- **Run the same command again to do the rest.** If you kept the originals, the ones already converted are passed over. If you didn't, converto sees each result as a file like any other. It passes over most converted photos, but tries videos again, and converts one a second time only if that halves its size.
+- **converto doesn't remember which files didn't shrink enough**, so it tries those again too.
+- **If you kept the originals and want another format**, move the results out of the `(converted)` folder first, or delete them. converto uses a folder with that name even if you made it yourself, so check for files of your own before you delete it. For a single file, move or delete its earlier result, such as `clip (converted).mp4`.
+
+## More details
+
+### Where it's been tested
+
+Every change is tested on these systems:
+
+- macOS 15, 26, and 27 on Apple silicon, with the tools from Homebrew
+- Debian 13 on x86-64, with its own packages
+- Ubuntu 26.04 on arm64, with its own packages
+
+Any other Linux system on arm64 or x86-64 should work if its tools are new enough, but hasn't been tested. That includes the Fedora and Arch commands above.
 
 ### Tab completion
 
-With tab completion, you can press Tab to fill in converto's options. Homebrew installs it, but your shell may need [one more step](https://docs.brew.sh/Shell-Completion) to use it.
+With tab completion, pressing Tab fills in converto's options as you type. If you installed converto with Homebrew, you already have it, though you may need to [turn it on](https://docs.brew.sh/Shell-Completion).
 
-Otherwise, copy the file for your shell. Run these commands in the folder you unpacked or cloned:
+If you downloaded or built converto, go to the folder you unpacked or cloned. Then run the commands for your shell, which is the program that reads what you type in the terminal. `echo $SHELL` says which one you have.
 
 - **zsh**, which Macs use:
 
@@ -192,84 +317,20 @@ Otherwise, copy the file for your shell. Run these commands in the folder you un
   cp completions/converto.fish ~/.config/fish/completions/
   ```
 
-### Where it's been tested
+### Using it in a script
 
-Every change is tested on these systems:
-
-- macOS 15, 26, and 27 on Apple silicon, with the tools from Homebrew
-- Debian 13 on x86-64, with its own packages
-- Ubuntu 26.04 on arm64, with its own packages
-
-Any other Linux system on arm64 or x86-64 should work if its tools are new enough, but hasn't been tested. That includes the Fedora and Arch commands above.
-
-## Using converto
-
-Type `converto` and a space, drag a folder from your file manager into the terminal, and press Enter. converto includes the folders inside it, and asks only the questions that matter for your files. The first answer to each is a good one if you aren't sure.
-
-After the questions, it prints your choices as a single command, so that you can run it again without being asked.
-
-### Options
-
-| Option | Choices |
-| --- | --- |
-| `--only` | `images` or `videos`. Leave it out for both |
-| `--cloud` | `leave` files that are only in the cloud, or `download` them, which leaves them on your Mac afterwards. Mac only |
-| `--images` | `jxl`, `webp`, or `jxl-lossless`. See [Formats](#formats) |
-| `--videos` | `h265` or `av1`. See [Formats](#formats) |
-| `--originals` | `trash`, `keep`, or `delete`. See [What happens to the originals](#what-happens-to-the-originals) |
-| `--mode` | `fast` or `gentle`. See [Fast and gentle](#fast-and-gentle) |
-| `--no-subfolders` | Leaves out the folders inside the one you chose |
-| `--dry-run` | Lists what would happen to each file, and changes nothing |
-
-For example, this shrinks only the photos, and keeps the originals:
+In a script, where nobody can answer questions, these are required: `--images`, `--videos`, `--originals`, and `--mode`. `--only images` makes `--videos` unnecessary, and `--only videos` makes `--images` unnecessary. If some files are only in the cloud, `--cloud` is required too. A dry run doesn't need `--mode`. For example:
 
 ```sh
 converto ~/Pictures/Holiday --only images --images webp --originals keep --mode gentle
 ```
 
-In a script, where nobody can answer questions, give `--images`, `--videos`, `--originals`, and `--mode`. With `--only`, leave out the format for the other kind. If some files are only in the cloud, `--cloud` is needed too.
-
-### Formats
-
-| Photos | |
-| --- | --- |
-| `jxl` | JPEG XL. Opens in Apple's own apps and most new browsers, but not in many other apps yet |
-| `webp` | WebP. Opens almost everywhere |
-| `jxl-lossless` | JPEG XL that keeps every pixel exactly. The results are larger |
-
-| Videos | |
-| --- | --- |
-| `h265` | H.265, also called HEVC. Plays on almost any recent device |
-| `av1` | AV1. Much faster to convert and about the same size, but needs a newer device to play well |
-
-converto reads these files:
-
-- **Photos:** JPEG, PNG, GIF, WebP, HEIC, and JPEG XL. Animated GIFs become animated WebPs, whichever format you choose.
-- **Videos:** MP4, MOV, MKV, WebM, AVI, WMV, FLV, 3GP, and MPEG. A video becomes an MP4 if that can hold all its sound and subtitle tracks, which are copied unchanged. Otherwise it becomes an MKV, which QuickTime can't open. An MKV stays an MKV.
-
-### Fast and gentle
-
-Converting videos can take hours. `fast` finishes soonest, but may slow down other heavy work. `gentle` lets other programs go first, and takes about three to four times as long. The results are the same.
-
-On Linux, `gentle` doesn't help other people who are logged in separately, such as someone using the desktop while you run converto over SSH.
-
-### Stopping and running again
-
-- **Ctrl+C** stops converto. **Ctrl+Z** pauses it, and typing `fg` carries on.
-- **A Mac stays awake while converto runs**, unless you close the lid. Linux may go to sleep if it's set to.
-- **Run the same command again to do the rest.** If you kept the originals, the ones already converted are passed over. If you didn't, converto sees each result as a file like any other. It passes over most converted photos, but tries videos again, and converts one a second time only if that halves its size.
-- **converto doesn't remember which files didn't shrink enough**, so it tries those again too.
-- **If you kept the originals and want another format**, delete the `(converted)` folder first.
-- **converto leaves some space free on your disk.** If a file might not fit, it's skipped and listed.
-
-### Exit codes
-
-These are for scripts. A program gives one of these numbers when it ends.
+converto ends with one of these exit codes:
 
 | Code | Meaning |
 | --- | --- |
 | 0 | It finished, and no file failed |
-| 1 | Something needs fixing first, such as a missing tool or a folder that can't be written to |
+| 1 | Something other than the command needs fixing, such as a missing tool or a disconnected disk. Some files may already be converted |
 | 2 | The command needs changing, and nothing was converted |
 | 3 | It finished, but some files failed |
 | 130, 129, or 143 | It was stopped by Ctrl+C, a closed terminal, or a request to quit |
