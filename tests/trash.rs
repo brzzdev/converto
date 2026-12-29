@@ -668,9 +668,17 @@ fn an_original_about_to_be_deleted_stays_if_its_result_will_not_go_in_or_it_was_
         );
         drop(work_folder);
 
-        assert!(replaced.is_err());
-        assert_eq!(names(folder.0.path()), ["photo.jpg"]);
         assert_eq!(fs::read(&original).unwrap(), last_version.as_bytes());
+        if last_version == "original" {
+            assert!(replaced.is_err());
+            assert_eq!(names(folder.0.path()), ["photo.jpg"]);
+            continue;
+        }
+        // The edit may have been cut short, so the result could be the only whole copy.
+        let Err(ReplaceError::Displaced(Displaced::Edited { result, .. })) = replaced else {
+            panic!("{replaced:?}");
+        };
+        assert_eq!(fs::read(result).unwrap(), b"result");
     }
 }
 
@@ -991,7 +999,8 @@ fn an_edit_made_as_the_original_moves_is_put_back_in_its_place() {
     let events = run_with(&Installed::default(), &trash, &photo).unwrap();
 
     assert_eq!(fs::read(&photo).unwrap(), b"an edit");
-    assert_eq!(names(&folder.path("Holiday")), ["photo.png"]);
+    // The edit may have been cut short, so the result could be the only whole copy.
+    only_result(&folder.path("Holiday/.converto"));
     let put_back = summary(events);
     assert!(put_back.contains("the original changed"), "{put_back}");
 

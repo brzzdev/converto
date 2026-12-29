@@ -358,11 +358,8 @@ fn put_right(slot: &Slot, record: &Record) -> io::Result<Option<Repair>> {
 fn finish_or_put_back(slot: &Slot, record: &Record) -> io::Result<Repair> {
     let waiting = slot.original();
     let original = Opened::new(&waiting)?;
-    check_is_at(
-        record.original_stamp,
-        &waiting,
-        "the original has changed since it was converted",
-    )?;
+    let changed = "the original has changed since it was converted";
+    check_is_at(record.original_stamp, &waiting, changed)?;
     if is_at(record.result_stamp, &record.destination) && !record.has_result_at(&record.destination)
     {
         return Err(damaged_result());
@@ -375,6 +372,9 @@ fn finish_or_put_back(slot: &Slot, record: &Record) -> io::Result<Repair> {
         });
     }
     rename_without_overwriting(&waiting, &record.original)?;
+    if !original.is_unchanged_at(&record.original)? {
+        return Err(io::Error::other(changed));
+    }
     write_folder_above_to_disk(&record.original)?;
     Ok(Repair::OriginalPutBack {
         original: record.original.clone(),

@@ -239,11 +239,10 @@ pub enum ReplaceError {
 
 #[derive(Debug, Error)]
 pub enum Displaced {
-    /// The original, or a newer version of it, is back in its place, but may be only partly
-    /// written.
+    /// The original, or a newer version of it, is in its place, but may be only partly written.
     #[error(
-        "the result couldn't be put in place ({result_error}). The original is back in its place, \
-         but it changed after it was converted, so the result was kept. It is {}",
+        "the result couldn't be put in place ({result_error}). The original is in its place, but \
+         it changed after it was converted, so the result was kept. It is {}",
         result.display()
     )]
     Edited {
@@ -297,7 +296,8 @@ pub enum Displaced {
 /// is put back.
 ///
 /// Both places are recorded first, for a later run to repair whatever a crash leaves. Nothing
-/// deletes the result until it or the very file it was made from is known to be in place.
+/// deletes the result until it, or the very file it was made from, is known to be in place and
+/// unchanged.
 pub fn replace(
     removal: &Removal<'_, impl Trash>,
     checked: &Checked,
@@ -316,6 +316,12 @@ pub fn replace(
     file.is_needed = true;
     let moved = match removal.take_out(opened, &file.slot) {
         Ok(moved) => moved,
+        Err(result_error) if opened.is_known_at(original) && !opened.is_known_unchanged() => {
+            return Err(ReplaceError::Displaced(Displaced::Edited {
+                result: file.path().to_owned(),
+                result_error,
+            }));
+        }
         Err(error) if opened.is_known_at(original) => {
             file.is_needed = false;
             return Err(match removal {
@@ -399,21 +405,19 @@ fn put_back(
             result_error,
         });
     }
-    match removal {
-        Removal::Delete if !matches!(opened.is_unchanged(), Ok(true)) => {
-            ReplaceError::Displaced(Displaced::Edited {
-                result,
-                result_error,
-            })
-        }
-        Removal::Trash(_) if !opened.is_known_at(original) => {
-            ReplaceError::Displaced(Displaced::NotFound {
-                result,
-                trashed: moved,
-            })
-        }
-        _ => ReplaceError::ResultNotMoved(result_error),
+    if opened.is_known_unchanged() {
+        return ReplaceError::ResultNotMoved(result_error);
     }
+    if matches!(removal, Removal::Trash(_)) && !opened.is_known_at(original) {
+        return ReplaceError::Displaced(Displaced::NotFound {
+            result,
+            trashed: moved,
+        });
+    }
+    ReplaceError::Displaced(Displaced::Edited {
+        result,
+        result_error,
+    })
 }
 
 /// A file that's followed wherever it moves, because it's kept open.
@@ -457,6 +461,10 @@ impl Opened {
 
     fn is_known_at(&self, path: &Path) -> bool {
         matches!(self.is_at(path), Ok(true))
+    }
+
+    fn is_known_unchanged(&self) -> bool {
+        matches!(self.is_unchanged(), Ok(true))
     }
 
     /// Fails if it's no longer fit to be moved, whatever was true before it was converted.
@@ -686,8 +694,9 @@ impl<'a> Placement<'a> {
         flush(&self.opened.file)
             .and_then(|()| write_folder_above_to_disk(self.destination))
             .and_then(|()| {
-                let is_whole =
-                    self.opened.is_at(self.destination)? && record.has_result_at(self.destination);
+                // Another program can replace the result while its checksum is found.
+                let is_whole = record.has_result_at(self.destination)
+                    && self.opened.is_unchanged_at(self.destination)?;
                 is_whole.then_some(()).ok_or_else(damaged_result)
             })
             .map_err(|error| self.take_back(error, rename_without_overwriting))
