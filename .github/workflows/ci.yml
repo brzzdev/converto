@@ -10,9 +10,15 @@ on:
 permissions:
   contents: read
 
+# The run ID gives every run outside a pull request a group of its own, so nothing cancels it.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   lint:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -25,6 +31,7 @@ jobs:
 
   test-debian:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     container:
       image: debian:13
       options: --init
@@ -46,6 +53,7 @@ jobs:
       matrix:
         os: [macos-15, macos-26, xcode-27]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: brew install ffmpeg jpeg-xl libheif webp
@@ -54,10 +62,18 @@ jobs:
 
   test-ubuntu:
     runs-on: ubuntu-26.04-arm
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: sudo apt-get update
-      - run: sudo apt-get install --yes ffmpeg libjxl-tools webp libheif-examples libheif-plugin-libde265
+      # apt gives up on a silent mirror but not on a slow one, so a slow Azure mirror is dropped for the next.
+      - run: |
+          packages=(ffmpeg libjxl-tools webp libheif-examples libheif-plugin-libde265)
+          if ! { sudo timeout 1m apt-get update &&
+            sudo timeout 2m apt-get install --download-only --yes "${packages[@]}"; }; then
+            sudo sed --in-place /azure/d /etc/apt/apt-mirrors.txt
+            sudo apt-get update
+          fi
+          sudo apt-get install --yes "${packages[@]}"
       - run: sudo apt-get install --yes libheif-plugin-x265
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test --locked --target aarch64-unknown-linux-musl
@@ -66,6 +82,7 @@ jobs:
     if: always()
     needs: [lint, test-debian, test-macos, test-ubuntu]
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - env:
           NEEDS: ${{ toJSON(needs) }}
