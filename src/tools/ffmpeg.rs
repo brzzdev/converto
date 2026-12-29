@@ -169,6 +169,7 @@ pub fn encode_sample(
         .args(["-f", "framecrc", "pipe:1"]);
 
     let mut report = Vec::new();
+    // Ignores errors that don't stop `ffmpeg`: a sound video can give some when read from partway.
     run(exec, Tool::Ffmpeg, command, &mut |bytes| {
         report.extend_from_slice(bytes);
     })?;

@@ -645,12 +645,12 @@ fn a_video_that_would_not_shrink_enough_is_given_up_on_early() {
         let Event::Ended { outcome, .. } = received.recv().unwrap() else {
             panic!("the target is a file");
         };
-        assert_eq!(
-            matches!(outcome, Outcome::Converted { .. }),
-            converts,
-            "{name}: {outcome:?}"
-        );
-        assert!(converts || matches!(outcome, Outcome::Dropped { .. }));
+        let is_as_expected = match outcome {
+            Outcome::Converted { .. } => converts,
+            Outcome::Dropped { .. } => !converts,
+            Outcome::Failed(_) | Outcome::Skipped(_) => false,
+        };
+        assert!(is_as_expected, "{name}: {outcome:?}");
         assert_eq!(*exec.encodes.lock().unwrap(), encodes, "{name}");
         let result = folder.path(&format!("{name} (converted).mp4"));
         assert_eq!(result.exists(), converts);
