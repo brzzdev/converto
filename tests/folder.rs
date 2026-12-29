@@ -1,3 +1,4 @@
+use std::env;
 use std::fs::{self, File, FileTimes, Permissions};
 use std::io;
 use std::ops::ControlFlow;
@@ -31,6 +32,8 @@ mod interruption;
 mod live_photos;
 #[path = "support/missing.rs"]
 mod missing;
+#[path = "folder/space.rs"]
+mod space;
 #[path = "support/videos.rs"]
 mod videos;
 
@@ -63,6 +66,27 @@ fn run_with(exec: &impl Exec, target: &Path, choices: &str) -> Result<(), RunErr
         cli.choices().unwrap(),
         &events,
     )
+}
+
+/// Puts stand-ins for some tools first on the path. Each runs some shell commands, which can use
+/// its name as `$tool`, before it becomes the real one.
+fn path_with_tools_after(commands: &str, tools: &[&str], folder: &Folder) -> String {
+    let path = env::var("PATH").unwrap();
+    let stand_ins = folder.path("tools");
+    fs::create_dir(&stand_ins).unwrap();
+    for tool in tools {
+        let real = env::split_paths(&path)
+            .map(|place| place.join(tool))
+            .find(|place| place.is_file())
+            .expect("every tool is installed");
+        let script = format!(
+            "#!/bin/sh\ntool={tool}\n{commands}\nexec '{}' \"$@\"\n",
+            real.display()
+        );
+        fs::write(stand_ins.join(tool), script).unwrap();
+        set_mode(&stand_ins.join(tool), 0o755);
+    }
+    format!("{}:{path}", stand_ins.display())
 }
 
 fn set_mode(path: &Path, mode: u32) {

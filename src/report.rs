@@ -19,7 +19,8 @@ pub struct Totals {
     pub failed: usize,
 }
 
-/// Writes each repair to `notices` as it's made, then the summary of the run to `output`.
+/// Writes each repair and warning to `notices` as it comes, then the summary of the run to
+/// `output`.
 pub fn summarise(
     events: Receiver<Event>,
     output: &mut impl Write,
@@ -30,6 +31,10 @@ pub fn summarise(
     let mut interruption = None;
     let mut not_repaired = 0;
     let mut is_trash_needed = false;
+    let mut notice = |text: &str| {
+        // Losing it is better than losing the summary.
+        let _ = writeln!(notices, "{text}");
+    };
     for event in events {
         match event {
             Event::Ended { outcome, path } => ended.push((path, outcome)),
@@ -38,9 +43,14 @@ pub fn summarise(
             Event::Repaired(repair) => {
                 not_repaired += usize::from(!repair.is_made());
                 is_trash_needed |= repair.may_need_trash();
-                // Losing it is better than losing the summary.
-                let _ = writeln!(notices, "{}", describe_repair(&repair));
+                notice(&describe_repair(&repair));
             }
+            Event::SpaceIsLow { free, originals } => notice(&format!(
+                "Space is low: the originals take up {}, but only {} is free. Any that don't fit \
+                 will be skipped.",
+                bytes(originals),
+                bytes(free),
+            )),
         }
     }
 
@@ -54,14 +64,15 @@ pub fn summarise(
     if let Some(folder) = folder {
         let summary = FolderSummary::new(&folder, ended, is_trash_needed);
         summary.write(output)?;
-        if summary.not_reached > 0 {
+        if summary.not_reached > 0 || interruption == Some(Interruption::TargetLost) {
             writeln!(output, "{}", running_again(interruption, "folder"))?;
         }
         return Ok(totals);
     }
     for (path, outcome) in ended {
         writeln!(output, "{}", describe(&path, &outcome, is_trash_needed))?;
-        if matches!(outcome, Outcome::NotReached) {
+        if matches!(outcome, Outcome::NotReached) || interruption == Some(Interruption::TargetLost)
+        {
             writeln!(output, "{}", running_again(interruption, "file"))?;
         }
     }
@@ -78,6 +89,7 @@ struct FolderSummary<'a> {
     /// Whether the Trash may have the only good copy of an original.
     is_trash_needed: bool,
     lost_hidden_data: usize,
+    no_room: Vec<PathBuf>,
     not_reached: usize,
     original_place: Option<OriginalPlace>,
     original_size: u64,
@@ -96,6 +108,7 @@ impl<'a> FolderSummary<'a> {
             folder,
             is_trash_needed,
             lost_hidden_data: 0,
+            no_room: Vec::new(),
             not_reached: 0,
             original_place: None,
             original_size: 0,
@@ -125,6 +138,7 @@ impl<'a> FolderSummary<'a> {
                 }
                 Outcome::Failed(failure) => summary.failed.push((path, failure)),
                 Outcome::NotReached => summary.not_reached += 1,
+                Outcome::Skipped(SkipReason::NoRoom) => summary.no_room.push(path),
                 Outcome::Skipped(reason) => *summary.skipped.entry(reason).or_default() += 1,
             }
         }
@@ -135,6 +149,7 @@ impl<'a> FolderSummary<'a> {
         summary
             .failed
             .sort_by(|(one, _), (other, _)| one.cmp(other));
+        summary.no_room.sort();
         summary
     }
 
@@ -160,6 +175,13 @@ impl<'a> FolderSummary<'a> {
             writeln!(output, "Failed, and need sorting out:")?;
             for (path, displaced) in &self.displaced {
                 writeln!(output, "  {}: {displaced}", self.name(path))?;
+            }
+            writeln!(output)?;
+        }
+        if !self.no_room.is_empty() {
+            writeln!(output, "Skipped, because there wasn't enough free space:")?;
+            for path in &self.no_room {
+                writeln!(output, "  {}", self.name(path))?;
             }
             writeln!(output)?;
         }
@@ -214,13 +236,13 @@ impl<'a> FolderSummary<'a> {
     }
 
     fn write_totals(&self, output: &mut impl Write) -> io::Result<()> {
-        let skipped: usize = self.skipped.values().sum();
+        let skipped = self.no_room.len() + self.skipped.values().sum::<usize>();
         let failed = self.displaced.len() + self.failed.len();
         let tried = self.converted + self.dropped.len() + failed + self.not_reached;
         if tried + skipped == 0 {
             return writeln!(output, "No {} here.", self.kinds());
         }
-        if tried == 0 {
+        if tried + self.no_room.len() == 0 {
             return writeln!(output, "There was nothing to convert. Nothing saved.");
         }
 
@@ -286,6 +308,9 @@ fn running_again(interruption: Option<Interruption>, target: &str) -> String {
     let again = format!("Run converto on this {target} again to do the rest.");
     let cause = match interruption {
         Some(Interruption::AskedToQuit) => "converto was asked to quit",
+        Some(Interruption::TargetLost) => {
+            &format!("the {target} disappeared. If its disk was disconnected, connect it")
+        }
         Some(Interruption::TerminalClosed) => "the terminal was closed",
         Some(Interruption::CtrlC) | None => return again,
     };
@@ -532,6 +557,7 @@ mod tests {
             ended("c.png", Outcome::Skipped(SkipReason::AlreadyConverted)),
             ended("June/small.png", Outcome::Dropped { original_size: 80 }),
             ended("d.png", Outcome::Skipped(SkipReason::AlreadyConverted)),
+            ended("huge.png", Outcome::Skipped(SkipReason::NoRoom)),
             ended("e.png", converted(5000, 1000)),
         ] {
             events.send(event).unwrap();
@@ -552,6 +578,9 @@ Left as they were, because the results weren't enough smaller:
 Failed, and left as they were:
   broken.png: a file couldn't be read or written: no storage space
 
+Skipped, because there wasn't enough free space:
+  huge.png
+
 Skipped:
   2 because it's already converted
   1 because it's damaged
@@ -564,7 +593,7 @@ The folder private couldn't be read: permission denied
 
 The results are 6.0 kB smaller (75%), in “Holiday (converted)”.
 The originals are still there, so nothing is freed yet.
-2 converted, 2 left as they were, 1 failed, 3 skipped.
+2 converted, 2 left as they were, 1 failed, 4 skipped.
 "
         );
     }

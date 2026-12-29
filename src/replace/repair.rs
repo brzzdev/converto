@@ -164,20 +164,16 @@ fn repair_all(exec: &impl Exec, work_folder: &WorkFolder, on_repair: &mut impl F
     let path = &work_folder.path;
     let entries = match entries(path) {
         Ok(entries) => entries,
-        Err(reason) => {
-            return on_repair(Repair::NotMade {
-                kept: vec![path.clone()],
-                may_be_in_trash: true,
-                original: None,
-                reason,
-                result: None,
-            });
-        }
+        Err(error) => return on_repair(unread(path.clone(), error)),
     };
     let mut has_cleared = false;
     for entry in entries {
         if exec.interruption().is_some() {
             return;
+        }
+        if let Err(error) = work_folder.folder.check() {
+            on_repair(unread(entry, error));
+            continue;
         }
         match is_slot(&entry) {
             Ok(true) => {}
@@ -185,14 +181,8 @@ fn repair_all(exec: &impl Exec, work_folder: &WorkFolder, on_repair: &mut impl F
                 on_repair(unfamiliar(entry, true));
                 continue;
             }
-            Err(reason) => {
-                on_repair(Repair::NotMade {
-                    kept: vec![entry],
-                    may_be_in_trash: true,
-                    original: None,
-                    reason,
-                    result: None,
-                });
+            Err(error) => {
+                on_repair(unread(entry, error));
                 continue;
             }
         }
@@ -210,6 +200,16 @@ fn repair_all(exec: &impl Exec, work_folder: &WorkFolder, on_repair: &mut impl F
         if is_done && !matches!(is_there(slot.path()), Ok(false)) {
             on_repair(unfamiliar(slot.path().to_owned(), false));
         }
+    }
+}
+
+fn unread(kept: PathBuf, reason: io::Error) -> Repair {
+    Repair::NotMade {
+        kept: vec![kept],
+        may_be_in_trash: true,
+        original: None,
+        reason,
+        result: None,
     }
 }
 
@@ -288,6 +288,9 @@ fn repair(slot: &Slot, work_folder: &Path) -> Option<Repair> {
     let record = match slot.read_record() {
         Ok(Some(record)) => record,
         Ok(None) => {
+            if let Err(error) = slot.check_reachable() {
+                return not_made(None, error);
+            }
             if matches!(is_there(&slot.original()), Ok(false)) {
                 slot.clear();
                 return Some(Repair::Cleared {
@@ -359,6 +362,7 @@ fn put_right(slot: &Slot, record: &Record) -> io::Result<Option<Repair>> {
     }
     let has_original = is_there(&slot.original())?;
     let has_result = is_there(slot.result())?;
+    slot.check_reachable()?;
     if !has_original && !has_result {
         if is_there(&aside)? {
             return Err(unfamiliar_contents());

@@ -1,17 +1,20 @@
-use std::env;
-use std::fs::{self, File, Permissions};
+use std::fs::{self, File};
 #[cfg(target_os = "macos")]
 use std::mem::MaybeUninit;
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{self, Child, Command, ExitStatus};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use rustix::process::{Pid, Signal, WaitOptions, getpid, kill_process, waitpid};
 
+#[cfg(target_os = "macos")]
+use crate::disk::Disk;
 use crate::files::{DETAILED, Folder, text};
+use crate::path_with_tools_after;
+#[cfg(target_os = "macos")]
+use crate::space::take_up;
 use crate::videos::{CLIP, H264};
 
 const CHOICES: &str = "--images jxl --videos h265 --originals keep";
@@ -19,34 +22,47 @@ const ENCODERS: [&str; 2] = ["cjxl", "ffmpeg"];
 #[cfg(target_os = "macos")]
 const UTILITY: i32 = 20;
 const LONGEST_WAIT: Duration = Duration::from_secs(60);
-const PHOTOS: [&str; 3] = ["Holiday/1.png", "Holiday/2.png", "Holiday/3.png"];
+const PHOTOS: [&str; 3] = ["1.png", "2.png", "3.png"];
 
 /// A run of the finished program on photos and a video, killed with its encoders if a test ends
 /// before it does. The encoders don't end by themselves until they're let through.
 struct Run {
     child: Child,
     folder: Folder,
-    originals: Vec<(PathBuf, Vec<u8>)>,
+    /// The name and contents of each.
+    originals: Vec<(String, Vec<u8>)>,
+    target: PathBuf,
 }
 
 impl Run {
     /// Starts a run, and waits until it's encoding both a photo and the video.
     fn start(launcher: &[&str], mode: &str) -> Self {
         let folder = Folder::new();
+        let target = folder.path("Holiday");
+        fs::create_dir(&target).unwrap();
+        Self::start_on(target, folder, launcher, mode)
+    }
+
+    /// Starts a run on an empty folder, with a folder for everything else that the run needs.
+    fn start_on(target: PathBuf, folder: Folder, launcher: &[&str], mode: &str) -> Self {
+        let photo = fs::read(folder.png(DETAILED, "original.png")).unwrap();
         let h264: Vec<_> = H264.split(' ').collect();
-        let originals = PHOTOS.map(|photo| folder.png(DETAILED, photo));
-        let originals = originals
+        let video = fs::read(folder.generate(CLIP, &h264, "original.mp4")).unwrap();
+        let originals: Vec<_> = PHOTOS
+            .map(|name| (name.to_owned(), photo.clone()))
             .into_iter()
-            .chain([folder.generate(CLIP, &h264, "Holiday/clip.mp4")])
-            .map(|path| (path.clone(), fs::read(path).unwrap()))
+            .chain([("clip.mp4".to_owned(), video)])
             .collect();
+        for (name, contents) in &originals {
+            fs::write(target.join(name), contents).unwrap();
+        }
         let path = hold_encoders(&folder);
         let screen = File::create(folder.path("screen")).unwrap();
 
         let program = [launcher, &[env!("CARGO_BIN_EXE_converto")]].concat();
         let child = Command::new(program[0])
             .args(&program[1..])
-            .arg(folder.path("Holiday"))
+            .arg(&target)
             .args(CHOICES.split(' '))
             .args(["--mode", mode])
             .env("PATH", path)
@@ -62,6 +78,7 @@ impl Run {
             child,
             folder,
             originals,
+            target,
         };
         for encoder in ENCODERS {
             let started = run.folder.path(&format!("{encoder} started"));
@@ -116,10 +133,25 @@ impl Run {
     }
 
     fn assert_originals_untouched(&self) {
-        for (path, original) in &self.originals {
-            let bytes = fs::read(path).unwrap();
-            assert!(bytes == *original, "{} changed", path.display());
+        self.assert_originals_are_in(&self.target);
+    }
+
+    fn assert_originals_are_in(&self, folder: &Path) {
+        for (name, original) in &self.originals {
+            let bytes = fs::read(folder.join(name)).unwrap();
+            assert!(bytes == *original, "{name} changed");
         }
+    }
+
+    fn assert_lost_its_target(&mut self) {
+        assert_eq!(self.end().code(), Some(1), "{}", self.screen());
+        wait_until_ended(&self.encoders());
+        let screen = self.screen();
+        assert!(
+            screen.contains("0 failed, 0 skipped, 4 not reached"),
+            "{screen}"
+        );
+        assert!(screen.contains("the folder disappeared"), "{screen}");
     }
 }
 
@@ -140,37 +172,22 @@ impl Drop for Run {
 /// Puts encoders first on the path that, for a result, note their process ID, start it, and wait to be
 /// let through, or for the tests to end, before they become the real ones.
 fn hold_encoders(folder: &Folder) -> String {
-    let path = env::var("PATH").unwrap();
-    let tools = folder.path("tools");
     fs::create_dir(folder.path("encoders")).unwrap();
-    fs::create_dir(&tools).unwrap();
     File::create(folder.path("hold")).unwrap();
-    for encoder in ENCODERS {
-        let real = env::split_paths(&path)
-            .map(|place| place.join(encoder))
-            .find(|place| place.is_file())
-            .expect("every encoder is installed");
-        let script = format!(
-            r#"#!/bin/sh
-for arg in "$@"; do
+    let before = format!(
+        r#"for arg in "$@"; do
   case $arg in */.converto/*) result=$arg ;; esac
 done
 if [ -n "$result" ] && [ -e '{folder}/hold' ]; then
   echo partial > "$result"
   : > '{folder}/encoders/'$$
-  : > '{folder}/{encoder} started'
+  : > "{folder}/$tool started"
   while [ -e '{folder}/hold' ] && kill -0 {tests}; do sleep 0.05 & wait; done
-fi
-exec '{real}' "$@"
-"#,
-            folder = folder.0.path().display(),
-            real = real.display(),
-            tests = process::id(),
-        );
-        fs::write(tools.join(encoder), script).unwrap();
-        fs::set_permissions(tools.join(encoder), Permissions::from_mode(0o755)).unwrap();
-    }
-    format!("{}:{path}", tools.display())
+fi"#,
+        folder = folder.0.path().display(),
+        tests = process::id(),
+    );
+    path_with_tools_after(&before, &ENCODERS, folder)
 }
 
 fn wait_until(event: &str, mut happened: impl FnMut() -> bool) {
@@ -366,4 +383,48 @@ fn only_a_gentle_encoder_gives_way_to_other_work() {
     wait_until("the gentle encoders give way", || {
         run.encoders().into_iter().all(|id| policy(id) == gentle)
     });
+}
+
+#[test]
+fn a_run_stops_early_if_its_target_disappears() {
+    let mut run = Run::start(&[], "fast");
+    let elsewhere = run.folder.path("Elsewhere");
+
+    fs::rename(&run.target, &elsewhere).unwrap();
+    run.let_encoders_through();
+
+    run.assert_lost_its_target();
+    run.assert_originals_are_in(&elsewhere);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_run_stops_early_if_its_disk_is_detached() {
+    let stick = Folder::new();
+    let target = stick.path("Holiday");
+    let disk = Disk::mount("APFS", &stick.path("stick.dmg"), &target);
+    let mut run = Run::start_on(target, Folder::new(), &[], "fast");
+
+    drop(disk);
+    run.let_encoders_through();
+
+    run.assert_lost_its_target();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_file_whose_disk_fills_up_while_it_is_encoded_fails_and_leaves_nothing_behind() {
+    let stick = Folder::new();
+    let target = stick.path("Holiday");
+    let _disk = Disk::mount("APFS", &stick.path("stick.dmg"), &target);
+    let mut run = Run::start_on(target, Folder::new(), &[], "fast");
+
+    take_up(u64::MAX, &run.target.join("filler"));
+    run.let_encoders_through();
+
+    assert_eq!(run.end().code(), Some(3), "{}", run.screen());
+    let screen = run.screen();
+    assert!(screen.contains("No space left on device"), "{screen}");
+    run.assert_originals_untouched();
+    assert!(!run.target.join("Holiday (converted)").exists());
 }

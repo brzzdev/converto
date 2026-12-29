@@ -128,7 +128,7 @@ fn encode_and_check(
         | Image::Png { .. }
         | Image::WebP { .. } => true,
     };
-    let attributes_copied = finish_writing(removal, &original.path, result)?;
+    let attributes_copied = finish_writing(&original.path, result)?;
     let facts = Facts {
         animations,
         attributes_copied,
@@ -168,18 +168,12 @@ fn open_original(original: &ScannedFile) -> Result<Result<Opened, Unread>, Failu
     Ok(Ok(opened))
 }
 
-/// Copies the original's attributes, and says why if that failed. A result whose original will give
-/// up its place is then also written to disk.
-fn finish_writing(
-    removal: Option<&Removal<'_, impl Trash>>,
-    original: &Path,
-    result: &Path,
-) -> io::Result<Result<(), String>> {
+/// Copies the original's attributes, and says why if that failed. Then writes the result to disk,
+/// which is when some disks first say that they're full.
+fn finish_writing(original: &Path, result: &Path) -> io::Result<Result<(), String>> {
     let attributes_copied =
         replace::copy_attributes(original, result).map_err(|error| error.to_string());
-    if removal.is_some() {
-        replace::write_to_disk(result)?;
-    }
+    replace::write_to_disk(result)?;
     Ok(attributes_copied)
 }
 

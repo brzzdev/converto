@@ -1,7 +1,7 @@
 #[cfg(target_os = "macos")]
 mod acl;
 
-use std::fs::{self, DirBuilder, File, FileTimes, Metadata, Permissions, TryLockError};
+use std::fs::{self, DirBuilder, File, FileTimes, Permissions, TryLockError};
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, fchown};
 use std::path::{Path, PathBuf};
@@ -13,6 +13,7 @@ use rustix::io::Errno;
 use thiserror::Error;
 
 use crate::check::Checked;
+use crate::known_folder::{Identity, KnownFolder};
 use crate::scan::{Stamp, Unread};
 #[cfg(target_os = "macos")]
 use acl::Acl;
@@ -81,6 +82,7 @@ impl Drop for Claim {
 #[derive(Debug)]
 pub struct WorkFolder {
     files_named: AtomicUsize,
+    folder: KnownFolder,
     /// Locked for as long as it's open.
     lock: Option<File>,
     parent: PathBuf,
@@ -114,6 +116,7 @@ impl WorkFolder {
         Ok(Self {
             files_named: AtomicUsize::new(0),
             lock: Some(lock(parent, &path)?),
+            folder: KnownFolder::new(&path),
             parent: parent.to_owned(),
             parent_is_new: false,
             path,
@@ -148,6 +151,9 @@ impl WorkFolder {
 
 impl Drop for WorkFolder {
     fn drop(&mut self) {
+        if !self.folder.is_there() {
+            return;
+        }
         let _ = fs::remove_file(self.path.join(LOCK_NAME));
         // NFS keeps a deleted file in its folder until it's closed.
         drop(self.lock.take());
@@ -306,6 +312,23 @@ pub enum Displaced {
         result: PathBuf,
         result_error: io::Error,
     },
+    #[error(
+        "its folder disappeared while it was being moved out of the way ({source}). It's either \
+         still {}, or {}. Its result is {}",
+        original.display(),
+        waiting.as_ref().map_or_else(
+            || "in the Trash".to_owned(),
+            |waiting| waiting.display().to_string(),
+        ),
+        result.display()
+    )]
+    OutOfReach {
+        original: PathBuf,
+        result: PathBuf,
+        source: io::Error,
+        /// Where it would have gone, if that wasn't up to the Trash.
+        waiting: Option<PathBuf>,
+    },
 }
 
 /// Moves an original out, then its result into its place. If the second step fails, the original
@@ -330,6 +353,12 @@ pub fn replace(
         .write_record(&placement.record(&opened, original_checksum))
         .map_err(ReplaceError::ResultNotMoved)?;
 
+    let not_moved_out = |error| match removal {
+        Removal::Delete => ReplaceError::NotSetAside(error),
+        Removal::Trash(_) => ReplaceError::NotTrashed(error),
+    };
+    let folder = KnownFolder::new(original.parent().unwrap_or(original));
+    file.slot.check_reachable().map_err(not_moved_out)?;
     file.is_needed = true;
     let moved = match removal.take_out(&opened, &file.slot) {
         Ok(moved) => moved,
@@ -343,25 +372,18 @@ pub fn replace(
         }
         Err(error) if opened.is_known_at(original) => {
             file.is_needed = false;
-            return Err(match removal {
-                Removal::Delete => ReplaceError::NotSetAside(error),
-                Removal::Trash(_) => ReplaceError::NotTrashed(error),
-            });
+            return Err(not_moved_out(error));
         }
         Err(source) => {
-            return Err(ReplaceError::Displaced(Displaced::Missing {
-                original: match removal {
-                    Removal::Delete => file.slot.moved_original(),
-                    Removal::Trash(_) => None,
-                },
-                result: file.path().to_owned(),
-                source,
-            }));
+            return Err(ReplaceError::Displaced(displaced_partway(
+                removal, &file, original, &folder, source,
+            )));
         }
     };
 
     let placed = removal
         .check_taken_out(&opened, &moved)
+        .and_then(|()| file.slot.check_reachable())
         .map_err(|result_error| NotPlaced {
             result: file.path().to_owned(),
             result_error,
@@ -371,8 +393,8 @@ pub fn replace(
     match (placed, removal) {
         (Err(not_placed), _) => Err(put_back(
             removal,
-            &opened,
-            original_checksum,
+            (&opened, original_checksum),
+            &folder,
             moved,
             not_placed,
             &placement,
@@ -396,11 +418,36 @@ pub fn replace(
     }
 }
 
+/// Says where an original may be if moving it out failed, but it can't be found in its place.
+fn displaced_partway(
+    removal: &Removal<'_, impl Trash>,
+    file: &Unfinished,
+    original: &Path,
+    folder: &KnownFolder,
+    source: io::Error,
+) -> Displaced {
+    let is_deleting = matches!(removal, Removal::Delete);
+    let result = file.path().to_owned();
+    if folder.is_there() {
+        return Displaced::Missing {
+            original: file.slot.moved_original().filter(|_| is_deleting),
+            result,
+            source,
+        };
+    }
+    Displaced::OutOfReach {
+        original: original.to_owned(),
+        result,
+        source,
+        waiting: is_deleting.then(|| file.slot.original()),
+    }
+}
+
 /// Gives an original its place again after its result couldn't take it, and says how that went.
 fn put_back(
     removal: &Removal<'_, impl Trash>,
-    opened: &Opened,
-    original_checksum: u64,
+    (opened, original_checksum): (&Opened, u64),
+    folder: &KnownFolder,
     moved: PathBuf,
     NotPlaced {
         result,
@@ -410,15 +457,16 @@ fn put_back(
     file: &mut Unfinished,
 ) -> ReplaceError {
     let original = opened.path();
+    let reached = folder.check();
     // Another program can save a new version just before the move, or overwrite it in the Trash.
     // Only the first can happen in the work folder, and that version belongs in the place too.
-    if matches!(removal, Removal::Trash(_)) && !opened.is_known_at(&moved) {
+    if reached.is_ok() && matches!(removal, Removal::Trash(_)) && !opened.is_known_at(&moved) {
         return ReplaceError::Displaced(Displaced::NotFound {
             result,
             trashed: moved,
         });
     }
-    if let Err(original_error) = removal.put_back(&moved, original) {
+    if let Err(original_error) = reached.and_then(|()| removal.put_back(&moved, original)) {
         return ReplaceError::Displaced(Displaced::NotPutBack {
             original: moved,
             original_error,
@@ -525,7 +573,7 @@ impl Opened {
     fn is_at(&self, path: &Path) -> io::Result<bool> {
         let metadata = self.file.metadata()?;
         // Read again each time, because an empty file on exFAT is given another inode as it moves.
-        Ok(metadata.nlink() > 0 && Identity::of(&metadata).is_at(path)?)
+        Ok(metadata.nlink() > 0 && Identity::from(&metadata).is_at(path)?)
     }
 
     /// Whether it's at a path, or at least in the same folder if the path can't be looked up, as in
@@ -534,7 +582,7 @@ impl Opened {
         self.is_at(path).or_else(
             |error| match (self.current_path()?.parent(), path.parent()) {
                 (Some(current), Some(folder)) => {
-                    Identity::of(&fs::metadata(current)?).is_at(&fs::canonicalize(folder)?)
+                    Identity::from(&fs::metadata(current)?).is_at(&fs::canonicalize(folder)?)
                 }
                 _ => Err(error),
             },
@@ -559,29 +607,6 @@ impl Opened {
 
     fn is_edited(&self) -> io::Result<bool> {
         Ok(Stamp::of(&self.file.metadata()?)? != self.stamp)
-    }
-}
-
-/// What stays the same when a file is moved within its disk.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Identity {
-    device: u64,
-    inode: u64,
-}
-
-impl Identity {
-    fn of(metadata: &Metadata) -> Self {
-        Self {
-            device: metadata.dev(),
-            inode: metadata.ino(),
-        }
-    }
-
-    fn is_at(self, path: &Path) -> io::Result<bool> {
-        match fs::symlink_metadata(path) {
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
-            found => Ok(Self::of(&found?) == self),
-        }
     }
 }
 
@@ -610,7 +635,7 @@ fn refuse_taken(destination: &Path, original: &Path) -> io::Result<()> {
         other => other?,
     };
     let original = fs::symlink_metadata(original)?;
-    if Identity::of(&taken) == Identity::of(&original) {
+    if Identity::from(&taken) == Identity::from(&original) {
         return Ok(());
     }
     Err(ErrorKind::AlreadyExists.into())
@@ -873,7 +898,7 @@ fn rename_and_check(
     to: &Path,
     rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<()> {
-    let identity = Identity::of(&fs::symlink_metadata(from)?);
+    let identity = Identity::from(&fs::symlink_metadata(from)?);
     rename(from, to).or_else(|error| match (identity.is_at(from), identity.is_at(to)) {
         (Ok(false), Ok(true)) => Ok(()),
         _ => Err(error),
@@ -997,7 +1022,7 @@ fn lock(parent: &Path, work_folder: &Path) -> Result<File, WorkFolderError> {
 
     // A run deletes the lock as it ends, and holding a deleted one keeps nobody out.
     match fs::metadata(&path) {
-        Ok(current) if Identity::of(&current) == Identity::of(&locked) => {}
+        Ok(current) if Identity::from(&current) == Identity::from(&locked) => {}
         _ => return Err(in_use()),
     }
     Ok(lock)

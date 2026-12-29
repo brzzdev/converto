@@ -1,9 +1,8 @@
 use std::ffi::OsStr;
-use std::fs;
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use super::system;
+use crate::known_folder::Identity;
 
 /// Listed because macOS recognises only some of these folders, and Linux none.
 const EXTENSIONS: [&str; 28] = [
@@ -91,23 +90,6 @@ impl ClosedFolders {
 
 fn is_same(known: Option<Identity>, folder: &Path) -> bool {
     known.is_some() && known == Identity::of(folder)
-}
-
-/// Finds a folder whichever way its path is written.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Identity {
-    disk: u64,
-    number: u64,
-}
-
-impl Identity {
-    fn of(folder: &Path) -> Option<Self> {
-        let metadata = fs::metadata(folder).ok()?;
-        Some(Self {
-            disk: metadata.dev(),
-            number: metadata.ino(),
-        })
-    }
 }
 
 fn has_closed_name(folder: &Path) -> bool {

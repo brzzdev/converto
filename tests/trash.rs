@@ -17,7 +17,8 @@ use converto::cli::Cli;
 use converto::convert::{Failure, Outcome};
 use converto::exec::{Ending, Exec, Installed, Interruption};
 use converto::replace::{
-    Displaced, Opened, Removal, ReplaceError, Trash, WorkFolder, WorkFolderError, checksum, replace,
+    Displaced, Opened, Removal, Repair, ReplaceError, Trash, WorkFolder, WorkFolderError, checksum,
+    repair_left_in, replace,
 };
 use converto::report::summarise;
 use converto::run::{Event, RunError, run};
@@ -1200,6 +1201,126 @@ fn a_result_that_cannot_have_its_originals_acl_comes_back_out_and_neither_copy_i
         assert_eq!(fs::read(folder.path("Trash/photo.png")).unwrap(), original);
         let result = only_result(&photo.with_file_name(".converto"));
         assert!(text(&ended.stdout).contains(result.to_str().unwrap()));
+    }
+}
+
+#[test]
+fn a_disk_lost_during_a_replacement_stops_the_run_which_says_where_both_copies_are() {
+    for target in ["Holiday", "Holiday/photo.png"] {
+        let folder = Folder::new();
+        let original = fs::read(folder.png(DETAILED, "Disk/Holiday/photo.png")).unwrap();
+        let disk = folder.path("Disk");
+        let elsewhere = folder.path("Elsewhere");
+        let trash = StandIn::new(disk.join("Trash"), |_| {
+            fs::rename(&disk, &elsewhere).unwrap();
+            // The disk under it can have the same folders and files.
+            tool("cp", &["-pR", elsewhere.to_str().unwrap()], &disk);
+        });
+        let commands = Installed::default();
+
+        let events = run_with(&commands, &trash, &disk.join(target)).unwrap();
+
+        assert_eq!(commands.interruption(), Some(Interruption::TargetLost));
+        assert_eq!(names(&disk), names(&elsewhere));
+        let (trashed, result) = displaced(&events);
+        let summary = summary(events);
+        for copy in [&result, &trashed] {
+            assert!(summary.contains(copy.to_str().unwrap()), "{summary}");
+        }
+        assert!(summary.contains("disappeared"), "{summary}");
+
+        fs::remove_dir_all(&disk).unwrap();
+        fs::rename(&elsewhere, &disk).unwrap();
+        assert_eq!(fs::read(&trashed).unwrap(), original);
+        assert!(decodes(&result));
+        run_with(&Installed::default(), &trash, &disk.join(target)).unwrap();
+        assert_eq!(names(&disk), ["Holiday/photo.jxl", "Trash/photo.png"]);
+    }
+}
+
+/// Moves a folder away, as if its disk had gone, and then reports a failure.
+struct LosesDisk {
+    disk: PathBuf,
+    elsewhere: PathBuf,
+}
+
+impl Trash for LosesDisk {
+    fn is_available(&self, _: &Path) -> bool {
+        true
+    }
+
+    fn put(&self, _: &Opened) -> io::Result<PathBuf> {
+        fs::rename(&self.disk, &self.elsewhere)?;
+        Err(ErrorKind::NotFound.into())
+    }
+}
+
+#[test]
+fn an_original_may_still_be_in_its_place_if_its_disk_went_before_it_moved() {
+    let folder = Folder::new();
+    let photo = folder.png(DETAILED, "Holiday/photo.png");
+    let trash = LosesDisk {
+        disk: folder.path("Holiday"),
+        elsewhere: folder.path("Elsewhere"),
+    };
+
+    let events = run_with(&Installed::default(), &trash, &photo).unwrap();
+
+    assert!(folder.path("Elsewhere/photo.png").exists());
+    let summary = summary(events);
+    assert!(summary.contains(photo.to_str().unwrap()), "{summary}");
+}
+
+/// Moves a folder away just before the first repair, and puts a copy of it in its place, as the
+/// disk under it could have.
+struct LosesDiskBeforeRepair {
+    disk: PathBuf,
+    elsewhere: PathBuf,
+}
+
+impl Exec for LosesDiskBeforeRepair {
+    fn run(&self, _: Command, _: &mut dyn FnMut(&[u8]) -> ControlFlow<()>) -> io::Result<Ending> {
+        unreachable!("a repair runs no commands")
+    }
+
+    fn interruption(&self) -> Option<Interruption> {
+        if !self.elsewhere.exists() {
+            fs::rename(&self.disk, &self.elsewhere).unwrap();
+            tool("cp", &["-pR", self.elsewhere.to_str().unwrap()], &self.disk);
+        }
+        None
+    }
+}
+
+#[test]
+fn a_disk_lost_before_a_repair_is_repaired_once_it_is_back_and_no_other_is_touched() {
+    use Place::{Nowhere, WorkFolder};
+
+    for at in [[WorkFolder, WorkFolder], [Nowhere, WorkFolder]] {
+        let crashed = Crashed::leaving(Folder::new(), "photo.jpg", at);
+        let holiday = crashed.folder.path("Holiday");
+        let elsewhere = crashed.folder.path("Elsewhere");
+        let left = names(&holiday);
+        let exec = LosesDiskBeforeRepair {
+            disk: holiday.clone(),
+            elsewhere: elsewhere.clone(),
+        };
+
+        let mut repairs = Vec::new();
+        repair_left_in(&exec, &[&holiday], |repair| repairs.push(repair)).unwrap();
+
+        let slot = crashed.waiting[RESULT].parent().unwrap();
+        assert!(
+            matches!(repairs.as_slice(), [Repair::NotMade { kept, .. }] if kept == &[slot]),
+            "{repairs:?}"
+        );
+        let untouched = names(&holiday);
+        assert!(left.iter().all(|name| untouched.contains(name)));
+
+        fs::remove_dir_all(&holiday).unwrap();
+        fs::rename(&elsewhere, &holiday).unwrap();
+        let ended = crashed.next_run();
+        crashed.assert_only_survivor(RESULT, &format!("{at:?}: {ended:?}"));
     }
 }
 

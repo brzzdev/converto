@@ -14,6 +14,7 @@ use super::{
     Opened, PRIVATE_FOLDER, create_private_file, is_unsupported, remove_placeholder,
     write_folder_to_disk, write_to_disk,
 };
+use crate::known_folder::KnownFolder;
 use crate::scan::Stamp;
 
 const ASIDE_NAME: &str = "result.aside";
@@ -40,6 +41,7 @@ const READ_SIZE: usize = 64 * 1024;
 /// A folder in the work folder for one result, and for its original while the two change places.
 #[derive(Debug)]
 pub struct Slot {
+    folder: KnownFolder,
     path: PathBuf,
     result: PathBuf,
     /// The folder that the work folder is in, which records give paths from.
@@ -52,8 +54,7 @@ impl Slot {
         DirBuilder::new().mode(PRIVATE_FOLDER).create(&path)?;
         let slot = Self {
             result: path.join(result_name),
-            path,
-            root: root.to_owned(),
+            ..Self::at(root, path)
         };
         slot.create_result().inspect_err(|_| slot.clear())?;
         Ok(slot)
@@ -69,10 +70,16 @@ impl Slot {
 
     pub fn at(root: &Path, path: PathBuf) -> Self {
         Self {
+            folder: KnownFolder::new(&path),
             result: path.join(RESULT_NAME),
             path,
             root: root.to_owned(),
         }
+    }
+
+    /// Fails if the slot can't be reached any more, though what's in it may still be on its disk.
+    pub fn check_reachable(&self) -> io::Result<()> {
+        self.folder.check()
     }
 
     pub fn path(&self) -> &Path {
@@ -148,6 +155,9 @@ impl Slot {
     /// Deletes the slot and what converto put in it, other than an original. Anything else that's
     /// in the slot keeps it there.
     pub fn clear(&self) {
+        if !self.folder.is_there() {
+            return;
+        }
         for name in [
             PNG_NAME,
             RESULT_NAME,
