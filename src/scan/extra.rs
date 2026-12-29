@@ -40,7 +40,7 @@ pub fn after_end(contents: &[u8], is_thumbnail: impl Fn(usize) -> bool) -> Optio
 }
 
 /// Gives every value of an XMP property, whether it's stored as an attribute or an element.
-fn values<'a>(xmp: &'a str, name: &'a str) -> impl Iterator<Item = &'a str> {
+pub fn values<'a>(xmp: &'a str, name: &'a str) -> impl Iterator<Item = &'a str> {
     xmp.split(name).skip(1).filter_map(|rest| {
         if let Some(element) = rest.strip_prefix('>') {
             return element.split('<').next().map(str::trim);

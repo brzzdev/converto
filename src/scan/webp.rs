@@ -1,8 +1,8 @@
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
 use super::{
-    AnimatedWebp, Animation, Compression, Dimensions, Image, MetadataKind, Motion, Orientation,
-    exif, read_array,
+    AnimatedWebp, Animation, Compression, Dimensions, Extra, Image, MetadataKind, Motion,
+    Orientation, exif, read_array, xmp,
 };
 
 const LOSSLESS_SIGNATURE: u8 = 0x2F;
@@ -49,13 +49,25 @@ pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>>
         return Ok(None);
     };
 
-    let orientation = match find(b"EXIF") {
-        Some(chunk) => exif::orientation(without_prefix(&chunk.read(reader)?)),
-        None => Orientation::UPRIGHT,
-    };
+    let mut orientation = None;
+    if let Some(chunk) = find(b"EXIF") {
+        let contents = chunk.read(reader)?;
+        let tiff = without_prefix(&contents);
+        orientation = exif::has_orientation(tiff).then(|| exif::orientation(tiff));
+    }
+    let mut extra = None;
+    if orientation.is_none() {
+        for chunk in chunks.iter().filter(|chunk| chunk.kind == *b"XMP ") {
+            if xmp::orientation(&chunk.read(reader)?) != Some(Orientation::UPRIGHT) {
+                extra = Some(Extra::UnclearRotation);
+            }
+        }
+    }
+    let orientation = orientation.unwrap_or(Orientation::UPRIGHT);
     Ok(Some(Image::WebP {
         compression,
         dimensions: stored.displayed(orientation),
+        extra,
         motion,
         orientation,
     }))
@@ -137,13 +149,20 @@ pub fn read_metadata(reader: &mut (impl Read + Seek)) -> io::Result<Vec<(Metadat
 }
 
 pub fn reset_orientation(file: &mut (impl Read + Seek + Write)) -> io::Result<()> {
-    for chunk in read_chunks(file)? {
-        if chunk.kind != *b"EXIF" {
-            continue;
-        }
+    let mut is_in_exif = false;
+    let mut chunks = read_chunks(file)?;
+    chunks.retain(|chunk| [*b"EXIF", *b"XMP "].contains(&chunk.kind));
+    chunks.sort_by_key(|chunk| chunk.kind);
+    for chunk in chunks {
         let mut contents = chunk.read(file)?;
-        let tiff = contents.len() - without_prefix(&contents).len();
-        exif::reset_orientation(&mut contents[tiff..]);
+        if chunk.kind == *b"EXIF" {
+            let tiff = contents.len() - without_prefix(&contents).len();
+            let tiff = &mut contents[tiff..];
+            exif::reset_orientation(tiff);
+            is_in_exif |= exif::has_orientation(tiff);
+        } else if !is_in_exif {
+            xmp::reset_orientation(&mut contents);
+        }
         file.seek(SeekFrom::Start(chunk.start))?;
         file.write_all(&contents)?;
     }

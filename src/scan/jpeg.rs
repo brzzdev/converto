@@ -2,7 +2,7 @@ use std::io::{self, BufRead, ErrorKind, Read, Seek};
 
 use super::{
     Dimensions, Extra, Features, Image, Ink, JpegXmp, Orientation, describes_rgb, exif, extra,
-    iptc, mpf,
+    iptc, mpf, xmp,
 };
 
 mod damage;
@@ -207,11 +207,19 @@ fn read_segments_before_scan(reader: &mut (impl BufRead + Seek)) -> io::Result<O
     }
 
     let extra = extra.max(details.xmp_with_iptc().err());
-    let orientation = exif.map_or(Orientation::UPRIGHT, |mut exif| {
+    let orientation = exif.and_then(|mut exif| {
         // Only in a JPEG does macOS follow a rotation tag that's missing the padding at its end.
         exif.extend([0; 2]);
-        exif::orientation(&exif[exif::PREFIX.len()..])
+        let tiff = &exif[exif::PREFIX.len()..];
+        exif::has_orientation(tiff).then(|| exif::orientation(tiff))
     });
+    let mut in_xmp = details
+        .packets
+        .iter()
+        .map(|packet| xmp::orientation(packet));
+    let is_unclear = orientation.is_none() && in_xmp.any(|it| it != Some(Orientation::UPRIGHT));
+    let extra = extra.max(is_unclear.then_some(Extra::UnclearRotation));
+    let orientation = orientation.unwrap_or(Orientation::UPRIGHT);
     Ok(
         frame.map(|(stored, components, bits_per_channel)| Image::Jpeg {
             dimensions: stored.displayed(orientation),

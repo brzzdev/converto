@@ -3,8 +3,11 @@ use std::ops::Range;
 
 use roxmltree::{Document, Node};
 
+use super::{Orientation, extra};
+
 pub const EMPTY: &[u8] = b"<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\
     <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"/></x:xmpmeta>";
+const ORIENTATION: &str = ":Orientation";
 const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
 
 #[derive(Clone, Copy)]
@@ -140,6 +143,34 @@ impl<'a> Packet<'a> {
         [before, &rdf, &description, &end, after]
             .concat()
             .into_bytes()
+    }
+}
+
+/// Reads the rotation, which is upright if there's none. Gives nothing if it's unclear.
+pub fn orientation(xmp: &[u8]) -> Option<Orientation> {
+    let xmp = String::from_utf8_lossy(xmp).replace("</tiff:Orientation>", "");
+    let values: Vec<_> = extra::values(&xmp, ORIENTATION).collect();
+    if values.len() < xmp.matches(ORIENTATION).count() {
+        return None;
+    }
+    let mut found = values.into_iter().map(|value| {
+        let tag = value.parse().ok()?;
+        Some(Orientation::from_tag(tag).unwrap_or(Orientation::UPRIGHT))
+    });
+    let first = found.next().unwrap_or(Some(Orientation::UPRIGHT))?;
+    found.all(|next| next == Some(first)).then_some(first)
+}
+
+/// Changes every rotation to say that the picture is upright.
+pub fn reset_orientation(xmp: &mut [u8]) {
+    for end in ORIENTATION.len()..xmp.len() {
+        let (before, after) = xmp.split_at_mut(end);
+        if !before.ends_with(ORIENTATION.as_bytes()) {
+            continue;
+        }
+        if let [b'=', b'"' | b'\'', tag, b'"' | b'\'', ..] | [b'>', tag, b'<', ..] = after {
+            *tag = b'1';
+        }
     }
 }
 

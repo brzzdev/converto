@@ -243,6 +243,7 @@ pub enum Image {
     WebP {
         compression: Compression,
         dimensions: Dimensions,
+        extra: Option<Extra>,
         motion: Motion,
         orientation: Orientation,
     },
@@ -292,7 +293,11 @@ impl Image {
             | Self::Jpeg { features, .. }
             | Self::JpegXl { features, .. }
             | Self::Png { features, .. } => *features,
-            Self::Gif { .. } | Self::WebP { .. } => Features::PLAIN,
+            Self::WebP { extra, .. } => Features {
+                extra: *extra,
+                ..Features::PLAIN
+            },
+            Self::Gif { .. } => Features::PLAIN,
         }
     }
 
@@ -596,6 +601,8 @@ pub enum Extra {
     /// IPTC that can't be read, or can't be added to the XMP.
     IptcUnreadable,
     Picture,
+    /// XMP that some apps turn the picture by, in another way than the rest do.
+    UnclearRotation,
     Video,
 }
 
@@ -1000,15 +1007,11 @@ pub fn jxl_with_xmp(path: &Path, xmp: &[u8]) -> io::Result<Option<Vec<u8>>> {
 }
 
 pub fn png_exif(path: &Path) -> io::Result<Option<Vec<u8>>> {
-    png::read_exif(&mut BufReader::new(File::open(path)?))
+    png::read_details(&mut BufReader::new(File::open(path)?)).map(|details| details.exif)
 }
 
-/// Gives nothing for a PNG that has none in a text chunk, even if it has some elsewhere.
-pub fn png_exif_as_text(path: &Path) -> io::Result<Option<Vec<u8>>> {
-    png::read_exif_as_text(&mut BufReader::new(File::open(path)?))
-}
-
-/// Changes the rotation tag in a WebP, if there is one, to say that the picture is upright.
+/// Changes the rotation that apps follow in a WebP, if there is one, to say that the picture is
+/// upright.
 pub fn reset_webp_orientation(path: &Path) -> io::Result<()> {
     webp::reset_orientation(&mut File::options().read(true).write(true).open(path)?)
 }
