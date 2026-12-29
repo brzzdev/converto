@@ -7,8 +7,10 @@ use super::command::command;
 use super::page::Page;
 use super::{Choices, Flags};
 use crate::offer::{Choose, Offer};
-use crate::replace::{LeftBehind, Repair};
-use crate::report::{describe_found, describe_left_behind, describe_low_space, describe_repair};
+use crate::replace::{LeftBehind, Repair, WaitingRepair};
+use crate::report::{
+    describe_found, describe_left_behind, describe_low_space, describe_repair, download_command,
+};
 use crate::run::RunError;
 use crate::terminal::text::{Paint, Style};
 use crate::terminal::{Region, Size};
@@ -46,11 +48,11 @@ impl Choose for Conversation {
 
     fn show_repair(&mut self, repair: &Repair) {
         self.has_repairs = true;
-        self.add_about_repairs(&describe_repair(repair));
+        self.add_about_repairs(&describe_repair(repair), repair.waiting());
     }
 
     fn show_left_behind(&mut self, left: &LeftBehind) {
-        self.add_about_repairs(&describe_left_behind(left));
+        self.add_about_repairs(&describe_left_behind(left), left.waiting());
     }
 
     fn choose(&mut self, offer: &Offer) -> Result<Option<Choices>, RunError> {
@@ -132,11 +134,16 @@ impl Conversation {
         page.header(&in_home(target, self.home.as_deref()))
     }
 
-    fn add_about_repairs(&mut self, text: &str) {
+    fn add_about_repairs(&mut self, text: &str, waiting: Option<&WaitingRepair>) {
         let page = Page::new(Size::of(&self.screen), self.paint);
         let mark = self.paint.paint(Style::Yellow, "◇");
         self.repairs.extend(page.node(&mark, text, None));
         self.repairs.push(page.rail());
+        // On a line of its own, it can be copied whole.
+        if let Some(command) = waiting.and_then(download_command) {
+            let command = self.paint.paint(Style::Grey, &command);
+            self.repairs.extend([command, page.rail()]);
+        }
     }
 
     fn print_repairs(&mut self) {

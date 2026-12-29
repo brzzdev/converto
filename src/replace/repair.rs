@@ -1,21 +1,22 @@
 use std::ffi::OsStr;
 use std::fs;
-#[cfg(target_os = "macos")]
-use std::fs::File;
 use std::io::{self, ErrorKind};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
+use thiserror::Error;
+
 #[cfg(target_os = "macos")]
 use super::acl::Acl;
-use super::slot::{Record, Slot, aside, is_at, is_there};
+#[cfg(target_os = "macos")]
+use super::slot::open_on_disk;
+use super::slot::{Record, Slot, aside, check_on_disk, file_to_download, is_at, is_there};
 use super::{
     LOCK_NAME, Opened, Placement, WORK_FOLDER_NAME, WorkFolder, WorkFolderError, check_writable,
     damaged_result, delete_original, is_empty_file, remove_placeholder, rename_without_overwriting,
     write_folder_above_to_disk, write_folder_to_disk,
 };
 use crate::exec::Exec;
-use crate::scan::is_only_in_cloud;
 
 /// What the Trash may have that an original still needs.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -71,13 +72,105 @@ pub enum Repair {
         original: PathBuf,
         result: PathBuf,
     },
+    /// Everything stays where it is.
+    Waiting(WaitingRepair),
+}
+
+/// A repair that can't be made until the user has done something.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WaitingRepair {
+    pub in_trash: InTrash,
+    /// Where the original and its result belong. Nothing if there's no telling which original it was.
+    pub places: Option<[PathBuf; 2]>,
+    /// The folder that the original is in, or in a subfolder of.
+    pub root: PathBuf,
+    pub waits_for: WaitsFor,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum WaitsFor {
+    /// Files that are only in the cloud, and would have to be read.
+    Download(Vec<PathBuf>),
+    /// A file that's in the way.
+    Move(PathBuf),
+}
+
+impl WaitingRepair {
+    /// Finds whether the user can do something about what a repair stopped at.
+    fn of(error: &io::Error, slot: &Slot, record: Option<&Record>) -> Option<Self> {
+        let waits_for = if let Some(file) = file_to_download(error) {
+            WaitsFor::Download(files_to_download(file, slot, record))
+        } else {
+            WaitsFor::Move(file_in_the_way(error)?.to_owned())
+        };
+        // No disk that can list a file twice has files that are only in the cloud.
+        let may_be_listed_twice = || matches!(waits_for, WaitsFor::Move(_));
+        Some(Self {
+            in_trash: in_trash(slot, record, may_be_listed_twice),
+            places: record.map(|record| [record.original.clone(), record.destination.clone()]),
+            root: slot.root().to_owned(),
+            waits_for,
+        })
+    }
+
+    /// Finds whether a work folder can't be used because its lock has to be downloaded first.
+    fn of_lock(root: &Path, error: &WorkFolderError) -> Option<Self> {
+        let WorkFolderError::Unusable { source, .. } = error else {
+            return None;
+        };
+        let lock = file_to_download(source)?;
+        Some(Self {
+            in_trash: InTrash::OnlyGoodCopy,
+            places: None,
+            root: root.to_owned(),
+            waits_for: WaitsFor::Download(vec![lock.to_owned()]),
+        })
+    }
+
+    /// Whether it may need a file to stay as it is until it's made.
+    #[must_use]
+    pub fn may_need(&self, file: &Path) -> bool {
+        match &self.places {
+            Some(places) => places.iter().any(|place| place == file),
+            None => file.starts_with(&self.root),
+        }
+    }
+
+    #[must_use]
+    pub fn original(&self) -> Option<&Path> {
+        self.places.as_ref().map(|[original, _]| original.as_path())
+    }
+}
+
+/// Finds everything to download at once, with the file that a repair stopped at.
+fn files_to_download(stopped_at: &Path, slot: &Slot, record: Option<&Record>) -> Vec<PathBuf> {
+    let in_place = record.into_iter().flat_map(|record| {
+        [
+            (record.original_stamp, &record.original),
+            (record.result_stamp, &record.destination),
+        ]
+    });
+    let in_place = in_place.filter(|(stamp, place)| matches!(is_at(*stamp, place), Ok(true)));
+    let mut files: Vec<_> = slot
+        .files()
+        .into_iter()
+        .chain(in_place.map(|(_, place)| place.clone()))
+        .filter(|file| check_on_disk(file).is_err_and(|error| file_to_download(&error).is_some()))
+        .collect();
+    if !files.iter().any(|file| file == stopped_at) {
+        files.push(stopped_at.to_owned());
+    }
+    files
 }
 
 impl Repair {
     /// Whether nothing is left of it for a later run.
     #[must_use]
     pub const fn is_made(&self) -> bool {
-        !matches!(self, Self::ListedTwice { .. } | Self::NotMade { .. })
+        !matches!(
+            self,
+            Self::ListedTwice { .. } | Self::NotMade { .. } | Self::Waiting(_)
+        )
     }
 
     #[must_use]
@@ -90,6 +183,15 @@ impl Repair {
             | Self::OriginalPutBack { .. }
             | Self::ResultDiscarded { .. }
             | Self::ResultPutInPlace { .. } => InTrash::Nothing,
+            Self::Waiting(waiting) => waiting.in_trash,
+        }
+    }
+
+    #[must_use]
+    pub const fn waiting(&self) -> Option<&WaitingRepair> {
+        match self {
+            Self::Waiting(waiting) => Some(waiting),
+            _ => None,
         }
     }
 
@@ -105,6 +207,7 @@ impl Repair {
             | Self::ResultDiscarded { original }
             | Self::ResultPutInPlace { original, .. } => Some(original),
             Self::NotMade { original, .. } => original.as_deref(),
+            Self::Waiting(waiting) => waiting.original(),
         }
     }
 }
@@ -119,16 +222,26 @@ pub enum LeftBehind {
     },
     /// A work folder that a run couldn't use, so that nothing in it could be repaired.
     UnusableWorkFolder(PathBuf),
+    Waiting(WaitingRepair),
     /// Anything else in a work folder.
     WorkFolder(PathBuf),
 }
 
 impl LeftBehind {
     #[must_use]
+    pub const fn waiting(&self) -> Option<&WaitingRepair> {
+        match self {
+            Self::Waiting(waiting) => Some(waiting),
+            _ => None,
+        }
+    }
+
+    #[must_use]
     pub fn original(&self) -> Option<&Path> {
         match self {
             Self::Original { path, .. } => Some(path),
             Self::UnusableWorkFolder(_) | Self::WorkFolder(_) => None,
+            Self::Waiting(waiting) => waiting.original(),
         }
     }
 }
@@ -172,13 +285,17 @@ pub fn repair_left_in(
         match opened {
             Ok(work_folder) => left.push(work_folder),
             Err(error @ WorkFolderError::InUse(_)) => return Err(error),
-            Err(error) => unusable.push((path, error)),
+            Err(error) => unusable.push((folder, path, error)),
         }
     }
 
-    for (path, error) in unusable {
+    for (folder, path, error) in unusable {
         // An empty one has nothing to repair.
         if entries(&path).is_ok_and(|entries| entries.is_empty()) {
+            continue;
+        }
+        if let Some(waiting) = WaitingRepair::of_lock(folder, &error) {
+            on_repair(Repair::Waiting(waiting));
             continue;
         }
         on_repair(Repair::NotMade {
@@ -204,15 +321,20 @@ pub fn find_left_in(folders: &[&Path]) -> Result<Vec<LeftBehind>, WorkFolderErro
         if matches!(has_work_folder(folder), Ok(false)) {
             continue;
         }
-        let is_usable = match WorkFolder::check_existing(folder) {
+        let checked = match WorkFolder::check_existing(folder) {
             Err(error @ WorkFolderError::InUse(_)) => return Err(error),
-            checked => checked.is_ok(),
+            checked => checked,
         };
         let path = folder.join(WORK_FOLDER_NAME);
         let entries = match entries(&path) {
-            Ok(entries) if is_usable || entries.is_empty() => entries,
+            Ok(entries) if checked.is_ok() || entries.is_empty() => entries,
             _ => {
-                left.push(LeftBehind::UnusableWorkFolder(path));
+                let waiting = checked
+                    .err()
+                    .and_then(|error| WaitingRepair::of_lock(folder, &error));
+                left.push(
+                    waiting.map_or(LeftBehind::UnusableWorkFolder(path), LeftBehind::Waiting),
+                );
                 continue;
             }
         };
@@ -223,15 +345,25 @@ pub fn find_left_in(folders: &[&Path]) -> Result<Vec<LeftBehind>, WorkFolderErro
                 continue;
             }
             let slot = Slot::at(folder, entry);
-            if !slot.has_record_on_disk() {
-                has_others = true;
+            let (record, foreseen) = match slot.read_record() {
+                Ok(Some(record)) => {
+                    let foreseen = foresee(&slot, &record);
+                    (Some(record), foreseen)
+                }
+                Ok(None) => (None, Err(unfamiliar_contents())),
+                Err(error) => (None, Err(error)),
+            };
+            let stopped_at = foreseen.as_ref().err();
+            let waiting =
+                stopped_at.and_then(|error| WaitingRepair::of(error, &slot, record.as_ref()));
+            if let Some(waiting) = waiting {
+                left.push(LeftBehind::Waiting(waiting));
                 continue;
             }
-            let Ok(Some(record)) = slot.read_record() else {
+            let Some(record) = record else {
                 has_others = true;
                 continue;
             };
-            let foreseen = foresee(&slot, &record);
             if matches!(foreseen, Ok(false)) {
                 continue;
             }
@@ -340,7 +472,10 @@ fn is_slot(entry: &Path) -> io::Result<bool> {
 
 /// Repairs one slot. Gives nothing if its run had only the slot itself left to clear.
 fn repair(slot: &Slot, work_folder: &Path) -> Option<Repair> {
-    let not_made = |record: Option<Record>, reason| {
+    let not_made = |record: Option<Record>, reason: io::Error| {
+        if let Some(waiting) = WaitingRepair::of(&reason, slot, record.as_ref()) {
+            return Some(Repair::Waiting(waiting));
+        }
         let is_left = |path: &Path| !matches!(is_there(path), Ok(false));
         let mut kept: Vec<_> = [slot.original(), slot.result().to_owned()]
             .into_iter()
@@ -407,6 +542,24 @@ fn repair(slot: &Slot, work_folder: &Path) -> Option<Repair> {
         }
         Err(error) => not_made(Some(record), error),
     }
+}
+
+#[derive(Debug, Error)]
+#[error("{} is in the way", .0.display())]
+struct InTheWay(PathBuf);
+
+/// The file that has to be moved first, if that's why a repair failed.
+fn file_in_the_way(error: &io::Error) -> Option<&Path> {
+    let InTheWay(file) = error.get_ref()?.downcast_ref()?;
+    Some(file)
+}
+
+/// Names the place that a file couldn't be moved to, if that failed because it's taken.
+fn name_if_taken(place: &Path, error: io::Error) -> io::Error {
+    if error.kind() == ErrorKind::AlreadyExists {
+        return io::Error::other(InTheWay(place.to_owned()));
+    }
+    error
 }
 
 /// A record doesn't say how its original was to give up its place, so any that's missing may be there.
@@ -526,7 +679,9 @@ fn put_right(slot: &Slot, record: &Record) -> io::Result<Option<Repair>> {
         return Err(damaged_result());
     }
     let placement = Placement::recorded(record, slot, slot.result())?;
-    placement.put()?;
+    placement
+        .put()
+        .map_err(|error| name_if_taken(&record.destination, error.into()))?;
     placement.settle(None)?;
     Ok(Some(Repair::ResultPutInPlace {
         original: record.original.clone(),
@@ -541,26 +696,18 @@ fn foresee(slot: &Slot, record: &Record) -> io::Result<bool> {
     let Record {
         destination,
         original,
-        original_stamp,
         result_stamp,
         ..
     } = record;
-    let has_whole_original = |path: &Path| {
-        Ok::<_, io::Error>(
-            is_at(*original_stamp, path)?
-                && (is_only_in_cloud(path)? || record.has_original_at(path)?),
-        )
-    };
-    let has_whole_result = |path: &Path| {
-        Ok::<_, io::Error>(
-            is_at(*result_stamp, path)?
-                && (is_only_in_cloud(path)? || record.has_result_at(path)?),
-        )
-    };
     let can_go_to = |place: &Path| {
         let folder = place.parent();
-        matches!(is_there(place), Ok(false))
-            && folder.is_some_and(|folder| check_writable(folder).is_ok())
+        if folder.is_none_or(|folder| check_writable(folder).is_err()) {
+            return Ok(false);
+        }
+        match is_there(place) {
+            Ok(true) if !is_empty_file(place) => Err(io::Error::other(InTheWay(place.to_owned()))),
+            is_taken => Ok(matches!(is_taken, Ok(false))),
+        }
     };
 
     if listed_twice(slot, record)?.is_some() {
@@ -577,17 +724,17 @@ fn foresee(slot: &Slot, record: &Record) -> io::Result<bool> {
     let has_original = slot.has_original()? && !is_empty_file(&waiting);
     let has_aside = slot.has_aside()? && !is_empty_file(&aside);
     let has_result = slot.has_result()? && !is_empty_file(slot.result());
-    let is_result_aside = !has_result && has_whole_result(&aside)?;
+    let is_result_aside = !has_result && record.has_result_at(&aside)?;
     let result = if is_result_aside {
         &aside
     } else {
         slot.result()
     };
     if !has_original && !has_result && !is_result_aside {
-        if !has_aside && has_whole_result(destination)? {
-            return has_whole_original(original);
+        if !has_aside && record.has_result_at(destination)? {
+            return Ok(matches!(record.has_original_at(original), Ok(true)));
         }
-        if !has_aside && has_whole_original(original)? {
+        if !has_aside && record.has_original_at(original)? {
             return Ok(false);
         }
         return Err(unfamiliar_contents());
@@ -600,20 +747,24 @@ fn foresee(slot: &Slot, record: &Record) -> io::Result<bool> {
         return Err(unfamiliar_contents());
     }
 
-    let is_result_unedited = !has_result || is_at(*result_stamp, result)?;
-    let can_place_result = matches!(has_whole_result(result), Ok(true)) && can_go_to(destination);
+    let is_result_unedited = || Ok::<_, io::Error>(!has_result || is_unedited(record, result)?);
     let is_possible = if !has_original {
-        if has_whole_original(original)? {
-            is_result_unedited
+        if record.has_original_at(original)? {
+            is_result_unedited()?
         } else {
-            !is_there(original)? && can_place_result
+            !is_there(original)? && record.has_result_at(result)? && can_go_to(destination)?
         }
-    } else if !has_whole_original(&waiting)? {
+    } else if !record.has_original_at(&waiting)? {
         false
     } else if is_at(*result_stamp, destination)? {
-        !has_result && !has_aside && has_whole_result(destination)?
+        record.has_result_at(destination)? && !has_result && !has_aside
     } else {
-        can_place_result || (can_go_to(original) && is_result_unedited)
+        let has_whole_result = match record.has_result_at(result) {
+            Err(error) if file_to_download(&error).is_some() => return Err(error),
+            found => matches!(found, Ok(true)),
+        };
+        (has_whole_result && matches!(can_go_to(destination), Ok(true)))
+            || (is_result_unedited()? && can_go_to(original)?)
     };
     if is_possible {
         Ok(true)
@@ -625,20 +776,29 @@ fn foresee(slot: &Slot, record: &Record) -> io::Result<bool> {
 /// Fails if another program has edited a result that's about to be deleted, which it can do through a
 /// file that it opened while the result was in place.
 fn check_result_unedited(slot: &Slot, record: &Record) -> io::Result<()> {
-    if slot.has_result()? && !is_at(record.result_stamp, slot.result())? {
+    if slot.has_result()? && !is_unedited(record, slot.result())? {
         return Err(io::Error::other("its result was edited"));
     }
     Ok(())
 }
 
+/// Goes by a result's size and date, which are too little to delete one that's only in the cloud.
+fn is_unedited(record: &Record, result: &Path) -> io::Result<bool> {
+    if !is_at(record.result_stamp, result)? {
+        return Ok(false);
+    }
+    check_on_disk(result)?;
+    Ok(true)
+}
+
 fn finish_or_put_back(slot: &Slot, record: &Record) -> io::Result<Repair> {
     let waiting = slot.original();
-    let original = Opened::new(&waiting)?;
     let changed = || io::Error::other("the original is damaged, or has changed");
     if !record.has_original_at(&waiting)? {
         slot.check_reachable()?;
         return Err(changed());
     }
+    let original = Opened::new(&waiting)?;
     let already_put = if is_at(record.result_stamp, &record.destination)? {
         let placement = Placement::recorded(record, slot, &record.destination)?;
         if !placement.is_put()? {
@@ -654,15 +814,28 @@ fn finish_or_put_back(slot: &Slot, record: &Record) -> io::Result<Repair> {
     } else {
         None
     };
-    if put_result_in_place(slot, record, already_put, &original).is_ok() {
+    let placed = put_result_in_place(slot, record, already_put, &original);
+    let Err(not_placed) = placed else {
         delete_original(original, &waiting)?;
         return Ok(Repair::OriginalDeleted {
             original: record.original.clone(),
             result: record.destination.clone(),
         });
+    };
+    let put_back = rename_without_overwriting(&waiting, &record.original)
+        .and_then(|()| write_folder_above_to_disk(&record.original));
+    // The result may still take the place that its original couldn't, once it's been downloaded.
+    if file_to_download(&not_placed).is_some() {
+        return Err(not_placed);
     }
-    rename_without_overwriting(&waiting, &record.original)?;
-    write_folder_above_to_disk(&record.original)?;
+    if let Err(error) = put_back {
+        // A result with its original's name may be what's there.
+        if matches!(is_at(record.result_stamp, &record.original), Ok(true)) {
+            return Err(not_placed);
+        }
+        check_result_unedited(slot, record)?;
+        return Err(name_if_taken(&record.original, error));
+    }
     if !record.has_original_at(&record.original)? {
         return Err(changed());
     }
@@ -693,6 +866,201 @@ fn put_result_in_place<'a>(
         placement
     };
     #[cfg(target_os = "macos")]
-    placement.write_acl(Acl::read(&File::open(&waiting)?)?.as_ref())?;
+    placement.write_acl(Acl::read(&open_on_disk(&waiting)?)?.as_ref())?;
     Ok(placement.settle(Some((original, &waiting, record.original_checksum)))?)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::Permissions;
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::super::slot::checksum;
+    use super::*;
+    use crate::exec::Installed;
+    use crate::scan::Stamp;
+
+    /// Marks a file as only in the cloud, and makes any attempt to open it fail.
+    fn evict(file: &Path) {
+        fs::set_permissions(file, Permissions::from_mode(0o1000)).unwrap();
+    }
+
+    fn download(file: &Path) {
+        fs::set_permissions(file, Permissions::from_mode(0o600)).unwrap();
+    }
+
+    fn names(folder: &Path) -> Vec<PathBuf> {
+        let mut names = Vec::new();
+        for entry in fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                names.extend(self::names(&path));
+            } else {
+                names.push(path);
+            }
+        }
+        names.sort();
+        names
+    }
+
+    fn next_run(folder: &Path) -> Vec<Repair> {
+        let mut repairs = Vec::new();
+        repair_left_in(&Installed::default(), &[folder], |repair| {
+            repairs.push(repair);
+        })
+        .unwrap();
+        repairs
+    }
+
+    const ASIDE: &str = ".converto/1-0/result.aside";
+    const LOCK: &str = ".converto/lock";
+    const ORIGINAL: &str = ".converto/1-0/original";
+    const PHOTO: &str = "photo.jpg";
+    const RECORD: &str = ".converto/1-0/record";
+    const RESULT: &str = ".converto/1-0/result";
+    const RESULT_IN_PLACE: &str = "photo.jxl";
+
+    #[test]
+    fn a_repair_waits_for_files_that_are_only_in_the_cloud_and_opens_none() {
+        // Where a crash left the original and its result, which files are only in the cloud, and
+        // what is left once they're here.
+        for (original, result, in_cloud, repaired) in [
+            (Some(PHOTO), RESULT, &[PHOTO][..], PHOTO),
+            (Some(PHOTO), RESULT, &[RESULT], PHOTO),
+            (Some(PHOTO), RESULT, &[RESULT, PHOTO], PHOTO),
+            (Some(ORIGINAL), RESULT, &[ORIGINAL], RESULT_IN_PLACE),
+            (Some(ORIGINAL), RESULT, &[LOCK], RESULT_IN_PLACE),
+            (Some(ORIGINAL), RESULT, &[RECORD], RESULT_IN_PLACE),
+            (
+                Some(ORIGINAL),
+                RESULT,
+                &[RECORD, ORIGINAL, RESULT],
+                RESULT_IN_PLACE,
+            ),
+            (
+                Some(ORIGINAL),
+                RESULT_IN_PLACE,
+                &[ORIGINAL],
+                RESULT_IN_PLACE,
+            ),
+            (
+                Some(ORIGINAL),
+                RESULT_IN_PLACE,
+                &[RESULT_IN_PLACE],
+                RESULT_IN_PLACE,
+            ),
+            (None, ASIDE, &[ASIDE], RESULT_IN_PLACE),
+            (None, RESULT, &[RESULT], RESULT_IN_PLACE),
+            (None, RESULT_IN_PLACE, &[RESULT_IN_PLACE], RESULT_IN_PLACE),
+        ] {
+            let case = format!("{original:?} {result} {in_cloud:?}");
+            let folder = tempfile::tempdir().unwrap();
+            let root = fs::canonicalize(folder.path()).unwrap();
+            leave(&root, original, result);
+            if in_cloud == [LOCK] {
+                fs::write(root.join(LOCK), "").unwrap();
+            }
+            let in_cloud: Vec<_> = in_cloud.iter().map(|name| root.join(name)).collect();
+            for file in &in_cloud {
+                evict(file);
+            }
+            let before = names(&root);
+
+            let waiting = foresee_and_wait(&root, &case);
+            assert_eq!(
+                waiting.waits_for,
+                WaitsFor::Download(in_cloud.clone()),
+                "{case}"
+            );
+            assert_eq!(names(&root), before, "{case}");
+
+            for file in &in_cloud {
+                download(file);
+            }
+            let repairs = next_run(&root);
+            assert!(repairs.iter().all(Repair::is_made), "{case}: {repairs:?}");
+            assert_eq!(names(&root), [root.join(repaired)], "{case}");
+        }
+    }
+
+    #[test]
+    fn an_original_goes_back_if_it_can_while_its_result_waits_to_be_downloaded() {
+        for (newer, left_while_waiting, repaired) in [
+            (None, [RESULT, PHOTO], (PHOTO, "the original")),
+            // The original can't go back, but its result can still take its own place.
+            (
+                Some("a newer photo"),
+                [ORIGINAL, RESULT],
+                (RESULT_IN_PLACE, "the result"),
+            ),
+        ] {
+            let folder = tempfile::tempdir().unwrap();
+            let root = fs::canonicalize(folder.path()).unwrap();
+            let [result, photo] = [RESULT, PHOTO].map(|name| root.join(name));
+            leave(&root, Some(ORIGINAL), RESULT);
+            if let Some(newer) = newer {
+                fs::write(&photo, newer).unwrap();
+            }
+            evict(&result);
+
+            let waiting = foresee_and_wait(&root, "");
+            assert_eq!(
+                waiting.waits_for,
+                WaitsFor::Download(vec![result.clone()]),
+                "{newer:?}"
+            );
+            let left = names(&root);
+            let is_left = |name| left.contains(&root.join(name));
+            assert!(left_while_waiting.into_iter().all(is_left), "{left:?}");
+
+            download(&result);
+            let repairs = next_run(&root);
+            assert!(repairs.iter().all(Repair::is_made), "{repairs:?}");
+            let (name, contents) = repaired;
+            assert_eq!(fs::read(root.join(name)).unwrap(), contents.as_bytes());
+            if let Some(newer) = newer {
+                assert_eq!(fs::read(&photo).unwrap(), newer.as_bytes());
+            }
+            assert!(!root.join(WORK_FOLDER_NAME).exists(), "{newer:?}");
+        }
+    }
+
+    /// Gives what a repair waits for, once a preview has said the same.
+    fn foresee_and_wait(root: &Path, case: &str) -> WaitingRepair {
+        let foreseen = find_left_in(&[root]).unwrap();
+        let repairs = next_run(root);
+        let [LeftBehind::Waiting(foreseen)] = &foreseen[..] else {
+            panic!("{case}: {foreseen:?}");
+        };
+        let [Repair::Waiting(waiting)] = &repairs[..] else {
+            panic!("{case}: {repairs:?}");
+        };
+        assert_eq!(foreseen, waiting, "{case}");
+        waiting.clone()
+    }
+
+    /// Leaves an original and its result where a crash could have, with a record of both.
+    fn leave(root: &Path, original: Option<&str>, result: &str) {
+        let slot = root.join(WORK_FOLDER_NAME).join("1-0");
+        fs::create_dir_all(&slot).unwrap();
+        let slot = Slot::at(root, slot);
+        let [photo, converted] = ["photo.jpg", "photo.jxl"].map(|name| root.join(name));
+        fs::write(&photo, "the original").unwrap();
+        fs::write(&converted, "the result").unwrap();
+        let stamp = |path: &Path| Stamp::of(&fs::metadata(path).unwrap()).unwrap();
+        let record = Record {
+            destination: converted.clone(),
+            original: photo.clone(),
+            original_checksum: checksum(&photo).unwrap(),
+            original_stamp: stamp(&photo),
+            result_checksum: checksum(&converted).unwrap(),
+            result_stamp: stamp(&converted),
+        };
+        slot.write_record(&record).unwrap();
+        fs::rename(converted, root.join(result)).unwrap();
+        match original {
+            Some(place) => fs::rename(photo, root.join(place)).unwrap(),
+            None => fs::remove_file(photo).unwrap(),
+        }
+    }
 }

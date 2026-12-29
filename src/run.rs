@@ -13,8 +13,8 @@ use crate::measure::Estimator;
 use crate::offer::{Choose, Found, LowSpace, Offer, Purpose, Tally};
 use crate::plan::{Destination, EarlierFile, Plan, SkipReason, Taken};
 use crate::replace::{
-    Claim, Removal, Repair, ReplaceError, Trash, WorkFolder, WorkFolderError, check_replaceable,
-    check_results_can_go_in, has_work_folder, repair_left_in,
+    Claim, Removal, Repair, ReplaceError, Trash, WaitingRepair, WorkFolder, WorkFolderError,
+    check_replaceable, check_results_can_go_in, has_work_folder, repair_left_in,
 };
 use crate::report;
 use crate::scan::{
@@ -179,7 +179,9 @@ pub fn run(
     if may_need_repairs(&target_folder) || may_need_repairs(&results) {
         choose.show_repairing();
     }
+    let mut waiting_repairs = Vec::new();
     let repaired = repair_and_find(exec, target, home, &known_folder, &results, |repair| {
+        waiting_repairs.extend(repair.waiting().cloned());
         choose.show_repair(&repair);
         send(Event::Repaired(repair));
     });
@@ -192,6 +194,7 @@ pub fn run(
         purpose: Purpose::Convert,
         removing,
         results,
+        waiting_repairs,
     };
     let on_found = |found, low_space: Option<LowSpace>| {
         send(Event::Found(found));
@@ -379,6 +382,7 @@ struct Setting<'a> {
     removing: Option<Result<Originals, WorkFolderError>>,
     /// Where the results go if originals are kept.
     results: PathBuf,
+    waiting_repairs: Vec<WaitingRepair>,
 }
 
 /// Everything that's settled before a run changes any file.
@@ -409,6 +413,7 @@ fn prepare<'a, E: Exec>(
         purpose,
         removing,
         results,
+        waiting_repairs,
     } = setting;
     let exec = tools.exec;
     let flags = choose.flags();
@@ -425,7 +430,7 @@ fn prepare<'a, E: Exec>(
         is_for_one_file: scanned_folder.is_none(),
         results,
     };
-    let planner = Planner::new(tools, &files, cores());
+    let planner = Planner::new(tools, &files, cores()).around(&waiting_repairs);
     let ways = Ways {
         keeping: check_keeping(flags.originals, &files, &places, home),
         removing,

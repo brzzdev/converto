@@ -1,12 +1,13 @@
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, DirBuilder, File};
-use std::io::{self, ErrorKind};
+use std::fs::{self, DirBuilder, File, Metadata};
+use std::io::{self, ErrorKind, Read};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rustix::fs::{CWD, RenameFlags, renameat_with};
+use thiserror::Error;
 
 #[cfg(target_os = "macos")]
 use super::acl::Acl;
@@ -86,6 +87,21 @@ impl Slot {
         &self.path
     }
 
+    /// The folder that its record gives paths from.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn record(&self) -> PathBuf {
+        self.path.join(RECORD_NAME)
+    }
+
+    /// The files that a repair goes by, whether or not they're there.
+    pub fn files(&self) -> [PathBuf; 4] {
+        let result = self.result.clone();
+        [self.record(), self.original(), aside(&result), result]
+    }
+
     /// Where an original waits to be deleted.
     pub fn original(&self) -> PathBuf {
         self.path.join(ORIGINAL_NAME)
@@ -157,27 +173,31 @@ impl Slot {
         Ok(())
     }
 
-    /// Whether there's a record that can be read without downloading it.
-    pub fn has_record_on_disk(&self) -> bool {
-        let record = self.path.join(RECORD_NAME);
-        fs::symlink_metadata(&record).is_ok_and(|metadata| metadata.is_file())
-            && matches!(is_only_in_cloud(&record), Ok(false))
-    }
-
     /// Gives nothing if neither the original nor the result had moved yet.
     pub fn read_record(&self) -> io::Result<Option<Record>> {
-        let bytes = match fs::read(self.path.join(RECORD_NAME)) {
+        let unreadable = || io::Error::other("its record can't be read");
+        let path = self.record();
+        let opened = fs::symlink_metadata(&path).and_then(|metadata| {
+            if metadata.is_file() {
+                open_on_disk(&path)
+            } else {
+                Err(unreadable())
+            }
+        });
+        let mut record = match opened {
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 if self.folder.has(RECORD_NAME)? {
                     return Err(error);
                 }
                 return Ok(None);
             }
-            other => other?,
+            opened => opened?,
         };
+        let mut bytes = Vec::new();
+        record.read_to_end(&mut bytes)?;
         Record::decode(&bytes, &self.root)
             .map(Some)
-            .ok_or_else(|| io::Error::other("its record can't be read"))
+            .ok_or_else(unreadable)
     }
 
     /// Deletes the slot and what converto put in it, other than an original. Anything else that's
@@ -295,6 +315,34 @@ pub fn aside(result: &Path) -> PathBuf {
     result.with_file_name(ASIDE_NAME)
 }
 
+#[derive(Debug, Error)]
+#[error("{} is only in the cloud, so it has to be downloaded first", .0.display())]
+struct OnlyInCloud(PathBuf);
+
+/// The file that has to be downloaded first, if that's why something failed.
+pub fn file_to_download(error: &io::Error) -> Option<&Path> {
+    let OnlyInCloud(file) = error.get_ref()?.downcast_ref()?;
+    Some(file)
+}
+
+/// Fails if opening a file would download it.
+pub fn check_on_disk(path: &Path) -> io::Result<()> {
+    refuse_only_in_cloud(&fs::metadata(path)?, path)
+}
+
+fn refuse_only_in_cloud(metadata: &Metadata, path: &Path) -> io::Result<()> {
+    if is_only_in_cloud(metadata) {
+        return Err(io::Error::other(OnlyInCloud(path.to_owned())));
+    }
+    Ok(())
+}
+
+/// Opens a file to read, unless that would download it.
+pub fn open_on_disk(path: &Path) -> io::Result<File> {
+    check_on_disk(path)?;
+    File::open(path)
+}
+
 /// A power cut can leave a file with the right size and date but without its contents.
 fn has_whole(stamp: Stamp, expected: u64, path: &Path) -> io::Result<bool> {
     if !is_at(stamp, path)? {
@@ -308,7 +356,7 @@ fn has_whole(stamp: Stamp, expected: u64, path: &Path) -> io::Result<bool> {
 /// Finds the FNV-1a checksum of a file, which stays the same from one version of converto to the
 /// next.
 pub fn checksum(path: &Path) -> io::Result<u64> {
-    Ok(Contents::read(&File::open(path)?)?.checksum)
+    Ok(Contents::read(&open_on_disk(path)?, path)?.checksum)
 }
 
 /// What a file had in it for as long as it took to read.
@@ -320,9 +368,11 @@ pub struct Contents {
 
 impl Contents {
     /// Reads a file again if it changes meanwhile, which can be only in its attributes, such as when
-    /// a program that syncs it adds one. Fails if it keeps changing.
-    pub fn read(file: &File) -> io::Result<Self> {
+    /// a program that syncs it adds one. Fails if it keeps changing, or if reading it would
+    /// download it, whatever was true when it was opened.
+    pub fn read(file: &File, path: &Path) -> io::Result<Self> {
         for _ in 0..READS {
+            refuse_only_in_cloud(&file.metadata()?, path)?;
             let state = State::of(file)?;
             let checksum = checksum_once(file)?;
             if State::of(file)? == state {

@@ -166,7 +166,7 @@ impl Unread {
     }
 
     fn of(metadata: &Metadata) -> Option<Self> {
-        if system::is_only_in_cloud(metadata) {
+        if is_only_in_cloud(metadata) {
             Some(Self::OnlyInCloud)
         } else if metadata.nlink() > 1 {
             Some(Self::SeveralHardLinks)
@@ -176,9 +176,13 @@ impl Unread {
     }
 }
 
-/// Whether reading a file would download it.
-pub fn is_only_in_cloud(path: &Path) -> io::Result<bool> {
-    Ok(system::is_only_in_cloud(&fs::metadata(path)?))
+/// Whether reading a file would download it. No test can make a file like that, so unit tests give
+/// an ordinary one the sticky bit instead.
+#[must_use]
+pub fn is_only_in_cloud(metadata: &Metadata) -> bool {
+    const STICKY: u32 = 0o1000;
+
+    system::is_only_in_cloud(metadata) || cfg!(test) && metadata.mode() & STICKY != 0
 }
 
 /// A video container, known from the start of its file. The tracks in it aren't known yet.

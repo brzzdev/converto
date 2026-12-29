@@ -3,11 +3,11 @@ use std::path::Path;
 use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
-use crate::cli::Choices;
+use crate::cli::{Choices, quoted};
 use crate::convert::{Failure, Outcome};
 use crate::exec::Interruption;
 use crate::offer::{Found, LowSpace, Tally};
-use crate::replace::{InTrash, LeftBehind, Repair};
+use crate::replace::{InTrash, LeftBehind, Repair, WaitingRepair, WaitsFor};
 use crate::run::{Event, FoundFolder};
 use crate::scan::Kind;
 use crate::terminal::Clock;
@@ -81,7 +81,7 @@ pub fn summarise(
                     InTrash::OnlyGoodCopy => trash_risk.may_have_only_copy = true,
                     InTrash::SameFile => trash_risk.may_share_original = true,
                 }
-                notice(&describe_repair(&repair));
+                notice(&on_one_line(describe_repair(&repair), repair.waiting()));
             }
             Event::Found(found) => notice(&format!("{}.", describe_found(&found))),
             Event::SpaceIsLow(low) => notice(&describe_low_space(&low)),
@@ -153,7 +153,7 @@ const fn before_emptying_trash(in_trash: InTrash) -> &'static str {
     }
 }
 
-/// Says what a run would repair first.
+/// Says what a run would repair first. What [`download_command`] gives belongs after it.
 #[must_use]
 pub fn describe_left_behind(left: &LeftBehind) -> String {
     printable(&match left {
@@ -177,6 +177,7 @@ pub fn describe_left_behind(left: &LeftBehind) -> String {
             "An earlier run left something in {}, and a real run couldn't repair that.",
             work_folder.display()
         ),
+        LeftBehind::Waiting(waiting) => describe_waiting(waiting),
         LeftBehind::WorkFolder(work_folder) => format!(
             "An earlier run left something in {}. A real run would clear what it can of that \
              before anything else.",
@@ -259,7 +260,75 @@ pub fn describe_repair(repair: &Repair) -> String {
             original.display(),
             file_name(result)
         ),
+        Repair::Waiting(waiting) => describe_waiting(waiting),
     }
+}
+
+/// Writes a command that downloads the files a repair waits for, from whatever service has them.
+/// Gives nothing if it waits for something else.
+#[must_use]
+pub fn download_command(waiting: &WaitingRepair) -> Option<String> {
+    let WaitsFor::Download(files) = &waiting.waits_for else {
+        return None;
+    };
+    let files: Vec<_> = files.iter().map(|file| quoted(file.as_os_str())).collect();
+    Some(format!("cat {} > /dev/null", files.join(" ")))
+}
+
+fn on_one_line(text: String, waiting: Option<&WaitingRepair>) -> String {
+    match waiting.and_then(download_command) {
+        Some(command) => format!("{text} {command}"),
+        None => text,
+    }
+}
+
+fn describe_waiting(waiting: &WaitingRepair) -> String {
+    let problem = waiting.original().map_or_else(
+        || "An earlier run left something that".to_owned(),
+        |original| {
+            format!(
+                "An earlier run ended while replacing {}, which",
+                original.display()
+            )
+        },
+    );
+    let (reason, then_downloads) = match &waiting.waits_for {
+        WaitsFor::Download(files) => {
+            let (are, them) = match files.len() {
+                1 => ("is", "it"),
+                _ => ("are", "them"),
+            };
+            let files = files.iter().map(|file| file.display().to_string());
+            let files = files.collect::<Vec<_>>().join(" and ");
+            // Only its record says which files in place it needs.
+            let then_more = if waiting.places.is_none() {
+                " There may be more to download after that."
+            } else {
+                ""
+            };
+            let reason = format!(
+                "{files} {are} only in the cloud. Download {them}, then run converto \
+                 again.{then_more}"
+            );
+            (reason, format!(" This downloads {them}:"))
+        }
+        WaitsFor::Move(file) => {
+            let reason = format!(
+                "a file that converto doesn't recognise is now at {}. Move or rename that file, \
+                 but keep it, then run converto again.",
+                file.display()
+            );
+            (reason, String::new())
+        }
+    };
+    let and_trash = match waiting.in_trash {
+        InTrash::Nothing => "",
+        InTrash::OnlyGoodCopy | InTrash::SameFile => ", and don't empty the Trash",
+    };
+    format!(
+        "{problem} can't be repaired yet, because {reason} Until then, leave the work folder as it \
+         is{and_trash}.{then_downloads}"
+    )
 }
 
 fn file_name(path: &Path) -> String {

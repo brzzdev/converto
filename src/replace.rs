@@ -16,7 +16,7 @@ use thiserror::Error;
 
 use crate::check::Checked;
 use crate::known_folder::{Identity, KnownFolder};
-use crate::scan::{Stamp, Unread};
+use crate::scan::{Stamp, Unread, is_only_in_cloud};
 #[cfg(target_os = "macos")]
 use acl::Acl;
 
@@ -24,9 +24,12 @@ mod repair;
 mod slot;
 mod trash;
 
-pub use repair::{InTrash, LeftBehind, Repair, find_left_in, has_work_folder, repair_left_in};
+pub use repair::{
+    InTrash, LeftBehind, Repair, WaitingRepair, WaitsFor, find_left_in, has_work_folder,
+    repair_left_in,
+};
 pub use slot::checksum;
-use slot::{Contents, READS, Record, Slot, is_there, kept_changing};
+use slot::{Contents, READS, Record, Slot, check_on_disk, is_there, kept_changing, open_on_disk};
 pub use trash::{FindTrash, SystemTrash, Trash};
 
 const LOCK_ATTEMPTS: u32 = 100;
@@ -345,6 +348,18 @@ pub enum Displaced {
         result: PathBuf,
         result_error: io::Error,
     },
+    /// The original is in its place, but checking that it's whole would download it.
+    #[error(
+        "the result couldn't be put in place ({result_error}). The original is in its place, but \
+         it's only in the cloud, where converto can't check it, so the result was kept. Download \
+         {}, then run converto again. The result is {}",
+        original.display(), result.display()
+    )]
+    OnlyInCloud {
+        original: PathBuf,
+        result: PathBuf,
+        result_error: io::Error,
+    },
     /// The original is in its place. Another program had opened the result while that was in place
     /// too, and saved to it since.
     #[error(
@@ -412,10 +427,12 @@ pub fn replace(
         Err(result_error)
             if opened.is_known_at(original) && !opened.is_known_whole(original_checksum) =>
         {
-            return Err(ReplaceError::Displaced(Displaced::Edited {
-                result: file.path().to_owned(),
+            let result = file.path().to_owned();
+            return Err(ReplaceError::Displaced(kept_beside(
+                &opened,
+                result,
                 result_error,
-            }));
+            )));
         }
         Err(error) if opened.is_known_at(original) => {
             file.is_needed = false;
@@ -525,14 +542,16 @@ fn put_back(
     let was_put_back = removal.put_back(&moved, original);
     let flushed = write_folder_above_to_disk(original);
     if was_put_back.is_ok() && opened.is_known_whole(original_checksum) {
+        let is_in_work_folder = result != placement.destination;
         let is_edited = !matches!(placement.opened.is_edited(), Ok(false));
-        if result != placement.destination && is_edited {
+        if is_in_work_folder && is_edited {
             return ReplaceError::Displaced(Displaced::ResultEdited {
                 result,
                 result_error,
             });
         }
-        file.is_needed = flushed.is_err();
+        let is_on_disk = matches!(placement.opened.is_only_in_cloud(), Ok(false));
+        file.is_needed = flushed.is_err() || (is_in_work_folder && !is_on_disk);
         return ReplaceError::ResultNotMoved(result_error);
     }
     if let Err(source) = folder.check() {
@@ -557,10 +576,22 @@ fn put_back(
             trashed: moved,
         });
     }
-    ReplaceError::Displaced(Displaced::Edited {
+    ReplaceError::Displaced(kept_beside(opened, result, result_error))
+}
+
+/// Says why a result was kept beside an original that's in its place but not known to be whole.
+fn kept_beside(original: &Opened, result: PathBuf, result_error: io::Error) -> Displaced {
+    if matches!(original.is_only_in_cloud(), Ok(true)) {
+        return Displaced::OnlyInCloud {
+            original: original.path().to_owned(),
+            result,
+            result_error,
+        };
+    }
+    Displaced::Edited {
         result,
         result_error,
-    })
+    }
 }
 
 /// A file that's followed wherever it moves, because it's kept open.
@@ -573,7 +604,7 @@ pub struct Opened {
 
 impl Opened {
     pub fn new(path: &Path) -> io::Result<Self> {
-        let file = File::open(path)?;
+        let file = open_on_disk(path)?;
         Ok(Self {
             stamp: Stamp::of(&file.metadata()?)?,
             file,
@@ -600,7 +631,11 @@ impl Opened {
 
     /// Finds the checksum of its contents, wherever it is now.
     pub fn checksum(&self) -> io::Result<u64> {
-        Ok(Contents::read(&self.file)?.checksum)
+        Ok(self.read()?.checksum)
+    }
+
+    fn read(&self) -> io::Result<Contents> {
+        Contents::read(&self.file, &self.path)
     }
 
     fn is_unchanged_at(&self, path: &Path) -> io::Result<bool> {
@@ -670,6 +705,10 @@ impl Opened {
         Ok(OsString::from_vec(path.into_bytes()).into())
     }
 
+    fn is_only_in_cloud(&self) -> io::Result<bool> {
+        Ok(is_only_in_cloud(&self.file.metadata()?))
+    }
+
     fn is_edited(&self) -> io::Result<bool> {
         Ok(Stamp::of(&self.file.metadata()?)? != self.stamp)
     }
@@ -708,7 +747,7 @@ fn refuse_taken(destination: &Path, original: &Path) -> io::Result<()> {
 
 /// Waits until a file's contents would survive a power cut.
 pub fn write_to_disk(file: &Path) -> io::Result<()> {
-    flush(&File::open(file)?)
+    flush(&open_on_disk(file)?)
 }
 
 /// Waits until the names in a folder would survive a power cut.
@@ -796,7 +835,7 @@ impl<'a> Placement<'a> {
         refuse_taken(destination, original)?;
         let placement = Self {
             #[cfg(target_os = "macos")]
-            acl: Acl::read(&File::open(original)?)?,
+            acl: Acl::read(&open_on_disk(original)?)?,
             checksum: checked.result_checksum(),
             destination,
             opened: Opened::new(checked.result())?,
@@ -887,12 +926,12 @@ impl<'a> Placement<'a> {
     /// Checks one copy again if it may have changed while the other was read.
     fn check_both(&self, original: Option<(&Opened, &Path, u64)>) -> io::Result<()> {
         for _ in 0..READS {
-            let result = Contents::read(&self.opened.file)?;
+            let result = self.opened.read()?;
             if result.checksum != self.checksum || !self.opened.is_unchanged_at(self.destination)? {
                 return Err(damaged_result());
             }
             if let Some((opened, path, checksum)) = original {
-                let contents = Contents::read(&opened.file)?;
+                let contents = opened.read()?;
                 if contents.checksum != checksum || !opened.seems_unchanged_at(path)? {
                     return Err(io::Error::other("the original changed at the last moment"));
                 }
@@ -972,7 +1011,8 @@ fn rename_and_check(
 
 /// Copies the group, permissions, dates, and extended attributes, with the creation date on macOS.
 pub fn copy_attributes(original: &Path, result: &Path) -> io::Result<()> {
-    let original = File::open(original)?;
+    let original = open_on_disk(original)?;
+    check_on_disk(result)?;
     let result = File::options().write(true).open(result)?;
     let metadata = original.metadata()?;
 
@@ -1110,6 +1150,7 @@ fn lock(parent: &Path, work_folder: &Path) -> Result<File, WorkFolderError> {
 
 fn open_lock(work_folder: &Path) -> io::Result<File> {
     let path = work_folder.join(LOCK_NAME);
+    check_on_disk(&path)?;
     // NFS shares a lock only through a file that's open for reading, and holds one alone only
     // through one that's open for writing.
     File::options().read(true).write(true).open(path)
@@ -1274,6 +1315,127 @@ fn copy_extended_attributes(original: &File, result: &File) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::check::{Candidate, Efficiency, Facts};
+    use crate::scan::Dimensions;
+
+    /// Has each original go to the cloud just as it would be moved.
+    struct EvictsOriginal;
+
+    impl Trash for EvictsOriginal {
+        fn is_available(&self, _: &Path) -> bool {
+            true
+        }
+
+        fn put(&self, original: &Opened) -> io::Result<PathBuf> {
+            evict(original.path())?;
+            original.check_movable()?;
+            unreachable!("a file that's only in the cloud isn't movable");
+        }
+    }
+
+    /// Has a result go to the cloud, and its name taken, once its original has moved.
+    struct EvictsResult {
+        destination: PathBuf,
+        result: PathBuf,
+        trashed: PathBuf,
+    }
+
+    impl Trash for EvictsResult {
+        fn is_available(&self, _: &Path) -> bool {
+            true
+        }
+
+        fn put(&self, original: &Opened) -> io::Result<PathBuf> {
+            fs::rename(original.path(), &self.trashed)?;
+            evict(&self.result)?;
+            fs::write(&self.destination, "someone else's")?;
+            Ok(self.trashed.clone())
+        }
+    }
+
+    fn evict(path: &Path) -> io::Result<()> {
+        fs::set_permissions(path, Permissions::from_mode(0o1000))
+    }
+
+    /// Replaces a photo with `photo.jxl` beside it, given what makes a Trash for the result's path.
+    fn replace_photo<T: Trash>(
+        photo: &Path,
+        trash: impl FnOnce(&Path) -> T,
+    ) -> Result<(), ReplaceError> {
+        let root = photo.parent().unwrap();
+        fs::write(photo, "the original").unwrap();
+        let opened = Opened::new(photo).unwrap();
+        let original_checksum = opened.checksum().unwrap();
+        let work_folder = WorkFolder::open(root, root).unwrap();
+        let unfinished = work_folder.create_unfinished().unwrap();
+        fs::write(unfinished.path(), "the result").unwrap();
+        let size = Dimensions {
+            height: 1,
+            width: 1,
+        };
+        let facts = Facts {
+            animations: None,
+            attributes_copied: Ok(()),
+            encoding_failure: None,
+            original_dimensions: size,
+            original_is_complete: true,
+            original_is_unchanged: true,
+            result_checksum: checksum(unfinished.path()).unwrap(),
+            result_dimensions: Ok(Some(size)),
+        };
+        let candidate = Candidate::new(unfinished.path(), 10, 100, Efficiency::Ordinary);
+        let trash = trash(unfinished.path());
+
+        replace(
+            &Removal::Trash(&trash),
+            &candidate.unwrap().check(facts).unwrap(),
+            unfinished,
+            opened,
+            original_checksum,
+            &photo.with_extension("jxl"),
+        )
+    }
+
+    #[test]
+    fn a_result_is_kept_if_its_original_goes_to_the_cloud_at_the_last_moment() {
+        let folder = tempfile::tempdir().unwrap();
+        let photo = fs::canonicalize(folder.path()).unwrap().join("photo.jpg");
+
+        let replaced = replace_photo(&photo, |_| EvictsOriginal);
+
+        let Err(ReplaceError::Displaced(Displaced::OnlyInCloud {
+            original, result, ..
+        })) = replaced
+        else {
+            panic!("{replaced:?}");
+        };
+        assert_eq!(original, photo);
+        assert_eq!(fs::read(result).unwrap(), b"the result");
+    }
+
+    #[test]
+    fn a_result_that_goes_to_the_cloud_before_it_is_put_in_place_is_kept_with_its_record() {
+        let folder = tempfile::tempdir().unwrap();
+        let photo = fs::canonicalize(folder.path()).unwrap().join("photo.jpg");
+        let mut waiting = PathBuf::new();
+
+        let replaced = replace_photo(&photo, |result| {
+            result.clone_into(&mut waiting);
+            EvictsResult {
+                destination: photo.with_extension("jxl"),
+                result: result.to_owned(),
+                trashed: folder.path().join("trashed.jpg"),
+            }
+        });
+
+        assert!(
+            matches!(replaced, Err(ReplaceError::ResultNotMoved(_))),
+            "{replaced:?}"
+        );
+        assert_eq!(fs::read(&photo).unwrap(), b"the original");
+        assert!(waiting.exists());
+        assert!(waiting.with_file_name("record").exists());
+    }
 
     #[test]
     fn a_file_is_kept_if_the_disk_reports_a_failure_after_moving_it() {

@@ -102,6 +102,8 @@ pub fn preview<'a, E: Exec>(
     let target_file = target_file(target, &target_folder);
     let mut originals = left_behind.iter().filter_map(LeftBehind::original);
     let is_target_reported = originals.any(|original| Some(original) == target_file.as_deref());
+    let waiting = left_behind.iter().filter_map(LeftBehind::waiting);
+    let waiting_repairs = waiting.cloned().collect();
     for left in left_behind {
         choose.show_left_behind(&left);
         on_notice(Notice::LeftBehind(left));
@@ -117,6 +119,7 @@ pub fn preview<'a, E: Exec>(
         purpose: Purpose::Preview,
         removing,
         results,
+        waiting_repairs,
     };
     let on_found = |found, low_space: Option<LowSpace>| {
         on_notice(Notice::Found(found));
