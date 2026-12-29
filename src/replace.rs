@@ -1383,6 +1383,7 @@ mod tests {
             animations: None,
             attributes_copied: Ok(()),
             encoding_failure: None,
+            has_added_xmp: true,
             original_dimensions: size,
             original_is_complete: true,
             original_is_unchanged: true,
