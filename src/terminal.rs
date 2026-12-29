@@ -91,6 +91,9 @@ impl Region {
     }
 
     pub fn erase(&mut self, terminal: &mut impl Write, size: Size) -> io::Result<()> {
+        if self.widths.is_empty() {
+            return Ok(());
+        }
         self.write(terminal, &[], size)
     }
 

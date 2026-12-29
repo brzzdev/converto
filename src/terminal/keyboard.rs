@@ -67,13 +67,15 @@ impl Keyboard {
         tcgetattr(&self.input).is_err() || write(io::stderr(), &[]) == Err(Errno::IO)
     }
 
-    /// Forgets what was typed so far, which can't have been meant for a question that isn't there
-    /// yet.
-    pub fn forget_typed(&mut self) {
+    /// Gets ready for a new question. Forgets what was typed so far, which can't have been meant for
+    /// it.
+    pub fn listen(&mut self) -> io::Result<()> {
         self.pending.clear();
-        if self.is_in_front() {
+        if self.is_in_front() && !self.is_closed() {
+            self.change_modes()?;
             let _ = tcflush(&self.input, QueueSelector::IFlush);
         }
+        Ok(())
     }
 
     pub fn read(&mut self) -> io::Result<Press> {

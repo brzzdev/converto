@@ -166,9 +166,10 @@ pub fn next(topic: Topic, so_far: Flags, offer: &Offer) -> Result<Next, RunError
         // Reading the videos can find that there's nothing to convert after all.
         Topic::Mode | Topic::Originals if !converts_something(so_far, offer) => Ok(Next::LeaveOut),
         Topic::Images => {
-            // Done first, so that no missing tool or long wait comes after the image question.
+            let images = images(so_far, offer)?;
+            // Done now, so that no missing tool or long wait comes after the image question.
             videos(so_far, offer)?;
-            images(so_far, offer)
+            Ok(images)
         }
         Topic::Kinds => Ok(kinds(so_far, offer)),
         Topic::Mode => Ok(mode(so_far)),
@@ -253,7 +254,7 @@ fn images(so_far: Flags, offer: &Offer) -> Result<Next, RunError> {
 }
 
 fn videos(so_far: Flags, offer: &Offer) -> Result<Next, RunError> {
-    if offer.found.videos.files == 0 || !so_far.include(Kind::Video) {
+    if !may_have_videos(so_far, offer) {
         return Ok(Next::LeaveOut);
     }
     let formats = so_far
@@ -286,7 +287,12 @@ fn videos(so_far: Flags, offer: &Offer) -> Result<Next, RunError> {
 
 /// Whether finding out about a topic takes as long as reading every video.
 pub fn reads_videos(topic: Topic, so_far: Flags, offer: &Offer) -> bool {
-    topic == Topic::Images && so_far.include(Kind::Video) && offer.found.videos.files > 0
+    topic == Topic::Images && may_have_videos(so_far, offer)
+}
+
+/// Whether there are videos to read, though it may be that none can be converted.
+fn may_have_videos(so_far: Flags, offer: &Offer) -> bool {
+    so_far.include(Kind::Video) && offer.found.videos.files > 0
 }
 
 /// Whether the choices so far convert anything, whatever comes after them.
@@ -294,10 +300,10 @@ fn converts_something(so_far: Flags, offer: &Offer) -> bool {
     let image_format = so_far.images.filter(|_| so_far.include(Kind::Image));
     let has_images = image_format.is_some_and(|format| (offer.count_images)(format).files > 0);
     let has_videos = || {
-        let format = so_far.videos.filter(|_| so_far.include(Kind::Video));
+        let format = so_far.videos;
         format.is_some_and(|format| (offer.read_videos)(&[format]).files > 0)
     };
-    has_images || (offer.found.videos.files > 0 && has_videos())
+    has_images || (may_have_videos(so_far, offer) && has_videos())
 }
 
 /// The formats that the installed tools can write, and why the others are left out.
@@ -576,7 +582,11 @@ mod tests {
             ..offer
         };
         assert!(matches!(images(NONE, &none), Err(RunError::Tool(_))));
-        let error = next(Topic::Images, NONE, &none).unwrap_err();
+        let only_videos = Flags {
+            only: Some(Only::Videos),
+            ..NONE
+        };
+        let error = next(Topic::Images, only_videos, &none).unwrap_err();
         assert!(error.to_string().contains("--only images"), "{error}");
         let only_images = Flags {
             only: Some(Only::Images),

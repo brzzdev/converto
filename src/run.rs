@@ -134,6 +134,7 @@ pub fn run(
         return Ok(());
     };
     let location = target.location(known_folder);
+    choose.show_searching();
     let scanned = unless_lost(&location, target.scan(flags.subfolders))?;
     let (files, folder) = match scanned {
         Scanned::File(file) => (vec![file], None),
@@ -166,7 +167,6 @@ pub fn run(
     };
     exec.set_mode(choices.mode);
     let destination = places.destination(choices.originals);
-    check_results(choices.originals)?;
     let removal = removal(choices.originals, trash);
     let mut found = folder.map_or_else(Vec::new, |folder| {
         describe_folder(folder, choices, &places.results)
@@ -181,6 +181,7 @@ pub fn run(
         found.into_iter().for_each(send);
         return Ok(());
     }
+    check_results(choices.originals)?;
 
     exec.begin_changes();
     if exec.interruption().is_some() {

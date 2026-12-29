@@ -15,6 +15,9 @@ pub trait Choose {
     /// Called before anything else, if an earlier run left something. Checking it can take a while.
     fn show_repairing(&mut self) {}
 
+    /// Called before looking for files, which can take a while too.
+    fn show_searching(&mut self) {}
+
     /// Called as each repair is made.
     fn show_repair(&mut self, _: &Repair) {}
 
@@ -40,6 +43,10 @@ impl<T: Choose + ?Sized> Choose for Box<T> {
 
     fn show_repairing(&mut self) {
         (**self).show_repairing();
+    }
+
+    fn show_searching(&mut self) {
+        (**self).show_searching();
     }
 
     fn show_repair(&mut self, repair: &Repair) {

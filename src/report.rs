@@ -291,11 +291,11 @@ impl<'a> FolderSummary<'a> {
             )?,
         }
         if self.lost_hidden_data > 0 {
-            let videos = videos(self.lost_hidden_data);
+            let videos = files(self.lost_hidden_data, "video");
             writeln!(output, "{videos} lost {HIDDEN_DATA}.")?;
         }
         if self.became_mkv > 0 {
-            let videos = videos(self.became_mkv);
+            let videos = files(self.became_mkv, "video");
             writeln!(output, "{videos} became {MKV}.")?;
         }
         write!(
@@ -340,13 +340,6 @@ fn running_again(interruption: Option<Interruption>, target: &str) -> String {
         Some(Interruption::CtrlC) | None => return again,
     };
     format!("Stopped early, because {cause}. {again}")
-}
-
-fn videos(count: usize) -> String {
-    match count {
-        1 => "1 video".to_owned(),
-        _ => format!("{count} videos"),
-    }
 }
 
 fn emptying_frees(trashed_size: u64, trash_need: TrashNeed) -> String {

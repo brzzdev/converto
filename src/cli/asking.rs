@@ -154,7 +154,7 @@ impl<'a> Asking<'a> {
             .position(|choice| choice.answer == chosen_before)
             .unwrap_or(0);
         let mut drawn = None;
-        keyboard.forget_typed();
+        keyboard.listen().map_err(RunError::Terminal)?;
         loop {
             let size = Size::of(&self.screen);
             let view = Some((highlighted, size, pauses()));

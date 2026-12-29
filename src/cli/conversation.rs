@@ -10,8 +10,8 @@ use crate::offer::{Choose, Offer};
 use crate::replace::Repair;
 use crate::report::{describe_found, describe_low_space, describe_repair};
 use crate::run::RunError;
-use crate::terminal::Size;
 use crate::terminal::text::{Paint, Style};
+use crate::terminal::{Region, Size};
 
 /// Asks for whatever the flags leave open, one question at a time down the left of the terminal.
 pub struct Conversation {
@@ -22,6 +22,8 @@ pub struct Conversation {
     paint: Paint,
     screen: Stderr,
     target: PathBuf,
+    /// Says what takes a while, until something else is printed.
+    waiting: Region,
 }
 
 impl Choose for Conversation {
@@ -30,10 +32,11 @@ impl Choose for Conversation {
     }
 
     fn show_repairing(&mut self) {
-        let page = self.start();
-        let mut lines = page.wait("Checking what an earlier run left unfinished");
-        lines.push(page.rail());
-        self.print(&lines);
+        self.wait("Checking what an earlier run left unfinished");
+    }
+
+    fn show_searching(&mut self) {
+        self.wait("Looking for images and videos");
     }
 
     fn show_repair(&mut self, repair: &Repair) {
@@ -94,6 +97,7 @@ impl Conversation {
             paint,
             screen: io::stderr(),
             target,
+            waiting: Region::default(),
         }
     }
 
@@ -102,19 +106,46 @@ impl Conversation {
         let page = Page::new(Size::of(&self.screen), self.paint);
         if !self.has_started {
             self.has_started = true;
-            // A target that a crash displaced is shown as it was given.
-            let target = fs::canonicalize(&self.target);
-            let target = target.as_ref().unwrap_or(&self.target);
-            let lines = page.header(&in_home(target, self.home.as_deref()));
-            self.print(&lines);
+            self.print(&self.header(page));
         }
         page
     }
 
+    fn header(&self, page: Page) -> Vec<String> {
+        // A target that a crash displaced is shown as it was given.
+        let target = fs::canonicalize(&self.target);
+        let target = target.as_ref().unwrap_or(&self.target);
+        page.header(&in_home(target, self.home.as_deref()))
+    }
+
+    fn wait(&mut self, text: &str) {
+        let size = Size::of(&self.screen);
+        let page = Page::new(size, self.paint);
+        let mut lines = if self.has_started {
+            Vec::new()
+        } else {
+            self.header(page)
+        };
+        lines.extend(page.wait(text));
+        let _ = self.waiting.draw(&mut self.screen, &lines, size);
+    }
+
+    fn stop_waiting(&mut self) {
+        let size = Size::of(&self.screen);
+        let _ = self.waiting.erase(&mut self.screen, size);
+    }
+
     fn print(&mut self, lines: &[String]) {
+        self.stop_waiting();
         let text: String = lines.iter().flat_map(|line| [line, "\n"]).collect();
         // If the terminal is gone, reading a key says so.
         let _ = self.screen.write_all(text.as_bytes());
+    }
+}
+
+impl Drop for Conversation {
+    fn drop(&mut self) {
+        self.stop_waiting();
     }
 }
 
