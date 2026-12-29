@@ -248,7 +248,8 @@ fn a_failed_file_or_an_unreadable_folder_does_not_stop_the_run() {
     let notices = text(&output.stderr);
     assert!(notices.contains("broken.jpg failed: "), "{notices}");
     assert!(notices.contains("locked.png failed: "), "{notices}");
-    assert_eq!(notices.lines().count(), 2, "{notices}");
+    assert!(notices.starts_with("Found 2 images ("), "{notices}");
+    assert_eq!(notices.lines().count(), 3, "{notices}");
     assert!(summary.contains("The folder private couldn't be read"));
     assert_eq!(tree(&folder.path("Holiday (converted)")), ["beach.jxl"]);
 }

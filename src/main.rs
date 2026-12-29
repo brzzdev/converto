@@ -15,7 +15,7 @@ use converto::report::{Canvas, Totals, conclude, describe_notice, list, summaris
 use converto::run::{RunError, preview, run};
 use converto::scan::ScanError;
 use converto::terminal::text::{Paint, printable};
-use converto::terminal::{Region, Size, can_draw_on, release_on_panic, say};
+use converto::terminal::{ImpatientStderr, Region, Size, can_draw_on, release_on_panic, say};
 use converto::tools::ToolError;
 
 const NEEDS_FIXING: u8 = 1;
@@ -40,7 +40,12 @@ fn main() -> ExitCode {
         (Box::new(conversation), Box::new(io::sink()))
     } else {
         let choices = cli.choices().unwrap_or_else(|error| error.exit());
-        (Box::new(choices), Box::new(io::stderr()))
+        let notices: Box<dyn Write + Send> = if can_draw {
+            Box::new(ImpatientStderr)
+        } else {
+            Box::new(io::stderr())
+        };
+        (Box::new(choices), notices)
     };
 
     let commands = Arc::new(Installed::default());

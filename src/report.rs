@@ -24,7 +24,6 @@ pub use listing::{conclude, describe_notice, list};
 const HIDDEN_DATA: &str = "a hidden data track, such as motion data";
 const LOST_AT_THE_END: &str = "Its disk may have been disconnected just after that. Once it's back, check that nothing is missing.";
 const MKV: &str = "MKV, which QuickTime can't open";
-pub const REPAIRING: &str = "Checking what an earlier run left unfinished";
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Totals {
@@ -50,7 +49,7 @@ pub fn summarise(
     let mut trash_need = TrashNeed::NotNeeded;
     let mut notice = |text: &str| {
         // Losing it is better than losing the summary.
-        let _ = writeln!(notices, "{text}");
+        let _ = notices.write_all(format!("{text}\n").as_bytes());
     };
     while let Some(event) = match &mut drawing {
         Some(drawing) => drawing.wait_for_event(events),
@@ -84,7 +83,6 @@ pub fn summarise(
                 notice(&describe_repair(&repair));
             }
             Event::Found(found) => notice(&format!("{}.", describe_found(&found))),
-            Event::Repairing => notice(&format!("{REPAIRING}.")),
             Event::SpaceIsLow(low) => notice(&describe_low_space(&low)),
         }
     }

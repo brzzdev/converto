@@ -16,7 +16,9 @@ use crate::scan::Kind;
 use crate::terminal::text::{Paint, Style, fit, width, wrap};
 use crate::terminal::{LONGEST_WAIT, Region, Size, pauses};
 
+const BETWEEN_FLUSHES: Duration = Duration::from_millis(100);
 const BETWEEN_FRAMES: Duration = Duration::from_millis(100);
+const MOST_FLUSHES: usize = 10;
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 const RAIL: &str = "│";
@@ -101,14 +103,20 @@ impl Painter {
             let _ = self.cleared.recv();
             return;
         }
-        let wait = || self.cleared.recv_timeout(LONGEST_WAIT);
-        if wait() == Err(RecvTimeoutError::Timeout) {
-            self.is_given_up_on.store(true, Ordering::SeqCst);
-            // Makes room for the rest of a frame, or whatever comes next would be in its colours.
+        let is_stuck = |wait| self.cleared.recv_timeout(wait) == Err(RecvTimeoutError::Timeout);
+        if !is_stuck(LONGEST_WAIT) {
+            return;
+        }
+        self.is_given_up_on.store(true, Ordering::SeqCst);
+        // Makes room for the rest of a frame, or whatever comes next would be in its colours. Each
+        // flush may make room for only part of it.
+        for _ in 0..MOST_FLUSHES {
             if canvas.is_ours() {
                 let _ = tcflush(&canvas.terminal, QueueSelector::OFlush);
             }
-            let _ = wait();
+            if !is_stuck(BETWEEN_FLUSHES) {
+                return;
+            }
         }
     }
 }

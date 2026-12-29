@@ -21,15 +21,31 @@ pub fn can_draw_on(stream: &impl IsTerminal, term: Option<&OsStr>) -> bool {
     stream.is_terminal() && term.is_none_or(|term| term != "dumb")
 }
 
-/// Writes a line to standard error, but gives up on a terminal that has stopped taking any.
+/// Standard error, but gives up on a terminal that has stopped taking any output. What it was given
+/// still shows if the terminal takes it before converto ends.
+#[derive(Debug)]
+pub struct ImpatientStderr;
+
+impl Write for ImpatientStderr {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let length = bytes.len();
+        let bytes = bytes.to_owned();
+        let (written, is_written) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = io::stderr().write_all(&bytes);
+            let _ = written.send(());
+        });
+        let _ = is_written.recv_timeout(LONGEST_WAIT);
+        Ok(length)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 pub fn say(line: &str) {
-    let line = format!("{line}\n");
-    let (written, is_written) = mpsc::channel();
-    thread::spawn(move || {
-        let _ = io::stderr().write_all(line.as_bytes());
-        let _ = written.send(());
-    });
-    let _ = is_written.recv_timeout(LONGEST_WAIT);
+    let _ = ImpatientStderr.write_all(format!("{line}\n").as_bytes());
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

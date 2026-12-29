@@ -60,10 +60,8 @@ pub enum Event {
         path: PathBuf,
         stage: Stage,
     },
-    /// Sent as each repair is made.
+    /// Sent before anything else, as each repair is made.
     Repaired(Repair),
-    /// Sent before anything else, if an earlier run left anything.
-    Repairing,
     /// Sent just after what was found.
     SpaceIsLow(LowSpace),
     /// Sent for each file in a batch once there's room for it, or never will be. A file that was
@@ -168,7 +166,6 @@ pub fn run(
     let removing = find_removing(flags.originals, has_trash, &target_folder)?;
     if may_need_repairs(&target_folder) || may_need_repairs(&results) {
         choose.show_repairing();
-        send(Event::Repairing);
     }
     let repaired = repair_and_find(exec, target, home, &known_folder, &results, |repair| {
         choose.show_repair(&repair);

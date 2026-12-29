@@ -3,7 +3,7 @@ use std::fs::{self, File};
 use std::mem::MaybeUninit;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{self, Child, Command, ExitStatus};
+use std::process::{self, Child, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -97,6 +97,7 @@ impl Run {
             .env("TERM", "xterm")
             // A process whose whole group is orphaned, as it may be in CI, can't be paused.
             .process_group(0)
+            .stdin(Stdio::null())
             .stderr(progress)
             .stdout(output);
         // A shell script that starts the tests with `&` makes them ignore Ctrl+C.
