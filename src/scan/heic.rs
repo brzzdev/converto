@@ -271,7 +271,11 @@ impl<'a> Meta<'a> {
 
         let has_another_picture = self.items.iter().any(|(number, item)| {
             // `heif-dec` takes a tile that isn't hidden for a picture of its own.
-            let is_shown_tile = !item.is_hidden && picture[1..].contains(number);
+            let is_shown_tile = !item.is_hidden
+                && self
+                    .references
+                    .iter()
+                    .any(|reference| reference.kind == *b"dimg" && reference.to.contains(number));
             !item.is_metadata() && (is_shown_tile || !known.contains(number))
         });
         let extra = extra.max(has_another_picture.then_some(Extra::Picture));
