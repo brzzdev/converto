@@ -49,20 +49,17 @@ pub struct TrashRisk {
 }
 
 impl TrashRisk {
-    /// Says what to do before emptying the Trash, if anything.
-    const fn precaution(self) -> Option<&'static str> {
+    /// Says what to do before emptying the Trash, if that's more than to check the results.
+    fn precaution(self, results: &str) -> Option<String> {
+        const COPY: &str = "copy any originals that are back in their places to another folder";
+        const TAKE_OUT: &str =
+            "take out any originals of the files that failed or couldn't be repaired";
+
         match (self.may_have_only_copy, self.may_share_original) {
             (false, false) => None,
-            (true, false) => {
-                Some("take out any originals of the files that failed or couldn't be repaired")
-            }
-            (false, true) => {
-                Some("copy any originals that are back in their places to another folder")
-            }
-            (true, true) => Some(
-                "copy any originals that are back in their places to another folder, and take out any originals of the \
-                 files that failed or couldn't be repaired",
-            ),
+            (true, false) => Some(format!("check the {results}, and {TAKE_OUT}")),
+            (false, true) => Some(format!("check the {results}, and {COPY}")),
+            (true, true) => Some(format!("check the {results}, {COPY}, and {TAKE_OUT}")),
         }
     }
 }
@@ -435,7 +432,10 @@ impl Converted {
             (OriginalPlace::Kept, 1) => "It takes",
             (OriginalPlace::Kept, _) => "They take",
         };
-        format!("{subject} up {result_size}, in “{}”.", file_name(results))
+        format!(
+            "{subject} up {result_size}, in “{}”, which holds only converted files.",
+            file_name(results)
+        )
     }
 
     /// Says what became of the space that the originals took up.
@@ -449,6 +449,7 @@ impl Converted {
             (OriginalPlace::Kept, _) => "The originals were kept, so nothing is freed yet.",
             (OriginalPlace::Trash, _) => {
                 let size = bytes(self.original_size);
+                let results = one_or_many(self.files, "result", "results");
                 // Its disk may have lost the last results, or it may be in the Trash itself.
                 let wait = lost_folder.map(file_name).map(|folder| {
                     format!(
@@ -456,12 +457,17 @@ impl Converted {
                          result in it. It may be in the Trash itself."
                     )
                 });
-                return match (wait, trash_risk.precaution()) {
-                    (None, None) => format!("Empty the Trash to free {size}."),
+                return match (wait, trash_risk.precaution(results)) {
+                    (None, None) => {
+                        format!("Check the {results}, then empty the Trash to free {size}.")
+                    }
                     (None, Some(precaution)) => {
                         format!("Before you empty the Trash to free {size}, {precaution}.")
                     }
-                    (Some(wait), None) => format!("{wait} Emptying that will then free {size}."),
+                    (Some(wait), None) => format!(
+                        "{wait} Once it's back, check the {results}, then empty the Trash to free \
+                         {size}."
+                    ),
                     (Some(wait), Some(precaution)) => {
                         format!("{wait} Before you empty that to free {size}, {precaution}.")
                     }
@@ -569,7 +575,8 @@ const fn describe_skipped(reason: SkipReason) -> &'static str {
         SkipReason::NoRoom => "too large for the free space, listed above",
         SkipReason::NoVideoTrack => "with no video track",
         SkipReason::OddSizeForH265 => {
-            "with an odd width or height, which H.265 can't store but AV1 can"
+            "with an odd width or height, which H.265 can't store but recent versions of AV1's \
+             encoder can (SVT-AV1 3 and later)"
         }
         SkipReason::OnlyInCloud => "only in the cloud",
         SkipReason::PictureSizeChanges => "with a picture size that changes partway",
@@ -858,8 +865,8 @@ mod tests {
 │  private                                         permission denied
 │
 ◆  Saved 6.0 MB (75%) in 2 h 3 min
-│  8.0 MB is now 2.0 MB. Before you empty the Trash to free 8.0 MB, take out any originals of
-│  the files that failed or couldn't be repaired.
+│  8.0 MB is now 2.0 MB. Before you empty the Trash to free 8.0 MB, check the results, and take
+│  out any originals of the files that failed or couldn't be repaired.
 │
 │  ✓      2  converted
 │            1 video lost a hidden data track, such as motion data
@@ -917,9 +924,9 @@ mod tests {
 ◆  Saved 6.0 MB (75%) in 2 h 3 min
 │  8.0 MB is now 2.0 MB. Before you
 │  empty the Trash to free 8.0 MB,
-│  take out any originals of the
-│  files that failed or couldn't be
-│  repaired.
+│  check the results, and take out
+│  any originals of the files that
+│  failed or couldn't be repaired.
 │
 │  ✓      2  converted
 │            1 video lost a hidden
@@ -963,7 +970,7 @@ mod tests {
             "\
 Stopped early, because /Holiday disappeared
 The results are 6.0 kB smaller (75%) in 2 h 3 min
-  They take up 2.0 kB, in “Holiday (converted)”. The originals were kept, so nothing is freed yet.
+  They take up 2.0 kB, in “Holiday (converted)”, which holds only converted files. The originals were kept, so nothing is freed yet.
 
   ✓      2  converted
   ■      2  not reached
@@ -986,7 +993,7 @@ The results are 6.0 kB smaller (75%) in 2 h 3 min
             finished.summary(Look::Plain).join("\n"),
             "\
 Saved 2.0 kB (66%) in 2 h 3 min
-  3.0 kB is now 1.0 kB. Don't empty the Trash until “Holiday” is back where it was, with every result in it. It may be in the Trash itself. Emptying that will then free 3.0 kB.
+  3.0 kB is now 1.0 kB. Don't empty the Trash until “Holiday” is back where it was, with every result in it. It may be in the Trash itself. Once it's back, check the result, then empty the Trash to free 3.0 kB.
 
   ✓      1  converted
 
@@ -997,7 +1004,7 @@ Saved 2.0 kB (66%) in 2 h 3 min
             "\
 Stopped early
 Saved 2.0 kB (66%) in 2 h 3 min
-  3.0 kB is now 1.0 kB. Don't empty the Trash until “Holiday” is back where it was, with every result in it. It may be in the Trash itself. Emptying that will then free 3.0 kB.
+  3.0 kB is now 1.0 kB. Don't empty the Trash until “Holiday” is back where it was, with every result in it. It may be in the Trash itself. Once it's back, check the result, then empty the Trash to free 3.0 kB.
 
   ✓      1  converted
   ■      1  not reached
@@ -1016,7 +1023,7 @@ Saved 2.0 kB (66%) in 2 h 3 min
                 None,
                 "\
 Saved 2.0 kB (66%) in 12 s
-  beach.png became “beach.jxl”, which takes up 1.0 kB. Empty the Trash to free 3.0 kB.",
+  beach.png became “beach.jxl”, which takes up 1.0 kB. Check the result, then empty the Trash to free 3.0 kB.",
             ),
             (
                 converted(OriginalPlace::Trash, 3000, 1000),
@@ -1027,7 +1034,7 @@ Saved 2.0 kB (66%) in 12 s
                 None,
                 "\
 Saved 2.0 kB (66%) in 12 s
-  beach.png became “beach.jxl”, which takes up 1.0 kB. Before you empty the Trash to free 3.0 kB, copy any originals that are back in their places to another folder.",
+  beach.png became “beach.jxl”, which takes up 1.0 kB. Before you empty the Trash to free 3.0 kB, check the result, and copy any originals that are back in their places to another folder.",
             ),
             (
                 converted(OriginalPlace::Trash, 3000, 1000),
@@ -1038,7 +1045,7 @@ Saved 2.0 kB (66%) in 12 s
                 None,
                 "\
 Saved 2.0 kB (66%) in 12 s
-  beach.png became “beach.jxl”, which takes up 1.0 kB. Before you empty the Trash to free 3.0 kB, take out any originals of the files that failed or couldn't be repaired.",
+  beach.png became “beach.jxl”, which takes up 1.0 kB. Before you empty the Trash to free 3.0 kB, check the result, and take out any originals of the files that failed or couldn't be repaired.",
             ),
             (
                 converted(OriginalPlace::Kept, 3000, 1000),

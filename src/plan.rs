@@ -287,7 +287,9 @@ pub enum SkipReason {
     NoRoom,
     #[error("it has no video track")]
     NoVideoTrack,
-    #[error("its width or height is odd, which H.265 can't store but AV1 can")]
+    #[error(
+        "its width or height is odd, which H.265 can't store but recent versions of AV1's encoder can (SVT-AV1 3 and later)"
+    )]
     OddSizeForH265,
     #[error("it's only in the cloud")]
     OnlyInCloud,

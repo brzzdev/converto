@@ -553,7 +553,8 @@ fn a_video_that_would_lose_something_is_skipped_with_the_reason() {
             "4 with colours that aren't stored as 8-bit or 10-bit 4:2:0",
             "1 with several video tracks",
             "1 with closed captions in the picture",
-            "1 with an odd width or height, which H.265 can't store but AV1 can",
+            "1 with an odd width or height, which H.265 can't store but recent versions of AV1's \
+             encoder can (SVT-AV1 3 and later)",
             "1 with no video track",
             "1 with a picture size that changes partway",
             "1 that the installed ffmpeg can't decode",

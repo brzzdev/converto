@@ -293,11 +293,12 @@ impl Page {
             details.push(self.paint.paint(Style::Red, &failed));
         }
         if batch.saved > 0 {
-            details.push(format!(
-                "{} {}",
-                self.paint.paint(Style::Grey, "saved"),
-                self.paint.paint(Style::Green, &bytes(batch.saved))
-            ));
+            let saved = self.paint.paint(Style::Green, &bytes(batch.saved));
+            details.push(if batch.are_originals_kept {
+                format!("{saved} {}", self.paint.paint(Style::Grey, "smaller"))
+            } else {
+                format!("{} {saved}", self.paint.paint(Style::Grey, "saved"))
+            });
         }
         let details = details.join("  ");
         let right = if count.is_empty() || details.is_empty() {
@@ -507,5 +508,24 @@ mod tests {
 │
 └  Ctrl+C stops"
         );
+
+        let kept = Path::new("tram.jpg");
+        progress.end(
+            kept,
+            &Outcome::Converted {
+                original_place: OriginalPlace::Kept,
+                original_size: MB,
+                result: "tram.jxl".into(),
+                result_size: MB / 2,
+                side_effects: SideEffects::default(),
+            },
+            started,
+        );
+        let size = Size {
+            columns: 200,
+            rows: 24,
+        };
+        let lines = lines(&progress, started, size, Paint::Plain);
+        assert!(lines[2].ends_with("  40.5 MB smaller"), "{}", lines[2]);
     }
 }

@@ -5,7 +5,7 @@ A command-line tool that shrinks the images and videos in a folder by re-encodin
 ## Language
 
 **Target**:
-The one folder or file that a **Run** is pointed at. A folder includes its subfolders.
+The one folder or file that a **Run** is pointed at. A folder includes its subfolders. A **Run** refuses one in the Trash.
 _Avoid_: Path, directory
 
 **Closed folder**:
@@ -49,7 +49,7 @@ How much smaller than its **Original** a **Result** must be. It's higher for som
 _Avoid_: Threshold, minimum
 
 **Estimate**:
-How much an image format would save on a **Batch**, worked out from part of its **Originals** before any is converted, and given as a range.
+How much an image format would save on a **Batch**, worked out from part of its **Originals** before any is converted, and given as a range. There's none if the range is too wide to be useful.
 _Avoid_: Prediction, forecast
 
 **Replace**:

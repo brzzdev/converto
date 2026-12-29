@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rustix::fs::{AtFlags, CWD, StatxFlags, statx};
 use rustix::process::getuid;
 
-use super::{FindTrash, Trash};
+use super::{FindTrash, TRASH, Trash, USER_TRASH_PREFIX, find_around};
 use crate::exec::Installed;
 use crate::replace::{Opened, PRIVATE_FOLDER, check_writable, rename_without_overwriting};
 
@@ -62,12 +62,12 @@ impl SystemTrash {
             break;
         }
         let user = getuid().as_raw();
-        let shared = top.join(".Trash");
+        let shared = top.join(TRASH);
         let is_shared = fs::symlink_metadata(&shared)
             .is_ok_and(|metadata| metadata.is_dir() && metadata.mode() & STICKY != 0);
         [
             is_shared.then(|| shared.join(user.to_string())),
-            Some(top.join(format!(".Trash-{user}"))),
+            Some(top.join(format!("{USER_TRASH_PREFIX}{user}"))),
         ]
         .into_iter()
         .flatten()
@@ -77,12 +77,23 @@ impl SystemTrash {
 }
 
 impl FindTrash for SystemTrash {
+    fn around<'a>(&self, folder: &'a Path) -> Option<&'a Path> {
+        let on_disk = self.find(folder).ok().map(|trash| trash.path);
+        let own = self.home_trash.clone().into_iter().chain(on_disk);
+        // Its files can be elsewhere on the disk, through a link.
+        find_around(folder, own.flat_map(|trash| [trash.join(FILES), trash]))
+    }
+
     fn could_be_available(&self, folder: &Path) -> bool {
         self.find(folder).is_ok()
     }
 }
 
 impl Trash for SystemTrash {
+    fn around<'a>(&self, folder: &'a Path) -> Option<&'a Path> {
+        FindTrash::around(self, folder)
+    }
+
     fn is_available(&self, folder: &Path) -> bool {
         self.could_be_available(folder)
     }

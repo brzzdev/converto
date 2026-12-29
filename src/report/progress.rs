@@ -2,7 +2,7 @@ use std::ops::Add;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::convert::{Outcome, Stage};
+use crate::convert::{OriginalPlace, Outcome, Stage};
 use crate::offer::Tally;
 use crate::scan::Kind;
 
@@ -57,6 +57,8 @@ impl Progress {
 #[derive(Debug)]
 pub struct BatchProgress {
     pub active: Vec<ActiveFile>,
+    /// Whether originals are kept, so that nothing is freed yet. Known once one is converted.
+    pub are_originals_kept: bool,
     pub ended: usize,
     pub failed: usize,
     pub kind: Kind,
@@ -87,6 +89,7 @@ impl BatchProgress {
     const fn new(kind: Kind, planned: Tally, has_downloads: bool) -> Self {
         Self {
             active: Vec::new(),
+            are_originals_kept: false,
             download_time: Duration::ZERO,
             downloaded_bytes: 0,
             encoded_bytes: 0,
@@ -273,10 +276,14 @@ impl BatchProgress {
         self.ended_bytes += file.size;
         match outcome {
             Outcome::Converted {
+                original_place,
                 original_size,
                 result_size,
                 ..
-            } => self.saved += original_size.saturating_sub(*result_size),
+            } => {
+                self.are_originals_kept = *original_place == OriginalPlace::Kept;
+                self.saved += original_size.saturating_sub(*result_size);
+            }
             Outcome::Failed(_) => self.failed += 1,
             _ => {}
         }

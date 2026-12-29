@@ -61,6 +61,8 @@ pub enum ScanError {
     ClosedResults { closed: PathBuf, results: PathBuf },
     #[error("{} holds the results of an earlier run, and its originals are still there", .0.display())]
     HoldsResults(PathBuf),
+    #[error("{} can't be the target, because emptying the Trash in {} would delete its results too. Move what you want to convert out of there first", target.display(), trash.display())]
+    InTrash { target: PathBuf, trash: PathBuf },
     #[error("{} doesn't exist", .0.display())]
     Missing(PathBuf),
     #[error("{} isn't a folder or an ordinary file", .0.display())]
