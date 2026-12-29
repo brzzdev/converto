@@ -1,6 +1,8 @@
 use std::io::{self, BufRead, ErrorKind, Read, Seek};
 
-use super::{Dimensions, Extra, Features, Image, Ink, Orientation, exif, extra, mpf};
+use super::{
+    Dimensions, Extra, Features, Image, Ink, Orientation, describes_rgb, exif, extra, mpf,
+};
 
 pub const SIGNATURE: [u8; 3] = [0xFF, 0xD8, 0xFF];
 
@@ -11,6 +13,8 @@ const END_OF_IMAGE: u8 = 0xD9;
 const EXTENDED_XMP_PREFIX: &[u8] = b"http://ns.adobe.com/xmp/extension/\0";
 const GAIN_MAP_PREFIX: &[u8] = b"urn:iso:std:iso:ts:21496:-1\0";
 const INDEX_PREFIX: &[u8] = b"MPF\0";
+/// Followed by the first part of a profile, which can take several segments.
+const PROFILE_PREFIX: &[u8] = b"ICC_PROFILE\0\x01";
 const START_OF_SCAN: u8 = 0xDA;
 const THERMAL_PREFIXES: [&[u8]; 2] = [b"FLIR\0", b"PARROT\0"];
 const XMP_PREFIX: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
@@ -113,6 +117,7 @@ fn read_segments_before_scan(reader: &mut (impl BufRead + Seek)) -> io::Result<O
     let mut exif = None;
     let mut extra = None;
     let mut frame = None;
+    let mut has_grey_profile = false;
     loop {
         let marker = next_marker(reader)?;
         if marker == END_OF_IMAGE {
@@ -124,6 +129,9 @@ fn read_segments_before_scan(reader: &mut (impl BufRead + Seek)) -> io::Result<O
             APP1..=APP3 => {
                 let segment = read_segment(reader, length)?;
                 extra = extra.max(extra_in_segment(marker, &segment));
+                if let Some([_count, profile @ ..]) = segment.strip_prefix(PROFILE_PREFIX) {
+                    has_grey_profile = !describes_rgb(profile);
+                }
                 if exif.is_none() && marker == APP1 && segment.starts_with(exif::PREFIX) {
                     exif = Some(segment);
                 }
@@ -154,6 +162,7 @@ fn read_segments_before_scan(reader: &mut (impl BufRead + Seek)) -> io::Result<O
             features: Features {
                 bits_per_channel,
                 extra,
+                has_grey_profile,
                 ..Features::PLAIN
             },
             ink: if components == 4 {

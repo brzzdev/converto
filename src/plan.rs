@@ -523,6 +523,9 @@ fn reason_against_webp(image: &Image) -> Option<SkipReason> {
     {
         return Some(SkipReason::ColoursUnsupported);
     }
+    if features.has_grey_profile {
+        return Some(SkipReason::ColoursUnsupported);
+    }
     let Dimensions { height, width } = image.dimensions();
     (height.max(width) > webp::LONGEST_SIDE).then_some(SkipReason::TooLargeForWebP)
 }

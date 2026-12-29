@@ -5,6 +5,8 @@ use super::{Dimensions, Features, Image, Motion, Orientation, Range, exif, read_
 pub const SIGNATURE: [u8; 8] = *b"\x89PNG\r\n\x1A\n";
 
 const CHECKSUM_LENGTH: i64 = 4;
+/// Set in the kind of pixels that a PNG has, unless they're grey.
+const HAS_COLOURS: u8 = 1 << 1;
 
 pub fn read_exif(reader: &mut (impl Read + Seek)) -> io::Result<Option<Vec<u8>>> {
     reader.seek(SeekFrom::Start(SIGNATURE.len() as u64))?;
@@ -35,6 +37,7 @@ pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>>
     let mut stored = None;
     let mut features = Features::PLAIN;
     let mut frames = 0;
+    let mut is_grey = false;
     let mut orientation = Orientation::UPRIGHT;
     let mut reached_pixels = false;
 
@@ -46,10 +49,11 @@ pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>>
             b"IEND" => break,
             b"IDAT" => reached_pixels = true,
             b"IHDR" => {
-                let Some([w1, w2, w3, w4, h1, h2, h3, h4, bits]) = read_array(reader)? else {
+                let Some([w1, w2, w3, w4, h1, h2, h3, h4, bits, kind]) = read_array(reader)? else {
                     break;
                 };
-                read = 9;
+                read = 10;
+                is_grey = kind & HAS_COLOURS == 0;
                 features.bits_per_channel = bits.into();
                 stored = Some(Dimensions {
                     height: u32::from_be_bytes([h1, h2, h3, h4]),
@@ -70,6 +74,7 @@ pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>>
                 read = 2;
                 features.range = Range::of_curve(curve.into());
             }
+            b"iCCP" => features.has_grey_profile = is_grey,
             b"eXIf" => {
                 let mut tiff = Vec::new();
                 read = reader

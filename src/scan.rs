@@ -257,6 +257,9 @@ impl ImageColours {
 pub struct Features {
     pub bits_per_channel: u32,
     pub extra: Option<Extra>,
+    /// Whether a profile says how light its greys are. Viewers ignore it beside a WebP's pixels, which
+    /// always have colours.
+    pub has_grey_profile: bool,
     pub range: Range,
 }
 
@@ -264,6 +267,7 @@ impl Features {
     pub const PLAIN: Self = Self {
         bits_per_channel: 8,
         extra: None,
+        has_grey_profile: false,
         range: Range::Standard,
     };
 }

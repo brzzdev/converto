@@ -281,6 +281,7 @@ impl<'a> Meta<'a> {
                 bits_per_channel,
                 extra,
                 range,
+                ..Features::PLAIN
             },
             has_exif: self.items.values().any(|item| item.kind == EXIF),
             has_xmp: self.items.values().any(Item::is_xmp),

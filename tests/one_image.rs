@@ -263,6 +263,12 @@ fn replace(path: &Path, old: &[u8], new: &[u8]) {
     fs::write(path, bytes).unwrap();
 }
 
+/// Holds only the part of an ICC profile that names the colours it describes.
+fn grey_profile_segment() -> Vec<u8> {
+    let profile = [&[0; 16], &b"GRAY"[..], &[0; 108]].concat();
+    jpeg_segment(0xE2, &[b"ICC_PROFILE\0\x01\x01", &profile])
+}
+
 fn append(path: &Path, contents: &[u8]) {
     let mut bytes = fs::read(path).unwrap();
     bytes.extend(contents);
@@ -710,6 +716,13 @@ fn files_that_suit_only_some_formats_are_skipped_for_the_others() {
     let wide = folder.generate("color=size=16384x8", &["-frames:v", "1"], "wide.png");
     let wide_clip = "color=size=16384x8:rate=2:duration=1,hue=b=t*4";
     folder.generate(wide_clip, &[], "wide.gif");
+    let grey_png =
+        |name: &str| folder.generate(DETAILED, &["-frames:v", "1", "-pix_fmt", "gray"], name);
+    let grey = grey_png("grey.png");
+    insert_png_chunk(&grey, b"iCCP", b"grey\0\0");
+    let grey_without_profile = grey_png("grey without a profile.png");
+    let grey_jpeg = folder.jpeg("2", "grey.jpg");
+    insert_after_start(&grey_jpeg, &grey_profile_segment());
     let widest = folder.generate("color=size=16383x8", &["-frames:v", "1"], "widest.png");
     let deep = folder.deep_png(DETAILED, "deep.png");
     let hlg = folder.png(DETAILED, "hlg.png");
@@ -767,6 +780,8 @@ fn files_that_suit_only_some_formats_are_skipped_for_the_others() {
         ("deep.heic", "webp", "more than the 8 bits"),
         ("deep.jxl", "webp", "more than the 8 bits"),
         ("deep.png", "webp", "more than the 8 bits"),
+        ("grey.jpg", "webp", "colours are described"),
+        ("grey.png", "webp", "colours are described"),
         ("hlg.jxl", "webp", "HDR"),
         ("hlg.png", "webp", "HDR"),
         ("lossless.jxl", "jxl-lossless", "already a JPEG XL"),
@@ -786,7 +801,11 @@ fn files_that_suit_only_some_formats_are_skipped_for_the_others() {
     }
     assert_eq!(folder.names(), names);
 
-    for (original, format) in [(widest, "webp"), (wide, "jxl")] {
+    for (original, format) in [
+        (grey_without_profile, "webp"),
+        (widest, "webp"),
+        (wide, "jxl"),
+    ] {
         let output = converto_to(format, &original);
         let summary = text(&output.stdout);
         assert!(!summary.contains("skipped"), "{format}: {summary}");
@@ -1064,13 +1083,8 @@ fn a_heic_that_would_lose_something_or_is_cut_short_is_skipped() {
         b"urn:mpeg:hevc:2015:auxid:1",
         b"urn:mpeg:hevc:2015:auxid:2",
     );
-    // An ICC profile names the colours it describes after 16 bytes.
     let grey = folder.jpeg("2", "grey.jpg");
-    let profile = [&[0; 16], &b"GRAY"[..], &[0; 108]].concat();
-    insert_after_start(
-        &grey,
-        &jpeg_segment(0xE2, &[b"ICC_PROFILE\0\x01\x01", &profile]),
-    );
+    insert_after_start(&grey, &grey_profile_segment());
     folder.heic(&[], &[&grey], "grey.heic");
     replace(&photo("undescribed.heic"), b"colr", b"free");
     let jpeg = folder.jpeg("2", "located.jpg");
