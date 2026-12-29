@@ -13,7 +13,7 @@ use rustix::io::Errno;
 use thiserror::Error;
 
 use crate::check::Checked;
-use crate::scan::{ScannedFile, Stamp};
+use crate::scan::Stamp;
 #[cfg(target_os = "macos")]
 use acl::Acl;
 
@@ -244,20 +244,15 @@ pub fn replace(
     trash: &impl Trash,
     checked: &Checked,
     mut file: Unfinished,
-    original: &ScannedFile,
+    opened: &Opened,
     destination: &Path,
 ) -> Result<(), ReplaceError> {
-    let ScannedFile {
-        path: original,
-        stamp,
-        ..
-    } = original;
+    let original = opened.path();
     let placement =
         Placement::prepare(checked, original, destination).map_err(ReplaceError::ResultNotMoved)?;
-    let opened = Opened::new(original).map_err(ReplaceError::NotTrashed)?;
 
     file.is_needed = true;
-    let trashed = match trash.put(&opened) {
+    let trashed = match trash.put(opened) {
         Ok(trashed) => trashed,
         Err(error) if matches!(opened.is_at(original), Ok(true)) => {
             file.is_needed = false;
@@ -281,7 +276,7 @@ pub fn replace(
         return not_found(file.path.clone());
     }
 
-    let placed = if opened.stamp().is_ok_and(|found| found == *stamp) {
+    let placed = if matches!(opened.is_edited(), Ok(false)) {
         placement.put()
     } else {
         Err(NotPlaced {
@@ -319,12 +314,15 @@ pub fn replace(
 pub struct Opened {
     file: File,
     path: PathBuf,
+    stamp: Stamp,
 }
 
 impl Opened {
     pub fn new(path: &Path) -> io::Result<Self> {
+        let file = File::open(path)?;
         Ok(Self {
-            file: File::open(path)?,
+            stamp: Stamp::of(&file.metadata()?)?,
+            file,
             path: path.to_owned(),
         })
     }
@@ -333,6 +331,17 @@ impl Opened {
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Its size and modification date when it was opened.
+    #[must_use]
+    pub fn stamp(&self) -> Stamp {
+        self.stamp
+    }
+
+    /// Whether no other program has edited, moved, replaced, or deleted it.
+    pub fn is_unchanged(&self) -> io::Result<bool> {
+        Ok(self.is_at(&self.path)? && !self.is_edited()?)
     }
 
     /// Fails if another program has moved, replaced, or deleted it.
@@ -378,8 +387,8 @@ impl Opened {
         Ok(OsString::from_vec(path.into_bytes()).into())
     }
 
-    fn stamp(&self) -> io::Result<Stamp> {
-        Stamp::of(&self.file.metadata()?)
+    fn is_edited(&self) -> io::Result<bool> {
+        Ok(Stamp::of(&self.file.metadata()?)? != self.stamp)
     }
 }
 

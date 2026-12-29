@@ -4,14 +4,14 @@ use std::path::Path;
 use std::time::Duration;
 
 use super::tags::add_details;
-use super::{Failure, Outcome, SideEffects, finish_writing, put_in_place};
+use super::{Failure, Outcome, SideEffects, finish_writing, open_original, put_in_place};
 use crate::check::{Candidate, Efficiency, FailedCheck, SampleSizes, VideoFacts};
 use crate::cli::VideoFormat;
 use crate::exec::Exec;
 use crate::plan::video::ResultContainer;
 use crate::plan::{self, SkipReason, VideoConversion};
-use crate::replace::{Trash, Unfinished, WorkFolder};
-use crate::scan::{self, Colours, Container, Stamp, Timeline, Unread, Video, hevc};
+use crate::replace::{Opened, Trash, Unfinished, WorkFolder};
+use crate::scan::{self, Colours, Container, Timeline, Video, hevc};
 use crate::tools::ffmpeg::{self, Encoding, Picture, Request};
 use crate::tools::{ToolFailure, ffprobe};
 
@@ -41,6 +41,7 @@ fn encode_and_check(
     let Contents {
         colours,
         hdr_data,
+        opened,
         timeline,
     } = match read_original(exec, &conversion)? {
         Err(reason) => return Ok(Outcome::Skipped(reason)),
@@ -129,7 +130,7 @@ fn encode_and_check(
         hdr_data,
         keeps_dolby_vision,
         original: (video, timeline),
-        original_is_unchanged: Stamp::read(&original.path)? == original.stamp,
+        original_is_unchanged: opened.is_unchanged()?,
         result: read_back.map_err(|failure| failure.to_string()),
     })?;
 
@@ -137,7 +138,7 @@ fn encode_and_check(
         trash,
         &checked,
         unfinished,
-        &original,
+        &opened,
         destination,
         result_size,
         side_effects,
@@ -166,6 +167,7 @@ struct Contents {
     colours: Colours,
     /// The types of HDR data that the result has to have.
     hdr_data: BTreeSet<String>,
+    opened: Opened,
     timeline: Timeline,
 }
 
@@ -182,10 +184,10 @@ fn read_original(
         video,
         ..
     } = conversion;
-    // It may have changed since the scan.
-    if let Some(unread) = Unread::check(&original.path)? {
-        return Ok(Err(unread.into()));
-    }
+    let opened = match open_original(original)? {
+        Err(unread) => return Ok(Err(unread.into())),
+        Ok(opened) => opened,
+    };
     if scan::video_is_cut_short(&original.path, *container)? {
         return Err(FailedCheck::OriginalCutShort.into());
     }
@@ -231,6 +233,7 @@ fn read_original(
     Ok(Ok(Contents {
         colours,
         hdr_data,
+        opened,
         timeline: Timeline {
             frame_times: frames.times.unwrap_or(timeline.frame_times),
             ..timeline

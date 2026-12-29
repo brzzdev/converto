@@ -8,8 +8,8 @@ use crate::check::{Animations, Candidate, Checked, Efficiency, Facts, FailedChec
 use crate::cli::ImageFormat;
 use crate::exec::Exec;
 use crate::plan::{Conversion, SkipReason};
-use crate::replace::{self, ReplaceError, Trash, Unfinished, WorkFolder};
-use crate::scan::{self, Compression, Dimensions, Image, ScannedFile, Stamp, Unread};
+use crate::replace::{self, Opened, ReplaceError, Trash, Unfinished, WorkFolder};
+use crate::scan::{self, Compression, Dimensions, Image, ScannedFile, Unread};
 use crate::tools::{self, ToolFailure, gif, jxl, webp};
 
 mod source;
@@ -78,10 +78,10 @@ fn encode_and_check(
     work_folder: &WorkFolder,
     trash: Option<&impl Trash>,
 ) -> Result<Outcome, Failure> {
-    // This may have changed since the scan.
-    if let Some(unread) = Unread::check(&conversion.original.path)? {
-        return Ok(Outcome::Skipped(unread.into()));
-    }
+    let opened = match open_original(&conversion.original)? {
+        Err(unread) => return Ok(Outcome::Skipped(unread.into())),
+        Ok(opened) => opened,
+    };
     if let Some(reason) = reason_out_of_sight(exec, &conversion, work_folder)? {
         return Ok(Outcome::Skipped(reason));
     }
@@ -126,7 +126,7 @@ fn encode_and_check(
         encoding_failure: encoded.other_failure.map(|failure| failure.to_string()),
         original_dimensions: image.dimensions(),
         original_is_complete,
-        original_is_unchanged: Stamp::read(&original.path)? == original.stamp,
+        original_is_unchanged: opened.is_unchanged()?,
         result_dimensions: result_dimensions.map_err(|failure| failure.to_string()),
     };
     let checked = candidate.check(facts)?;
@@ -135,11 +135,24 @@ fn encode_and_check(
         trash,
         &checked,
         encoded.file,
-        &original,
+        &opened,
         destination,
         encoded.size,
         SideEffects::default(),
     )
+}
+
+/// Opens an original for as long as it's being converted, unless it's best left unread.
+fn open_original(original: &ScannedFile) -> Result<Result<Opened, Unread>, Failure> {
+    // It may have changed since the scan.
+    if let Some(unread) = Unread::check(&original.path)? {
+        return Ok(Err(unread));
+    }
+    let opened = Opened::new(&original.path)?;
+    if opened.stamp() != original.stamp {
+        return Err(FailedCheck::OriginalChanged.into());
+    }
+    Ok(Ok(opened))
 }
 
 /// Copies the original's attributes, and says why if that failed. A result whose original will go to
@@ -162,26 +175,26 @@ fn put_in_place(
     trash: Option<&impl Trash>,
     checked: &Checked,
     file: Unfinished,
-    original: &ScannedFile,
+    original: &Opened,
     destination: PathBuf,
     result_size: u64,
     side_effects: SideEffects,
 ) -> Result<Outcome, Failure> {
     let original_place = if let Some(trash) = trash {
         // This may have changed while it was converted.
-        if let Some(unread) = Unread::check(&original.path)? {
+        if let Some(unread) = Unread::check(original.path())? {
             return Ok(Outcome::Skipped(unread.into()));
         }
         replace::replace(trash, checked, file, original, &destination)?;
         OriginalPlace::Trash
     } else {
-        replace::put_in_place(checked, &original.path, &destination)
+        replace::put_in_place(checked, original.path(), &destination)
             .map_err(Failure::NotPutInPlace)?;
         OriginalPlace::Kept
     };
     Ok(Outcome::Converted {
         original_place,
-        original_size: original.stamp.size,
+        original_size: original.stamp().size,
         result: destination,
         result_size,
         side_effects,

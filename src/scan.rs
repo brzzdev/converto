@@ -450,10 +450,6 @@ pub struct Stamp {
 }
 
 impl Stamp {
-    pub fn read(path: &Path) -> io::Result<Self> {
-        Self::of(&fs::metadata(path)?)
-    }
-
     pub fn of(metadata: &Metadata) -> io::Result<Self> {
         Ok(Self {
             modified: metadata.modified()?,

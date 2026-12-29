@@ -276,10 +276,16 @@ fn an_original_that_cannot_be_trashed_stays_put_and_fails() {
     assert!(!folder.path("Holiday/.converto").exists());
 }
 
-/// Links to an original as soon as a tool has written to the work folder.
-struct LinksTo<'a>(&'a Path);
+/// Does something else once, as soon as a tool has written to the work folder.
+struct MeanwhileOnce<F>(Mutex<Option<F>>);
 
-impl Exec for LinksTo<'_> {
+impl<F: FnOnce() + Send> MeanwhileOnce<F> {
+    fn new(meanwhile: F) -> Self {
+        Self(Mutex::new(Some(meanwhile)))
+    }
+}
+
+impl<F: FnOnce() + Send> Exec for MeanwhileOnce<F> {
     fn run(
         &self,
         command: Command,
@@ -289,16 +295,15 @@ impl Exec for LinksTo<'_> {
             .get_args()
             .any(|arg| arg.to_string_lossy().contains("/.converto/"));
         let ending = Installed.run(command, on_output)?;
-        let link = self.0.with_file_name("link");
-        if is_converting && !link.exists() {
-            fs::hard_link(self.0, link)?;
+        if is_converting && let Some(meanwhile) = self.0.lock().unwrap().take() {
+            meanwhile();
         }
         Ok(ending)
     }
 }
 
 #[test]
-fn a_photo_or_video_goes_to_the_trash_unless_it_gains_a_hard_link_while_it_is_converted() {
+fn a_photo_or_video_goes_to_the_trash_unless_it_is_replaced_or_linked_to_as_it_is_converted() {
     let folder = Folder::new();
     let trash = StandIn::new(folder.path("Trash"), |_| {});
     let h264: Vec<_> = H264.split(' ').collect();
@@ -306,16 +311,30 @@ fn a_photo_or_video_goes_to_the_trash_unless_it_gains_a_hard_link_while_it_is_co
     let video = folder.generate(CLIP, &h264, "Holiday/video.mov");
 
     for original in [&photo, &video] {
-        let linked = run_with(&LinksTo(original), &trash, original).unwrap();
+        let other = original.with_file_name("other");
+        let link = MeanwhileOnce::new(|| fs::hard_link(original, &other).unwrap());
 
-        fs::remove_file(original.with_file_name("link")).unwrap();
+        let linked = summary(run_with(&link, &trash, original).unwrap());
+
+        assert!(linked.contains("it has several hard links"), "{linked}");
         assert_eq!(names(&folder.path("Trash")), [""; 0]);
-        assert!(original.exists());
-        let linked = summary(linked);
+        fs::remove_file(&other).unwrap();
+        let replace = MeanwhileOnce::new(|| {
+            fs::rename(original, &other).unwrap();
+            fs::copy(&other, original).unwrap();
+            let saved = fs::File::options().write(true).open(original).unwrap();
+            let modified = fs::metadata(&other).unwrap().modified().unwrap();
+            saved.set_modified(modified).unwrap();
+        });
+
+        let replaced = summary(run_with(&replace, &trash, original).unwrap());
+
         assert!(
-            linked.contains("skipped: it has several hard links"),
-            "{linked}"
+            replaced.contains("it changed while it was being converted"),
+            "{replaced}"
         );
+        assert_eq!(names(&folder.path("Trash")), [""; 0]);
+        fs::rename(&other, original).unwrap();
     }
 
     run_with(&Installed, &trash, &folder.path("Holiday")).unwrap();
