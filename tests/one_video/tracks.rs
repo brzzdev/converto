@@ -403,6 +403,12 @@ fn streamed_subtitles_are_kept_unless_ffmpeg_cannot_tell_how_long_they_last() {
         }
         assert_eq!(frame_times(&result), frame_times(&original));
         assert_eq!(hashes("s", &result), hashes("s", &original));
+        // The hashes don't cover these.
+        let without_length = |lengths: &str| lengths.matches("N/A").count();
+        assert_eq!(
+            without_length(&probe_tracks("s", "packet=duration_time", &result)),
+            without_length(&lengths)
+        );
     }
 }
 
