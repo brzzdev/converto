@@ -1,0 +1,649 @@
+use std::env;
+use std::fs::{self, File};
+use std::io::Write;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use files::{FLAT, Folder, cut_short, text, tool};
+use videos::{CLIP, H264};
+
+#[path = "support/files.rs"]
+mod files;
+#[path = "support/videos.rs"]
+mod videos;
+
+const X265: &str = "-c:v libx265 -tag:v hvc1 -x265-params log-level=error";
+
+impl Folder {
+    /// Generates a clip from a test picture and any other inputs.
+    fn clip(&self, args: &str, name: &str) -> PathBuf {
+        let path = self.path(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let start = ["-v", "error", "-y", "-f", "lavfi", "-i", CLIP];
+        let args: Vec<_> = start.into_iter().chain(args.split_whitespace()).collect();
+        tool("ffmpeg", &args, &path);
+        path
+    }
+}
+
+fn converto(target: &Path, format: &str) -> Output {
+    converto_with_tools_in(&env::var("PATH").unwrap(), target, &["--videos", format])
+}
+
+fn converto_with_tools_in(path: &str, target: &Path, flags: &[&str]) -> Output {
+    let kind = if flags.contains(&"--images") {
+        "images"
+    } else {
+        "videos"
+    };
+    Command::new(env!("CARGO_BIN_EXE_converto"))
+        .arg(target)
+        .args(["--only", kind, "--originals", "keep", "--mode", "fast"])
+        .args(flags)
+        .env("PATH", path)
+        .output()
+        .unwrap()
+}
+
+/// Whatever a tool writes to standard output.
+fn report(name: &str, args: &[&str], last: &Path) -> String {
+    let output = Command::new(name).args(args).arg(last).output().unwrap();
+    assert!(output.status.success(), "{name} {args:?}: {output:?}");
+    text(&output.stdout).to_owned()
+}
+
+fn probe(entries: &str, video: &Path) -> String {
+    let args = [
+        "-v",
+        "error",
+        "-of",
+        "default=nw=1",
+        "-show_entries",
+        entries,
+    ];
+    report("ffprobe", &args, video)
+}
+
+/// Leaves out an unknown language, which only MP4 writes down.
+fn sorted_details(entries: &str, video: &Path) -> String {
+    let details = probe(entries, video);
+    let mut lines: Vec<_> = details
+        .lines()
+        .filter(|line| *line != "TAG:language=und")
+        .collect();
+    lines.sort_unstable();
+    lines.join("\n")
+}
+
+/// The time each frame is shown.
+fn frame_times(video: &Path) -> Vec<String> {
+    let args = "-v error -select_streams v:0 -of csv=p=0 -show_entries frame=pts_time";
+    let args: Vec<_> = args.split(' ').collect();
+    report("ffprobe", &args, video)
+        .lines()
+        .map(|line| line.trim_end_matches(',').to_owned())
+        .collect()
+}
+
+/// A hash of each audio track's packets, which change if it's encoded again.
+fn audio(video: &Path) -> String {
+    let video = video.to_str().unwrap();
+    let args = [
+        "-v",
+        "error",
+        "-i",
+        video,
+        "-map",
+        "0:a",
+        "-c",
+        "copy",
+        "-f",
+        "streamhash",
+    ];
+    report("ffmpeg", &args, Path::new("-"))
+}
+
+/// Puts a box at the end of the one that a path of kinds leads to.
+fn insert(video: &Path, path: &[&str], new: &[u8]) {
+    let mut bytes = fs::read(video).unwrap();
+    let mut start = 0;
+    let mut end = 0;
+    for kind in path {
+        let found = bytes[start..]
+            .windows(4)
+            .position(|name| name == kind.as_bytes());
+        start += found.unwrap();
+        let size = &mut bytes[start - 4..start];
+        let old = u32::from_be_bytes(size.try_into().unwrap());
+        size.copy_from_slice(&(old + u32::try_from(new.len()).unwrap()).to_be_bytes());
+        end = start - 4 + old as usize;
+    }
+    bytes.splice(end..end, new.iter().copied());
+    fs::write(video, bytes).unwrap();
+}
+
+/// Overwrites part of the first list of edits, counting back from its end.
+fn change_last_edit(video: &Path, from_end: usize, new: &[u8]) {
+    let mut bytes = fs::read(video).unwrap();
+    let list = bytes.windows(4).position(|name| name == b"elst").unwrap();
+    let size = u32::from_be_bytes(bytes[list - 4..list].try_into().unwrap());
+    let start = list - 4 + size as usize - from_end;
+    bytes[start..start + new.len()].copy_from_slice(new);
+    fs::write(video, bytes).unwrap();
+}
+
+fn rename_codec(video: &Path) {
+    let mut bytes = fs::read(video).unwrap();
+    let description = bytes.windows(4).position(|name| name == b"stsd").unwrap();
+    let codec = bytes[description..]
+        .windows(4)
+        .position(|name| name == b"avc1");
+    let start = description + codec.unwrap();
+    bytes[start..start + 4].copy_from_slice(b"zzzz");
+    fs::write(video, bytes).unwrap();
+}
+
+#[test]
+fn a_video_keeps_its_audio_and_details_in_either_format() {
+    let folder = Folder::new();
+    // Frames at uneven times with a long gap, two audio tracks, and the tags of an iPhone.
+    let upright = folder.clip(
+        &format!(
+            "-f lavfi -i sine=duration=1 -f lavfi -i sine=440:duration=1 -map 0 -map 1 -map 2 \
+             -vf settb=1/600,setpts=N*60+mod(N*N*7\\,40)+gte(N\\,9)*600,\
+             setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709 -fps_mode passthrough -enc_time_base 1/600 \
+             {H264} -c:a aac \
+             -metadata:s:a:1 language=fra -metadata creation_time=2024-06-01T10:20:30Z \
+             -metadata com.apple.quicktime.creationdate=2024-06-01T11:20:30+0100 \
+             -metadata com.apple.quicktime.location.ISO6709=+51.5074-000.1278+011.000/ \
+             -metadata com.apple.quicktime.make=Apple -metadata com.apple.quicktime.model=iPhone \
+             -movflags use_metadata_tags"
+        ),
+        "upright.mov",
+    );
+    let original = folder.path("clip.MOV");
+    let turn = [
+        "-v",
+        "error",
+        "-display_rotation",
+        "90",
+        "-i",
+        upright.to_str().unwrap(),
+    ];
+    let copy =
+        "-map 0 -c copy -metadata creation_time=2024-06-01T10:20:30Z -movflags use_metadata_tags";
+    let args: Vec<_> = turn.into_iter().chain(copy.split(' ')).collect();
+    tool("ffmpeg", &args, &original);
+    let before = fs::read(&original).unwrap();
+    let details = "format_tags=com.apple.quicktime.creationdate,\
+        com.apple.quicktime.location.ISO6709,com.apple.quicktime.make,com.apple.quicktime.model\
+        :stream=color_primaries,color_space,color_transfer,height,width\
+        :stream_side_data=rotation:stream_tags=creation_time,language";
+    let expected = sorted_details(details, &original);
+    for detail in [
+        "=+51.5074-000.1278+011.000/",
+        "=Apple",
+        "=iPhone",
+        "=90",
+        "=fra",
+        "transfer=bt709",
+    ] {
+        assert!(expected.contains(detail), "{expected}");
+    }
+
+    for (format, stored_as) in [
+        (
+            "h265",
+            "codec_name=hevc\ncodec_tag_string=hvc1\npix_fmt=yuv420p10le\n",
+        ),
+        (
+            "av1",
+            "codec_name=av1\ncodec_tag_string=av01\npix_fmt=yuv420p10le\n",
+        ),
+    ] {
+        let output = converto(&original, format);
+
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        assert_eq!(text(&output.stderr), "");
+        let result = folder.path("clip (converted).mp4");
+        assert!(
+            probe("stream=codec_name,codec_tag_string,pix_fmt", &result).starts_with(stored_as)
+        );
+        assert_eq!(sorted_details(details, &result), expected);
+        // Where Apple's software looks, unlike the box of tags that `ffmpeg` writes itself.
+        let bytes = fs::read(&result).unwrap();
+        assert!(bytes.windows(12).any(|name| name == b"meta\0\0\0\x21hdlr"));
+        assert_eq!(frame_times(&result), frame_times(&original));
+        assert_eq!(audio(&result), audio(&original));
+        assert_eq!(fs::read(&original).unwrap(), before);
+        assert!(!folder.path(".converto").exists());
+        fs::remove_file(result).unwrap();
+    }
+}
+
+#[test]
+fn ordinary_tags_and_names_stay_where_players_look_for_them() {
+    let folder = Folder::new();
+    let original = folder.clip(
+        &format!(
+            "-f lavfi -i sine=duration=1 {H264} -c:a aac \
+             -metadata title=Party -metadata creation_time=2024-06-01T10:20:30Z \
+             -metadata:s:v title=Wide -metadata:s:a title=Commentary"
+        ),
+        "clip.mp4",
+    );
+
+    assert_eq!(converto(&original, "h265").status.code(), Some(0));
+
+    let result = folder.path("clip (converted).mp4");
+    let tags = "format_tags=creation_time,title:stream_tags=creation_time,name";
+    assert_eq!(probe(tags, &result), probe(tags, &original));
+    let bytes = fs::read(result).unwrap();
+    assert!(bytes.windows(4).any(|name| name == b"\xA9nam"));
+}
+
+#[test]
+fn a_trimmed_video_keeps_the_frames_that_can_be_shown() {
+    let folder = Folder::new();
+    let whole = folder.clip(
+        &format!("-r 30 {X265}:keyint=8:min-keyint=8:open-gop=1 -crf 1"),
+        "whole.mp4",
+    );
+    let original = folder.path("clip.mp4");
+    let from = ["-v", "error", "-ss", "0.4", "-i", whole.to_str().unwrap()];
+    let args = "-c copy -avoid_negative_ts make_zero";
+    let args: Vec<_> = from.into_iter().chain(args.split(' ')).collect();
+    tool("ffmpeg", &args, &original);
+
+    let output = converto(&original, "h265");
+
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let [original, result] =
+        [original, folder.path("clip (converted).mp4")].map(|path| frame_times(&path).len());
+    assert_eq!(result, original);
+}
+
+#[test]
+fn details_kept_in_less_common_places_survive() {
+    let folder = Folder::new();
+    let original = folder.clip(
+        &format!(
+            "{H264} -metadata creation_time=2024-06-01T10:20:30Z -metadata make=Canon \
+             -metadata com.apple.quicktime.make=Canon -movflags use_metadata_tags"
+        ),
+        "clip.mp4",
+    );
+    let mut bytes = fs::read(&original).unwrap();
+    // Leaves the date in the track alone.
+    let movie = bytes.windows(4).position(|name| name == b"mvhd").unwrap();
+    bytes[movie + 8..movie + 12].fill(0);
+    let tag = bytes.windows(13).position(|name| name == b"creation_time");
+    bytes[tag.unwrap()..][..13].copy_from_slice(b"unknown__time");
+    // The box where Adobe's software describes the video.
+    let description =
+        b"\0\0\0\x27uuid\xBE\x7A\xCF\xCB\x97\xA9\x42\xE8\x9C\x71\x99\x94\x91\xE3\xAF\xAC\
+        <x:xmpmeta/>\0\0\0";
+    bytes.extend(description);
+    fs::write(&original, bytes).unwrap();
+    assert_eq!(probe("format_tags=creation_time", &original), "");
+    // How Canon, a phone, and Android describe a camera, in ways that `ffprobe` doesn't report.
+    let canon =
+        b"\0\0\0\x1Euuid\x85\xC0\xB6\x87\x82\x0F\x11\xE0\x81\x11\xF4\xCE\x46\x2B\x6A\x48Canon\0";
+    let lens = b"\0\0\0\x10metalens\0\0\0\0";
+    let track_notes = b"\0\0\0\x1Budta\0\0\0\x13\xA9cmt\0\x07\x55\xC4MyNotes";
+    let nikon = b"\0\0\0\x0DNCDTNikon";
+    let frame_rate = b"\0\0\0\x14data\0\0\0\x17\0\0\0\0\x43\x70\0\0";
+    let phone = [
+        &b"\0\0\0\x7Cmeta\0\0\0\x21hdlr\0\0\0\0\0\0\0\0mdta"[..],
+        &[0; 13],
+        b"\0\0\0\x2Fkeys\0\0\0\0\0\0\0\x01\0\0\0\x1Fmdtacom.android.capture.fps",
+        b"\0\0\0\x24ilst\0\0\0\x1C\0\0\0\x01",
+        frame_rate,
+    ]
+    .concat();
+    insert(&original, &["moov", "udta"], nikon);
+    insert(
+        &original,
+        &["moov", "trak"],
+        &[&lens[..], track_notes].concat(),
+    );
+    insert(&original, &["moov"], &[&canon[..], &phone].concat());
+
+    assert_eq!(converto(&original, "h265").status.code(), Some(0));
+
+    let result = folder.path("clip (converted).mp4");
+    assert_eq!(
+        probe(
+            "format_tags=com.apple.quicktime.make,creation_time",
+            &result
+        ),
+        "TAG:creation_time=2024-06-01T10:20:30.000000Z\nTAG:com.apple.quicktime.make=Canon\n"
+    );
+    let bytes = fs::read(result).unwrap();
+    for detail in [
+        &b"<x:xmpmeta/>"[..],
+        canon,
+        lens,
+        track_notes,
+        nikon,
+        frame_rate,
+    ] {
+        assert!(
+            bytes.windows(detail.len()).any(|part| part == detail),
+            "{detail:?}"
+        );
+    }
+}
+
+#[test]
+fn a_video_that_would_lose_something_is_skipped_with_the_reason() {
+    let folder = Folder::new();
+    let clip = |args: &str, name: &str| folder.clip(args, &format!("Clips/{name}"));
+    let subtitles = folder.path("subtitles.srt");
+    fs::write(&subtitles, "1\n00:00:00,000 --> 00:00:01,000\nHello\n").unwrap();
+    let chapters = folder.path("chapters.txt");
+    fs::write(
+        &chapters,
+        ";FFMETADATA1\n[CHAPTER]\nSTART=0\nEND=500000000\n",
+    )
+    .unwrap();
+    let cover = folder.png(FLAT, "cover.png");
+    let [subtitles, chapters, cover] =
+        [&subtitles, &chapters, &cover].map(|path| path.to_str().unwrap());
+
+    clip(
+        &format!("-vf format=yuv420p10le,setparams=color_trc=smpte2084 {X265}"),
+        "pq.mp4",
+    );
+    clip(
+        &format!("-vf format=yuv420p10le,setparams=color_trc=arib-std-b67 {X265}"),
+        "hlg.mp4",
+    );
+    let dolby_vision = clip(H264, "dolby-vision.mp4");
+    let mut configuration = [0; 32];
+    configuration[..13].copy_from_slice(b"\0\0\0\x20dvvC\x01\0\x12\x0D\x20");
+    let description = ["moov", "trak", "mdia", "minf", "stbl", "stsd", "avc1"];
+    insert(&dolby_vision, &description, &configuration);
+    clip(
+        &format!("-vf setfield=tff {H264} -flags +ildct+ilme"),
+        "interlaced.mp4",
+    );
+    clip("-c:v libx264 -pix_fmt yuv422p", "422.mp4");
+    clip("-c:v libx264 -pix_fmt yuv420p10le", "10-bit.mp4");
+    clip(&format!("-map 0 -map 0 {H264}"), "two-pictures.mp4");
+    clip(
+        &format!("-i {subtitles} {H264} -c:s mov_text"),
+        "subtitles.mp4",
+    );
+    clip(
+        &format!("-i {chapters} -map_metadata 1 {H264}"),
+        "chapters.mp4",
+    );
+    clip(
+        &format!("-i {cover} -map 0 -map 1 {H264} -c:v:1 png -disposition:v:1 attached_pic"),
+        "cover.mp4",
+    );
+    clip(&format!("-timecode 01:00:00:00 {H264}"), "data.mov");
+    clip(
+        &format!("-f lavfi -i sine=duration=1 {H264} -c:a ac3"),
+        "ac3.mp4",
+    );
+    clip("-vf scale=127:96 -c:v mpeg4", "odd.mp4");
+    clip("-f lavfi -i sine=duration=1 -map 1 -c:a aac", "sound.mp4");
+    rename_codec(&clip(H264, "undecodable.mp4"));
+    cut_short(&clip(H264, "cut-short.mp4"));
+
+    // These only show in the frames themselves.
+    let [plain, small, fuller_colour] = [
+        "-pix_fmt yuv420p",
+        "-vf scale=64:64 -pix_fmt yuv420p",
+        "-pix_fmt yuv422p",
+    ]
+    .map(|args| {
+        let stream = folder.clip(&format!("{args} -c:v libx264 -bf 0"), "clip.h264");
+        fs::read(stream).unwrap()
+    });
+    let picture = plain.windows(4).position(|start| start == b"\0\0\x01\x65");
+    let (settings, pictures) = plain.split_at(picture.unwrap());
+    let captions = b"\0\0\x01\x06\x04\x0E\xB5\0\x31GA94\x03\x41\xFF\xFC\x94\x2C\xFF\x80";
+    for (stream, name) in [
+        ([&plain[..], &small].concat(), "resized.mp4"),
+        ([&plain[..], &fuller_colour].concat(), "recoloured.mp4"),
+        ([settings, captions, pictures].concat(), "captions.mp4"),
+    ] {
+        let path = folder.path("clip.h264");
+        fs::write(&path, stream).unwrap();
+        let path = path.to_str().unwrap();
+        let args = ["-v", "error", "-framerate", "10", "-i", path, "-c", "copy"];
+        tool("ffmpeg", &args, &folder.path(&format!("Clips/{name}")));
+    }
+
+    let output = converto(&folder.path("Clips"), "h265");
+
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let summary = text(&output.stdout);
+    for reason in [
+        "2 because it's in HDR",
+        "1 because it's in Dolby Vision",
+        "1 because it's interlaced",
+        "3 because its colours aren't stored as 8-bit 4:2:0",
+        "1 because it has several video tracks",
+        "5 because it has subtitles, chapters, cover art, or hidden data",
+        "1 because its audio isn't AAC",
+        "1 because its width or height is odd, which H.265 can't store but AV1 can",
+        "1 because it has no video track",
+        "1 because its picture size changes partway",
+        "1 because the installed ffmpeg can't decode it",
+        "1 because ffprobe can't read it",
+    ] {
+        assert!(
+            summary.contains(&format!("  {reason}")),
+            "{reason}: {summary}"
+        );
+    }
+    assert!(!folder.path("Clips (converted)").exists());
+}
+
+#[test]
+fn a_video_is_skipped_if_its_edits_would_be_lost() {
+    let folder = Folder::new();
+    let sound = format!("-f lavfi -i sine=duration=1 -map 1 -map 0 -c:a aac {H264}");
+    // An edit ends with its speed, after where it starts. One that only waits starts at -1.
+    let slowed = folder.clip(&sound, "slowed.mp4");
+    change_last_edit(&slowed, 4, &[0, 0, 0x80, 0]);
+    let late = |name: &str| folder.clip(&format!("-itsoffset 0.5 {sound}"), name);
+    let joined = late("joined.mp4");
+    change_last_edit(&joined, 20, &[0; 4]);
+    let delayed_and_cut = late("delayed-and-cut.mp4");
+    change_last_edit(&delayed_and_cut, 8, &10_000_i32.to_be_bytes());
+    let waits_at_end = late("waits-at-end.mp4");
+    change_last_edit(&waits_at_end, 20, &[0; 4]);
+    change_last_edit(&waits_at_end, 8, &(-1_i32).to_be_bytes());
+    let only_late = late("only-late.mp4");
+
+    assert!(text(&converto(&only_late, "h265").stdout).contains("became"));
+    for original in [slowed, joined, delayed_and_cut, waits_at_end] {
+        let output = converto(&original, "h265");
+        assert!(
+            text(&output.stdout).contains("skipped: an editing app changed its speed"),
+            "{output:?}"
+        );
+    }
+}
+
+#[test]
+fn av1_keeps_an_odd_width_and_height() {
+    let folder = Folder::new();
+    let original = folder.clip("-vf scale=127:95 -c:v mpeg4 -q:v 1", "clip.mp4");
+
+    let output = converto(&original, "av1");
+
+    // SVT-AV1 can only store an odd size from version 3.
+    if text(&output.stdout).contains("Source Width must be even") {
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
+        return;
+    }
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let size = probe("stream=height,width", &folder.path("clip (converted).mp4"));
+    assert_eq!(size, "width=127\nheight=95\n");
+}
+
+#[test]
+fn a_damaged_video_fails_and_is_left_as_it_was() {
+    let folder = Folder::new();
+    // Any damage shows in the checksum that each frame has, and not always otherwise.
+    let scrambled = folder.clip(&format!("{X265}:hash=1 -crf 1"), "scrambled.mp4");
+    let mut bytes = fs::read(&scrambled).unwrap();
+    let middle = bytes.len() / 2;
+    bytes[middle..middle + 400]
+        .iter_mut()
+        .for_each(|byte| *byte ^= 0x5A);
+    fs::write(&scrambled, &bytes).unwrap();
+    // Ends with a whole frame, so `ffmpeg` sees nothing wrong with it.
+    let cut_off = folder.clip(&format!("{H264} -bf 0 -movflags faststart"), "cut-off.mp4");
+    let starts = report(
+        "ffprobe",
+        &[
+            "-v",
+            "error",
+            "-of",
+            "csv=p=0",
+            "-show_entries",
+            "packet=pos",
+        ],
+        &cut_off,
+    );
+    let last = starts.lines().last().unwrap().trim_end_matches(',');
+    let mut bytes = fs::read(&cut_off).unwrap();
+    bytes.truncate(last.parse().unwrap());
+    fs::write(&cut_off, bytes).unwrap();
+
+    for original in [scrambled, cut_off] {
+        let before = fs::read(&original).unwrap();
+        let output = converto(&original, "h265");
+
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
+        assert!(text(&output.stdout).contains("failed"), "{output:?}");
+        assert_eq!(fs::read(&original).unwrap(), before);
+        let stem = original.file_stem().unwrap().to_str().unwrap();
+        assert!(!folder.path(&format!("{stem} (converted).mp4")).exists());
+    }
+}
+
+#[test]
+fn a_video_that_already_compresses_well_has_to_halve() {
+    let folder = Folder::new();
+    // Padded with an empty box, which changes nothing but the size.
+    let pad_to = |video: &Path, size: u64| {
+        let padding = u32::try_from(size - fs::metadata(video).unwrap().len()).unwrap();
+        let mut file = File::options().append(true).open(video).unwrap();
+        file.write_all(&padding.to_be_bytes()).unwrap();
+        file.write_all(b"free").unwrap();
+        file.write_all(&vec![0; padding as usize - 8]).unwrap();
+    };
+
+    for (args, name, summary) in [
+        (H264, "ordinary", "became"),
+        (X265, "efficient", "wasn't enough smaller"),
+    ] {
+        let original = folder.clip(args, &format!("{name}.mp4"));
+        let unpadded = fs::copy(&original, folder.path("trial.mp4")).unwrap();
+        pad_to(&folder.path("trial.mp4"), unpadded * 10);
+        assert_eq!(
+            converto(&folder.path("trial.mp4"), "h265").status.code(),
+            Some(0)
+        );
+        let result = folder.path("trial (converted).mp4");
+        let result_size = fs::metadata(&result).unwrap().len();
+        fs::remove_file(result).unwrap();
+        let original_size = unpadded.max(result_size) * 10 / 7;
+        assert!(result_size * 10 > original_size * 5 || name == "ordinary");
+        pad_to(&original, original_size);
+
+        let output = converto(&original, "h265");
+
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        assert!(text(&output.stdout).contains(summary), "{output:?}");
+    }
+}
+
+/// Makes a folder of links to installed tools, apart from `ffmpeg` and `ffprobe`.
+fn tools_without_ffmpeg(folder: &Folder) -> PathBuf {
+    let tools = folder.path("tools");
+    fs::create_dir(&tools).unwrap();
+    for name in ["cjxl", "djxl"] {
+        symlink(installed(name), tools.join(name)).unwrap();
+    }
+    tools
+}
+
+fn installed(name: &str) -> PathBuf {
+    env::split_paths(&env::var_os("PATH").unwrap())
+        .map(|folder| folder.join(name))
+        .find(|path| path.is_file())
+        .unwrap_or_else(|| panic!("{name} is not installed"))
+}
+
+fn write_script(path: &Path, script: &str) {
+    fs::write(path, format!("#!/bin/sh\n{script}\n")).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn only_a_run_with_videos_needs_a_recent_ffmpeg() {
+    let folder = Folder::new();
+    let video = folder.clip(H264, "Mixed/clip.mp4");
+    folder.jpeg("2", "Mixed/photo.jpg");
+    let mixed = folder.path("Mixed");
+    let tools = tools_without_ffmpeg(&folder);
+    let path = tools.to_str().unwrap();
+
+    let missing = converto_with_tools_in(path, &video, &["--videos", "h265"]);
+    write_script(
+        &tools.join("ffmpeg"),
+        "echo 'ffmpeg version 6.1.1-3ubuntu5 Copyright (c) 2000-2023 the FFmpeg developers'\n\
+         echo 'built with gcc 13 (Ubuntu 13.2.0-23ubuntu3)'",
+    );
+    let too_old = converto_with_tools_in(path, &video, &["--videos", "h265"]);
+    let images = converto_with_tools_in(path, &mixed, &["--images", "jxl"]);
+
+    for (output, problem) in [
+        (missing, "`ffmpeg` isn't installed"),
+        (too_old, "version 6.1"),
+    ] {
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let error = text(&output.stderr);
+        assert!(
+            error.contains(problem) && error.contains("`--only images`"),
+            "{error}"
+        );
+    }
+    assert_eq!(images.status.code(), Some(0), "{images:?}");
+    assert!(folder.path("Mixed (converted)/photo.jxl").exists());
+    assert!(text(&images.stdout).contains("1 converted, 0 left as they were, 0 failed, 0 skipped"));
+}
+
+#[test]
+fn a_format_that_ffmpeg_has_no_encoder_for_is_a_wrong_command() {
+    let folder = Folder::new();
+    let video = folder.clip(H264, "clip.mp4");
+    let tools = tools_without_ffmpeg(&folder);
+    symlink(installed("ffprobe"), tools.join("ffprobe")).unwrap();
+    // As in Fedora's own build.
+    let real = installed("ffmpeg");
+    let without_x265 = format!(
+        "case \"$*\" in *-encoders*) {0} \"$@\" | /usr/bin/grep -v libx265;; *) exec {0} \"$@\";; esac",
+        real.display()
+    );
+    write_script(&tools.join("ffmpeg"), &without_x265);
+    let path = tools.to_str().unwrap();
+
+    let h265 = converto_with_tools_in(path, &video, &["--videos", "h265"]);
+    assert_eq!(h265.status.code(), Some(2), "{h265:?}");
+    assert!(text(&h265.stderr).contains("without `libx265`"), "{h265:?}");
+    assert!(!folder.path("clip (converted).mp4").exists());
+
+    let av1 = converto_with_tools_in(path, &video, &["--videos", "av1"]);
+    assert_eq!(av1.status.code(), Some(0), "{av1:?}");
+}

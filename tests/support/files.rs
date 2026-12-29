@@ -1,9 +1,7 @@
 use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use converto::exec::{Ending, Exec, Installed};
 use tempfile::TempDir;
 
 /// A picture that shrinks most when it's encoded as lossy.
@@ -75,16 +73,4 @@ pub fn text(bytes: &[u8]) -> &str {
 pub fn cut_short(path: &Path) {
     let bytes = fs::read(path).unwrap();
     fs::write(path, &bytes[..bytes.len() * 9 / 10]).unwrap();
-}
-
-/// Runs the real tools, except for one that isn't installed.
-pub struct Without(pub &'static str);
-
-impl Exec for Without {
-    fn run(&self, command: Command, on_output: &mut dyn FnMut(&[u8])) -> io::Result<Ending> {
-        if command.get_program() == self.0 {
-            return Err(io::ErrorKind::NotFound.into());
-        }
-        Installed.run(command, on_output)
-    }
 }

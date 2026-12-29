@@ -4,17 +4,20 @@ use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
-use crate::check::{Candidate, Facts, FailedCheck};
+use crate::check::{Candidate, Checked, Efficiency, Facts, FailedCheck};
 use crate::cli::ImageFormat;
 use crate::exec::Exec;
 use crate::plan::{Conversion, SkipReason};
 use crate::replace::{self, Unfinished, WorkFolder};
-use crate::scan::{self, Compression, Image, Stamp, Unread};
+use crate::scan::{self, Compression, Image, ScannedFile, Stamp, Unread};
 use crate::tools::{self, ToolFailure, jxl, webp};
 
 mod source;
+mod tags;
+mod video;
 
 use source::Source;
+pub use video::convert_video;
 
 #[derive(Debug)]
 pub enum Outcome {
@@ -66,7 +69,12 @@ fn encode_and_check(
         result: destination,
     } = conversion;
     let result = encoded.file.path();
-    let Some(candidate) = Candidate::new(result, encoded.size, original.stamp.size) else {
+    let Some(candidate) = Candidate::new(
+        result,
+        encoded.size,
+        original.stamp.size,
+        Efficiency::Ordinary,
+    ) else {
         return Ok(Outcome::Dropped {
             original_size: original.stamp.size,
         });
@@ -90,12 +98,21 @@ fn encode_and_check(
     };
     let checked = candidate.check(facts)?;
 
-    replace::put_in_place(&checked, &original.path, &destination)
-        .map_err(Failure::NotPutInPlace)?;
+    keep_original(&checked, &original, destination, encoded.size)
+}
+
+/// Puts a result in place beside or apart from its original, which stays.
+fn keep_original(
+    checked: &Checked,
+    original: &ScannedFile,
+    destination: PathBuf,
+    result_size: u64,
+) -> Result<Outcome, Failure> {
+    replace::put_in_place(checked, &original.path, &destination).map_err(Failure::NotPutInPlace)?;
     Ok(Outcome::Converted {
         original_size: original.stamp.size,
         result: destination,
-        result_size: encoded.size,
+        result_size,
     })
 }
 

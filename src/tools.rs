@@ -10,6 +10,8 @@ use crate::exec::{Ending, Exec};
 use crate::plan::Conversion;
 use crate::scan::{Dimensions, Image};
 
+pub mod ffmpeg;
+pub mod ffprobe;
 pub mod jxl;
 mod pam;
 pub mod webp;
@@ -17,12 +19,21 @@ pub mod webp;
 #[cfg(not(target_os = "macos"))]
 const INSTALLING: &str = "https://github.com/brzzdev/converto#installing";
 
+/// Errors that say nothing about a video, since it holds everything it did before.
+const HARMLESS_ERRORS: [&str; 2] = [
+    // Version 8.0 gives this at the end of every Opus track.
+    "Error parsing Opus packet header",
+    "Referenced QT chapter track not found",
+];
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Tool {
     Cjxl,
     Cwebp,
     Djxl,
     Dwebp,
+    Ffmpeg,
+    Ffprobe,
     Webpmux,
 }
 
@@ -33,6 +44,8 @@ impl Tool {
             Self::Cwebp => "cwebp",
             Self::Djxl => "djxl",
             Self::Dwebp => "dwebp",
+            Self::Ffmpeg => "ffmpeg",
+            Self::Ffprobe => "ffprobe",
             Self::Webpmux => "webpmux",
         }
     }
@@ -42,6 +55,7 @@ impl Tool {
         match self {
             Self::Cjxl | Self::Djxl => "jpeg-xl",
             Self::Cwebp | Self::Dwebp | Self::Webpmux => "webp",
+            Self::Ffmpeg | Self::Ffprobe => "ffmpeg",
         }
     }
 
@@ -72,13 +86,22 @@ impl Tool {
                 minor: 11,
             },
             Self::Cwebp | Self::Dwebp | Self::Webpmux => Version { major: 1, minor: 5 },
+            Self::Ffmpeg | Self::Ffprobe => Version { major: 7, minor: 1 },
+        }
+    }
+
+    /// How to do without it, as a sentence to follow another.
+    const fn how_to_avoid(self) -> &'static str {
+        match self {
+            Self::Cjxl | Self::Cwebp | Self::Djxl | Self::Dwebp | Self::Webpmux => "",
+            Self::Ffmpeg | Self::Ffprobe => " Or leave videos out with `--only images`.",
         }
     }
 
     const fn version_flag(self) -> &'static str {
         match self {
             Self::Cjxl | Self::Djxl => "--version",
-            Self::Cwebp | Self::Dwebp | Self::Webpmux => "-version",
+            Self::Cwebp | Self::Dwebp | Self::Ffmpeg | Self::Ffprobe | Self::Webpmux => "-version",
         }
     }
 }
@@ -96,13 +119,17 @@ pub struct Version {
 }
 
 impl Version {
-    /// Finds the first word such as `0.11` or `v0.11.1`.
+    /// Finds the first word such as `0.11`, `v0.11.1`, `n7.1`, or `7.1-static` on the first line.
+    /// `ffmpeg` gives the version of its compiler on the next.
     fn find(text: &str) -> Option<Self> {
-        text.split_whitespace().find_map(|word| {
-            let mut numbers = word.strip_prefix('v').unwrap_or(word).split('.');
+        text.lines().next()?.split_whitespace().find_map(|word| {
+            let mut numbers = word.trim_start_matches(['n', 'v']).split('.');
+            let major = numbers.next()?.parse().ok()?;
+            let minor = numbers.next()?;
+            let digits = minor.find(|c: char| !c.is_ascii_digit());
             Some(Self {
-                major: numbers.next()?.parse().ok()?,
-                minor: numbers.next()?.parse().ok()?,
+                major,
+                minor: minor[..digits.unwrap_or(minor.len())].parse().ok()?,
             })
         })
     }
@@ -117,11 +144,18 @@ impl Display for Version {
 /// A problem with a tool that stops the run.
 #[derive(Debug, Error)]
 pub enum ToolError {
-    #[error("`{tool}` isn't installed, and converto needs version {} or later. {}", tool.minimum(), tool.how_to_install())]
+    #[error("`{tool}` isn't installed, and converto needs version {} or later. {}{}", tool.minimum(), tool.how_to_install(), tool.how_to_avoid())]
     Missing { tool: Tool },
-    #[error("`{tool}` is version {found}, and converto needs {} or later. {}", tool.minimum(), tool.how_to_update())]
+    #[error(
+        "the installed `ffmpeg` was built without `{encoder}`, so it can't write {format}. Choose the other video format, or install another build"
+    )]
+    NoEncoder {
+        encoder: &'static str,
+        format: &'static str,
+    },
+    #[error("`{tool}` is version {found}, and converto needs {} or later. {}{}", tool.minimum(), tool.how_to_update(), tool.how_to_avoid())]
     TooOld { found: Version, tool: Tool },
-    #[error("`{tool}` is installed but doesn't run: {reason}")]
+    #[error("`{tool}` is installed but doesn't run: {reason}.{}", tool.how_to_avoid())]
     Unusable { reason: String, tool: Tool },
 }
 
@@ -132,6 +166,8 @@ pub enum ToolFailure {
     Failed { errors: String, tool: Tool },
     #[error("`{tool}` couldn't be run: {source}")]
     NotRun { source: io::Error, tool: Tool },
+    #[error("`{tool}` gave a report that converto can't read: {reason}")]
+    Unreadable { reason: String, tool: Tool },
 }
 
 /// The tools it takes to read every original, and to write its result and read it back.
@@ -173,7 +209,7 @@ pub fn check_installed(exec: &impl Exec, tools: &[Tool]) -> Result<(), ToolError
             }
             Err(error) => return Err(unusable(error.to_string())),
             Ok(Ending::Failed { errors }) => return Err(unusable(errors)),
-            Ok(Ending::Finished) => {}
+            Ok(Ending::Finished { .. }) => {}
         }
         match Version::find(&String::from_utf8_lossy(&output)) {
             Some(found) if found < tool.minimum() => {
@@ -192,16 +228,49 @@ fn run(
     command: Command,
     on_output: &mut dyn FnMut(&[u8]),
 ) -> Result<(), ToolFailure> {
+    run_and_read_errors(exec, tool, command, on_output).map(drop)
+}
+
+/// Runs a tool, and gives what it wrote to standard error if it succeeded.
+fn run_and_read_errors(
+    exec: &impl Exec,
+    tool: Tool,
+    command: Command,
+    on_output: &mut dyn FnMut(&[u8]),
+) -> Result<String, ToolFailure> {
     match exec.run(command, on_output) {
         Err(source) => Err(ToolFailure::NotRun { source, tool }),
         Ok(Ending::Failed { errors }) => Err(ToolFailure::Failed {
-            errors: errors
-                .trim_end_matches('.')
-                .lines()
-                .collect::<Vec<_>>()
-                .join(" "),
+            errors: in_one_line(&errors),
             tool,
         }),
-        Ok(Ending::Finished) => Ok(()),
+        Ok(Ending::Finished { errors }) => {
+            let errors: String = errors
+                .split_inclusive('\n')
+                .filter(|line| !HARMLESS_ERRORS.iter().any(|error| line.contains(error)))
+                .collect();
+            Ok(in_one_line(&errors))
+        }
     }
+}
+
+/// Runs a tool that can finish although it printed an error, which counts as failing.
+fn run_without_errors(
+    exec: &impl Exec,
+    tool: Tool,
+    command: Command,
+    on_output: &mut dyn FnMut(&[u8]),
+) -> Result<(), ToolFailure> {
+    let errors = run_and_read_errors(exec, tool, command, on_output)?;
+    if !errors.is_empty() {
+        return Err(ToolFailure::Failed { errors, tool });
+    }
+    Ok(())
+}
+
+/// Keeps only the start, since a damaged video can give an error for every frame.
+fn in_one_line(errors: &str) -> String {
+    const MOST_LINES: usize = 3;
+    let lines: Vec<_> = errors.lines().take(MOST_LINES).collect();
+    lines.join(" ").trim_end_matches('.').to_owned()
 }

@@ -10,6 +10,7 @@ use converto::exec::Installed;
 use converto::report::summarise;
 use converto::run::{RunError, run};
 use converto::scan::ScanError;
+use converto::tools::ToolError;
 
 const NEEDS_FIXING: u8 = 1;
 const WRONG_COMMAND: u8 = 2;
@@ -32,9 +33,11 @@ fn main() -> ExitCode {
         eprintln!("error: {error}");
         return ExitCode::from(match error {
             RunError::Scan(ScanError::Unreadable { .. })
-            | RunError::Tool(_)
+            | RunError::Tool(
+                ToolError::Missing { .. } | ToolError::TooOld { .. } | ToolError::Unusable { .. },
+            )
             | RunError::WorkFolder(_) => NEEDS_FIXING,
-            RunError::Scan(_) => WRONG_COMMAND,
+            RunError::Scan(_) | RunError::Tool(ToolError::NoEncoder { .. }) => WRONG_COMMAND,
         });
     }
     match summarised {

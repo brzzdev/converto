@@ -5,18 +5,23 @@ use std::time::SystemTime;
 
 use thiserror::Error;
 
-use crate::cli::{Choices, ImageFormat};
+use crate::cli::{Choices, ImageFormat, VideoFormat};
 use crate::scan::{
-    Compression, Contents, Dimensions, Extension, Extra, Image, Ink, Kind, Motion, RESULTS_SUFFIX,
-    Range, ScannedFile, Unread,
+    Compression, Container, Contents, Dimensions, Extension, Extra, Image, Ink, Kind, Motion,
+    RESULTS_SUFFIX, Range, ScannedFile, Unread, Video,
 };
 use crate::tools::{jxl, webp};
+
+pub mod video;
+
+const MP4_EXTENSION: &str = "mp4";
 
 /// What a run does with every file it considers, by name.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Plan {
     pub conversions: Vec<Conversion>,
     pub skipped: Vec<(PathBuf, SkipReason)>,
+    pub video_conversions: Vec<VideoConversion>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -25,6 +30,15 @@ pub struct Conversion {
     pub image: Image,
     pub original: ScannedFile,
     pub result: PathBuf,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VideoConversion {
+    pub container: Container,
+    pub format: VideoFormat,
+    pub original: ScannedFile,
+    pub result: PathBuf,
+    pub video: Video,
 }
 
 /// Where results go when originals are kept.
@@ -101,10 +115,18 @@ pub enum SkipReason {
     AlreadyLossy,
     #[error("it's animated, and the animation would be lost")]
     Animated,
+    #[error("its audio isn't AAC, which is all that converto can keep so far")]
+    AudioFormat,
     #[error("it's a CMYK JPEG, which neither image encoder can read")]
     Cmyk,
+    #[error("it describes its tracks in a compressed form, which converto can't check for edits")]
+    CompressedDescription,
     #[error("it's damaged")]
     Damaged,
+    #[error("it's in Dolby Vision, which converto can't keep yet")]
+    DolbyVision,
+    #[error("an editing app changed its speed, length, or sound in a way that would be lost")]
+    Edited,
     #[error("it has more XMP metadata than converto can keep in this format")]
     ExtendedXmp,
     #[error(
@@ -113,32 +135,58 @@ pub enum SkipReason {
     ExtraPicture,
     #[error("it's HDR, which a WebP can't store")]
     HdrForWebP,
+    #[error("it's in HDR, which converto can't keep yet")]
+    HighDynamicRange,
     #[error("it's an image, and this run only converts videos")]
     ImagesLeftOut,
+    #[error("it's interlaced")]
+    Interlaced,
     #[error("it has no extension")]
     MissingExtension,
     #[error("it's a motion photo, and its video would be lost")]
     MotionPhoto,
     #[error("other results already have the names its own could have")]
     NamesTaken,
+    #[error("it has no video track")]
+    NoVideoTrack,
+    #[error("its width or height is odd, which H.265 can't store but AV1 can")]
+    OddSizeForH265,
     #[error("it's only in the cloud")]
     OnlyInCloud,
+    #[error("it has subtitles, chapters, cover art, or hidden data, which converto can't keep yet")]
+    OtherTracks,
+    #[error("its picture size changes partway")]
+    PictureSizeChanges,
+    #[error("its colours aren't stored as 8-bit 4:2:0")]
+    PixelFormat,
     #[error("a result with a different modification date is already there")]
     ResultDiffers,
     #[error("it has several hard links, so converting it would free no space")]
     SeveralHardLinks,
+    #[error("it has several video tracks")]
+    SeveralVideoTracks,
+    #[error(
+        "its picture is transparent, stereo, 360°, or special in another way that would be lost"
+    )]
+    SpecialPicture,
     #[error("it has more than the 8 bits a channel that a WebP can store")]
     TooDeepForWebP,
     #[error("it's over 16,383 pixels a side, which is the most a WebP can store")]
     TooLargeForWebP,
     #[error("its colours are more precise than converto can keep")]
     TooPrecise,
+    #[error("the installed ffmpeg can't decode it")]
+    UndecodableVideo,
     #[error("its extension isn't a common one for images or videos")]
     UnfamiliarExtension,
+    #[error("ffprobe can't read it, so it may be damaged")]
+    UnreadableVideo,
     #[error("the JPEG inside it can't be restored, so converto can't tell what would be lost")]
     UnrestorableJpeg,
     #[error("converto can't convert this kind of file")]
     Unsupported,
+    #[error("it's a video, and this run only converts images")]
+    VideosLeftOut,
 }
 
 impl SkipReason {
@@ -163,12 +211,14 @@ impl From<Unread> for SkipReason {
     }
 }
 
-/// Plans every file, where `list` gives the files already in a folder of results.
+/// Plans every file, where `list` gives the files already in a folder of results, and `read_video`
+/// gives what a video holds if it can be read.
 pub fn plan(
     mut files: Vec<ScannedFile>,
     choices: Choices,
     destination: &Destination,
     list: impl FnMut(&Path) -> Vec<EarlierFile>,
+    mut read_video: impl FnMut(&Path, Container) -> Option<Video>,
 ) -> Plan {
     files.sort_by(|one, other| one.path.cmp(&other.path));
     let mut names = Names {
@@ -179,17 +229,22 @@ pub fn plan(
     };
     let mut plan = Plan::default();
     for file in files {
-        if matches!(destination, Destination::Separate { .. }) {
-            if !is_considered(&file, choices) {
-                continue;
-            }
-            if file.extension == Extension::Missing {
-                plan.skipped.push((file.path, SkipReason::MissingExtension));
-                continue;
-            }
+        if matches!(destination, Destination::Separate { .. }) && !is_considered(&file, choices) {
+            continue;
         }
-        let planned = convertible_image(&file, choices).and_then(|(image, format)| {
-            Ok((image, format, names.assign(&file, extension(format))?))
+        if let Contents::Video(container) = file.contents {
+            match plan_video(&file, container, choices, &mut names, &mut read_video) {
+                Ok(conversion) => plan.video_conversions.push(conversion),
+                Err(reason) => plan.skipped.push((file.path, reason)),
+            }
+            continue;
+        }
+        let planned = convertible_image(&file, choices, destination).and_then(|(image, format)| {
+            Ok((
+                image,
+                format,
+                names.assign(&file, Kind::Image, extension(format))?,
+            ))
         });
         match planned {
             Ok((image, format, result)) => plan.conversions.push(Conversion {
@@ -204,6 +259,22 @@ pub fn plan(
     plan
 }
 
+/// Whether planning a file would read what video it holds.
+#[must_use]
+pub fn would_read_video(file: &ScannedFile, choices: Choices, destination: &Destination) -> bool {
+    matches!(file.contents, Contents::Video(_))
+        && choices.include(Kind::Video)
+        && check_extension(file, destination).is_ok()
+}
+
+fn check_extension(file: &ScannedFile, destination: &Destination) -> Result<(), SkipReason> {
+    match (file.extension, destination) {
+        (Extension::Missing, Destination::Separate { .. }) => Err(SkipReason::MissingExtension),
+        (Extension::Unfamiliar, _) => Err(SkipReason::UnfamiliarExtension),
+        (Extension::Common(_) | Extension::Missing, _) => Ok(()),
+    }
+}
+
 /// Whether a file found in a folder is of a kind that the run converts.
 fn is_considered(file: &ScannedFile, choices: Choices) -> bool {
     match (file.contents, file.extension) {
@@ -214,27 +285,37 @@ fn is_considered(file: &ScannedFile, choices: Choices) -> bool {
             choices.include(kind)
         }
         (Contents::Unread(_) | Contents::Unsupported, _) => false,
+        (Contents::Video(_), _) => choices.include(Kind::Video),
     }
 }
 
 struct Names<'a, List> {
     destination: &'a Destination,
-    earlier: HashMap<PathBuf, HashMap<OsString, Vec<SystemTime>>>,
+    earlier: HashMap<PathBuf, HashMap<OsString, Vec<(Extension, SystemTime)>>>,
     list: List,
-    taken: HashSet<(PathBuf, OsString)>,
+    taken: HashSet<(PathBuf, Kind, OsString)>,
 }
 
 impl<List: FnMut(&Path) -> Vec<EarlierFile>> Names<'_, List> {
-    fn assign(&mut self, original: &ScannedFile, extension: &str) -> Result<PathBuf, SkipReason> {
+    /// Names the result of an original, which can share its name with a result of the other kind.
+    fn assign(
+        &mut self,
+        original: &ScannedFile,
+        kind: Kind,
+        extension: &str,
+    ) -> Result<PathBuf, SkipReason> {
         let folder = self.destination.folder_for(&original.path);
         let mut name = self
             .destination
             .names_for(&original.path)
             .into_iter()
-            .find(|name| self.taken.insert((folder.clone(), ignoring_case(name))))
+            .find(|name| {
+                self.taken
+                    .insert((folder.clone(), kind, ignoring_case(name)))
+            })
             .ok_or(SkipReason::NamesTaken)?;
 
-        let dates = self.earlier_dates(&folder, &name);
+        let dates = self.earlier_dates(&folder, &name, kind);
         if dates.contains(&original.stamp.modified) {
             return Err(SkipReason::AlreadyConverted);
         }
@@ -246,20 +327,30 @@ impl<List: FnMut(&Path) -> Vec<EarlierFile>> Names<'_, List> {
         Ok(folder.join(name))
     }
 
-    /// The modification dates of the files already there with this name and any extension.
-    fn earlier_dates(&mut self, folder: &Path, name: &OsStr) -> &[SystemTime] {
+    /// The modification dates of the files already there with this name and any extension, apart
+    /// from those of the other kind.
+    fn earlier_dates(&mut self, folder: &Path, name: &OsStr, kind: Kind) -> Vec<SystemTime> {
         let earlier = self.earlier.entry(folder.to_owned()).or_insert_with(|| {
-            let mut dates: HashMap<_, Vec<_>> = HashMap::new();
+            let mut files: HashMap<_, Vec<_>> = HashMap::new();
             for file in (self.list)(folder) {
-                let name = Path::new(&file.name).file_stem().unwrap_or_default();
-                dates
-                    .entry(ignoring_case(name))
+                let path = Path::new(&file.name);
+                files
+                    .entry(ignoring_case(path.file_stem().unwrap_or_default()))
                     .or_default()
-                    .push(file.modified);
+                    .push((Extension::of(path), file.modified));
             }
-            dates
+            files
         });
-        earlier.get(&ignoring_case(name)).map_or(&[], Vec::as_slice)
+        earlier
+            .get(&ignoring_case(name))
+            .into_iter()
+            .flatten()
+            .filter(|(extension, _)| match extension {
+                Extension::Common(other) => *other == kind,
+                Extension::Missing | Extension::Unfamiliar => true,
+            })
+            .map(|&(_, modified)| modified)
+            .collect()
     }
 }
 
@@ -272,19 +363,20 @@ fn ignoring_case(name: &OsStr) -> OsString {
 fn convertible_image(
     file: &ScannedFile,
     choices: Choices,
+    destination: &Destination,
 ) -> Result<(Image, ImageFormat), SkipReason> {
     let image = match file.contents {
         Contents::Damaged => Err(SkipReason::Damaged),
         Contents::Image(image) => Ok(image),
         Contents::Unread(unread) => return Err(unread.into()),
-        Contents::Unsupported | Contents::UnsupportedImage => return Err(SkipReason::Unsupported),
+        Contents::Unsupported | Contents::UnsupportedImage | Contents::Video(_) => {
+            return Err(SkipReason::Unsupported);
+        }
     };
     let Some(format) = choices.images else {
         return Err(SkipReason::ImagesLeftOut);
     };
-    if file.extension == Extension::Unfamiliar {
-        return Err(SkipReason::UnfamiliarExtension);
-    }
+    check_extension(file, destination)?;
     let image = image?;
     match reason_to_skip(&image, format) {
         Some(reason) => Err(reason),
@@ -355,6 +447,27 @@ const fn extension(format: ImageFormat) -> &'static str {
     }
 }
 
+fn plan_video<List: FnMut(&Path) -> Vec<EarlierFile>>(
+    file: &ScannedFile,
+    container: Container,
+    choices: Choices,
+    names: &mut Names<List>,
+    read_video: &mut impl FnMut(&Path, Container) -> Option<Video>,
+) -> Result<VideoConversion, SkipReason> {
+    let format = choices.videos.ok_or(SkipReason::VideosLeftOut)?;
+    check_extension(file, names.destination)?;
+    let video = read_video(&file.path, container).ok_or(SkipReason::UnreadableVideo)?;
+    video::accept(&video, format)?;
+    let result = names.assign(file, Kind::Video, MP4_EXTENSION)?;
+    Ok(VideoConversion {
+        container,
+        format,
+        original: file.clone(),
+        result,
+        video,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -393,7 +506,7 @@ mod tests {
             originals: "/Holiday".into(),
             results: "/Holiday (converted)".into(),
         };
-        plan(files, CHOICES, &destination, |_| Vec::new())
+        plan(files, CHOICES, &destination, |_| Vec::new(), |_, _| None)
     }
 
     #[test]

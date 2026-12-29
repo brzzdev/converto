@@ -15,7 +15,11 @@ pub enum Ending {
         /// What the command wrote to standard error, or how it ended if that was nothing.
         errors: String,
     },
-    Finished,
+    Finished {
+        /// What the command wrote to standard error, which some tools do for a damaged file while
+        /// still succeeding.
+        errors: String,
+    },
 }
 
 pub struct Installed;
@@ -41,10 +45,10 @@ impl Exec for Installed {
         let status = child.wait()?;
         passed_on?;
 
-        if status.success() {
-            return Ok(Ending::Finished);
-        }
         let errors = String::from_utf8_lossy(&errors?).trim().to_owned();
+        if status.success() {
+            return Ok(Ending::Finished { errors });
+        }
         Ok(Ending::Failed {
             errors: if errors.is_empty() {
                 status.to_string()
