@@ -7,14 +7,13 @@ use crate::cli::ImageFormat;
 use crate::exec::Exec;
 use crate::plan::Conversion;
 use crate::replace::{Unfinished, WorkFolder};
-use crate::scan::{self, Image, MetadataKind, Orientation};
-use crate::tools::{jxl, webp};
-
-/// An ICC profile names the colours it describes here.
-const PROFILE_COLOURS: std::ops::Range<usize> = 16..20;
+use crate::scan::{self, Image, ImageColours, MetadataKind, Orientation};
+use crate::tools::{Tool, ToolFailure, heif, jxl, webp};
 
 /// What an encoder reads: the original, or a copy in a form that the encoder understands.
 pub struct Source {
+    /// The original's colours, if the copy may not describe them.
+    colours: Option<ImageColours>,
     copy: Option<Unfinished>,
     /// Metadata that the encoder wouldn't find by itself, each in a file of its own.
     metadata: Vec<(MetadataKind, Unfinished)>,
@@ -28,12 +27,49 @@ impl Source {
         work_folder: &WorkFolder,
     ) -> Result<Self, Failure> {
         let original = &conversion.original.path;
+        let mut colours = None;
         let (copy, metadata) = match (conversion.format, conversion.image) {
             // `gif2webp` finds the metadata by itself.
             _ if conversion.is_gif_to_webp() => (None, Vec::new()),
             (_, Image::Gif { .. }) => {
                 let metadata = scan::gif_metadata(original)?;
                 (None, without_grey_profile(metadata))
+            }
+            (
+                format,
+                Image::Heic {
+                    colours: described,
+                    has_exif,
+                    has_xmp,
+                    ..
+                },
+            ) => {
+                colours = Some(described);
+                let png = work_folder.create_unfinished_png()?;
+                heif::decode_to_png(exec, original, png.path())?;
+                let chunks = scan::png_chunks(png.path())?;
+                let exif = scan::png_exif(png.path())?.filter(|exif| scan::is_exif(exif));
+                // It succeeds even if it refused some of these, or didn't understand them.
+                for (is_lost, name) in [
+                    (chunks.last() != Some(b"IEND"), "some pixels"),
+                    (
+                        described == ImageColours::Profile && !chunks.contains(b"iCCP"),
+                        "the colour profile",
+                    ),
+                    (has_exif && exif.is_none(), "the EXIF data"),
+                    (has_xmp && !chunks.contains(b"iTXt"), "the XMP"),
+                ] {
+                    if is_lost {
+                        return Err(ToolFailure::Failed {
+                            errors: format!("it left out {name}"),
+                            tool: Tool::HeifDec,
+                        }
+                        .into());
+                    }
+                }
+                let exif = exif.filter(|_| format == ImageFormat::Webp);
+                let exif = exif.map(|exif| (MetadataKind::Exif, exif));
+                (Some(png), exif.into_iter().collect())
             }
             // `cjxl` reads JPEG XL itself, but before 0.12 it can turn a rotated picture twice.
             (_, Image::JpegXl { .. }) => {
@@ -82,6 +118,7 @@ impl Source {
             })
             .collect::<io::Result<_>>()?;
         Ok(Self {
+            colours,
             copy,
             metadata,
             original: original.clone(),
@@ -90,6 +127,10 @@ impl Source {
 
     pub fn path(&self) -> &Path {
         self.copy.as_ref().map_or(&self.original, Unfinished::path)
+    }
+
+    pub const fn colours(&self) -> Option<ImageColours> {
+        self.colours
     }
 
     pub fn metadata(&self) -> impl Iterator<Item = (MetadataKind, &Path)> {
@@ -105,7 +146,7 @@ fn without_grey_profile(
     mut metadata: Vec<(MetadataKind, Vec<u8>)>,
 ) -> Vec<(MetadataKind, Vec<u8>)> {
     metadata.retain(|(kind, contents)| {
-        *kind != MetadataKind::ColourProfile || contents.get(PROFILE_COLOURS) == Some(b"RGB ")
+        *kind != MetadataKind::ColourProfile || scan::describes_rgb(contents)
     });
     metadata
 }

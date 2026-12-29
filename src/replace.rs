@@ -72,9 +72,19 @@ impl WorkFolder {
 
     /// Creates an empty file for a result to be written to, which only its owner can read.
     pub fn create_unfinished(&self) -> io::Result<Unfinished> {
+        self.create("")
+    }
+
+    pub fn create_unfinished_png(&self) -> io::Result<Unfinished> {
+        self.create(".png")
+    }
+
+    fn create(&self, extension: &str) -> io::Result<Unfinished> {
         loop {
             let number = self.files_named.fetch_add(1, Ordering::Relaxed);
-            let path = self.path.join(format!("{}-{number}", process::id()));
+            let path = self
+                .path
+                .join(format!("{}-{number}{extension}", process::id()));
             match create_private_file(&path) {
                 Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(error),

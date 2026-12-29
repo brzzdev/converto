@@ -1,3 +1,5 @@
+use super::brands;
+
 const TIFF_SIGNATURES: [&[u8]; 4] = [b"II*\0", b"II+\0", b"MM\0*", b"MM\0+"];
 /// Those of raw photos that aren't stored as TIFF or in boxes.
 const RAW_SIGNATURES: [&[u8]; 8] = [
@@ -31,17 +33,4 @@ fn is_bmp(header: &[u8]) -> bool {
             .get(14..)
             .and_then(<[u8]>::first_chunk)
             .is_some_and(|length| BMP_HEADER_LENGTHS.contains(&u32::from_le_bytes(*length)))
-}
-
-/// The brands in the box that starts an AVIF or an MP4, with a version number among them.
-fn brands(header: &[u8]) -> &[[u8; 4]] {
-    let length = header
-        .first_chunk()
-        .filter(|_| header.get(4..8) == Some(b"ftyp"))
-        .map_or(0, |length| u32::from_be_bytes(*length) as usize);
-    header
-        .get(8..length.min(header.len()))
-        .unwrap_or_default()
-        .as_chunks()
-        .0
 }

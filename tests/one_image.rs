@@ -38,12 +38,28 @@ const LARGE_THUMBNAIL: u32 = 0x01_0002;
 
 /// How a PNG says that its colours are HDR, using the PQ curve.
 const PQ: &[u8] = &[9, 16, 0, 1];
+/// The options that make `heif-enc` say the same.
+const HEIC_PQ: [&str; 2] = ["--colour_primaries=9", "--transfer_characteristic=16"];
 
 impl Folder {
     /// Generates a picture with 16 bits a channel.
     fn deep_png(&self, picture: &str, name: &str) -> PathBuf {
         let args = ["-frames:v", "1", "-pix_fmt", "rgb48be"];
         self.generate(picture, &args, name)
+    }
+
+    /// Encodes pictures as a HEIC that's large enough for a result to be under half its size.
+    fn heic(&self, options: &[&str], pictures: &[&Path], name: &str) -> PathBuf {
+        let path = self.path(name);
+        let pictures = pictures.iter().map(|picture| picture.to_str().unwrap());
+        let args: Vec<_> = ["-q", "100"]
+            .into_iter()
+            .chain(options.iter().copied())
+            .chain(pictures)
+            .chain(["-o"])
+            .collect();
+        tool("heif-enc", &args, &path);
+        path
     }
 
     fn names(&self) -> Vec<String> {
@@ -235,6 +251,22 @@ fn assert_skipped(folder: &Folder, name: &str, format: &str, reason: &str) {
     let summary = text(&output.stdout);
     assert!(summary.contains("skipped"), "{name} to {format}: {summary}");
     assert!(summary.contains(reason), "{name} to {format}: {summary}");
+}
+
+fn replace(path: &Path, old: &[u8], new: &[u8]) {
+    let mut bytes = fs::read(path).unwrap();
+    let start = bytes
+        .windows(old.len())
+        .position(|bytes| bytes == old)
+        .unwrap();
+    bytes.splice(start..start + old.len(), new.iter().copied());
+    fs::write(path, bytes).unwrap();
+}
+
+/// Holds only the part of an ICC profile that names the colours it describes.
+fn grey_profile_segment() -> Vec<u8> {
+    let profile = [&[0; 16], &b"GRAY"[..], &[0; 108]].concat();
+    jpeg_segment(0xE2, &[b"ICC_PROFILE\0\x01\x01", &profile])
 }
 
 fn append(path: &Path, contents: &[u8]) {
@@ -539,7 +571,12 @@ fn every_route_keeps_metadata_and_turns_a_rotated_picture_upright() {
         &folder.path("jxl.jxl"),
     );
 
+    // From a JPEG, `heif-enc` stores the rotation both in EXIF and as HEIC does, like a phone.
+    folder.heic(&[], &[&jpeg], "heic.heic");
+
     for (original, format) in [
+        ("heic.heic", "jxl"),
+        ("heic.heic", "webp"),
         ("jpeg.jpg", "jxl"),
         ("jpeg.jpg", "jxl-lossless"),
         ("jpeg.jpg", "webp"),
@@ -692,6 +729,13 @@ fn files_that_suit_only_some_formats_are_skipped_for_the_others() {
         [b"PF\n8 8\n-1.0\n", &brighter_than_white[..]].concat(),
     )
     .unwrap();
+    folder.heic(
+        &["--colour_primaries=12"],
+        &[Path::new(png)],
+        "by-number.heic",
+    );
+    folder.heic(&[], &[&deep], "deep.heic");
+    folder.heic(&HEIC_PQ, &[&deep], "pq.heic");
     let [deep, hlg, pq, precise] = [&deep, &hlg, &pq, &precise].map(|path| path.to_str().unwrap());
     for (name, tool_name, args) in [
         (
@@ -725,6 +769,8 @@ fn files_that_suit_only_some_formats_are_skipped_for_the_others() {
         ("animated.jxl", "webp", "animated"),
         ("animated.webp", "jxl", "animated"),
         ("animated.webp", "webp", "animated"),
+        ("by-number.heic", "webp", "colours are described"),
+        ("deep.heic", "webp", "more than the 8 bits"),
         ("deep.jxl", "webp", "more than the 8 bits"),
         ("deep.png", "webp", "more than the 8 bits"),
         ("hlg.jxl", "webp", "HDR"),
@@ -734,6 +780,7 @@ fn files_that_suit_only_some_formats_are_skipped_for_the_others() {
         ("lossy.jxl", "webp", "efficient lossy format"),
         ("lossy.webp", "jxl", "efficient lossy format"),
         ("lossy.webp", "webp", "efficient lossy format"),
+        ("pq.heic", "webp", "HDR"),
         ("pq.jxl", "webp", "HDR"),
         ("pq.png", "webp", "HDR"),
         ("precise.jxl", "jxl", "more precise"),
@@ -753,6 +800,30 @@ fn files_that_suit_only_some_formats_are_skipped_for_the_others() {
 }
 
 #[test]
+fn grey_photos_with_a_profile_are_skipped_for_webp() {
+    let folder = Folder::new();
+    let grey_png = |name: &str| {
+        let args = ["-frames:v", "1", "-pix_fmt", "gray"];
+        folder.generate(DETAILED, &args, name)
+    };
+    let png = grey_png("grey.png");
+    insert_png_chunk(&png, b"iCCP", b"grey\0\0");
+    let jpeg = folder.jpeg("2", "grey.jpg");
+    insert_after_start(&jpeg, &grey_profile_segment());
+    let plain = grey_png("plain.png");
+    // `djxl` makes a profile for these colours.
+    let colours = "color_space=Gra_D65_Rel_709";
+    let args = ["--quiet", "-d", "0", "-x", colours, plain.to_str().unwrap()];
+    tool("cjxl", &args, &folder.path("grey.jxl"));
+
+    for name in ["grey.jpg", "grey.jxl", "grey.png"] {
+        assert_skipped(&folder, name, "webp", "colours are described");
+    }
+    let output = converto_to("webp", &plain);
+    assert!(text(&output.stdout).contains("became"), "{output:?}");
+}
+
+#[test]
 fn jpeg_xl_keeps_hdr_and_colour_depth() {
     let folder = Folder::new();
     let png = folder.deep_png(FLAT, "photo.png");
@@ -763,7 +834,15 @@ fn jpeg_xl_keeps_hdr_and_colour_depth() {
     let args = ["--quiet", "-d", "0", detailed.to_str().unwrap()];
     tool("cjxl", &args, &jxl);
 
-    for (original, format) in [(&png, "jxl"), (&png, "jxl-lossless"), (&jxl, "jxl")] {
+    let options = [&["-L"], &HEIC_PQ[..]].concat();
+    let heic = folder.heic(&options, &[&detailed], "phone.heic");
+
+    for (original, format) in [
+        (&heic, "jxl"),
+        (&jxl, "jxl"),
+        (&png, "jxl"),
+        (&png, "jxl-lossless"),
+    ] {
         let output = converto_to(format, original);
         assert_eq!(output.status.code(), Some(0), "{output:?}");
 
@@ -987,6 +1066,140 @@ fn a_jpeg_xl_that_would_lose_another_picture_or_a_video_is_skipped() {
             assert_skipped(&folder, name, format, reason);
         }
     }
+    assert_eq!(folder.names(), names);
+}
+
+#[test]
+fn a_heic_that_would_lose_something_or_is_cut_short_is_skipped() {
+    let folder = Folder::new();
+    let clip = "testsrc2=duration=1:rate=5:size=64x64";
+    let video = folder.generate(clip, &["-c:v", "mpeg4"], "clip.mp4");
+    let video = fs::read(video).unwrap();
+    let png = folder.png(DETAILED, "picture.png");
+    let transparent = "color=red@0.5:size=320x240,format=rgba";
+    let transparent = folder.png(transparent, "transparent.png");
+
+    let photo = |name: &str| folder.heic(&[], &[&png], name);
+    append(&photo("animated.heic"), b"\0\0\0\x08moov");
+    cut_short(&photo("cut-short.heic"));
+    append(&photo("motion-boxed.heic"), b"\0\0\0\x0Cmpvddata");
+    append(&photo("motion.heic"), &video);
+    folder.heic(&["--full_range_flag=0"], &[&png], "limited-range.heic");
+    folder.heic(&["--pasp=2,1"], &[&png], "oblong.heic");
+    folder.heic(&[], &[&png, &transparent], "two.heic");
+    // A depth map is stored as transparency is, under another name.
+    let depth = folder.heic(&[], &[&transparent], "depth.heic");
+    replace(
+        &depth,
+        b"urn:mpeg:hevc:2015:auxid:1",
+        b"urn:mpeg:hevc:2015:auxid:2",
+    );
+    let grey = folder.jpeg("2", "grey.jpg");
+    insert_after_start(&grey, &grey_profile_segment());
+    folder.heic(&[], &[&grey], "grey.heic");
+    replace(&photo("undescribed.heic"), b"colr", b"free");
+    let jpeg = folder.jpeg("2", "located.jpg");
+    insert_after_start(&jpeg, &jpeg_segment(0xE1, &[b"Exif\0\0", &exif(1)]));
+    let unlinked = folder.heic(&[], &[&jpeg], "unlinked-exif.heic");
+    replace(&unlinked, b"cdsc", b"free");
+    let xmp = b"\xBE\x7A\xCF\xCB\x97\xA9\x42\xE8\x9C\x71\x99\x94\x91\xE3\xAF\xAC";
+    let length = u32::try_from(8 + xmp.len() + XMP.len()).unwrap();
+    append(
+        &photo("xmp-outside.heic"),
+        &[&length.to_be_bytes()[..], b"uuid", xmp, XMP].concat(),
+    );
+    let long_length = [&b"\0\0\0\x01uuid\0\0\0\0"[..], &(length + 8).to_be_bytes()].concat();
+    append(
+        &photo("xmp-outside-long.heic"),
+        &[&long_length[..], xmp, XMP].concat(),
+    );
+    replace(&photo("xmp-boxed.heic"), b"hdlr", b"xml ");
+    let described = folder.png(DETAILED, "described.png");
+    let itxt = [b"XML:com.adobe.xmp\0\0\0\0\0", XMP, &b" ".repeat(5_000_000)].concat();
+    insert_png_chunk(&described, b"iTXt", &itxt);
+    folder.heic(&[], &[&described], "xmp-huge.heic");
+    let described = folder.png(DETAILED, "described-briefly.png");
+    let itxt = [b"XML:com.adobe.xmp\0\0\0\0\0", XMP].concat();
+    insert_png_chunk(&described, b"iTXt", &itxt);
+    let wide = folder.heic(&[], &[&described], "xmp-utf-16.heic");
+    replace(&wide, b"<x:", b"<\0:");
+    let names = folder.names();
+
+    for (name, reason) in [
+        ("animated.heic", "animated"),
+        ("cut-short.heic", "damaged"),
+        ("depth.heic", "more than its main picture"),
+        ("grey.heic", "would change"),
+        ("limited-range.heic", "would change"),
+        ("motion-boxed.heic", "motion photo"),
+        ("motion.heic", "motion photo"),
+        ("oblong.heic", "would change"),
+        ("two.heic", "more than its main picture"),
+        ("undescribed.heic", "what its colours are"),
+        ("unlinked-exif.heic", "leave out some"),
+        ("xmp-boxed.heic", "leave out some"),
+        ("xmp-huge.heic", "leave out some"),
+        ("xmp-outside-long.heic", "leave out some"),
+        ("xmp-outside.heic", "leave out some"),
+        ("xmp-utf-16.heic", "leave out some"),
+    ] {
+        for format in ["jxl", "webp"] {
+            assert_skipped(&folder, name, format, reason);
+        }
+    }
+    assert_eq!(folder.names(), names);
+}
+
+#[test]
+fn a_heic_with_a_damaged_tile_or_unreadable_exif_fails() {
+    let folder = Folder::new();
+    let png = folder.png(DETAILED, "picture.png");
+    let tiled = folder.heic(&["--cut-tiles=128"], &[&png], "tiled.heic");
+    let mut bytes = fs::read(&tiled).unwrap();
+    let pixels = bytes.windows(4).position(|kind| kind == b"mdat").unwrap() + 4;
+    bytes[pixels..pixels + 4].fill(0xFF);
+    fs::write(&tiled, bytes).unwrap();
+    // The item starts with how far the EXIF data is from there.
+    let jpeg = folder.jpeg("2", "located.jpg");
+    insert_after_start(&jpeg, &jpeg_segment(0xE1, &[b"Exif\0\0", &exif(1)]));
+    let located = folder.heic(&[], &[&jpeg], "located.heic");
+    let mut bytes = fs::read(&located).unwrap();
+    let mut items = bytes.windows(4).enumerate();
+    let (tiff, _) = items.rfind(|(_, start)| start == b"MM\0*").unwrap();
+    let prefix = if &bytes[tiff - 6..tiff] == b"Exif\0\0" {
+        10
+    } else {
+        4
+    };
+    // `heif-dec` leaves this one out, and copies the other without understanding it.
+    let garbled = folder.path("garbled.heic");
+    let mut garbled_bytes = bytes.clone();
+    garbled_bytes[tiff] = b'?';
+    fs::write(&garbled, garbled_bytes).unwrap();
+    bytes[tiff - prefix..][..4].fill(0xFF);
+    fs::write(&located, bytes).unwrap();
+    let names = folder.names();
+
+    for original in [garbled, tiled, located] {
+        let output = converto(&original);
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
+    }
+    assert_eq!(folder.names(), names);
+}
+
+#[test]
+fn a_heic_needs_a_result_of_half_its_size() {
+    let folder = Folder::new();
+    let png = folder.png(DETAILED, "picture.png");
+    let original = folder.path("photo.heic");
+    let args = ["-q", "70", png.to_str().unwrap(), "-o"];
+    tool("heif-enc", &args, &original);
+    let names = folder.names();
+
+    let output = converto(&original);
+
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(text(&output.stdout).contains("wasn't enough smaller"));
     assert_eq!(folder.names(), names);
 }
 
@@ -1261,6 +1474,28 @@ impl Exec for Reports {
     }
 }
 
+/// Runs the real tools, except that `heif-dec` has no decoder for HEIC.
+struct WithoutHeicDecoder;
+
+impl Exec for WithoutHeicDecoder {
+    fn run(
+        &self,
+        command: Command,
+        on_output: &mut dyn FnMut(&[u8]) -> ControlFlow<()>,
+    ) -> io::Result<Ending> {
+        if command.get_args().any(|arg| arg == "--list-decoders") {
+            let _ = on_output(
+                b"AVIF decoders:\n- dav1d = dav1d v1.5.1\nHEIC decoders:\nJPEG decoders:\n\
+                  - libjpeg = libjpeg-turbo\n",
+            );
+            return Ok(Ending::Finished {
+                errors: String::new(),
+            });
+        }
+        Installed.run(command, on_output)
+    }
+}
+
 fn run_with(exec: &impl Exec, original: &Path) -> Result<Outcome, RunError> {
     run_to("jxl", exec, original)
 }
@@ -1394,11 +1629,13 @@ fn a_missing_tool_that_the_format_or_the_original_needs_stops_the_run() {
     let still_gif = folder.generate(CLIP, &["-frames:v", "1"], "still.gif");
     let jxl = folder.path("photo.jxl");
     tool("cjxl", &["--quiet", "-d", "0", "-e", "1", name], &jxl);
+    let heic = folder.heic(&[], &[&png], "photo.heic");
     let names = folder.names();
 
     for (original, format, tool) in [
         (&gif, "jxl", "gif2webp"),
         (&gif, "jxl", "webpmux"),
+        (&heic, "jxl", "heif-dec"),
         (&jxl, "webp", "djxl"),
         (&png, "jxl", "cjxl"),
         (&png, "jxl-lossless", "djxl"),
@@ -1421,13 +1658,22 @@ fn a_missing_tool_that_the_format_or_the_original_needs_stops_the_run() {
 #[test]
 fn an_outdated_tool_stops_the_run() {
     let folder = Folder::new();
-    let original = folder.png(DETAILED, "photo.png");
+    let png = folder.png(DETAILED, "photo.png");
+    let heic = folder.heic(&[], &[&png], "photo.heic");
+    let names = folder.names();
 
-    for (format, reported, found, needed) in [
-        ("jxl", "cjxl v0.7.0 [AVX2,SSE4,SSSE3,SSE2]\n", "0.7", "0.11"),
-        ("webp", "1.3.0\nlibsharpyuv: 0.2.0\n", "1.3", "1.5"),
+    for (original, format, reported, found, needed) in [
+        (&heic, "jxl", "1.20.2\nlibheif: 1.20.2\n", "1.20", "1.21"),
+        (
+            &png,
+            "jxl",
+            "cjxl v0.7.0 [AVX2,SSE4,SSSE3,SSE2]\n",
+            "0.7",
+            "0.11",
+        ),
+        (&png, "webp", "1.3.0\nlibsharpyuv: 0.2.0\n", "1.3", "1.5"),
     ] {
-        let error = run_to(format, &Reports(reported), &original).unwrap_err();
+        let error = run_to(format, &Reports(reported), original).unwrap_err();
         assert!(matches!(error, RunError::Tool(_)), "{error}");
         let message = error.to_string();
         assert!(
@@ -1435,7 +1681,23 @@ fn an_outdated_tool_stops_the_run() {
             "{message}"
         );
     }
-    assert_eq!(folder.names(), ["photo.png"]);
+    assert_eq!(folder.names(), names);
+}
+
+#[test]
+fn a_heic_is_skipped_if_the_installed_heif_dec_cannot_decode_it() {
+    let folder = Folder::new();
+    let png = folder.png(DETAILED, "photo.png");
+    let original = folder.heic(&[], &[&png], "photo.heic");
+    let names = folder.names();
+
+    let outcome = run_with(&WithoutHeicDecoder, &original).unwrap();
+
+    assert!(
+        matches!(outcome, Outcome::Skipped(SkipReason::NoHeicDecoder)),
+        "{outcome:?}"
+    );
+    assert_eq!(folder.names(), names);
 }
 
 #[test]

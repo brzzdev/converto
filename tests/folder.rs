@@ -481,6 +481,88 @@ fn a_tool_that_only_one_original_needs_is_missed_before_anything_converts() {
     );
 }
 
+/// Generates a photo and a video that share a name, as an iPhone does for a Live Photo, or without
+/// Apple's identifier.
+fn live_photo(folder: &Folder, photo: &str, video: &str, identifier: Option<&str>) {
+    folder.png(DETAILED, photo);
+    let identifier =
+        identifier.map(|identifier| format!("com.apple.quicktime.content.identifier={identifier}"));
+    let mut args = vec!["-movflags", "use_metadata_tags"];
+    if let Some(identifier) = &identifier {
+        args.extend(["-metadata", identifier]);
+    }
+    folder.generate("testsrc2=duration=1:rate=5:size=64x64", &args, video);
+}
+
+#[test]
+fn both_halves_of_a_live_photo_are_left_alone_whatever_the_run_converts() {
+    let folder = Folder::new();
+    let identifier = Some("0E4C2F5B-6A1D-4B7E-9C3F-8D2A1B0C9E7F");
+    live_photo(&folder, "Trip/IMG_1.PNG", "Trip/img_1.MOV", identifier);
+    live_photo(&folder, "Trip/IMG_2.png", "Trip/IMG_2.mov", None);
+    // The same name twice, in another case and with one letter stored in two ways.
+    live_photo(
+        &folder,
+        "Trip/caf\u{e9} \u{39f}\u{3a3}.png",
+        "Trip/cafe\u{301} \u{3bf}\u{3c3}.mov",
+        identifier,
+    );
+    // `icloudpd` adds this to the name of a HEIC's video.
+    live_photo(&folder, "Trip/IMG_5.png", "Trip/IMG_5_HEVC.MOV", identifier);
+    // Without its last part, this one can't say that it had an identifier.
+    live_photo(&folder, "Trip/IMG_3.png", "Trip/IMG_3.mov", identifier);
+    let movie = fs::read(folder.path("Trip/IMG_3.mov")).unwrap();
+    fs::write(folder.path("Trip/IMG_3.mov"), &movie[..movie.len() - 100]).unwrap();
+    let trip = folder.path("Trip");
+    live_photo(&folder, "Trip/IMG_4.png", "Trip/IMG_4.mov", identifier);
+    fs::rename(trip.join("IMG_4.png"), trip.join("IMG_4")).unwrap();
+    let names = tree(&trip);
+
+    for target in [
+        &trip,
+        &trip.join("IMG_1.PNG"),
+        &trip.join("img_1.MOV"),
+        &trip.join("IMG_4.mov"),
+    ] {
+        for formats in [
+            "--only images --images jxl",
+            "--only videos --videos h265",
+            "--images jxl --videos h265",
+        ] {
+            let output = Command::new(env!("CARGO_BIN_EXE_converto"))
+                .arg(target)
+                .args(formats.split(' '))
+                .args(["--originals", "keep", "--mode", "fast"])
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(0), "{output:?}");
+            let summary = text(&output.stdout);
+            assert!(
+                summary.contains("half of a Live Photo"),
+                "{target:?} {formats}: {summary}"
+            );
+        }
+    }
+    assert_eq!(tree(&trip), names);
+    let results = tree(&folder.path("Trip (converted)"));
+    assert!(results.contains(&"IMG_2.jxl".to_owned()), "{results:?}");
+    assert!(
+        results.iter().all(|name| name.contains("_2")),
+        "{results:?}"
+    );
+}
+
+#[test]
+fn a_photo_and_video_that_share_a_name_are_left_alone_without_ffprobe() {
+    let folder = Folder::new();
+    live_photo(&folder, "Trip/IMG_1.png", "Trip/IMG_1.mov", None);
+    let trip = folder.path("Trip");
+
+    run_with(&Without("ffprobe"), &trip, CHOICES).unwrap();
+
+    assert_eq!(tree(folder.0.path()), ["Trip/IMG_1.mov", "Trip/IMG_1.png"]);
+}
+
 /// Runs the real tools, but holds each encoder back until a number of images and a video are being
 /// encoded.
 struct Gathering {
