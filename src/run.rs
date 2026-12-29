@@ -122,7 +122,6 @@ pub fn run(
     let known_folder = KnownFolder::new(&target_folder);
     let _claim = Claim::take(&target_folder)?;
     let removing = find_removing(flags.originals, trash, &target_folder)?;
-    let may_need_repairs = |folder: &Path| !matches!(has_work_folder(folder), Ok(false));
     if may_need_repairs(&target_folder) || may_need_repairs(&results) {
         choose.show_repairing();
     }
@@ -337,11 +336,16 @@ fn find_work_folder_places(
         _ => Path::new("."),
     };
     match Target::find(folder, home) {
-        Ok(found) if !matches!(has_work_folder(found.folder()), Ok(false)) => {
+        Ok(found) if may_need_repairs(found.folder()) => {
             Ok((found.folder().to_owned(), found.folder().to_owned()))
         }
         _ => Err(ScanError::Missing(missing)),
     }
+}
+
+/// Whether a folder has a work folder, or can't be looked up to tell.
+fn may_need_repairs(folder: &Path) -> bool {
+    !matches!(has_work_folder(folder), Ok(false))
 }
 
 /// Repairs what a crash left in the target's folder and the one for its results, then finds the
