@@ -1,0 +1,25 @@
+[package]
+name = "converto"
+version = "0.1.0"
+edition = "2024"
+categories = ["command-line-utilities", "multimedia"]
+description = "Shrink the images and videos in a folder by re-encoding them in more efficient formats"
+keywords = ["cli", "compression", "image", "transcoding", "video"]
+license = "AGPL-3.0-or-later"
+publish = false
+repository = "https://github.com/brzzdev/converto"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+missing_errors_doc = "allow"
+mod_module_files = "warn"
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "warn"

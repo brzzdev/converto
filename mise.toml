@@ -1,0 +1,4 @@
+[tools]
+just = "1.60.0"
+lefthook = "latest"
+"npm:git-format-staged" = "latest"
