@@ -260,6 +260,7 @@ pub enum FailedCheck {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scan::Orientation;
 
     #[test]
     fn a_result_may_be_at_most_90_percent_of_its_original_or_half_of_an_efficient_one() {
@@ -368,10 +369,7 @@ mod tests {
                 ..sound.clone()
             },
             Facts {
-                result_dimensions: Ok(Some(Dimensions {
-                    height: 3,
-                    width: 2,
-                })),
+                result_dimensions: Ok(Some(size.displayed(Orientation::QUARTER_TURN))),
                 ..sound.clone()
             },
         ] {

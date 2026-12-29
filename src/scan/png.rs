@@ -364,8 +364,7 @@ pub fn read_exif_as_text(reader: &mut (impl Read + Seek)) -> io::Result<Option<V
 /// lines of any length.
 fn decode_exif_text(kind: [u8; 4], chunk: &[u8], decompressed: &mut Vec<u8>) -> Option<Vec<u8>> {
     const DEFLATE: u8 = 0;
-    const METHOD_AND_END: usize = 2;
-    const LONGEST: usize = LONGEST_TEXT_CHUNK as usize - EXIF_KEYWORD.len() - METHOD_AND_END;
+    const END: usize = 1;
 
     let contents = chunk.strip_prefix(EXIF_KEYWORD)?;
     let (compression, mut text) = match &kind {
@@ -390,12 +389,14 @@ fn decode_exif_text(kind: [u8; 4], chunk: &[u8], decompressed: &mut Vec<u8>) -> 
         if method != DEFLATE {
             return None;
         }
+        let before_text = chunk.len() - text.len();
+        let longest = (LONGEST_TEXT_CHUNK as usize).saturating_sub(before_text + END);
         decompressed.clear();
         let length = ZlibDecoder::new(text)
-            .take(LONGEST as u64 + 1)
+            .take(longest as u64 + 1)
             .read_to_end(decompressed)
             .ok()?;
-        if length > LONGEST {
+        if length > longest {
             return None;
         }
         text = decompressed;

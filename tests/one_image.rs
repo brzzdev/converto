@@ -906,11 +906,15 @@ fn a_rotation_that_a_jpeg_xl_would_lose_fails() {
     let args = [&args[..], &[jpeg.to_str().unwrap(), "-o"]].concat();
     tool("cwebp", &args, &webp);
     insert_png_chunk(&png, b"eXIf", ends_at_tag);
+    let with_gamma = folder.path("with-gamma.png");
+    fs::copy(&png, &with_gamma).unwrap();
+    insert_png_chunk(&with_gamma, b"gAMA", &50_000_u32.to_be_bytes());
 
     for (original, format) in [
         (&jpeg, "jxl"),
         (&jpeg, "jxl-lossless"),
         (&png, "jxl"),
+        (&with_gamma, "jxl"),
         (&webp, "jxl"),
     ] {
         let outcome = run_to(format, &Installed::default(), original).unwrap();
@@ -924,7 +928,12 @@ fn a_rotation_that_a_jpeg_xl_would_lose_fails() {
         );
         assert_eq!(
             folder.names(),
-            ["from-jpeg.jpg", "from-png.png", "from-webp.webp"]
+            [
+                "from-jpeg.jpg",
+                "from-png.png",
+                "from-webp.webp",
+                "with-gamma.png"
+            ]
         );
     }
 }

@@ -3,7 +3,7 @@ use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use super::{Decoded, Failure};
-use crate::check::Likeness;
+use crate::check::{FailedCheck, Likeness};
 use crate::cli::ImageFormat;
 use crate::exec::Exec;
 use crate::plan::Conversion;
@@ -266,6 +266,7 @@ impl Source {
             self.path(),
             self.colour_space(),
             self.metadata(),
+            self.orientation,
             work_folder,
         )
     }
@@ -318,11 +319,7 @@ impl Source {
     }
 
     pub fn compare_orientation(&self, result: &Path) -> io::Result<Likeness> {
-        Ok(Likeness::of(matches!(
-            scan::identify(result)?,
-            Contents::Image(Image::JpegXl { orientation, .. } | Image::WebP { orientation, .. })
-                if orientation == self.orientation
-        )))
+        has_orientation(result, self.orientation).map(Likeness::of)
     }
 
     /// Decodes a whole result, and compares it with any pixels given and any that were converted to
@@ -397,24 +394,24 @@ impl Source {
 const fn orientation_in_result(format: ImageFormat, original: Image) -> Orientation {
     match (format, original) {
         (ImageFormat::Webp, _)
+        // `djxl` turns these when they're copied.
         | (
             _,
-            Image::Gif { .. }
-            | Image::Heic { .. }
-            | Image::JpegXl { .. }
-            // `djxl` turns these when they're copied.
+            Image::JpegXl { .. }
             | Image::Png {
                 jxl_reading: JxlReading::Misread { .. } | JxlReading::Unseen(_),
                 ..
             },
         ) => Orientation::UPRIGHT,
-        (
-            _,
-            Image::Jpeg { orientation, .. }
-            | Image::Png { orientation, .. }
-            | Image::WebP { orientation, .. },
-        ) => orientation,
+        _ => original.orientation(),
     }
+}
+
+fn has_orientation(encoded: &Path, expected: Orientation) -> io::Result<bool> {
+    Ok(matches!(
+        scan::identify(encoded)?,
+        Contents::Image(image) if image.orientation() == expected
+    ))
 }
 
 /// Reads the pixels that a lossless JPEG XL should have, if its original is a PNG or WebP. They come
@@ -477,7 +474,14 @@ fn prepare_jpeg_xl(
     let png = work_folder.create_unfinished()?;
     jxl::decode_to_png(exec, &conversion.original.path, png.path())?;
     if conversion.is_unseen_unless_rgb() {
-        let decodable = encode_for_djxl(exec, png.path(), None, [], work_folder)?;
+        let decodable = encode_for_djxl(
+            exec,
+            png.path(),
+            None,
+            [],
+            Orientation::UPRIGHT,
+            work_folder,
+        )?;
         return copy_as_rgb(exec, decodable.path(), Copying::WithProfile, work_folder);
     }
     Ok((Some(png), Vec::new()))
@@ -533,7 +537,8 @@ fn prepare_png(
     };
     let metadata = write_each(metadata, work_folder)?;
     let metadata = metadata.iter().map(|(kind, file)| (*kind, file.path()));
-    let decodable = encode_for_djxl(exec, original, None, metadata, work_folder)?;
+    let orientation = conversion.image.orientation();
+    let decodable = encode_for_djxl(exec, original, None, metadata, orientation, work_folder)?;
     copy_as_rgb(exec, decodable.path(), copying, work_folder)
 }
 
@@ -553,6 +558,7 @@ fn encode_for_djxl<'a>(
     source: &Path,
     colour_space: Option<&str>,
     metadata: impl IntoIterator<Item = (MetadataKind, &'a Path)>,
+    orientation: Orientation,
     work_folder: &WorkFolder,
 ) -> Result<Unfinished, Failure> {
     let decodable = work_folder.create_unfinished()?;
@@ -565,6 +571,9 @@ fn encode_for_djxl<'a>(
         jxl::MetadataStorage::Plain,
         decodable.path(),
     )?;
+    if !has_orientation(decodable.path(), orientation)? {
+        return Err(FailedCheck::Turned.into());
+    }
     Ok(decodable)
 }
 

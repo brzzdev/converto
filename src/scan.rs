@@ -262,6 +262,18 @@ impl Image {
         }
     }
 
+    /// How its stored pixels have to turn. Those of a GIF or HEIC count as upright.
+    #[must_use]
+    pub const fn orientation(&self) -> Orientation {
+        match self {
+            Self::Gif { .. } | Self::Heic { .. } => Orientation::UPRIGHT,
+            Self::Jpeg { orientation, .. }
+            | Self::JpegXl { orientation, .. }
+            | Self::Png { orientation, .. }
+            | Self::WebP { orientation, .. } => *orientation,
+        }
+    }
+
     /// The size of a file with every pixel uncompressed, which no decoded copy exceeds by much.
     #[must_use]
     pub fn largest_decoded_size(&self) -> u64 {
