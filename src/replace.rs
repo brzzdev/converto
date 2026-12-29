@@ -542,15 +542,16 @@ fn put_back(
     let was_put_back = removal.put_back(&moved, original);
     let flushed = write_folder_above_to_disk(original);
     if was_put_back.is_ok() && opened.is_known_whole(original_checksum) {
+        let is_in_work_folder = result != placement.destination;
         let is_edited = !matches!(placement.opened.is_edited(), Ok(false));
-        if result != placement.destination && is_edited {
+        if is_in_work_folder && is_edited {
             return ReplaceError::Displaced(Displaced::ResultEdited {
                 result,
                 result_error,
             });
         }
-        let is_result_here = matches!(placement.opened.is_only_in_cloud(), Ok(false));
-        file.is_needed = flushed.is_err() || !is_result_here;
+        let is_on_disk = matches!(placement.opened.is_only_in_cloud(), Ok(false));
+        file.is_needed = flushed.is_err() || (is_in_work_folder && !is_on_disk);
         return ReplaceError::ResultNotMoved(result_error);
     }
     if let Err(source) = folder.check() {
@@ -1332,8 +1333,9 @@ mod tests {
         }
     }
 
-    /// Has a result go to the cloud once its original has moved.
+    /// Has a result go to the cloud, and its name taken, once its original has moved.
     struct EvictsResult {
+        destination: PathBuf,
         result: PathBuf,
         trashed: PathBuf,
     }
@@ -1346,6 +1348,7 @@ mod tests {
         fn put(&self, original: &Opened) -> io::Result<PathBuf> {
             fs::rename(original.path(), &self.trashed)?;
             evict(&self.result)?;
+            fs::write(&self.destination, "someone else's")?;
             Ok(self.trashed.clone())
         }
     }
@@ -1411,14 +1414,15 @@ mod tests {
     }
 
     #[test]
-    fn a_result_that_goes_to_the_cloud_as_it_is_put_in_place_keeps_its_record() {
+    fn a_result_that_goes_to_the_cloud_before_it_is_put_in_place_is_kept_with_its_record() {
         let folder = tempfile::tempdir().unwrap();
         let photo = fs::canonicalize(folder.path()).unwrap().join("photo.jpg");
-        let mut record = PathBuf::new();
+        let mut waiting = PathBuf::new();
 
         let replaced = replace_photo(&photo, |result| {
-            record = result.with_file_name("record");
+            result.clone_into(&mut waiting);
             EvictsResult {
+                destination: photo.with_extension("jxl"),
                 result: result.to_owned(),
                 trashed: folder.path().join("trashed.jpg"),
             }
@@ -1429,8 +1433,8 @@ mod tests {
             "{replaced:?}"
         );
         assert_eq!(fs::read(&photo).unwrap(), b"the original");
-        assert!(photo.with_extension("jxl").exists());
-        assert!(record.exists());
+        assert!(waiting.exists());
+        assert!(waiting.with_file_name("record").exists());
     }
 
     #[test]
