@@ -293,7 +293,7 @@ fn streamed(folder: &Folder, brand: &str, name: &str) -> PathBuf {
     generate(
         &format!(
             "{CLIP} {SOUND} -i {} {H264} -g 5 -c:a aac -c:s ttml -metadata:s:a:0 language=fra \
-             -movflags empty_moov+default_base_moof+frag_keyframe -brand {brand}",
+             -movflags empty_moov+default_base_moof+frag_keyframe+global_sidx -brand {brand}",
             subtitles.display()
         ),
         &path,
@@ -347,6 +347,20 @@ fn a_streamed_mp4_that_would_lose_something_is_skipped_with_the_reason() {
         let picture = starts(bytes, b"mdat")[1];
         bytes.truncate(picture + 100);
     });
+    changed("cut-between-fragments.mp4", &|bytes| {
+        let fragment = starts(bytes, b"moof")[1];
+        bytes.truncate(fragment - 4);
+    });
+    changed("hidden-fragment.mp4", &|bytes| {
+        let picture = starts(bytes, b"mdat")[0];
+        let end = starts(bytes, b"mfra")[0];
+        let length = u32::try_from(end - picture).unwrap();
+        bytes[picture - 4..picture].copy_from_slice(&length.to_be_bytes());
+    });
+    changed("missing-picture.mp4", &|bytes| {
+        let picture = starts(bytes, b"mdat")[1];
+        bytes.truncate(picture - 4);
+    });
     changed("only-a-header.mp4", &|bytes| {
         let fragment = starts(bytes, b"moof")[0];
         bytes.truncate(fragment - 4);
@@ -368,7 +382,7 @@ fn a_streamed_mp4_that_would_lose_something_is_skipped_with_the_reason() {
         &[
             "1 encrypted",
             "1 with subtitles that count their times from before the video starts",
-            "3 damaged",
+            "6 damaged",
         ],
     );
 }

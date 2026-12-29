@@ -19,7 +19,7 @@ const PICTURE_START_TOLERANCE: Duration = Duration::from_millis(50);
 /// don't.
 const AUDIO_TOLERANCE: f64 = 4096.0;
 /// How far from when its original does a copied track of subtitles may start or end.
-const SUBTITLE_TOLERANCE: Duration = Duration::from_millis(50);
+pub const SUBTITLE_TOLERANCE: Duration = Duration::from_millis(50);
 
 /// How far over the limit a prediction must be to rule out a video. Predictions for moving pictures
 /// ran up to 15% high.

@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 use super::SkipReason;
+use crate::check::SUBTITLE_TOLERANCE;
 use crate::cli::VideoFormat;
 use crate::scan::{
     AudioTrack, Colours, Container, Description, DolbyVision, FrameKind, Hidden, MASTERING_DISPLAY,
@@ -226,12 +228,29 @@ pub fn accept_timeline(
     {
         return Err(SkipReason::HiddenByEdit);
     }
-    // A piece of a live stream keeps the stream's clock, but its result starts at zero.
     let has_own_times = |track: &SubtitleTrack| track.codec.as_deref() == Some(TTML);
-    if timeline.start(video) != 0 && video.subtitle_tracks.iter().any(has_own_times) {
+    if video.subtitle_tracks.iter().any(has_own_times)
+        && Duration::from_micros(moved_by(video, timeline).unsigned_abs()) > SUBTITLE_TOLERANCE
+    {
         return Err(SkipReason::SubtitleTimes);
     }
     Ok(())
+}
+
+/// How much earlier everything is in a result, in microseconds. `ffmpeg` moves whatever starts first
+/// to zero, but only counts subtitles that start less than a second before the picture and sound.
+fn moved_by(video: &Video, timeline: &Timeline) -> i64 {
+    const LONGEST_LEAD: i64 = 1_000_000;
+
+    let start = timeline.start(video);
+    video
+        .subtitle_tracks
+        .iter()
+        .filter_map(|track| timeline.spans.get(&track.index))
+        .map(|span| span.start)
+        .min()
+        .filter(|subtitles| (1..LONGEST_LEAD).contains(&start.saturating_sub(*subtitles)))
+        .unwrap_or(start)
 }
 
 /// Whether a result can keep every kind of frame that a track has, given how its container

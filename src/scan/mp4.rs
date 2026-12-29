@@ -1,4 +1,5 @@
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
+use std::ops::Range;
 
 use super::Description;
 
@@ -7,6 +8,9 @@ const HEADER_LENGTH: u64 = 8;
 pub const LARGEST_MOVIE: u64 = 1 << 28;
 /// The length of a version, and of how many boxes follow it.
 pub const BEFORE_LIST: u64 = 8;
+/// The size of a picture and other details.
+const BEFORE_BOXES_OF_PICTURE: u64 = 78;
+const PICTURE: [u8; 4] = *b"vide";
 pub const SOUND: [u8; 4] = *b"soun";
 
 /// What the first box can be in a MOV file from before there were brands.
@@ -62,35 +66,38 @@ pub fn read_description(file: &mut (impl Read + Seek)) -> io::Result<Description
 }
 
 fn describe(file: &mut (impl Read + Seek)) -> io::Result<Description> {
-    let length = file.seek(SeekFrom::End(0))?;
     let found = boxes(file)?;
-    let movies: Vec<_> = all_of(b"moov", found.clone()).collect();
-    let is_too_large = |movie: &Mp4Box| movie.end - movie.start > LARGEST_MOVIE;
+    let movies: Vec<_> = found
+        .iter()
+        .filter(|found| found.kind == *b"moov")
+        .collect();
+    let is_too_large = |movie: &&Mp4Box| movie.end - movie.start > LARGEST_MOVIE;
     if movies.is_empty() || movies.iter().any(is_too_large) {
         return Err(malformed());
     }
-    let has_mdat = found.iter().any(|found| found.kind == *b"mdat");
-    let is_whole = found.last().is_some_and(|last| last.end <= length);
-    check_boxes(file, found)?;
-
+    let mut is_compressed = false;
+    let mut is_in_fragments = false;
     let mut tracks = Vec::new();
     for movie in movies {
-        let children = boxes_in(file, movie)?;
-        let has = |kind: &[u8; 4]| children.iter().any(|child| child.kind == *kind);
-        if has(b"cmov") {
-            return Ok(Description::Compressed);
-        }
-        // `ffmpeg` leaves out the rest of a file in fragments without an error.
-        let is_in_fragments = has(b"mvex");
-        if is_in_fragments && !(has_mdat && is_whole) {
-            return Err(malformed());
-        }
+        let children = boxes_in(file, *movie)?;
+        is_compressed |= children.iter().any(|child| child.kind == *b"cmov");
+        is_in_fragments |= children.iter().any(|child| child.kind == *b"mvex");
         tracks.extend(all_of(b"trak", children));
     }
+    if is_in_fragments {
+        check_fragments(file, &found)?;
+    }
+    check_boxes(file, found)?;
+    let mut is_encrypted = false;
     for &track in &tracks {
-        if is_encrypted(file, track)? {
-            return Ok(Description::Encrypted);
-        }
+        is_encrypted |= check_formats(file, track)?;
+    }
+
+    if is_compressed {
+        return Ok(Description::Compressed);
+    }
+    if is_encrypted {
+        return Ok(Description::Encrypted);
     }
     for track in tracks {
         if would_lose_edits(file, track)? {
@@ -100,22 +107,120 @@ fn describe(file: &mut (impl Read + Seek)) -> io::Result<Description> {
     Ok(Description::Ordinary)
 }
 
+/// Fails if any of the fragments are missing. `ffmpeg` leaves them out without an error.
+fn check_fragments(file: &mut (impl Read + Seek), found: &[Mp4Box]) -> io::Result<()> {
+    let length = file.seek(SeekFrom::End(0))?;
+    let last_part = found
+        .iter()
+        .rfind(|found| [*b"mdat", *b"moof"].contains(&found.kind));
+    if last_part.is_none_or(|part| part.kind != *b"mdat")
+        || found.last().is_none_or(|last| last.end != length)
+    {
+        return Err(malformed());
+    }
+
+    let is_fragment = |start: u64| {
+        let place = found.binary_search_by_key(&start, |found| found.start);
+        place.is_ok_and(|place| found[place].kind == *b"moof")
+    };
+    for &index in found {
+        let is_whole = match &index.kind {
+            b"mfra" => {
+                let mut starts = Vec::new();
+                for track in all_of(b"tfra", boxes_in(file, index)?) {
+                    starts.extend(indexed_starts(&read_index(file, track)?)?);
+                }
+                starts.into_iter().all(is_fragment)
+            }
+            b"sidx" => {
+                let indexed_length = indexed_length(&read_index(file, index)?)?;
+                index.end.saturating_add(indexed_length) <= length
+            }
+            _ => continue,
+        };
+        if !is_whole {
+            return Err(malformed());
+        }
+    }
+    Ok(())
+}
+
+fn read_index(file: &mut (impl Read + Seek), index: Mp4Box) -> io::Result<Vec<u8>> {
+    /// Enough for about a million fragments.
+    const LARGEST_INDEX: u64 = 1 << 24;
+
+    if index.end - index.start > LARGEST_INDEX {
+        return Err(malformed());
+    }
+    read_contents(file, index)
+}
+
+/// Finds how far after a `sidx` the last part that it lists ends.
+fn indexed_length(index: &[u8]) -> io::Result<u64> {
+    const PART_LENGTH: usize = 12;
+    /// The top bit says what kind of part it is.
+    const LENGTH_BITS: u64 = 0x7fff_ffff;
+
+    let (before_first, parts) = match index.first() {
+        Some(0) => (16..20, 24),
+        _ => (20..28, 32),
+    };
+    let mut length = number(index, before_first)?;
+    let count = number(index, parts - 2..parts)?;
+    for part in (parts..).step_by(PART_LENGTH).take(as_count(count)?) {
+        length = length.saturating_add(number(index, part..part + 4)? & LENGTH_BITS);
+    }
+    Ok(length)
+}
+
+/// Finds where each fragment that a `tfra` lists starts.
+fn indexed_starts(index: &[u8]) -> io::Result<Vec<u64>> {
+    const BEFORE_FRAGMENTS: usize = 16;
+
+    // Each has a time, where it starts, and three numbers whose lengths are given by two bits each.
+    let time_length = if index.first() == Some(&1) { 8 } else { 4 };
+    let lengths = number(index, 8..12)?;
+    let numbers_length: u64 = [0, 2, 4]
+        .iter()
+        .map(|shift| ((lengths >> shift) & 3) + 1)
+        .sum();
+    let fragment_length = 2 * time_length + as_count(numbers_length)?;
+    let count = as_count(number(index, 12..16)?)?;
+    (BEFORE_FRAGMENTS..)
+        .step_by(fragment_length)
+        .take(count)
+        .map(|fragment| number(index, fragment + time_length..fragment + 2 * time_length))
+        .collect()
+}
+
+fn number(contents: &[u8], place: Range<usize>) -> io::Result<u64> {
+    let bytes = contents.get(place).ok_or_else(malformed)?;
+    Ok(bytes
+        .iter()
+        .fold(0, |number, &byte| number << 8 | u64::from(byte)))
+}
+
+fn as_count(number: u64) -> io::Result<usize> {
+    usize::try_from(number).map_err(|_| malformed())
+}
+
 /// Fails if any box that describes a track or a tag doesn't fit where it is. `ffmpeg` passes over it
 /// and whatever follows it there, mostly without an error.
 fn check_boxes(file: &mut (impl Read + Seek), mut unchecked: Vec<Mp4Box>) -> io::Result<()> {
-    /// The size of a picture and other details.
-    const BEFORE_BOXES_OF_PICTURE: u64 = 78;
-
     while let Some(parent) = unchecked.pop() {
         let children = match &parent.kind {
-            b"edts" | b"ilst" | b"mdia" | b"minf" | b"moof" | b"moov" | b"mvex" | b"stbl"
-            | b"traf" | b"trak" | b"tref" | b"udta" => boxes_in(file, parent)?,
-            b"meta" => boxes_in_meta(file, parent)?,
-            b"keys" | b"stsd" => boxes_in(file, after(parent, BEFORE_LIST))?,
-            b"av01" | b"avc1" | b"avc3" | b"dav1" | b"dva1" | b"dvav" | b"dvh1" | b"dvhe"
-            | b"hev1" | b"hvc1" | b"mp4v" | b"vp08" | b"vp09" => {
-                boxes_in(file, after(parent, BEFORE_BOXES_OF_PICTURE))?
+            b"edts" | b"mdia" | b"minf" | b"moof" | b"moov" | b"mvex" | b"stbl" | b"traf"
+            | b"trak" | b"tref" | b"udta" => boxes_in(file, parent)?,
+            b"ilst" => {
+                for tag in boxes_in(file, parent)? {
+                    if tag.kind != *b"free" {
+                        boxes_in(file, tag)?;
+                    }
+                }
+                continue;
             }
+            b"keys" => boxes_in(file, after(parent, BEFORE_LIST))?,
+            b"meta" => boxes_in_meta(file, parent)?,
             _ => continue,
         };
         unchecked.extend(children);
@@ -123,20 +228,37 @@ fn check_boxes(file: &mut (impl Read + Seek), mut unchecked: Vec<Mp4Box>) -> io:
     Ok(())
 }
 
-/// Whether a track is in a format that only says how to decrypt another. `ffprobe` names the other.
-fn is_encrypted(file: &mut (impl Read + Seek), track: Mp4Box) -> io::Result<bool> {
-    const APPLE_FORMATS: [[u8; 4]; 2] = [*b"drmi", *b"drms"];
+/// Checks the boxes in each format of a track, and finds whether any only says how to decrypt
+/// another. `ffprobe` names the other.
+fn check_formats(file: &mut (impl Read + Seek), track: Mp4Box) -> io::Result<bool> {
+    const APPLE_ENCRYPTED: [[u8; 4]; 2] = [*b"drmi", *b"drms"];
 
+    let kind = handler(file, track)?;
+    let mut is_encrypted = false;
     for list in at_path(file, track, &[b"mdia", b"minf", b"stbl", b"stsd"])? {
-        let formats = boxes_in(file, after(list, BEFORE_LIST))?;
-        if formats
-            .iter()
-            .any(|format| format.kind.starts_with(b"enc") || APPLE_FORMATS.contains(&format.kind))
-        {
-            return Ok(true);
+        let list_version = read_start(file, list, 1)?;
+        for format in boxes_in(file, after(list, BEFORE_LIST))? {
+            is_encrypted |=
+                format.kind.starts_with(b"enc") || APPLE_ENCRYPTED.contains(&format.kind);
+            let details = read_start(file, format, BEFORE_BOXES_OF_PICTURE)?;
+            let before_boxes = match kind {
+                Some(PICTURE) if !has_palette(&details) => BEFORE_BOXES_OF_PICTURE,
+                Some(SOUND) => match (&list_version[..], details.get(8..10)) {
+                    ([0], Some([0, 1])) => 44,
+                    ([0], Some([0, 2])) => 64,
+                    _ => 28,
+                },
+                _ => continue,
+            };
+            boxes_in(file, after(format, before_boxes))?;
         }
     }
-    Ok(false)
+    Ok(is_encrypted)
+}
+
+/// Whether a list of colours comes before the boxes in a picture format, as in some old MOVs.
+fn has_palette(details: &[u8]) -> bool {
+    matches!(details.get(74..), Some([_, depth, 0, 0]) if depth & 0x1f <= 8)
 }
 
 /// Whether `ffmpeg` would drop some of a track's edits. It ignores their speed and a wait at the end.
@@ -255,9 +377,14 @@ pub fn at_path(
 
 /// Reads as much of a box as the file has.
 pub fn read_contents(file: &mut (impl Read + Seek), found: Mp4Box) -> io::Result<Vec<u8>> {
+    read_start(file, found, u64::MAX)
+}
+
+/// Reads the first of a box's contents, or all of them if there are fewer.
+fn read_start(file: &mut (impl Read + Seek), found: Mp4Box, length: u64) -> io::Result<Vec<u8>> {
     file.seek(SeekFrom::Start(found.contents))?;
     let mut contents = Vec::new();
-    file.take(found.end.saturating_sub(found.contents))
+    file.take(found.end.saturating_sub(found.contents).min(length))
         .read_to_end(&mut contents)?;
     Ok(contents)
 }
@@ -266,7 +393,6 @@ pub fn all_of(kind: &[u8; 4], boxes: Vec<Mp4Box>) -> impl Iterator<Item = Mp4Box
     boxes.into_iter().filter(move |found| found.kind == *kind)
 }
 
-/// Finds the last box, passing over anything after it that isn't one.
 pub fn last_box(file: &mut (impl Read + Seek)) -> io::Result<Option<Mp4Box>> {
     Ok(boxes(file)?.pop())
 }
@@ -294,13 +420,10 @@ pub fn boxes_in(file: &mut (impl Read + Seek), parent: Mp4Box) -> io::Result<Vec
 pub fn boxes_in_meta(file: &mut (impl Read + Seek), meta: Mp4Box) -> io::Result<Vec<Mp4Box>> {
     const VERSION_LENGTH: u64 = 4;
 
-    let children = boxes_in(file, meta);
-    if let Ok(children) = &children
-        && children.iter().any(|child| child.kind == *b"hdlr")
-    {
-        return Ok(children.clone());
+    match boxes_in(file, meta) {
+        Ok(children) if children.iter().any(|child| child.kind == *b"hdlr") => Ok(children),
+        _ => boxes_in(file, after(meta, VERSION_LENGTH)),
     }
-    boxes_in(file, after(meta, VERSION_LENGTH))
 }
 
 /// The same box without the first of its contents.
@@ -317,9 +440,14 @@ fn boxes_between(
     end: u64,
 ) -> io::Result<Vec<Mp4Box>> {
     const LONG_HEADER_LENGTH: u64 = 16;
+    /// More than any real file has in one place, and little enough to keep in memory.
+    const MOST_BOXES: usize = 1 << 20;
 
     let mut boxes = Vec::new();
     while end.saturating_sub(start) >= HEADER_LENGTH {
+        if boxes.len() == MOST_BOXES {
+            return Err(malformed());
+        }
         let left = end - start;
         file.seek(SeekFrom::Start(start))?;
         let [s1, s2, s3, s4, kind @ ..] = read_array::<8>(file)?;
@@ -389,6 +517,7 @@ mod tests {
             &[b"moov", b"trak"],
             &[b"moov", b"trak", b"mdia", b"minf", b"stbl"],
             &[b"moov", b"udta"],
+            &[b"moov", b"udta", b"ilst", b"name"],
         ] {
             for sound in [sized(0, *b"free", &[1; 20]), long(32), vec![0; 4]] {
                 assert_eq!(with_box(path, &sound), Description::Ordinary, "{path:?}");
@@ -413,5 +542,41 @@ mod tests {
             let description = describe([&movie[..], &wrong].concat());
             assert_eq!(description, Description::Damaged, "{wrong:?}");
         }
+    }
+
+    #[test]
+    fn a_box_of_the_wrong_size_is_damage_in_any_format() {
+        // The version of the list, what the track holds, and what comes before the boxes.
+        let sound = |version: u8, length: usize| {
+            let mut details = vec![0; length];
+            details[9] = version;
+            details
+        };
+        let picture = |colours: [u8; 4]| [&[0; 74][..], &colours].concat();
+        let is_damaged = |list_version: u8, kind: &[u8; 4], details: &[u8], found: &[u8]| {
+            let format = whole(*b"some", &[details, found].concat());
+            let list = [&[list_version, 0, 0, 0, 0, 0, 0, 1], &format[..]].concat();
+            let list = whole(*b"stbl", &whole(*b"stsd", &list));
+            let handler = whole(*b"hdlr", &[&[0; 8], &kind[..]].concat());
+            let media = [handler, whole(*b"minf", &list)].concat();
+            let track = whole(*b"trak", &whole(*b"mdia", &media));
+            let file = whole(*b"moov", &track);
+            read_description(&mut Cursor::new(file)).unwrap() == Description::Damaged
+        };
+
+        for (list_version, kind, details) in [
+            (0, b"vide", picture([0, 24, 255, 255])),
+            (0, b"soun", sound(0, 28)),
+            (0, b"soun", sound(1, 44)),
+            (0, b"soun", sound(2, 64)),
+            (1, b"soun", sound(1, 28)),
+        ] {
+            let sized = |size| sized(size, *b"chan", &[1; 12]);
+            assert!(!is_damaged(list_version, kind, &details, &sized(20)));
+            assert!(is_damaged(list_version, kind, &details, &sized(3)));
+            assert!(is_damaged(list_version, kind, &details, &sized(21)));
+        }
+        let palette = [0, 0, 0, 2, 255, 255, 0, 0, 0, 0, 0, 0];
+        assert!(!is_damaged(0, b"vide", &picture([0, 8, 0, 0]), &palette));
     }
 }
