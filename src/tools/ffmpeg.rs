@@ -21,6 +21,8 @@ pub(super) const CREATION_TIME: &str = "creation_time";
 /// The highest limit of level 5.1, which 4K at 60 frames a second needs anyway. At CRF 20 a grainy
 /// 1080p clip peaked at 12 Mb/s, and its quality stayed within 0.01 dB of having no limit.
 const DOLBY_VISION_BIT_RATE_LIMIT: &str = "160M";
+/// Decodes in one thread, which takes less memory but can slow the encoder down.
+const ONE_THREAD: [&str; 2] = ["-threads", "1"];
 
 impl VideoFormat {
     /// The name `ffprobe` gives the codec.
@@ -233,7 +235,9 @@ pub fn encode(
     } = *request;
     let mut command = strict_command();
     command.args(["-progress", "pipe:1"]);
-    read_to_encode(&mut command, encoder, container, original);
+    // Otherwise `ffmpeg` can finish with a frame before it notices that the frame is damaged.
+    command.args(ONE_THREAD);
+    read_from(&mut command, container, original);
     command.args([
         "-map", "0:V:0", "-map", "0:a?", "-map", "0:s?", "-c", "copy",
     ]);
@@ -297,7 +301,10 @@ pub fn encode_sample(
     let read_sample = || {
         let mut command = command();
         command.args(["-ss", &start.as_secs_f64().to_string()]);
-        read_to_encode(&mut command, encoder, container, original);
+        if encoder.memory_use == MemoryUse::Sparing {
+            command.args(ONE_THREAD);
+        }
+        read_from(&mut command, container, original);
         command
             .args(["-map", "0:V:0"])
             .args(["-t", &length.as_secs_f64().to_string()])
@@ -426,14 +433,6 @@ fn read_from(command: &mut Command, container: Container, original: &Path) {
     command
         .args(["-noautorotate", "-f", container.format(), "-i"])
         .arg(original);
-}
-
-/// Decodes in one thread to save memory, which can slow the encoder down.
-fn read_to_encode(command: &mut Command, encoder: Encoder, container: Container, original: &Path) {
-    if encoder.memory_use == MemoryUse::Sparing {
-        command.args(["-threads", "1"]);
-    }
-    read_from(command, container, original);
 }
 
 /// Encodes the first track of a result, which may have cover art too.

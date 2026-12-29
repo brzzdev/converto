@@ -869,8 +869,49 @@ fn a_damaged_video_fails_and_is_left_as_it_was() {
     let mut bytes = fs::read(&cut_off).unwrap();
     bytes.truncate(last.parse().unwrap());
     fs::write(&cut_off, bytes).unwrap();
+    // Loses half of its only large frame. With several threads, `ffmpeg` has finished with that
+    // frame before it notices.
+    let half_lost = folder.generate(
+        "color=gray:size=128x96:rate=5:duration=3,noise=alls=100:enable='eq(n,6)'",
+        &[
+            "-c:v",
+            "libx264",
+            "-crf",
+            "1",
+            "-pix_fmt",
+            "yuv420p",
+            "-x264-params",
+            "b-adapt=0:bframes=3:scenecut=0:slices=2",
+        ],
+        "half-lost.mp4",
+    );
+    let frames = report(
+        "ffprobe",
+        &[
+            "-v",
+            "error",
+            "-of",
+            "csv=p=0",
+            "-show_entries",
+            "packet=size,pos",
+        ],
+        &half_lost,
+    );
+    let (_, start) = frames
+        .lines()
+        .filter_map(|line| {
+            let mut numbers = line.split(',').map(str::parse::<usize>);
+            Some((numbers.next()?.unwrap(), numbers.next()?.unwrap()))
+        })
+        .max()
+        .unwrap();
+    let mut bytes = fs::read(&half_lost).unwrap();
+    let first_half = u32::from_be_bytes(bytes[start..start + 4].try_into().unwrap());
+    // Calls the second half filler, which decoders pass over.
+    bytes[start + 4 + first_half as usize + 4] = 12;
+    fs::write(&half_lost, bytes).unwrap();
 
-    for original in [scrambled, cut_off] {
+    for original in [scrambled, cut_off, half_lost] {
         let before = fs::read(&original).unwrap();
         let output = converto(&original, "h265");
 
