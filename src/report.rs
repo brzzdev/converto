@@ -51,7 +51,7 @@ pub fn summarise(
     let mut clock = None;
     let mut notice = |text: &str| {
         // Losing it is better than losing the summary.
-        let _ = notices.write_all(format!("{text}\n").as_bytes());
+        let _ = notices.write_all(format!("{}\n", printable(text)).as_bytes());
     };
     while let Some(event) = match &mut drawing {
         Some(drawing) => drawing.wait_for_event(events),
@@ -168,7 +168,7 @@ fn describe_failure(path: &Path, folder: Option<&Path>, failure: &Failure) -> St
         Some(folder) => name_in(folder, path).to_string(),
         None => file_name(path),
     };
-    printable(&format!("{name} failed: {failure}"))
+    format!("{name} failed: {failure}")
 }
 
 const fn looking_in_trash(may_be_in_trash: bool) -> &'static str {
