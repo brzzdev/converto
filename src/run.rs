@@ -200,7 +200,7 @@ fn find_work_folder_places(
         _ => Path::new("."),
     };
     match Target::find(folder, home) {
-        Ok(found) if has_work_folder(found.folder()) => {
+        Ok(found) if !matches!(has_work_folder(found.folder()), Ok(false)) => {
             Ok((found.folder().to_owned(), found.folder().to_owned()))
         }
         _ => Err(ScanError::Missing(missing)),

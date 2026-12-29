@@ -452,12 +452,21 @@ fn blank(file: &Path) {
 }
 
 #[test]
-fn a_result_outlives_an_original_that_was_damaged_while_it_waited() {
+fn a_result_outlives_a_damaged_original() {
     use Place::{Final, WorkFolder};
 
-    for at in [[WorkFolder, WorkFolder], [WorkFolder, Final]] {
+    for (at, damage) in [
+        ([Final, WorkFolder], blank as fn(&Path)),
+        ([WorkFolder, WorkFolder], blank),
+        ([WorkFolder, WorkFolder], cut_short),
+        ([WorkFolder, Final], blank),
+        ([WorkFolder, Final], cut_short),
+    ] {
         let crashed = Crashed::leaving(Folder::new(), "photo.jpg", at);
-        cut_short(&crashed.waiting[ORIGINAL]);
+        damage(match at[ORIGINAL] {
+            Final => &crashed.places[ORIGINAL],
+            _ => &crashed.waiting[ORIGINAL],
+        });
 
         let ended = crashed.next_run();
 
@@ -515,19 +524,21 @@ fn a_repair_that_cannot_be_made_leaves_every_copy_where_it_is_and_says_where() {
 
 #[test]
 fn the_trash_is_not_to_be_emptied_while_it_may_have_an_original_that_was_not_repaired() {
-    use Place::{Nowhere, WorkFolder};
+    use Place::{Final, Nowhere, WorkFolder};
 
-    let crashed = Crashed::leaving(Folder::new(), "photo.jpg", [Nowhere, WorkFolder]);
-    fs::write(&crashed.places[RESULT], "someone else's").unwrap();
-    let trash = StandIn::new(crashed.folder.path("Trash"), |_| {});
+    let taken = Crashed::leaving(Folder::new(), "photo.jpg", [Nowhere, WorkFolder]);
+    fs::write(&taken.places[RESULT], "someone else's").unwrap();
+    let damaged = Crashed::leaving(Folder::new(), "photo.jpg", [Nowhere, Final]);
+    blank(&damaged.places[RESULT]);
 
-    let slot = crashed.waiting[RESULT].parent().unwrap();
-
-    for (target, mode) in [
-        ("Holiday/beach.png", 0o700),
-        ("Holiday", 0o700),
-        ("Holiday", 0o000),
+    for (crashed, target, mode) in [
+        (&taken, "Holiday/beach.png", 0o700),
+        (&taken, "Holiday", 0o700),
+        (&taken, "Holiday", 0o000),
+        (&damaged, "Holiday", 0o700),
     ] {
+        let trash = StandIn::new(crashed.folder.path("Trash"), |_| {});
+        let slot = crashed.waiting[RESULT].parent().unwrap();
         crashed.folder.png(DETAILED, "Holiday/beach.png");
         let target = crashed.folder.path(target);
         fs::set_permissions(slot, Permissions::from_mode(mode)).unwrap();
@@ -679,6 +690,7 @@ fn an_original_about_to_be_deleted_stays_if_its_result_will_not_go_in_or_it_was_
         let unfinished = work_folder.create_unfinished().unwrap();
         fs::write(unfinished.path(), "result").unwrap();
         let checked = checked(unfinished.path());
+        let original_checksum = opened.checksum().unwrap();
         if last_version == "edit" {
             fs::write(&original, last_version).unwrap();
         }
@@ -688,6 +700,7 @@ fn an_original_about_to_be_deleted_stays_if_its_result_will_not_go_in_or_it_was_
             &checked,
             unfinished,
             opened,
+            original_checksum,
             &folder.path(destination),
         );
         drop(work_folder);
@@ -861,6 +874,17 @@ fn an_original_is_put_back_if_its_result_will_not_go_in() {
     assert_eq!(fs::read(&taken).unwrap(), b"someone else's");
     assert_eq!(names(&folder.path("Holiday")), ["photo.jxl", "photo.png"]);
     assert_eq!(names(&trash.folder), [""; 0]);
+
+    fs::remove_file(taken).unwrap();
+    let damages_the_result = StandIn::new(folder.path("Trash"), |_| {
+        let left = contents(&folder.path("Holiday/.converto"));
+        blank(&left.iter().find(|(path, _)| decodes(path)).unwrap().0);
+    });
+
+    run_with(&Installed::default(), &damages_the_result, &photo).unwrap();
+
+    assert_eq!(fs::read(&photo).unwrap(), original);
+    assert_eq!(names(&folder.path("Holiday")), ["photo.png"]);
 }
 
 /// Gives where the original and the result of a failed file are now.

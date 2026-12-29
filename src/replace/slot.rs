@@ -1,8 +1,8 @@
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder, File};
-use std::io::{self, ErrorKind, Read};
+use std::io::{self, ErrorKind};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, FileExt};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -171,17 +171,21 @@ impl Slot {
 pub struct Record {
     pub destination: PathBuf,
     pub original: PathBuf,
+    pub original_checksum: u64,
     pub original_stamp: Stamp,
     pub result_checksum: u64,
     pub result_stamp: Stamp,
 }
 
 impl Record {
-    /// Whether a path has the result, whole. A power cut can leave a file with the right size and
-    /// date but without its contents.
-    pub fn has_result_at(&self, path: &Path) -> bool {
-        is_at(self.result_stamp, path)
-            && checksum(path).is_ok_and(|found| found == self.result_checksum)
+    /// Whether a path has the original, whole.
+    pub fn has_original_at(&self, path: &Path) -> io::Result<bool> {
+        has_whole(self.original_stamp, self.original_checksum, path)
+    }
+
+    /// Whether a path has the result, whole.
+    pub fn has_result_at(&self, path: &Path) -> io::Result<bool> {
+        has_whole(self.result_stamp, self.result_checksum, path)
     }
 
     fn encode(&self, root: &Path) -> io::Result<Vec<u8>> {
@@ -194,6 +198,7 @@ impl Record {
             relative(&self.original)?,
             self.original_stamp.size.to_string().into(),
             nanoseconds(self.original_stamp.modified).to_string().into(),
+            self.original_checksum.to_string().into(),
             relative(&self.destination)?,
             self.result_stamp.size.to_string().into(),
             nanoseconds(self.result_stamp.modified).to_string().into(),
@@ -210,20 +215,21 @@ impl Record {
         if fields.next()? != RECORD_VERSION {
             return None;
         }
-        let mut path_and_stamp = || {
+        let mut file = || {
             let path = inside(root, fields.next()?)?;
             let size = str::from_utf8(fields.next()?).ok()?.parse().ok()?;
             let modified = str::from_utf8(fields.next()?).ok()?.parse().ok()?;
             let modified = time(modified)?;
-            Some((path, Stamp { modified, size }))
+            let checksum = str::from_utf8(fields.next()?).ok()?.parse().ok()?;
+            Some((path, Stamp { modified, size }, checksum))
         };
-        let (original, original_stamp) = path_and_stamp()?;
-        let (destination, result_stamp) = path_and_stamp()?;
-        let result_checksum = str::from_utf8(fields.next()?).ok()?.parse().ok()?;
+        let (original, original_stamp, original_checksum) = file()?;
+        let (destination, result_stamp, result_checksum) = file()?;
         let is_whole = fields.next()?.is_empty() && fields.next().is_none();
         is_whole.then_some(Self {
             destination,
             original,
+            original_checksum,
             original_stamp,
             result_checksum,
             result_stamp,
@@ -237,19 +243,29 @@ pub fn aside(result: &Path) -> PathBuf {
     result.with_file_name(ASIDE_NAME)
 }
 
+/// A power cut can leave a file with the right size and date but without its contents.
+fn has_whole(stamp: Stamp, expected: u64, path: &Path) -> io::Result<bool> {
+    Ok(is_at(stamp, path)? && checksum(path)? == expected)
+}
+
 /// Finds the FNV-1a checksum of a file, which stays the same from one version of converto to the
 /// next.
 pub fn checksum(path: &Path) -> io::Result<u64> {
+    checksum_of(&File::open(path)?)
+}
+
+pub fn checksum_of(file: &File) -> io::Result<u64> {
     const START: u64 = 0xCBF2_9CE4_8422_2325;
     const PRIME: u64 = 0x0100_0000_01B3;
 
-    let mut file = File::open(path)?;
     let mut buffer = vec![0; READ_SIZE];
     let mut checksum = START;
+    let mut position = 0;
     loop {
-        match file.read(&mut buffer) {
+        match file.read_at(&mut buffer, position) {
             Ok(0) => return Ok(checksum),
             Ok(length) => {
+                position += length as u64;
                 for &byte in &buffer[..length] {
                     checksum = (checksum ^ u64::from(byte)).wrapping_mul(PRIME);
                 }
@@ -293,27 +309,16 @@ fn time(nanoseconds: i128) -> Option<SystemTime> {
 }
 
 /// Whether a path has the very file that a stamp was read from.
-pub fn is_at(stamp: Stamp, path: &Path) -> bool {
-    let Ok(metadata) = fs::symlink_metadata(path) else {
-        return false;
+pub fn is_at(stamp: Stamp, path: &Path) -> io::Result<bool> {
+    let metadata = match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        found => found?,
     };
-    let Ok(modified) = metadata.modified() else {
-        return false;
-    };
-    let found = nanoseconds(modified);
+    let found = nanoseconds(metadata.modified()?);
     let recorded = nanoseconds(stamp.modified);
     let is_rounded_to = |step| found == recorded.div_euclid(step) * step;
     let is_same_date = found == recorded || DATE_STEPS.into_iter().any(is_rounded_to);
-    metadata.is_file() && metadata.len() == stamp.size && is_same_date
-}
-
-/// Fails if a path doesn't have the very file that a stamp was read from, and says why.
-pub fn check_is_at(stamp: Stamp, path: &Path, changed: &'static str) -> io::Result<()> {
-    fs::symlink_metadata(path)?;
-    if is_at(stamp, path) {
-        return Ok(());
-    }
-    Err(io::Error::other(changed))
+    Ok(metadata.is_file() && metadata.len() == stamp.size && is_same_date)
 }
 
 pub fn is_there(path: &Path) -> io::Result<bool> {
@@ -348,7 +353,7 @@ mod tests {
             (recorded - second, false),
         ] {
             file.as_file().set_modified(date).unwrap();
-            assert_eq!(is_at(stamp, file.path()), is_same, "{date:?}");
+            assert_eq!(is_at(stamp, file.path()).unwrap(), is_same, "{date:?}");
         }
     }
 
@@ -358,6 +363,7 @@ mod tests {
         let record = Record {
             destination: root.join("June/one\ntwo.jxl"),
             original: root.join("June/one\ntwo.jpg"),
+            original_checksum: 67,
             original_stamp: Stamp {
                 modified: UNIX_EPOCH - Duration::new(5, 7),
                 size: 1234,
@@ -373,6 +379,7 @@ mod tests {
         let read = Record::decode(&written, root).unwrap();
         assert_eq!(read.destination, record.destination);
         assert_eq!(read.original, record.original);
+        assert_eq!(read.original_checksum, record.original_checksum);
         assert_eq!(read.original_stamp, record.original_stamp);
         assert_eq!(read.result_checksum, record.result_checksum);
         assert_eq!(read.result_stamp, record.result_stamp);

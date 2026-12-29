@@ -123,6 +123,7 @@ fn encode_and_check(
     let keeps_dolby_vision = !picture.is_dolby_vision
         || ffmpeg::has_dolby_vision_throughout(exec, result_container.into(), result)?;
     let attributes_copied = finish_writing(removal, &original.path, result)?;
+    let original_checksum = removal.map(|_| opened.checksum()).transpose()?;
     let checked = candidate.check_video(VideoFacts {
         attributes_copied,
         codec: format.codec(),
@@ -140,7 +141,7 @@ fn encode_and_check(
     }
     put_in_place(
         exec,
-        removal,
+        removal.zip(original_checksum),
         &checked,
         unfinished,
         opened,

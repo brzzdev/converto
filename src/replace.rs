@@ -205,13 +205,18 @@ impl<T: Trash> Removal<'_, T> {
     }
 
     /// Checks that an original that was moved out is safe where it went.
-    fn check_taken_out(&self, original: &Opened, moved: &Path) -> io::Result<()> {
-        if !original.is_unchanged_at(moved)? {
+    fn check_taken_out(&self, original: &Opened, moved: &Path, checksum: u64) -> io::Result<()> {
+        let is_unchanged = match self {
+            Self::Delete => original
+                .is_unchanged_at(moved)
+                .and_then(|is_unchanged| Ok(is_unchanged && original.checksum()? == checksum)),
+            Self::Trash(_) => original.seems_unchanged_at(moved),
+        };
+        if !is_unchanged? {
             return Err(io::Error::other("the original changed at the last moment"));
         }
-        let written = write_folder_above_to_disk(moved);
         match self {
-            Self::Delete => written,
+            Self::Delete => write_folder_above_to_disk(moved),
             // macOS may not let converto open the Trash.
             Self::Trash(_) => Ok(()),
         }
@@ -305,11 +310,13 @@ pub fn replace(
     checked: &Checked,
     mut file: Unfinished,
     opened: Opened,
+    original_checksum: u64,
     destination: &Path,
 ) -> Result<(), ReplaceError> {
     let original = opened.path().to_owned();
     let original = original.as_path();
-    let record = record(checked, &opened, destination).map_err(ReplaceError::ResultNotMoved)?;
+    let record = record(checked, &opened, original_checksum, destination)
+        .map_err(ReplaceError::ResultNotMoved)?;
     let placement = Placement::prepare(checked.result(), original, destination)
         .map_err(ReplaceError::ResultNotMoved)?;
     file.slot
@@ -319,7 +326,9 @@ pub fn replace(
     file.is_needed = true;
     let moved = match removal.take_out(&opened, &file.slot) {
         Ok(moved) => moved,
-        Err(result_error) if opened.is_known_at(original) && !opened.is_known_unchanged() => {
+        Err(result_error)
+            if opened.is_known_at(original) && !opened.is_known_whole(original_checksum) =>
+        {
             return Err(ReplaceError::Displaced(Displaced::Edited {
                 result: file.path().to_owned(),
                 result_error,
@@ -345,19 +354,16 @@ pub fn replace(
     };
 
     let placed = removal
-        .check_taken_out(&opened, &moved)
+        .check_taken_out(&opened, &moved, original_checksum)
         .map_err(|result_error| NotPlaced {
             result: file.path().to_owned(),
             result_error,
         })
         .and_then(|()| placement.put())
-        .and_then(|()| match removal {
-            Removal::Delete => placement.settle(&record),
-            Removal::Trash(_) => Ok(()),
-        });
+        .and_then(|()| placement.settle(&record));
     match (placed, removal) {
         (Err(not_placed), _) => {
-            let error = put_back(removal, &opened, moved, not_placed);
+            let error = put_back(removal, &opened, original_checksum, moved, not_placed);
             if let ReplaceError::ResultNotMoved(_) = error {
                 file.is_needed = write_folder_above_to_disk(original).is_err();
             }
@@ -375,7 +381,7 @@ pub fn replace(
             Ok(())
         }
         (Ok(()), Removal::Trash(_)) => {
-            file.is_needed = write_folder_above_to_disk(destination).is_err();
+            file.is_needed = false;
             Ok(())
         }
     }
@@ -385,6 +391,7 @@ pub fn replace(
 fn put_back(
     removal: &Removal<'_, impl Trash>,
     opened: &Opened,
+    original_checksum: u64,
     moved: PathBuf,
     NotPlaced {
         result,
@@ -408,7 +415,7 @@ fn put_back(
             result_error,
         });
     }
-    if opened.is_known_unchanged() {
+    if opened.is_known_whole(original_checksum) {
         return ReplaceError::ResultNotMoved(result_error);
     }
     if matches!(removal, Removal::Trash(_)) && !opened.is_known_at(original) {
@@ -455,19 +462,30 @@ impl Opened {
 
     /// Whether no other program has edited, moved, replaced, or deleted it.
     pub fn is_unchanged(&self) -> io::Result<bool> {
-        self.is_unchanged_at(&self.path)
+        self.seems_unchanged_at(&self.path)
+    }
+
+    /// Finds the checksum of its contents, wherever it is now.
+    pub fn checksum(&self) -> io::Result<u64> {
+        slot::checksum_of(&self.file)
     }
 
     fn is_unchanged_at(&self, path: &Path) -> io::Result<bool> {
         Ok(self.is_at(path)? && !self.is_edited()?)
     }
 
-    fn is_known_at(&self, path: &Path) -> bool {
-        matches!(self.is_at(path), Ok(true))
+    fn seems_unchanged_at(&self, path: &Path) -> io::Result<bool> {
+        Ok(self.seems_at(path)? && !self.is_edited()?)
     }
 
-    fn is_known_unchanged(&self) -> bool {
+    fn is_known_at(&self, path: &Path) -> bool {
+        matches!(self.seems_at(path), Ok(true))
+    }
+
+    /// Whether it's in its place with the contents that a checksum was found for.
+    fn is_known_whole(&self, checksum: u64) -> bool {
         matches!(self.is_unchanged(), Ok(true))
+            && self.checksum().is_ok_and(|found| found == checksum)
     }
 
     /// Fails if it's no longer fit to be moved, whatever was true before it was converted.
@@ -484,15 +502,16 @@ impl Opened {
         }
     }
 
-    /// Where a path can't be looked up, being in the same folder is enough.
     fn is_at(&self, path: &Path) -> io::Result<bool> {
         let metadata = self.file.metadata()?;
-        if metadata.nlink() == 0 {
-            return Ok(false);
-        }
         // Read again each time, because an empty file on exFAT is given another inode as it moves.
-        let identity = Identity::of(&metadata);
-        identity.is_at(path).or_else(
+        Ok(metadata.nlink() > 0 && Identity::of(&metadata).is_at(path)?)
+    }
+
+    /// Whether it's at a path, or at least in the same folder if the path can't be looked up, as in
+    /// a locked Trash. Another file may have the path then, so this is never enough to delete it.
+    fn seems_at(&self, path: &Path) -> io::Result<bool> {
+        self.is_at(path).or_else(
             |error| match (self.current_path()?.parent(), path.parent()) {
                 (Some(current), Some(folder)) => {
                     Identity::of(&fs::metadata(current)?).is_at(&fs::canonicalize(folder)?)
@@ -546,7 +565,12 @@ impl Identity {
     }
 }
 
-fn record(checked: &Checked, original: &Opened, destination: &Path) -> io::Result<Record> {
+fn record(
+    checked: &Checked,
+    original: &Opened,
+    original_checksum: u64,
+    destination: &Path,
+) -> io::Result<Record> {
     let result_checksum = checked.result_checksum();
     if checksum(checked.result())? != result_checksum {
         return Err(damaged_result());
@@ -554,6 +578,7 @@ fn record(checked: &Checked, original: &Opened, destination: &Path) -> io::Resul
     Ok(Record {
         destination: destination.to_owned(),
         original: original.path().to_owned(),
+        original_checksum,
         original_stamp: original.stamp(),
         result_checksum,
         result_stamp: Stamp::of(&fs::metadata(checked.result())?)?,
@@ -596,11 +621,38 @@ pub fn write_to_disk(file: &Path) -> io::Result<()> {
     flush(&File::open(file)?)
 }
 
-/// Waits until the names in a folder would survive a power cut, on disks that can wait for that.
+/// Waits until the names in a folder would survive a power cut.
 fn write_folder_to_disk(folder: &Path) -> io::Result<()> {
-    match flush(&File::open(folder)?) {
-        Err(error) if is_unsupported(&error) => Ok(()),
+    let folder = File::open(folder)?;
+    match flush(&folder) {
+        // Some disks, such as those on a network, can only be flushed whole.
+        Err(error) if is_unsupported(&error) => flush_whole_disk(&folder),
         other => other,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn flush_whole_disk(folder: &File) -> io::Result<()> {
+    Ok(rustix::fs::syncfs(folder)?)
+}
+
+#[cfg(target_os = "macos")]
+fn flush_whole_disk(folder: &File) -> io::Result<()> {
+    use std::ffi::c_int;
+    use std::os::fd::AsRawFd;
+
+    const FULLY: c_int = 0x01;
+    const WAIT: c_int = 0x02;
+
+    unsafe extern "C" {
+        fn fsync_volume_np(file: c_int, flags: c_int) -> c_int;
+    }
+
+    // SAFETY: the folder stays open for as long as this takes.
+    match unsafe { fsync_volume_np(folder.as_raw_fd(), FULLY | WAIT) } {
+        0 => Ok(()),
+        -1 => Err(io::Error::last_os_error()),
+        error => Err(io::Error::from_raw_os_error(error)),
     }
 }
 
@@ -700,7 +752,7 @@ impl<'a> Placement<'a> {
             .and_then(|()| write_folder_above_to_disk(self.destination))
             .and_then(|()| {
                 // Another program can replace the result while its checksum is found.
-                let is_whole = record.has_result_at(self.destination)
+                let is_whole = record.has_result_at(self.destination)?
                     && self.opened.is_unchanged_at(self.destination)?;
                 is_whole.then_some(()).ok_or_else(damaged_result)
             })
@@ -719,10 +771,11 @@ impl<'a> Placement<'a> {
         };
 
         let aside = slot::aside(self.result);
-        if !self.opened.is_known_at(self.destination) || rename(self.destination, &aside).is_err() {
+        let is_known_at = |path| matches!(self.opened.is_at(path), Ok(true));
+        if !is_known_at(self.destination) || rename(self.destination, &aside).is_err() {
             return not_placed(self.destination, result_error);
         }
-        if self.opened.is_known_at(&aside) {
+        if is_known_at(&aside) {
             let result = rename(&aside, self.result).map_or(&*aside, |()| self.result);
             return not_placed(result, result_error);
         }

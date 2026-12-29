@@ -128,6 +128,7 @@ fn encode_and_check(
         | Image::WebP { .. } => true,
     };
     let attributes_copied = finish_writing(removal, &original.path, result)?;
+    let original_checksum = removal.map(|_| opened.checksum()).transpose()?;
     let facts = Facts {
         animations,
         attributes_copied,
@@ -145,7 +146,7 @@ fn encode_and_check(
     }
     put_in_place(
         exec,
-        removal,
+        removal.zip(original_checksum),
         &checked,
         encoded.file,
         opened,
@@ -194,7 +195,7 @@ fn skipped_unless_interrupted(exec: &impl Exec, reason: SkipReason) -> Outcome {
 /// Changes nothing if the run has been interrupted.
 fn put_in_place(
     exec: &impl Exec,
-    removal: Option<&Removal<'_, impl Trash>>,
+    removal: Option<(&Removal<'_, impl Trash>, u64)>,
     checked: &Checked,
     file: Unfinished,
     original: Opened,
@@ -206,8 +207,15 @@ fn put_in_place(
     }
     let original_size = original.stamp().size;
     let result_size = fs::metadata(checked.result())?.len();
-    let original_place = if let Some(removal) = removal {
-        replace::replace(removal, checked, file, original, &destination)?;
+    let original_place = if let Some((removal, original_checksum)) = removal {
+        replace::replace(
+            removal,
+            checked,
+            file,
+            original,
+            original_checksum,
+            &destination,
+        )?;
         match removal {
             Removal::Delete => OriginalPlace::Deleted,
             Removal::Trash(_) => OriginalPlace::Trash,
