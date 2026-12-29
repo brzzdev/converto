@@ -46,6 +46,8 @@ const IMAGE_EXTENSIONS: [&str; 16] = [
     "apng", "avif", "bmp", "gif", "heic", "heif", "hif", "jfif", "jpe", "jpeg", "jpg", "jxl",
     "png", "tif", "tiff", "webp",
 ];
+/// Those among the images that converto can't convert.
+const UNSUPPORTED_EXTENSIONS: [&str; 4] = ["avif", "bmp", "tif", "tiff"];
 const VIDEO_EXTENSIONS: [&str; 18] = [
     "3g2", "3gp", "asf", "avi", "flv", "m2ts", "m4v", "mkv", "mov", "mp4", "mpe", "mpeg", "mpg",
     "mts", "ts", "vob", "webm", "wmv",
@@ -97,6 +99,13 @@ impl ScannedFile {
     pub fn has_extension(&self, extension: &str) -> bool {
         let found = self.path.extension();
         found.is_some_and(|found| found.eq_ignore_ascii_case(extension))
+    }
+
+    /// Whether its extension is enough to tell that converto can't convert it.
+    #[must_use]
+    pub fn has_unsupported_extension(&self) -> bool {
+        let extension = self.path.extension();
+        extension.is_some_and(|extension| is_among(extension, &UNSUPPORTED_EXTENSIONS))
     }
 
     /// Whether it's still the file that was scanned, which takes no look inside it.
