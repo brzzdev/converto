@@ -903,6 +903,23 @@ fn files_that_cannot_be_converted_are_skipped_with_a_reason() {
 }
 
 #[test]
+fn a_png_with_its_only_frame_beside_its_still_picture_is_skipped() {
+    let folder = Folder::new();
+    let png = folder.png(DETAILED, "picture.png");
+    insert_png_chunk(&png, b"acTL", &[0, 0, 0, 1, 0, 0, 0, 0]);
+    let mut bytes = fs::read(&png).unwrap();
+    let end = bytes.len() - png_chunk(b"IEND", &[]).len();
+    // Only the kind of this chunk is read, so the frame needs no contents.
+    bytes.splice(end..end, png_chunk(b"fcTL", &[]));
+    fs::write(&png, bytes).unwrap();
+
+    for format in ["jxl", "jxl-lossless", "webp"] {
+        assert_skipped(&folder, "picture.png", format, "animated");
+    }
+    assert_eq!(folder.names(), ["picture.png"]);
+}
+
+#[test]
 fn files_that_suit_only_some_formats_are_skipped_for_the_others() {
     let folder = Folder::new();
     let png = folder.png(DETAILED, "picture.png");
