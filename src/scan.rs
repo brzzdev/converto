@@ -8,6 +8,7 @@ use std::time::SystemTime;
 
 use thiserror::Error;
 
+use crate::exec::Needed;
 use crate::known_folder::KnownFolder;
 
 mod closed;
@@ -596,6 +597,7 @@ impl Target {
         Location {
             folder,
             path: self.path.clone(),
+            results: None,
         }
     }
 
@@ -609,16 +611,46 @@ impl Target {
     }
 }
 
+#[derive(Debug)]
 pub struct Location {
     /// The target itself, or the folder it's in if it's a single file.
     pub folder: KnownFolder,
     pub path: PathBuf,
+    /// Where the results go. Nothing if originals aren't kept, or until it's there.
+    pub results: Option<KnownFolder>,
 }
 
 impl Location {
     #[must_use]
-    pub fn is_lost(&self) -> bool {
-        !self.folder.is_there() || !self.path.exists()
+    pub fn lost(&self) -> Option<Needed> {
+        let lost_folder = self.lost_folder();
+        if self.path.exists() {
+            lost_folder
+        } else {
+            Some(Needed::Target)
+        }
+    }
+
+    /// Finds whether a folder is lost, even if a single file is still where it was, or isn't.
+    #[must_use]
+    pub fn lost_folder(&self) -> Option<Needed> {
+        // Checked first, so that losing a disk that both are on always counts as losing the target.
+        let has_lost_results = self
+            .results
+            .as_ref()
+            .is_some_and(|results| !results.is_there());
+        if !self.folder.is_there() {
+            return Some(Needed::Target);
+        }
+        has_lost_results.then_some(Needed::Results)
+    }
+
+    #[must_use]
+    pub fn folder_of(&self, needed: Needed) -> &Path {
+        match (needed, &self.results) {
+            (Needed::Results, Some(results)) => results.path(),
+            _ => self.folder.path(),
+        }
     }
 }
 

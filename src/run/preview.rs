@@ -86,6 +86,7 @@ pub fn preview<'a, E: Exec>(
     let (target_folder, results) =
         find_work_folder_places(target, home, |folder| trash.around(folder))?;
     let known_folder = KnownFolder::new(&target_folder);
+    let known_results = KnownFolder::find(&results);
     Claim::check(&target_folder)?;
     let has_trash = |folder: &Path| trash.could_be_available(folder);
     let removing = find_removing(flags.originals, has_trash, &target_folder)?;
@@ -116,6 +117,7 @@ pub fn preview<'a, E: Exec>(
     let setting = Setting {
         home,
         known_folder,
+        known_results,
         purpose: Purpose::Preview,
         removing,
         results,

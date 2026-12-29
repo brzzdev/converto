@@ -1,4 +1,5 @@
 use std::io::{self, ErrorKind};
+use std::os::unix::fs::symlink;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -131,6 +132,28 @@ fn an_interruption_during_the_questions_changes_nothing_and_puts_the_terminal_ba
     assert!(text.ends_with("└  Nothing was changed"), "{text}");
     assert!(!text.contains("choose"), "{text}");
     assert_eq!(fs::read_dir(folder.0.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn a_run_stops_if_another_folder_takes_the_place_of_the_one_for_results_during_the_questions() {
+    let folder = Folder::new();
+    folder.png(DETAILED, "Holiday/beach.png");
+    let disk = folder.path("Disk");
+    fs::create_dir(&disk).unwrap();
+    symlink(&disk, folder.path("Holiday (converted)")).unwrap();
+    let flags = "--images jxl --originals keep";
+    let mut screen = Screen::start(converto(&folder.path("Holiday"), flags), WIDE);
+    screen.wait_for("● Fast");
+
+    fs::rename(&disk, folder.path("Elsewhere")).unwrap();
+    fs::create_dir(&disk).unwrap();
+    screen.press(ENTER);
+
+    let ended = screen.end();
+    let text = screen.text();
+    assert_eq!(ended.code(), Some(1), "{text}");
+    assert!(text.contains("Holiday (converted) disappeared"), "{text}");
+    assert_eq!(fs::read_dir(&disk).unwrap().count(), 0);
 }
 
 #[test]

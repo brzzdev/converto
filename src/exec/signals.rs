@@ -89,7 +89,7 @@ impl Interruption {
         let signal = match self {
             Self::AskedToQuit => SIGTERM,
             Self::CtrlC => SIGINT,
-            Self::TargetLost => return,
+            Self::Lost(_) => return,
             Self::TerminalClosed => SIGHUP,
         };
         terminal::release();

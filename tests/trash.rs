@@ -13,7 +13,7 @@ use clap::Parser;
 use converto::check::{Candidate, Checked, Efficiency, Facts};
 use converto::cli::Cli;
 use converto::convert::{Failure, Outcome};
-use converto::exec::{Ending, Exec, Installed, Interruption};
+use converto::exec::{Ending, Exec, Installed, Interruption, Needed};
 use converto::replace::{
     Displaced, Opened, Removal, Repair, ReplaceError, Trash, WorkFolder, WorkFolderError, checksum,
     repair_left_in, replace,
@@ -1439,7 +1439,10 @@ fn a_disk_lost_during_a_replacement_stops_the_run_which_says_where_both_copies_a
 
         let events = run_with(&commands, &trash, &disk.join(target)).unwrap();
 
-        assert_eq!(commands.interruption(), Some(Interruption::TargetLost));
+        assert_eq!(
+            commands.interruption(),
+            Some(Interruption::Lost(Needed::Target))
+        );
         assert_eq!(names(&disk), names(&elsewhere));
         let (trashed, result) = displaced(&events);
         let summary = summary(events);

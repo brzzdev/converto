@@ -32,7 +32,8 @@ pub struct FinishedRun {
     /// Nothing if the target is a file.
     pub folder: Option<FoundFolder>,
     pub interruption: Option<Interruption>,
-    /// The target's folder, if that or the target had disappeared by the end.
+    /// The target's folder, if that or the target had disappeared by the end, or else the one for
+    /// results if that had.
     pub lost_folder: Option<PathBuf>,
     /// Nothing if it didn't get as far as converting.
     pub time_taken: Option<Duration>,
@@ -275,7 +276,7 @@ impl<'a> FolderSummary<'a> {
         let is_unfinished = self.not_reached + self.displaced.len() > 0;
         let cut_short = interruption.filter(|_| is_unfinished);
         if let Some(cause) = cut_short {
-            write_stopped(page, cause, &self.folder.path);
+            write_stopped(page, cause, self.lost_folder.unwrap_or(&self.folder.path));
         }
         self.write_saving(page, time_taken);
         self.write_counts(page);
@@ -478,11 +479,11 @@ impl Converted {
     }
 }
 
-fn write_stopped(page: &mut Page, cause: Interruption, target: &Path) {
+fn write_stopped(page: &mut Page, cause: Interruption, lost: &Path) {
     let cause = match cause {
         Interruption::AskedToQuit => ", because converto was asked to quit".to_owned(),
         Interruption::CtrlC => String::new(),
-        Interruption::TargetLost => format!(", because {} disappeared", target.display()),
+        Interruption::Lost(_) => format!(", because {} disappeared", lost.display()),
         Interruption::TerminalClosed => ", because the terminal was closed".to_owned(),
     };
     page.say_at(STOPPED, Some(Style::Bold), &format!("Stopped early{cause}"));
@@ -497,7 +498,7 @@ fn next_steps(
 ) -> Vec<String> {
     let mut sentences = Vec::new();
     if let Some(folder) = lost_folder
-        && cut_short != Some(Interruption::TargetLost)
+        && !matches!(cut_short, Some(Interruption::Lost(_)))
     {
         sentences.push(format!("{} has disappeared since then.", folder.display()));
     }
@@ -742,6 +743,7 @@ mod tests {
     use super::*;
     use crate::cli::{Choices, ImageFormat, Mode, Originals};
     use crate::convert::SideEffects;
+    use crate::exec::Needed;
     use crate::scan::Subfolders;
     use crate::terminal::text::Paint;
 
@@ -969,7 +971,7 @@ mod tests {
             ("1.png", Outcome::NotReached),
             ("2.png", Outcome::NotReached),
         ]);
-        run.interruption = Some(Interruption::TargetLost);
+        run.interruption = Some(Interruption::Lost(Needed::Target));
         run.lost_folder = Some("/Holiday".into());
 
         assert_eq!(
@@ -1057,7 +1059,7 @@ Saved 2.0 kB (66%) in 12 s
             (
                 converted(OriginalPlace::Kept, 3000, 1000),
                 safe,
-                Some(Interruption::TargetLost),
+                Some(Interruption::Lost(Needed::Target)),
                 "\
 The result is 2.0 kB smaller (66%) in 12 s
   beach.png became “beach.jxl” beside it, which takes up 1.0 kB. /Holiday has disappeared since then. If its disk was disconnected, connect it, then check that nothing is missing. The original was kept, so nothing is freed yet.",
@@ -1091,7 +1093,7 @@ Stopped early, because converto was asked to quit
                 ended: vec![("/Holiday/beach.png".into(), outcome)],
                 folder: None,
                 interruption,
-                lost_folder: (interruption == Some(Interruption::TargetLost))
+                lost_folder: (interruption == Some(Interruption::Lost(Needed::Target)))
                     .then(|| "/Holiday".into()),
                 time_taken: Some(Duration::from_secs(12)),
                 trash_risk,

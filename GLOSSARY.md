@@ -81,7 +81,7 @@ The **Outcome** of a file that a **Run** considered but an **Interruption** left
 _Avoid_: Cancelled
 
 **Interruption**:
-The early end of a **Run**, caused by the user, the system, a crash, or the loss of its **Target**. A **Failed** **Original** doesn't interrupt a **Run**.
+The early end of a **Run**, caused by the user, the system, a crash, or the loss of its **Target** or the folder its **Results** go to. A **Failed** **Original** doesn't interrupt a **Run**.
 _Avoid_: Abort, cancellation
 
 **Work folder**:

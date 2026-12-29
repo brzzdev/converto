@@ -93,11 +93,11 @@ fn main() -> ExitCode {
     if let Err(error) = ended {
         report_error(&error);
         return ExitCode::from(match error {
-            RunError::NoImageFormat(_)
+            RunError::Lost(_)
+            | RunError::NoImageFormat(_)
             | RunError::NoVideoFormat
             | RunError::Scan(ScanError::Unreadable { .. })
             | RunError::Stopped
-            | RunError::TargetLost(_)
             | RunError::Terminal(_)
             | RunError::Tool(
                 ToolError::Missing { .. } | ToolError::TooOld { .. } | ToolError::Unusable { .. },
