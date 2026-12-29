@@ -4,7 +4,7 @@ use std::process::Command;
 use super::pam::{Measure, Picture};
 use super::{Tool, ToolFailure, run};
 use crate::exec::Exec;
-use crate::scan::{Dimensions, MetadataKind};
+use crate::scan::{AnimatedWebp, Dimensions, MetadataKind};
 
 pub const TOOLS: [Tool; 3] = [Tool::Cwebp, Tool::Dwebp, Tool::Webpmux];
 
@@ -75,6 +75,29 @@ pub fn decode(exec: &impl Exec, result: &Path) -> Result<Option<Dimensions>, Too
     let mut measure = Measure::default();
     decode_to_pam(exec, result, &mut |bytes| measure.add(bytes))?;
     Ok(measure.dimensions())
+}
+
+/// Decodes every frame of an animation, and gives its size if every pixel came out. `dwebp` reads
+/// only still pictures, so each frame goes into a file of its own first.
+pub fn decode_animation(
+    exec: &impl Exec,
+    result: &Path,
+    contents: &AnimatedWebp,
+    frame: &Path,
+) -> Result<Option<Dimensions>, ToolFailure> {
+    for (number, &size) in (1..).zip(&contents.frame_sizes) {
+        let mut command = Command::new(Tool::Webpmux.command());
+        command
+            .args(["-get", "frame", &number.to_string()])
+            .arg(result)
+            .arg("-o")
+            .arg(frame);
+        run(exec, Tool::Webpmux, command, &mut |_| {})?;
+        if decode(exec, frame)? != Some(size) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(contents.dimensions))
 }
 
 /// Decodes the pixels as they are stored, whatever the rotation tag says.

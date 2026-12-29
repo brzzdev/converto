@@ -50,7 +50,7 @@ impl Encoding {
     }
 }
 
-/// Encodes a JPEG or PNG file, adding the metadata that `cjxl` wouldn't find in it.
+/// Encodes a GIF, JPEG, or PNG file, adding the metadata that `cjxl` wouldn't find in it.
 pub fn encode<'a>(
     exec: &impl Exec,
     encoding: Encoding,

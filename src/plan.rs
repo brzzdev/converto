@@ -26,10 +26,23 @@ pub struct Plan {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Conversion {
+    /// The format that was chosen, which isn't always the one it becomes.
     pub format: ImageFormat,
     pub image: Image,
     pub original: ScannedFile,
     pub result: PathBuf,
+}
+
+impl Conversion {
+    #[must_use]
+    pub const fn becomes_webp(&self) -> bool {
+        becomes_webp(&self.image, self.format)
+    }
+
+    #[must_use]
+    pub const fn is_gif_to_webp(&self) -> bool {
+        matches!(self.image, Image::Gif { .. }) && self.becomes_webp()
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -243,7 +256,7 @@ pub fn plan(
             Ok((
                 image,
                 format,
-                names.assign(&file, Kind::Image, extension(format))?,
+                names.assign(&file, Kind::Image, extension(&image, format))?,
             ))
         });
         match planned {
@@ -419,13 +432,11 @@ fn reason_to_skip(image: &Image, format: ImageFormat) -> Option<SkipReason> {
     {
         return Some(reason);
     }
-    match format {
-        ImageFormat::Jxl | ImageFormat::JxlLossless => {
-            let is_too_precise = features.bits_per_channel > jxl::MOST_BITS_PER_CHANNEL;
-            is_too_precise.then_some(SkipReason::TooPrecise)
-        }
-        ImageFormat::Webp => reason_against_webp(image),
+    if becomes_webp(image, format) {
+        return reason_against_webp(image);
     }
+    let is_too_precise = features.bits_per_channel > jxl::MOST_BITS_PER_CHANNEL;
+    is_too_precise.then_some(SkipReason::TooPrecise)
 }
 
 fn reason_against_webp(image: &Image) -> Option<SkipReason> {
@@ -440,10 +451,16 @@ fn reason_against_webp(image: &Image) -> Option<SkipReason> {
     (height.max(width) > webp::LONGEST_SIDE).then_some(SkipReason::TooLargeForWebP)
 }
 
-const fn extension(format: ImageFormat) -> &'static str {
-    match format {
-        ImageFormat::Jxl | ImageFormat::JxlLossless => "jxl",
-        ImageFormat::Webp => "webp",
+/// An animated GIF becomes a WebP whichever format is chosen.
+const fn becomes_webp(image: &Image, format: ImageFormat) -> bool {
+    matches!(format, ImageFormat::Webp) || image.is_animated_gif()
+}
+
+const fn extension(image: &Image, format: ImageFormat) -> &'static str {
+    if becomes_webp(image, format) {
+        "webp"
+    } else {
+        "jxl"
     }
 }
 

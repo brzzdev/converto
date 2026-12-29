@@ -4,13 +4,13 @@ use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
-use crate::check::{Candidate, Checked, Efficiency, Facts, FailedCheck};
+use crate::check::{Animations, Candidate, Checked, Efficiency, Facts, FailedCheck};
 use crate::cli::ImageFormat;
 use crate::exec::Exec;
 use crate::plan::{Conversion, SkipReason};
 use crate::replace::{self, Unfinished, WorkFolder};
-use crate::scan::{self, Compression, Image, ScannedFile, Stamp, Unread};
-use crate::tools::{self, ToolFailure, jxl, webp};
+use crate::scan::{self, Compression, Dimensions, Image, ScannedFile, Stamp, Unread};
+use crate::tools::{self, ToolFailure, gif, jxl, webp};
 
 mod source;
 mod tags;
@@ -62,6 +62,7 @@ fn encode_and_check(
         return Ok(Outcome::Skipped(reason));
     }
     let encoded = encode_smallest(exec, &conversion, work_folder)?;
+    let is_gif_to_webp = conversion.is_gif_to_webp();
     let Conversion {
         format,
         image,
@@ -80,21 +81,26 @@ fn encode_and_check(
         });
     };
 
-    let result_dimensions =
-        tools::decode(exec, format, result).map_err(|failure| failure.to_string());
+    let (animations, result_dimensions) = if is_gif_to_webp {
+        read_back_from_gif(exec, image, &original.path, result, work_folder)?
+    } else {
+        (None, tools::decode(exec, format, result))
+    };
     let original_is_complete = match image {
         Image::Jpeg { .. } => scan::jpeg_reaches_end_marker(&original.path)?,
-        Image::JpegXl { .. } | Image::Png { .. } | Image::WebP { .. } => true,
+        // Reading a GIF's header already takes reading to its end.
+        Image::Gif { .. } | Image::JpegXl { .. } | Image::Png { .. } | Image::WebP { .. } => true,
     };
     let attributes_copied =
         replace::copy_attributes(&original.path, result).map_err(|error| error.to_string());
     let facts = Facts {
+        animations,
         attributes_copied,
         encoding_failure: encoded.other_failure.map(|failure| failure.to_string()),
         original_dimensions: image.dimensions(),
         original_is_complete,
         original_is_unchanged: Stamp::read(&original.path)? == original.stamp,
-        result_dimensions,
+        result_dimensions: result_dimensions.map_err(|failure| failure.to_string()),
     };
     let checked = candidate.check(facts)?;
 
@@ -144,8 +150,38 @@ fn reason_out_of_sight(
                 Ok(()) => Ok(reason_in(jpeg.path())?),
             }
         }
-        Image::JpegXl { .. } | Image::Png { .. } | Image::WebP { .. } => Ok(None),
+        Image::Gif { .. } | Image::JpegXl { .. } | Image::Png { .. } | Image::WebP { .. } => {
+            Ok(None)
+        }
     }
+}
+
+type Decoded = Result<Option<Dimensions>, ToolFailure>;
+
+/// Reads what `gif2webp` wrote, which can be an animation of one frame if the original is still.
+fn read_back_from_gif(
+    exec: &impl Exec,
+    image: Image,
+    original: &Path,
+    result: &Path,
+    work_folder: &WorkFolder,
+) -> Result<(Option<Animations>, Decoded), Failure> {
+    let animated = scan::animated_webp(result)?;
+    let decoded = match &animated {
+        Some(contents) => {
+            let frame = work_folder.create_unfinished()?;
+            webp::decode_animation(exec, result, contents, frame.path())
+        }
+        None => webp::decode(exec, result),
+    };
+    if !image.is_animated_gif() {
+        return Ok((None, decoded));
+    }
+    let animations = Animations {
+        original: scan::gif_animation(original)?,
+        result: animated.map(|contents| contents.animation),
+    };
+    Ok((Some(animations), decoded))
 }
 
 struct Encoded {
@@ -161,33 +197,50 @@ fn encode_smallest(
     work_folder: &WorkFolder,
 ) -> Result<Encoded, Failure> {
     let source = Source::prepare(exec, conversion, work_folder)?;
-    match conversion.format {
-        ImageFormat::Jxl | ImageFormat::JxlLossless => smallest(
+    match (conversion.format, conversion.image) {
+        (format, image) if conversion.is_gif_to_webp() => smallest(
+            gif::Encoding::candidates(format),
+            |_| false,
+            |encoding, result| gif::encode_as_webp(exec, encoding, source.path(), result),
+            |file| {
+                if !image.is_animated_gif() {
+                    return Ok(None);
+                }
+                Ok(scan::animated_webp(file)?.map(|contents| contents.animation.frames))
+            },
+            work_folder,
+        ),
+        (ImageFormat::Jxl | ImageFormat::JxlLossless, _) => smallest(
             jxl::Encoding::candidates(&conversion.image, conversion.format),
             jxl::Encoding::may_be_refused,
             |encoding, result| {
                 jxl::encode(exec, encoding, source.path(), source.metadata(), result)
             },
+            |_| Ok(()),
             work_folder,
         ),
-        ImageFormat::Webp => smallest(
+        (ImageFormat::Webp, _) => smallest(
             &webp::Encoding::CANDIDATES,
             |_| false,
             |encoding, result| {
                 webp::encode(exec, encoding, source.path(), source.metadata(), result)
             },
+            |_| Ok(()),
             work_folder,
         ),
     }
 }
 
-fn smallest<E: Copy>(
+/// Finds the smallest file, out of those with the same `trait_to_match` as the first.
+fn smallest<E: Copy, T: PartialEq>(
     encodings: &[E],
     may_be_refused: impl Fn(E) -> bool,
     encode: impl Fn(E, &Path) -> Result<(), ToolFailure>,
+    trait_to_match: impl Fn(&Path) -> io::Result<T>,
     work_folder: &WorkFolder,
 ) -> Result<Encoded, Failure> {
     let mut smallest: Option<(Unfinished, u64)> = None;
+    let mut first = None;
     let mut other_failure = None;
     for &encoding in encodings {
         let file = work_folder.create_unfinished()?;
@@ -197,6 +250,11 @@ fn smallest<E: Copy>(
             }
             continue;
         }
+        let found = trait_to_match(file.path())?;
+        if first.as_ref().is_some_and(|first| *first != found) {
+            continue;
+        }
+        first.get_or_insert(found);
         let size = fs::metadata(file.path())?.len();
         if smallest.as_ref().is_none_or(|(_, other)| size < *other) {
             smallest = Some((file, size));
@@ -204,7 +262,8 @@ fn smallest<E: Copy>(
     }
 
     let Some((file, size)) = smallest else {
-        let failure = other_failure.expect("one candidate is never excused for being refused");
+        let failure = other_failure
+            .expect("the first file matches itself, and one encoding can't be refused");
         return Err(failure.into());
     };
     Ok(Encoded {

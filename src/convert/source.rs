@@ -29,6 +29,12 @@ impl Source {
     ) -> Result<Self, Failure> {
         let original = &conversion.original.path;
         let (copy, metadata) = match (conversion.format, conversion.image) {
+            // `gif2webp` finds the metadata by itself.
+            _ if conversion.is_gif_to_webp() => (None, Vec::new()),
+            (_, Image::Gif { .. }) => {
+                let metadata = scan::gif_metadata(original)?;
+                (None, without_grey_profile(metadata))
+            }
             // `cjxl` reads JPEG XL itself, but before 0.12 it can turn a rotated picture twice.
             (_, Image::JpegXl { .. }) => {
                 let png = work_folder.create_unfinished()?;
@@ -57,11 +63,8 @@ impl Source {
             (ImageFormat::Jxl | ImageFormat::JxlLossless, Image::WebP { .. }) => {
                 let png = work_folder.create_unfinished()?;
                 webp::decode_to_png(exec, original, png.path())?;
-                let mut metadata = scan::webp_metadata(original)?;
-                metadata.retain(|(kind, contents)| {
-                    *kind != MetadataKind::ColourProfile || describes_rgb(contents)
-                });
-                (Some(png), metadata)
+                let metadata = scan::webp_metadata(original)?;
+                (Some(png), without_grey_profile(metadata))
             }
             // An exact repack keeps a JPEG's metadata by itself.
             (ImageFormat::JxlLossless, Image::Jpeg { .. })
@@ -96,10 +99,15 @@ impl Source {
     }
 }
 
-/// A WebP can carry a profile for grey pictures, which `cjxl` refuses beside its RGB pixels and
-/// image viewers ignore.
-fn describes_rgb(profile: &[u8]) -> bool {
-    profile.get(PROFILE_COLOURS) == Some(b"RGB ")
+/// A GIF or WebP can carry a profile for grey pictures, which `cjxl` refuses beside its RGB pixels
+/// and image viewers ignore.
+fn without_grey_profile(
+    mut metadata: Vec<(MetadataKind, Vec<u8>)>,
+) -> Vec<(MetadataKind, Vec<u8>)> {
+    metadata.retain(|(kind, contents)| {
+        *kind != MetadataKind::ColourProfile || contents.get(PROFILE_COLOURS) == Some(b"RGB ")
+    });
+    metadata
 }
 
 type Upright = (Option<Unfinished>, Vec<(MetadataKind, Vec<u8>)>);

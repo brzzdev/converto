@@ -13,6 +13,7 @@ use crate::scan::{Dimensions, Image};
 
 pub mod ffmpeg;
 pub mod ffprobe;
+pub mod gif;
 pub mod jxl;
 mod pam;
 pub mod webp;
@@ -35,6 +36,7 @@ pub enum Tool {
     Dwebp,
     Ffmpeg,
     Ffprobe,
+    Gif2webp,
     Webpmux,
 }
 
@@ -47,6 +49,7 @@ impl Tool {
             Self::Dwebp => "dwebp",
             Self::Ffmpeg => "ffmpeg",
             Self::Ffprobe => "ffprobe",
+            Self::Gif2webp => "gif2webp",
             Self::Webpmux => "webpmux",
         }
     }
@@ -55,7 +58,7 @@ impl Tool {
     const fn formula(self) -> &'static str {
         match self {
             Self::Cjxl | Self::Djxl => "jpeg-xl",
-            Self::Cwebp | Self::Dwebp | Self::Webpmux => "webp",
+            Self::Cwebp | Self::Dwebp | Self::Gif2webp | Self::Webpmux => "webp",
             Self::Ffmpeg | Self::Ffprobe => "ffmpeg",
         }
     }
@@ -86,7 +89,9 @@ impl Tool {
                 major: 0,
                 minor: 11,
             },
-            Self::Cwebp | Self::Dwebp | Self::Webpmux => Version { major: 1, minor: 5 },
+            Self::Cwebp | Self::Dwebp | Self::Gif2webp | Self::Webpmux => {
+                Version { major: 1, minor: 5 }
+            }
             Self::Ffmpeg | Self::Ffprobe => Version { major: 7, minor: 1 },
         }
     }
@@ -94,7 +99,12 @@ impl Tool {
     /// How to do without it, as a sentence to follow another.
     const fn how_to_avoid(self) -> &'static str {
         match self {
-            Self::Cjxl | Self::Cwebp | Self::Djxl | Self::Dwebp | Self::Webpmux => "",
+            Self::Cjxl
+            | Self::Cwebp
+            | Self::Djxl
+            | Self::Dwebp
+            | Self::Gif2webp
+            | Self::Webpmux => "",
             Self::Ffmpeg | Self::Ffprobe => " Or leave videos out with `--only images`.",
         }
     }
@@ -102,7 +112,12 @@ impl Tool {
     const fn version_flag(self) -> &'static str {
         match self {
             Self::Cjxl | Self::Djxl => "--version",
-            Self::Cwebp | Self::Dwebp | Self::Ffmpeg | Self::Ffprobe | Self::Webpmux => "-version",
+            Self::Cwebp
+            | Self::Dwebp
+            | Self::Ffmpeg
+            | Self::Ffprobe
+            | Self::Gif2webp
+            | Self::Webpmux => "-version",
         }
     }
 }
@@ -178,11 +193,14 @@ pub enum ToolFailure {
 pub fn needed(conversions: &[Conversion]) -> Vec<Tool> {
     let any = |is_needed: fn(&Conversion) -> bool| conversions.iter().any(is_needed);
     let mut tools = Vec::new();
-    if any(|to| to.format != ImageFormat::Webp || matches!(to.image, Image::JpegXl { .. })) {
+    if any(|to| !to.becomes_webp() || matches!(to.image, Image::JpegXl { .. })) {
         tools.extend(jxl::TOOLS);
     }
-    if any(|to| to.format == ImageFormat::Webp || matches!(to.image, Image::WebP { .. })) {
+    if any(|to| to.becomes_webp() || matches!(to.image, Image::WebP { .. })) {
         tools.extend(webp::TOOLS);
+    }
+    if any(Conversion::is_gif_to_webp) {
+        tools.push(Tool::Gif2webp);
     }
     tools
 }

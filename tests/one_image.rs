@@ -25,6 +25,8 @@ mod missing;
 
 const CHOICES: [&str; 6] = ["--only", "images", "--originals", "keep", "--mode", "fast"];
 
+/// Five different pictures.
+const CLIP: &str = "testsrc2=duration=1:rate=5:size=64x64";
 /// A picture with a red corner at its top left.
 const MARKED: &str = "mandelbrot=size=320x240:start_scale=0.3,drawbox=0:0:64:48:red:fill";
 
@@ -85,7 +87,10 @@ impl Decoded {
         }
         let bytes = fs::read(&decoded).unwrap();
         fs::remove_file(decoded).unwrap();
+        Self::from_ppm(&bytes)
+    }
 
+    fn from_ppm(bytes: &[u8]) -> Self {
         let mut lines = bytes.splitn(4, |&byte| byte == b'\n');
         assert_eq!(lines.next(), Some(&b"P6"[..]));
         let (width, height) = text(lines.next().unwrap()).split_once(' ').unwrap();
@@ -349,6 +354,135 @@ fn lossless_jpeg_xl_keeps_every_pixel_and_a_whole_jpeg() {
     assert_eq!(fs::read(restored).unwrap(), fs::read(jpeg).unwrap());
 }
 
+/// Reads how many frames an animated WebP has, and how many times it plays.
+fn frames_and_plays(webp: &Path) -> (String, String) {
+    let output = Command::new("webpmux")
+        .arg("-info")
+        .arg(webp)
+        .output()
+        .unwrap();
+    let value = |name: &str| {
+        text(&output.stdout)
+            .split_once(name)
+            .unwrap_or_else(|| panic!("no {name} in {output:?}"))
+            .1
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .to_owned()
+    };
+    (value("Number of frames: "), value("Loop Count : "))
+}
+
+#[test]
+fn an_animated_gif_becomes_an_animated_webp_whichever_format_is_chosen() {
+    /// Five pictures, each shown by two frames in a row.
+    const PAUSING: &str = "testsrc2=duration=1:rate=5:size=64x64,fps=10";
+
+    let folder = Folder::new();
+    for (name, clip, loops, plays) in [
+        ("endless", CLIP, "0", "0"),
+        ("once", CLIP, "-1", "1"),
+        ("repeated", PAUSING, "3", "4"),
+    ] {
+        let args = ["-loop", loops, "-gifflags", "-transdiff"];
+        let original = folder.generate(clip, &args, &format!("{name}.gif"));
+        let encoded_size = |settings: &[&str]| {
+            let encoded = folder.path("expected.webp");
+            let original = original.to_str().unwrap();
+            tool(
+                "gif2webp",
+                &[settings, &["-quiet", original, "-o"]].concat(),
+                &encoded,
+            );
+            fs::metadata(encoded).unwrap().len()
+        };
+        let lossless = encoded_size(&[]);
+        let smallest = lossless.min(encoded_size(&["-mixed", "-q", "90", "-m", "4"]));
+
+        for (format, size) in [
+            ("jxl", smallest),
+            ("jxl-lossless", lossless),
+            ("webp", smallest),
+        ] {
+            let route = format!("{name} to {format}");
+            let output = converto_to(format, &original);
+            assert_eq!(output.status.code(), Some(0), "{route}: {output:?}");
+            let result = folder.path(&format!("{name} (converted).webp"));
+            assert!(result.exists(), "{route}: {output:?}");
+            assert_eq!(
+                frames_and_plays(&result),
+                ("5".to_owned(), plays.to_owned()),
+                "{route}"
+            );
+            assert_eq!(fs::metadata(&result).unwrap().len(), size, "{route}");
+            fs::remove_file(result).unwrap();
+        }
+    }
+}
+
+#[test]
+fn an_animated_gif_keeps_frames_that_are_nearly_the_same() {
+    const FADING: &str = "nullsrc=duration=1:rate=10:size=64x64,\
+        geq=lum=100+N:cb=128:cr=128,split[a][b];[a]palettegen[p];[b][p]paletteuse=dither=none";
+
+    let folder = Folder::new();
+    let original = folder.generate(FADING, &[], "fading.gif");
+
+    let output = converto_to("webp", &original);
+
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let (frames, _) = frames_and_plays(&folder.path("fading (converted).webp"));
+    assert_eq!(frames, "10");
+}
+
+#[test]
+fn a_still_gif_becomes_the_chosen_format_with_its_metadata() {
+    let folder = Folder::new();
+    let gif = folder.generate(FLAT, &["-frames:v", "1"], "still.gif");
+    let ppm = folder.path("expected.ppm");
+    let args = ["-v", "error", "-i", gif.to_str().unwrap(), "-frames:v", "1"];
+    tool("ffmpeg", &[&args[..], &["-update", "1"]].concat(), &ppm);
+    let mut bytes = fs::read(&gif).unwrap();
+    let xmp_padding: Vec<_> = [1].into_iter().chain((0..=u8::MAX).rev()).collect();
+    let xmp = [b"\x21\xFF\x0BXMP DataXMP", XMP, &xmp_padding, b"\0"].concat();
+    bytes.splice(bytes.len() - 1.., xmp.into_iter().chain(*b";"));
+    fs::write(&gif, bytes).unwrap();
+    let expected = Decoded::from_ppm(&fs::read(ppm).unwrap());
+
+    for (format, extension) in [("jxl", "jxl"), ("jxl-lossless", "jxl"), ("webp", "webp")] {
+        let output = converto_to(format, &gif);
+        assert_eq!(output.status.code(), Some(0), "{format}: {output:?}");
+        let result = folder.path(&format!("still (converted).{extension}"));
+        assert!(result.exists(), "{format}: {output:?}");
+        assert_eq!(metadata(&result, "xmp"), XMP, "{format}");
+        let decoded = Decoded::new(&result);
+        assert_eq!(decoded.size(), expected.size(), "{format}");
+        if format == "jxl-lossless" {
+            assert!(decoded.pixels == expected.pixels);
+        }
+        fs::remove_file(result).unwrap();
+    }
+}
+
+#[test]
+fn a_still_gif_with_a_transparent_margin_becomes_a_webp() {
+    const FRAMED: &str = "mandelbrot=size=210x140:start_scale=0.3,format=rgba,\
+        pad=260:200:25:30:color=black@0,split[a][b];\
+        [a]trim=end_frame=1,palettegen[p];[b][p]paletteuse";
+
+    let folder = Folder::new();
+    let original = folder.generate(FRAMED, &["-frames:v", "1"], "framed.gif");
+
+    let output = converto_to("webp", &original);
+
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(
+        folder.path("framed (converted).webp").exists(),
+        "{output:?}"
+    );
+}
+
 #[test]
 fn every_route_keeps_metadata_and_turns_a_rotated_picture_upright() {
     const QUARTER_TURN: u8 = 6;
@@ -488,11 +622,9 @@ fn contents_decide_the_type_whatever_the_extension() {
 #[test]
 fn files_that_cannot_be_converted_are_skipped_with_a_reason() {
     let folder = Folder::new();
-    folder.generate(
-        "testsrc2=duration=1:rate=5:size=64x64",
-        &["-f", "apng"],
-        "animated.png",
-    );
+    folder.generate(CLIP, &["-f", "apng"], "animated.png");
+    let gif = folder.generate(CLIP, &[], "cut.gif");
+    cut_short(&gif);
     fs::hard_link(folder.jpeg("2", "linked.jpg"), folder.path("other.jpg")).unwrap();
     fs::write(folder.path("notes.txt"), "not a picture").unwrap();
     folder.jpeg("2", "photo.bak");
@@ -521,6 +653,7 @@ fn files_that_cannot_be_converted_are_skipped_with_a_reason() {
 
     for (name, reason) in [
         ("animated.png", "animated"),
+        ("cut.gif", "damaged"),
         ("endless.jxl", "damaged"),
         ("linked.jpg", "hard link"),
         ("notes.txt", "kind of file"),
@@ -541,10 +674,11 @@ fn files_that_suit_only_some_formats_are_skipped_for_the_others() {
     let folder = Folder::new();
     let png = folder.png(DETAILED, "picture.png");
     let png = png.to_str().unwrap();
-    let clip = "testsrc2=duration=1:rate=5:size=64x64";
-    let gif = folder.generate(clip, &[], "clip.gif");
+    let gif = folder.generate(CLIP, &[], "clip.gif");
     let gif = gif.to_str().unwrap();
     let wide = folder.generate("color=size=16384x8", &["-frames:v", "1"], "wide.png");
+    let wide_clip = "color=size=16384x8:rate=2:duration=1,hue=b=t*4";
+    folder.generate(wide_clip, &[], "wide.gif");
     let widest = folder.generate("color=size=16383x8", &["-frames:v", "1"], "widest.png");
     let deep = folder.deep_png(DETAILED, "deep.png");
     let hlg = folder.png(DETAILED, "hlg.png");
@@ -604,6 +738,7 @@ fn files_that_suit_only_some_formats_are_skipped_for_the_others() {
         ("pq.png", "webp", "HDR"),
         ("precise.jxl", "jxl", "more precise"),
         ("precise.jxl", "webp", "more than the 8 bits"),
+        ("wide.gif", "jxl", "16,383 pixels"),
         ("wide.png", "webp", "16,383 pixels"),
     ] {
         assert_skipped(&folder, name, format, reason);
@@ -1073,7 +1208,7 @@ impl<F: Fn(&Path) + Sync> Exec for DamagedAfterEncoding<F> {
                     .is_some_and(|folder| folder.ends_with(".converto"))
             })
             .filter(|_| {
-                ["cjxl", "cwebp"]
+                ["cjxl", "cwebp", "gif2webp"]
                     .iter()
                     .any(|tool| command.get_program() == *tool)
             });
@@ -1144,10 +1279,11 @@ fn run_to(format: &str, exec: &impl Exec, original: &Path) -> Result<Outcome, Ru
 #[test]
 fn a_result_cut_short_by_a_tool_that_reports_success_fails() {
     let folder = Folder::new();
-    let original = folder.png(DETAILED, "photo.png");
+    let png = folder.png(DETAILED, "photo.png");
+    let gif = folder.generate(CLIP, &[], "clip.gif");
 
-    for format in ["jxl", "webp"] {
-        let outcome = run_to(format, &DamagedAfterEncoding(cut_short), &original).unwrap();
+    for (original, format) in [(&gif, "jxl"), (&png, "jxl"), (&png, "webp")] {
+        let outcome = run_to(format, &DamagedAfterEncoding(cut_short), original).unwrap();
 
         assert!(
             matches!(
@@ -1156,8 +1292,31 @@ fn a_result_cut_short_by_a_tool_that_reports_success_fails() {
             ),
             "{outcome:?}"
         );
-        assert_eq!(folder.names(), ["photo.png"]);
+        assert_eq!(folder.names(), ["clip.gif", "photo.png"]);
     }
+}
+
+#[test]
+fn a_result_cut_short_before_its_only_frame_fails() {
+    /// An animated WebP of 64 × 64 pixels, up to where its first frame would start.
+    const START_OF_ANIMATION: &[u8] = b"RIFF\0\x10\0\0WEBP\
+        VP8X\x0A\0\0\0\x02\0\0\0\x3F\0\0\x3F\0\0\
+        ANIM\x06\0\0\0\0\0\0\0\0\0";
+
+    let folder = Folder::new();
+    let gif = folder.generate("mandelbrot=size=64x64", &["-frames:v", "1"], "still.gif");
+    let cut_before_frame = |result: &Path| fs::write(result, START_OF_ANIMATION).unwrap();
+
+    let outcome = run_to("webp", &DamagedAfterEncoding(cut_before_frame), &gif).unwrap();
+
+    assert!(
+        matches!(
+            outcome,
+            Outcome::Failed(Failure::Check(FailedCheck::Unreadable(_)))
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(folder.names(), ["still.gif"]);
 }
 
 #[test]
@@ -1231,17 +1390,22 @@ fn a_missing_tool_that_the_format_or_the_original_needs_stops_the_run() {
     let name = png.to_str().unwrap();
     let webp = folder.path("photo.webp");
     tool("cwebp", &["-quiet", "-z", "0", name, "-o"], &webp);
+    let gif = folder.generate(CLIP, &[], "clip.gif");
+    let still_gif = folder.generate(CLIP, &["-frames:v", "1"], "still.gif");
     let jxl = folder.path("photo.jxl");
     tool("cjxl", &["--quiet", "-d", "0", "-e", "1", name], &jxl);
     let names = folder.names();
 
     for (original, format, tool) in [
+        (&gif, "jxl", "gif2webp"),
+        (&gif, "jxl", "webpmux"),
+        (&jxl, "webp", "djxl"),
         (&png, "jxl", "cjxl"),
         (&png, "jxl-lossless", "djxl"),
         (&png, "webp", "cwebp"),
         (&png, "webp", "webpmux"),
+        (&still_gif, "webp", "gif2webp"),
         (&webp, "jxl", "dwebp"),
-        (&jxl, "webp", "djxl"),
     ] {
         let error = run_to(format, &Without(tool), original).unwrap_err();
         assert!(matches!(error, RunError::Tool(_)), "{error}");
