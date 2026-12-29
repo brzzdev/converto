@@ -2,24 +2,21 @@ use std::fs::File;
 use std::io::{BufReader, ErrorKind};
 use std::path::Path;
 
-use png::{DecodingError, Limits, Transformations};
+use png::{DecodeOptions, Decoder, DecodingError, Limits, Reader, Transformations};
 
 use super::{ALPHA, Header, Picture, Pixels, levels_on_srgb_curve};
 use crate::scan::{Dimensions, Orientation};
 
+/// Fails if any part of a PNG is damaged or missing. Takes hardly any memory.
+pub fn check_png(path: &Path) -> Result<(), DecodingError> {
+    let mut reader = open_png(path, Transformations::IDENTITY)?;
+    while reader.next_row()?.is_some() {}
+    reader.finish()
+}
+
 /// Reads every pixel of a PNG as it's stored, without `cjxl` or anything that it uses.
 pub fn read_png(path: &Path) -> Result<Picture, DecodingError> {
-    /// More than one row of any picture that `cjxl` reads takes.
-    const MOST_BESIDE_PIXELS: usize = 64 * 1024 * 1024;
-
-    let limits = Limits {
-        bytes: MOST_BESIDE_PIXELS,
-    };
-    let mut decoder = png::Decoder::new_with_limits(BufReader::new(File::open(path)?), limits);
-    decoder.set_ignore_iccp_chunk(true);
-    decoder.set_ignore_text_chunk(true);
-    decoder.set_transformations(Transformations::EXPAND);
-    let mut reader = decoder.read_info()?;
+    let mut reader = open_png(path, Transformations::EXPAND)?;
     let too_large = || DecodingError::IoError(ErrorKind::OutOfMemory.into());
     let length = reader.output_buffer_size().ok_or_else(too_large)?;
     let mut bytes = Vec::new();
@@ -43,6 +40,32 @@ pub fn read_png(path: &Path) -> Result<Picture, DecodingError> {
             length: 0,
         },
     })
+}
+
+fn open_png(
+    path: &Path,
+    transformations: Transformations,
+) -> Result<Reader<BufReader<File>>, DecodingError> {
+    /// More than one row of any picture that `cjxl` reads takes.
+    const MOST_BESIDE_PIXELS: usize = 64 * 1024 * 1024;
+
+    let mut options = DecodeOptions::default();
+    options.set_ignore_adler32(false);
+    options.set_ignore_iccp_chunk(true);
+    options.set_ignore_text_chunk(true);
+    options.set_skip_ancillary_crc_failures(false);
+    let mut decoder = Decoder::new_with_options(BufReader::new(File::open(path)?), options);
+    decoder.set_limits(Limits {
+        bytes: MOST_BESIDE_PIXELS,
+    });
+    decoder.set_transformations(transformations);
+    let reader = decoder.read_info()?;
+    let palette = reader.info().palette.as_deref().unwrap_or_default();
+    if !palette.len().is_multiple_of(3) {
+        // `png` panics when it looks up a colour that's cut short.
+        return Err(DecodingError::IoError(ErrorKind::InvalidData.into()));
+    }
+    Ok(reader)
 }
 
 /// Tells whether a result has exactly the pixels that it should.

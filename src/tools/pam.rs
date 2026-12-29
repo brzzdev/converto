@@ -5,7 +5,7 @@ use crate::scan::{Dimensions, Orientation};
 
 mod exact;
 
-pub use exact::{ExactComparison, read_png};
+pub use exact::{ExactComparison, check_png, read_png};
 
 /// Longer than any header the decoders write.
 const LONGEST_HEADER: usize = 256;
