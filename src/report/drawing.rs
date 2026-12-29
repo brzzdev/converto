@@ -1,4 +1,4 @@
-use std::io::{Stderr, Write};
+use std::io::{self, ErrorKind, Stderr, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
@@ -44,7 +44,25 @@ impl Canvas {
     fn ring(&self) {
         const BELL: &[u8] = b"\x07";
 
-        let _ = (&self.terminal).write_all(BELL);
+        let _ = (&*self).write_all(BELL);
+    }
+}
+
+impl Write for &Canvas {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        const MOMENT: Duration = Duration::from_millis(10);
+
+        loop {
+            match (&self.terminal).write(bytes) {
+                // Another program can leave the terminal like this. Half a frame would stay on it.
+                Err(error) if error.kind() == ErrorKind::WouldBlock => thread::sleep(MOMENT),
+                written => return written,
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
@@ -73,8 +91,7 @@ impl Painter {
         let _ = thread::Builder::new().spawn(move || {
             let mut region = Region::default();
             for Frame { lines, size } in received {
-                let is_drawn =
-                    canvas.is_ours() && region.draw(&mut &canvas.terminal, &lines, size).is_ok();
+                let is_drawn = canvas.is_ours() && region.draw(&mut &*canvas, &lines, size).is_ok();
                 // What's there now isn't known to be the last frame, so it can't be drawn over.
                 if !is_drawn {
                     region.leave();
@@ -82,7 +99,7 @@ impl Painter {
             }
             if !is_left.load(Ordering::SeqCst) {
                 if canvas.is_ours() {
-                    let _ = region.erase(&mut &canvas.terminal, Size::of(&canvas.terminal));
+                    let _ = region.erase(&mut &*canvas, Size::of(&canvas.terminal));
                 }
                 canvas.ring();
             }
@@ -111,9 +128,7 @@ impl Painter {
         // Makes room for the rest of a frame, or whatever comes next would be in its colours. Each
         // flush may make room for only part of it.
         for _ in 0..MOST_FLUSHES {
-            if canvas.is_ours() {
-                let _ = tcflush(&canvas.terminal, QueueSelector::OFlush);
-            }
+            let _ = tcflush(&canvas.terminal, QueueSelector::OFlush);
             if !is_stuck(BETWEEN_FLUSHES) {
                 return;
             }
@@ -467,7 +482,6 @@ fn grouped(number: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::io::ErrorKind;
     use std::path::Path;
 
     use super::*;

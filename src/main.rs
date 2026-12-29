@@ -1,4 +1,5 @@
 use std::env;
+use std::fmt::Display;
 use std::hash::{BuildHasher, RandomState};
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
@@ -85,7 +86,7 @@ fn main() -> ExitCode {
         return ExitCode::from(NEEDS_FIXING);
     }
     if let Err(error) = ended {
-        say(&format!("error: {}", printable(&error.to_string())));
+        report_error(&error);
         return ExitCode::from(match error {
             RunError::NoImageFormat(_)
             | RunError::NoVideoFormat
@@ -107,7 +108,7 @@ fn main() -> ExitCode {
         Ok(totals) if totals.failed == 0 => ExitCode::SUCCESS,
         Ok(_) => ExitCode::from(SOME_FILES_FAILED),
         Err(error) => {
-            say(&format!("error: the summary couldn't be written: {error}"));
+            report_error(format_args!("the summary couldn't be written: {error}"));
             ExitCode::from(NEEDS_FIXING)
         }
     }
@@ -181,4 +182,14 @@ impl Start<'_> {
         }
         (Ok(()), listed.map(|()| Totals::default()))
     }
+}
+
+fn report_error(error: impl Display) {
+    let error = printable(&error.to_string());
+    if io::stderr().is_terminal() {
+        say(&format!("error: {error}"));
+        return;
+    }
+    // Unlike `eprintln!`, doesn't panic if nothing reads it, which would change the exit code.
+    let _ = writeln!(io::stderr(), "error: {error}");
 }
