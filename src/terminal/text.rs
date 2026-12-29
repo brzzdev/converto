@@ -4,6 +4,7 @@ use std::mem;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const ESCAPE: char = '\x1b';
+const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Style {
@@ -61,6 +62,12 @@ impl Paint {
         }
         format!("{ESCAPE}[{}m{text}{ESCAPE}[0m", style.code())
     }
+}
+
+/// What turns while something is happening, given how many times it has been drawn.
+#[must_use]
+pub const fn spinner(frame: usize) -> &'static str {
+    SPINNER[frame % SPINNER.len()]
 }
 
 /// How many columns some text takes up, leaving out its colours. Terminals disagree about joined

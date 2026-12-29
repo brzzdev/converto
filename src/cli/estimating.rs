@@ -2,8 +2,7 @@ use super::ImageFormat;
 use crate::estimate::{Estimates, Saving};
 use crate::offer::Tally;
 use crate::report::{bytes, files};
-
-const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+use crate::terminal::text::spinner;
 
 pub const LITTLE_OR_NOTHING: &str = "saves little or nothing";
 
@@ -75,7 +74,7 @@ impl Estimating {
                 };
                 return format!(
                     "{} Trying {what} to see how much each choice saves",
-                    SPINNER[frame % SPINNER.len()]
+                    spinner(*frame)
                 );
             }
         };

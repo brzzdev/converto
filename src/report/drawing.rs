@@ -13,13 +13,12 @@ use super::{bytes, file_name};
 use crate::convert::Stage;
 use crate::run::Event;
 use crate::scan::Kind;
-use crate::terminal::text::{Paint, Style, fit, width, wrap};
+use crate::terminal::text::{Paint, Style, fit, spinner, width, wrap};
 use crate::terminal::{LONGEST_WAIT, Region, Size, pauses};
 
 const BETWEEN_FLUSHES: Duration = Duration::from_millis(100);
 const BETWEEN_FRAMES: Duration = Duration::from_millis(100);
 const MOST_FLUSHES: usize = 10;
-const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 const RAIL: &str = "│";
 const RAIL_COLUMNS: usize = 3;
@@ -270,7 +269,7 @@ impl Page {
         const TITLE: &str = "Converting";
 
         let frame = usize::try_from(now.as_millis() / BETWEEN_FRAMES.as_millis());
-        let spinner = SPINNER[frame.unwrap_or_default() % SPINNER.len()];
+        let spinner = spinner(frame.unwrap_or_default());
         let mut heading = format!(
             "{}  {}",
             self.paint.paint(Style::Blue, spinner),
