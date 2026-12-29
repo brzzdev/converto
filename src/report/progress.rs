@@ -1,3 +1,4 @@
+use std::ops::Add;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -68,8 +69,6 @@ pub struct BatchProgress {
     /// The most files that have been active at once.
     most_active: usize,
     started: Option<Duration>,
-    /// How long videos took before they were encoded, such as to try samples.
-    time_before_encoding: Duration,
 }
 
 impl BatchProgress {
@@ -86,7 +85,6 @@ impl BatchProgress {
             planned,
             saved: 0,
             started: None,
-            time_before_encoding: Duration::ZERO,
         }
     }
 
@@ -132,13 +130,10 @@ impl BatchProgress {
     }
 
     fn video_time_left(&self, now: Duration) -> Option<Duration> {
-        let before_encoding = match self.active.first() {
-            Some(file) if self.is_yet_to_encode(file) => now.saturating_sub(file.started),
-            _ => Duration::ZERO,
-        };
-        let spent = now
-            .saturating_sub(self.started?)
-            .saturating_sub(self.time_before_encoding + before_encoding);
+        let encoding = self.active.iter().filter(|file| !file.is_yet_to_encode());
+        let spent = encoding
+            .map(|file| now.saturating_sub(file.started))
+            .fold(self.encoding_time, Duration::add);
         let encoded = u128::from(self.encoded_bytes + self.active_encoded_bytes());
         if spent < VIDEOS_SETTLE || encoded == 0 {
             return None;
@@ -150,10 +145,6 @@ impl BatchProgress {
 
     fn active_encoded_bytes(&self) -> u64 {
         self.active.iter().map(ActiveFile::encoded_bytes).sum()
-    }
-
-    fn is_yet_to_encode(&self, file: &ActiveFile) -> bool {
-        self.kind == Kind::Video && matches!(file.stage, None | Some(Stage::Sampling))
     }
 
     fn start(&mut self, path: PathBuf, size: u64, now: Duration) {
@@ -171,11 +162,11 @@ impl BatchProgress {
         let Some(index) = self.find(path) else {
             return;
         };
-        let was_yet_to_encode = self.is_yet_to_encode(&self.active[index]);
-        self.active[index].stage = Some(stage);
-        if was_yet_to_encode && !self.is_yet_to_encode(&self.active[index]) {
-            self.time_before_encoding += now.saturating_sub(self.active[index].started);
+        let file = &mut self.active[index];
+        if file.is_yet_to_encode() {
+            file.started = now;
         }
+        file.stage = Some(stage);
     }
 
     fn end(&mut self, path: &Path, outcome: &Outcome, now: Duration) {
@@ -183,9 +174,6 @@ impl BatchProgress {
             return;
         };
         let file = self.active.remove(index);
-        if self.is_yet_to_encode(&file) {
-            self.time_before_encoding += now.saturating_sub(file.started);
-        }
         let encoded_bytes = match (self.kind, outcome) {
             (_, Outcome::NotReached) => return,
             (_, Outcome::Skipped(_)) => 0,
@@ -219,10 +207,16 @@ pub struct ActiveFile {
     pub path: PathBuf,
     pub stage: Option<Stage>,
     size: u64,
+    /// When it started to be encoded, or started at all if it hasn't been yet or is an image.
     started: Duration,
 }
 
 impl ActiveFile {
+    /// Images don't say, so it's true of them until they end.
+    const fn is_yet_to_encode(&self) -> bool {
+        matches!(self.stage, None | Some(Stage::Sampling))
+    }
+
     fn encoded_bytes(&self) -> u64 {
         match self.stage {
             None | Some(Stage::Sampling) => 0,
