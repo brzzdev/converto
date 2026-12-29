@@ -137,14 +137,22 @@ pub enum SkipReason {
     ClosedCaptions,
     #[error("it's a CMYK JPEG, which neither image encoder can read")]
     Cmyk,
+    #[error("its colours or HDR details change partway, or are given in two different ways")]
+    ColoursDiffer,
     #[error("it describes its tracks in a compressed form, which converto can't check for edits")]
     CompressedDescription,
     #[error("its cover art is in a format that converto can't copy")]
     CoverArtFormat,
     #[error("it's damaged")]
     Damaged,
-    #[error("it's in Dolby Vision, which converto can't keep yet")]
+    #[error("it's in a kind of Dolby Vision that would be lost")]
     DolbyVision,
+    #[error(
+        "it's in Dolby Vision without the screen it was made on, which H.265 needs but AV1 doesn't"
+    )]
+    DolbyVisionForH265,
+    #[error("it's in HDR10+ or a similar kind of HDR that would be lost")]
+    DynamicHdr,
     #[error("an editing app changed its speed, length, or sound in a way that would be lost")]
     Edited,
     #[error("it has more XMP metadata than converto can keep in this format")]
@@ -157,8 +165,6 @@ pub enum SkipReason {
     HdrForWebP,
     #[error("an edit cuts into its sound, subtitles, or chapters in a way that a copy can't keep")]
     HiddenByEdit,
-    #[error("it's in HDR, which converto can't keep yet")]
-    HighDynamicRange,
     #[error("it's an image, and this run only converts videos")]
     ImagesLeftOut,
     #[error("it's interlaced")]
@@ -177,7 +183,7 @@ pub enum SkipReason {
     OnlyInCloud,
     #[error("its picture size changes partway")]
     PictureSizeChanges,
-    #[error("its colours aren't stored as 8-bit 4:2:0")]
+    #[error("its colours aren't stored as 8-bit or 10-bit 4:2:0")]
     PixelFormat,
     #[error("a result with a different modification date is already there")]
     ResultDiffers,

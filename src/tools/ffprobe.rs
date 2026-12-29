@@ -9,8 +9,8 @@ use super::ffmpeg::CREATION_TIME;
 use super::{Lines, Tool, ToolFailure, run, run_without_errors};
 use crate::exec::Exec;
 use crate::scan::{
-    AudioTrack, Container, CoverArt, Dimensions, FrameKind, FrameTimes, Frames, Rotation, Span,
-    Storage, SubtitleTrack, Timeline, Video, VideoTrack,
+    AudioTrack, Colours, Container, CoverArt, Dimensions, DolbyVision, FrameKind, FrameTimes,
+    Frames, Rotation, Span, Storage, SubtitleTrack, Timeline, Video, VideoTrack,
 };
 
 /// The type of the hidden track that an MP4 keeps its chapters' titles in.
@@ -35,20 +35,28 @@ const HIDDEN_DATA_TAGS: [&str; 13] = [
 /// The same, where the codec tells and not the type.
 const HIDDEN_DATA_CODECS: [&str; 5] = ["dvd_nav_packet", "epg", "klv", "scte_35", "timed_id3"];
 const DISPLAY_MATRIX: &str = "Display Matrix";
+const DOLBY_VISION: &str = "DOVI configuration record";
 /// How a square pixel is written, or one whose shape isn't known.
 const ORDINARY_PIXEL_SHAPES: [&str; 2] = ["0:1", "1:1"];
 const WANTED: &str = "chapter=start_time\
     :format_tags\
-    :stream=channel_layout,channels,codec_name,codec_tag_string,codec_type,color_transfer,field_order,height,\
-index,pix_fmt,sample_aspect_ratio,sample_rate,view_ids_available,width\
+    :stream=channel_layout,channels,codec_name,codec_tag_string,codec_type,color_primaries,\
+color_range,color_space,color_transfer,field_order,height,index,pix_fmt,sample_aspect_ratio,sample_rate,width\
     :stream_disposition=attached_pic,timed_thumbnails\
-    :stream_side_data=displaymatrix,side_data_type\
-    :stream_tags=alpha_mode,creation_time,filename,mimetype,name,title";
-const FRAMES: &str = "frame=best_effort_timestamp_time,color_transfer,duration_time,height,interlaced_frame,pix_fmt,width\
+    :stream_tags=alpha_mode,creation_time,filename,mimetype,name,title\
+    :stream_side_data=displaymatrix,dv_bl_signal_compatibility_id,dv_profile,el_present_flag,\
+side_data_type";
+const FRAMES: &str = "frame=best_effort_timestamp_time,color_primaries,color_range,color_space,\
+color_transfer,duration_time,height,interlaced_frame,pix_fmt,width\
     :frame_side_data=side_data_type";
+/// The numbers in [`STILL_HDR_DATA`](crate::scan::STILL_HDR_DATA).
+const HDR_DETAILS: &str = "blue_x,blue_y,green_x,green_y,max_average,max_content,max_luminance,\
+min_luminance,red_x,red_y,white_point_x,white_point_y";
 const PACKETS: &str = "packet=dts_time,duration_time,flags,pts_time,stream_index\
     :packet_side_data=skip_samples:format=nb_streams";
-const UNKNOWN: &str = "unknown";
+const SIDE_DATA_TYPE: &str = "side_data_type";
+/// Names for a number that has no meaning.
+const UNKNOWN: [&str; 2] = ["reserved", "unknown"];
 
 impl Container {
     /// The name that `ffmpeg` and `ffprobe` read it by.
@@ -72,8 +80,27 @@ pub fn read(exec: &impl Exec, container: Container, video: &Path) -> Result<Vide
     if container == Container::Mp4 {
         command.args(["-export_xmp", "1"]);
     }
+    read_report(exec, command, video)
+}
+
+/// Reads how the container describes a video's colours and HDR. A decoder can ignore it, and
+/// `read` gives it only from some versions of `ffprobe`.
+pub fn read_container_storage(
+    exec: &impl Exec,
+    container: Container,
+    video: &Path,
+) -> Result<Storage, ToolFailure> {
+    let mut command = command(container);
+    command.arg("-nofind_stream_info");
+    let video = read_report(exec, command, video)?;
+    let track = video.video_tracks.into_iter().next();
+    Ok(track.map_or_default(|track| track.storage))
+}
+
+fn read_report(exec: &impl Exec, mut command: Command, video: &Path) -> Result<Video, ToolFailure> {
     command
-        .args(["-show_entries", WANTED, "-of", "json"])
+        .args(["-of", "json"])
+        .args(["-show_entries", &format!("{WANTED},{HDR_DETAILS}")])
         .arg(video);
 
     let mut report = Vec::new();
@@ -101,7 +128,8 @@ pub fn read_frames(
     command.args(["-select_streams", "V:0"]);
     let mut kinds = BTreeSet::new();
     let mut times = Vec::new();
-    read_lines(exec, command, FRAMES, video, |line| {
+    let wanted = format!("{FRAMES},{HDR_DETAILS}");
+    read_lines(exec, command, &wanted, video, |line| {
         kinds.extend(frame_kind(line));
         if line.starts_with("frame|") {
             let shown = microseconds(line, "best_effort_timestamp_time");
@@ -227,9 +255,15 @@ fn frame_kind(line: &str) -> Option<FrameKind> {
     let line = line.strip_prefix("frame|")?;
     let known = |name| {
         field(line, name)
-            .filter(|value| *value != UNKNOWN)
+            .filter(|value| !UNKNOWN.contains(value))
             .map(str::to_owned)
     };
+    // Such as `side_datum/content_light_level_metadata:max_content=1000`.
+    let (types, details): (Vec<_>, Vec<_>) = line
+        .split('|')
+        .filter_map(|field| field.strip_prefix("side_datum/")?.split_once(':'))
+        .filter_map(|(_, field)| field.split_once('='))
+        .partition(|&(name, _)| name == SIDE_DATA_TYPE);
     Some(FrameKind {
         dimensions: Dimensions {
             height: number(line, "height")?,
@@ -237,12 +271,18 @@ fn frame_kind(line: &str) -> Option<FrameKind> {
         },
         is_interlaced: field(line, "interlaced_frame") != Some("0"),
         storage: Storage {
-            colour_transfer: known("color_transfer"),
-            pixel_format: known("pix_fmt"),
-            side_data: line
-                .split('|')
-                .filter_map(|field| Some(field.split_once("side_data_type=")?.1.to_owned()))
+            colours: Colours {
+                matrix: known("color_space"),
+                primaries: known("color_primaries"),
+                range: known("color_range"),
+                transfer: known("color_transfer"),
+            },
+            hdr_details: details
+                .into_iter()
+                .map(|(name, value)| (name.to_owned(), value.to_owned()))
                 .collect(),
+            pixel_format: known("pix_fmt"),
+            side_data: types.into_iter().map(|(_, kind)| kind.to_owned()).collect(),
         },
     })
 }
@@ -290,6 +330,9 @@ struct Stream {
     codec_name: Option<String>,
     codec_tag_string: Option<String>,
     codec_type: Option<String>,
+    color_primaries: Option<String>,
+    color_range: Option<String>,
+    color_space: Option<String>,
     color_transfer: Option<String>,
     #[serde(default)]
     disposition: Disposition,
@@ -303,8 +346,6 @@ struct Stream {
     side_data_list: Vec<SideData>,
     #[serde(default)]
     tags: StreamTags,
-    #[serde(default)]
-    view_ids_available: String,
     width: Option<u32>,
 }
 
@@ -318,6 +359,7 @@ struct Disposition {
 
 #[derive(Default, Deserialize)]
 struct StreamTags {
+    #[serde(alias = "ALPHA_MODE")]
     alpha_mode: Option<String>,
     creation_time: Option<String>,
     filename: Option<String>,
@@ -337,7 +379,15 @@ impl StreamTags {
 struct SideData {
     displaymatrix: Option<String>,
     #[serde(default)]
-    side_data_type: String,
+    dv_bl_signal_compatibility_id: u32,
+    #[serde(default)]
+    dv_profile: u32,
+    #[serde(default)]
+    el_present_flag: u32,
+    #[serde(flatten)]
+    hdr_details: BTreeMap<String, serde_json::Value>,
+    #[serde(default, rename = "side_data_type")]
+    kind: String,
 }
 
 impl Report {
@@ -409,7 +459,7 @@ impl Stream {
             channels: self.channels,
             codec: self.codec_name,
             index: self.index,
-            layout: self.channel_layout.filter(|layout| layout != UNKNOWN),
+            layout: known(self.channel_layout),
             name: self.tags.track_name(),
             sample_rate: self.sample_rate,
         }
@@ -437,20 +487,28 @@ impl Stream {
         let (matrices, others): (Vec<_>, Vec<_>) = self
             .side_data_list
             .into_iter()
-            .partition(|data| data.side_data_type == DISPLAY_MATRIX);
+            .partition(|data| data.kind == DISPLAY_MATRIX);
+        let is_transparent = self
+            .tags
+            .alpha_mode
+            .as_ref()
+            .is_some_and(|mode| mode != "0");
         VideoTrack {
             codec: self.codec_name,
             dimensions: self
                 .height
                 .zip(self.width)
                 .map(|(height, width)| Dimensions { height, width }),
+            dolby_vision: others
+                .iter()
+                .find(|data| data.kind == DOLBY_VISION)
+                .map(|data| DolbyVision {
+                    compatibility: data.dv_bl_signal_compatibility_id,
+                    has_second_layer: data.el_present_flag != 0,
+                    profile: data.dv_profile,
+                }),
             field_order: self.field_order,
-            has_layers: self.view_ids_available.contains(',')
-                || self
-                    .tags
-                    .alpha_mode
-                    .as_ref()
-                    .is_some_and(|mode| mode != "0"),
+            is_transparent,
             index: self.index,
             name: self.tags.track_name(),
             pixel_shape: self
@@ -460,12 +518,29 @@ impl Stream {
                 .iter()
                 .find_map(|data| rotation(data.displaymatrix.as_deref()?)),
             storage: Storage {
-                colour_transfer: self.color_transfer,
+                colours: Colours {
+                    matrix: known(self.color_space),
+                    primaries: known(self.color_primaries),
+                    range: known(self.color_range),
+                    transfer: known(self.color_transfer),
+                },
+                hdr_details: others
+                    .iter()
+                    .flat_map(|data| &data.hdr_details)
+                    .map(|(name, value)| {
+                        let text = value.as_str().map(str::to_owned);
+                        (name.clone(), text.unwrap_or_else(|| value.to_string()))
+                    })
+                    .collect(),
                 pixel_format: self.pix_fmt,
-                side_data: others.into_iter().map(|data| data.side_data_type).collect(),
+                side_data: others.into_iter().map(|data| data.kind).collect(),
             },
         }
     }
+}
+
+fn known(name: Option<String>) -> Option<String> {
+    name.filter(|name| !UNKNOWN.contains(&name.as_str()))
 }
 
 /// Reads a matrix printed as three numbered rows of three.

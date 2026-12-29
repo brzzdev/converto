@@ -1,8 +1,11 @@
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use super::{Candidate, Checked, Efficiency, FailedCheck};
-use crate::scan::{AudioTrack, FrameTimes, Span, Timeline, Video, VideoTrack};
+use crate::scan::{AudioTrack, Colours, FrameTimes, Span, Timeline, Video, VideoTrack};
 
+/// How every result stores its picture: 4:2:0 in 10 bits.
+pub const PIXEL_FORMAT: &str = "yuv420p10le";
 /// How far apart the last frames may be shown. They matched exactly in both formats, at constant and
 /// variable frame rates.
 const LAST_FRAME_TOLERANCE: Duration = Duration::from_millis(1);
@@ -45,6 +48,12 @@ pub struct VideoFacts {
     pub attributes_copied: Result<(), String>,
     /// The codec that the result was meant to have.
     pub codec: &'static str,
+    /// The original's, from its frames and its container.
+    pub colours: Colours,
+    /// The types of HDR data that the result has to have.
+    pub hdr_data: BTreeSet<String>,
+    /// Whether every frame of the result has Dolby Vision data, if the original has any.
+    pub keeps_dolby_vision: bool,
     pub original: (Video, Timeline),
     pub original_is_unchanged: bool,
     pub result: Result<(Video, Timeline), String>,
@@ -57,7 +66,12 @@ impl Candidate {
         }
         let (original, original_timeline) = facts.original;
         let (result, result_timeline) = facts.result.map_err(FailedCheck::Unreadable)?;
-        check_tracks(&original, &result, facts.codec)?;
+        let (original_track, result_track) = check_tracks(&original, &result, facts.codec)?;
+        check_hdr(&facts.colours, &facts.hdr_data, result_track)?;
+        if !facts.keeps_dolby_vision || compatibility(original_track) != compatibility(result_track)
+        {
+            return Err(FailedCheck::DolbyVision);
+        }
         let original_times = Times::of(&original, &original_timeline);
         let result_times = Times::of(&result, &result_timeline);
         if !original_times
@@ -75,13 +89,19 @@ impl Candidate {
     }
 }
 
-fn check_tracks(original: &Video, result: &Video, codec: &str) -> Result<(), FailedCheck> {
-    match (&original.video_tracks[..], &result.video_tracks[..]) {
+/// Gives the picture tracks.
+fn check_tracks<'a>(
+    original: &'a Video,
+    result: &'a Video,
+    codec: &str,
+) -> Result<(&'a VideoTrack, &'a VideoTrack), FailedCheck> {
+    let pictures = match (&original.video_tracks[..], &result.video_tracks[..]) {
         ([original], [result]) if result.codec.as_deref() == Some(codec) => {
             check_picture(original, result)?;
+            (original, result)
         }
         _ => return Err(FailedCheck::Tracks),
-    }
+    };
 
     let has_same_audio = original
         .audio_tracks
@@ -112,7 +132,7 @@ fn check_tracks(original: &Video, result: &Video, codec: &str) -> Result<(), Fai
     if original.chapters != result.chapters {
         return Err(FailedCheck::Chapters);
     }
-    Ok(())
+    Ok(pictures)
 }
 
 fn audio_format(track: &AudioTrack) -> (Option<&str>, Option<u32>, Option<&str>) {
@@ -214,14 +234,46 @@ fn check_picture(original: &VideoTrack, result: &VideoTrack) -> Result<(), Faile
     Ok(())
 }
 
+fn check_hdr(
+    colours: &Colours,
+    hdr_data: &BTreeSet<String>,
+    result: &VideoTrack,
+) -> Result<(), FailedCheck> {
+    let result = &result.storage;
+    // Anything the original leaves out, the result may give.
+    let has_same_colours = colours.clone().or(result.colours.clone()) == result.colours;
+    // An encoder without 10-bit support makes `ffmpeg` fall back to 8-bit.
+    let has_same_depth = result.pixel_format.as_deref() == Some(PIXEL_FORMAT);
+    if !has_same_colours || !has_same_depth || !hdr_data.is_subset(&result.side_data) {
+        return Err(FailedCheck::Colours);
+    }
+    Ok(())
+}
+
+fn compatibility(track: &VideoTrack) -> Option<u32> {
+    track.dolby_vision.map(|data| data.compatibility)
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
 
     use super::*;
-    use crate::scan::{CoverArt, Dimensions, SubtitleTrack};
+    use crate::scan::{CoverArt, Dimensions, DolbyVision, Storage, SubtitleTrack};
 
     const MINUTE: i64 = 60_000_000;
+
+    fn storage() -> Storage {
+        Storage {
+            colours: Colours {
+                transfer: Some("arib-std-b67".to_owned()),
+                ..Colours::default()
+            },
+            pixel_format: Some("yuv420p10le".to_owned()),
+            side_data: ["Mastering display metadata".to_owned()].into(),
+            ..Storage::default()
+        }
+    }
 
     fn video(codec: &str) -> (Video, Timeline) {
         let audio_track = |index| AudioTrack {
@@ -253,7 +305,13 @@ mod tests {
                     height: 1080,
                     width: 1920,
                 }),
+                dolby_vision: Some(DolbyVision {
+                    compatibility: 4,
+                    has_second_layer: false,
+                    profile: 8,
+                }),
                 rotation: Some([0, 65536, -65536, 0]),
+                storage: storage(),
                 ..VideoTrack::default()
             }],
             ..Video::default()
@@ -287,6 +345,9 @@ mod tests {
         VideoFacts {
             attributes_copied: Ok(()),
             codec: "hevc",
+            colours: storage().colours,
+            hdr_data: storage().side_data,
+            keeps_dolby_vision: true,
             original: video("h264"),
             original_is_unchanged: true,
             result: Ok(video("hevc")),
@@ -311,9 +372,13 @@ mod tests {
             timeline.frame_times.last_length = Duration::from_millis(80);
         })));
 
-        for doubtful in [
+        for doubtful in vec![
             VideoFacts {
                 attributes_copied: Err("the disk is full".to_owned()),
+                ..sound()
+            },
+            VideoFacts {
+                keeps_dolby_vision: false,
                 ..sound()
             },
             VideoFacts {
@@ -348,7 +413,13 @@ mod tests {
             changed(&|result, _| result.cover_art.clear()),
             changed(&|result, _| result.subtitle_tracks.clear()),
             changed(&|result, _| result.video_tracks.clear()),
+            changed(&|result, _| result.video_tracks[0].dolby_vision = None),
             changed(&|result, _| result.video_tracks[0].rotation = None),
+            changed(&|result, _| result.video_tracks[0].storage.colours = Colours::default()),
+            changed(&|result, _| {
+                result.video_tracks[0].storage.pixel_format = Some("yuv420p".to_owned());
+            }),
+            changed(&|result, _| result.video_tracks[0].storage.side_data.clear()),
             changed(&|result, _| {
                 result.video_tracks[0].dimensions = Some(Dimensions {
                     height: 1920,
