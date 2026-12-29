@@ -1620,6 +1620,45 @@ fn a_result_whose_gamma_was_not_converted_properly_fails() {
 }
 
 #[test]
+fn a_lossless_result_with_a_single_wrong_pixel_fails() {
+    let folder = Folder::new();
+    let png = folder.png(FLAT, "from-png.png");
+    let webp = folder.path("from-webp.webp");
+    let args = ["-quiet", "-z", "0", png.to_str().unwrap(), "-o"];
+    tool("cwebp", &args, &webp);
+    let one_step_off = "geq=r='r(X,Y)':g='g(X,Y)':b='abs(b(X,Y)-eq(X,9)*eq(Y,7))'";
+    let picture = format!("movie={},format=gbrp,{one_step_off}", png.display());
+    let wrong = folder.png(&picture, "wrong.png");
+    let change_a_pixel = |result: &Path| {
+        let described = Command::new("jxlinfo").arg(result).output().unwrap();
+        if text(&described.stdout).contains("(possibly) lossless") {
+            let args = ["--quiet", "-d", "0", wrong.to_str().unwrap()];
+            tool("cjxl", &args, result);
+        }
+    };
+
+    for (original, format) in [
+        (&png, "jxl"),
+        (&png, "jxl-lossless"),
+        (&webp, "jxl-lossless"),
+    ] {
+        let outcome = run_to(format, &DamagedAfterEncoding(change_a_pixel), original).unwrap();
+
+        assert!(
+            matches!(
+                outcome,
+                Outcome::Failed(Failure::Check(FailedCheck::Pixels))
+            ),
+            "{original:?} to {format}: {outcome:?}"
+        );
+        assert_eq!(
+            folder.names(),
+            ["from-png.png", "from-webp.webp", "wrong.png"]
+        );
+    }
+}
+
+#[test]
 fn photos_with_another_picture_or_a_video_inside_are_skipped_for_every_format() {
     const DISPARITY: u32 = 0x02_0002;
     const UNDEFINED: u32 = 0;

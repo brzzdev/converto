@@ -11,4 +11,5 @@ converto encodes by running the `ffmpeg`, `cjxl`, and `cwebp` the user has insta
 ## Consequences
 
 - Exit code 0 doesn't prove a complete result: `ffmpeg` and `cjxl` returned it for files that were cut short. converto has to check for damage itself.
+- A whole result can still have the wrong pixels: `cjxl` cut the levels of PNGs with an `sBIT` chunk. converto compares a lossless JPEG XL with its PNG, and links the `png` crate to read that, because `cjxl` is the only installed tool that reads every PNG exactly.
 - What converto can offer depends on the user's `ffmpeg`: Fedora's own build has no x265.

@@ -77,8 +77,11 @@ impl Candidate {
                 result,
             });
         }
-        if facts.colours == Colours::Different {
+        if facts.colours == Likeness::Different {
             return Err(FailedCheck::Colours);
+        }
+        if facts.pixels == Likeness::Different {
+            return Err(FailedCheck::Pixels);
         }
         if let Some(animations) = facts.animations {
             animations.check()?;
@@ -96,9 +99,9 @@ impl Candidate {
     }
 }
 
-/// How a result looks beside its original's pixels, once those were changed. Otherwise it's the same.
+/// How a result compares with what it should be. One that wasn't compared counts as the same.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Colours {
+pub enum Likeness {
     Different,
     Same,
 }
@@ -109,13 +112,16 @@ pub struct Facts {
     /// Nothing if the original isn't animated.
     pub animations: Option<Animations>,
     pub attributes_copied: Result<(), String>,
-    pub colours: Colours,
+    /// Compared only if the original's pixels had to be converted first.
+    pub colours: Likeness,
     pub encoding_failure: Option<String>,
     /// Whether the result has every field that was to be added to its XMP.
     pub has_added_xmp: bool,
     pub original_dimensions: Dimensions,
     pub original_is_complete: bool,
     pub original_is_unchanged: bool,
+    /// Compared only for some lossless results.
+    pub pixels: Likeness,
     /// Found before the result was read back.
     pub result_checksum: u64,
     /// Nothing if the result decoded without an error but had pixels missing.
@@ -217,6 +223,8 @@ pub enum FailedCheck {
     OriginalChanged,
     #[error("it's damaged: the end of the picture is missing")]
     OriginalCutShort,
+    #[error("the result's pixels aren't the same, although it should be lossless")]
+    Pixels,
     #[error("the result doesn't repeat as many times as the original")]
     Repeats,
     #[error("the result's subtitles aren't the same")]
@@ -261,12 +269,13 @@ mod tests {
                 result: Some(animation.clone()),
             }),
             attributes_copied: Ok(()),
-            colours: Colours::Same,
+            colours: Likeness::Same,
             encoding_failure: None,
             has_added_xmp: true,
             original_dimensions: size,
             original_is_complete: true,
             original_is_unchanged: true,
+            pixels: Likeness::Same,
             result_checksum: 0,
             result_dimensions: Ok(Some(size)),
         };
@@ -309,7 +318,7 @@ mod tests {
                 ..sound.clone()
             },
             Facts {
-                colours: Colours::Different,
+                colours: Likeness::Different,
                 ..sound.clone()
             },
             Facts {
