@@ -29,7 +29,8 @@ key)
   ;;
 install)
   if [ ! -f "$2" ]; then
-    brew install "${tools[@]}"
+    # Every package by name, or Homebrew leaves the image's older ones as they are.
+    brew install "${packages[@]}"
   elif ! install_from "$2"; then
     echo "::warning::The kept Homebrew packages are damaged or incomplete"
     brew reinstall "${packages[@]}"
