@@ -3,7 +3,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use super::{Opened, rename_without_overwriting};
-use crate::known_folder::{Identity, is_same};
+use crate::known_folder::Identity;
 
 #[cfg_attr(target_os = "linux", path = "linux.rs")]
 #[cfg_attr(target_os = "macos", path = "macos.rs")]
@@ -18,6 +18,8 @@ const TRASHES: &str = ".Trashes";
 /// What comes before the user's number in the name of a Trash that Linux creates at the top of a
 /// disk.
 const USER_TRASH_PREFIX: &str = ".Trash-";
+/// Where Linux has a user's Trash in their home folder, unless they chose another place.
+const HOME_TRASH: &str = ".local/share/Trash";
 
 /// Finds a Trash, and changes nothing.
 pub trait FindTrash {
@@ -48,12 +50,14 @@ pub trait Trash: Sync {
 }
 
 /// Finds the Trash that a folder is, or is inside. Goes by the names that only a Trash has, whoever's
-/// it is, and by where the user's own is, which can have any name.
-fn find_around<'a>(folder: &'a Path, own: Option<&Path>) -> Option<&'a Path> {
-    let own = own.and_then(|own| Identity::of(own).ok());
+/// it is, and by where the user's own files go, which can have any name.
+fn find_around(folder: &Path, own: impl IntoIterator<Item = PathBuf>) -> Option<&Path> {
+    let own = own.into_iter().filter_map(|own| Identity::of(&own).ok());
+    let own: Vec<_> = own.collect();
+    let is_own = |folder| Identity::of(folder).is_ok_and(|found| own.contains(&found));
     folder
         .ancestors()
-        .find(|ancestor| has_trash_name(ancestor) || is_same(own, ancestor))
+        .find(|ancestor| has_trash_name(ancestor) || is_own(ancestor))
 }
 
 fn has_trash_name(folder: &Path) -> bool {
@@ -62,5 +66,5 @@ fn has_trash_name(folder: &Path) -> bool {
     };
     let user = name.strip_prefix(USER_TRASH_PREFIX);
     let is_users = user.is_some_and(|user| user.parse::<u32>().is_ok());
-    is_users || [TRASH, TRASHES].contains(&name)
+    is_users || [TRASH, TRASHES].contains(&name) || folder.ends_with(HOME_TRASH)
 }

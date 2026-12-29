@@ -78,7 +78,10 @@ impl SystemTrash {
 
 impl FindTrash for SystemTrash {
     fn around<'a>(&self, folder: &'a Path) -> Option<&'a Path> {
-        find_around(folder, self.home_trash.as_deref())
+        let on_disk = self.find(folder).ok().map(|trash| trash.path);
+        let own = self.home_trash.clone().into_iter().chain(on_disk);
+        // Its files can be elsewhere on the disk, through a link.
+        find_around(folder, own.flat_map(|trash| [trash.join(FILES), trash]))
     }
 
     fn could_be_available(&self, folder: &Path) -> bool {

@@ -42,7 +42,7 @@ impl SystemTrash {
 
 impl FindTrash for SystemTrash {
     fn around<'a>(&self, folder: &'a Path) -> Option<&'a Path> {
-        find_around(folder, find_trash(folder, IfMissing::Leave).as_deref())
+        find_around(folder, find_trash(folder, IfMissing::Leave))
     }
 
     fn could_be_available(&self, folder: &Path) -> bool {

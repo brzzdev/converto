@@ -181,6 +181,7 @@ fn a_target_in_any_trash_is_refused_before_anything_changes() {
     let data_home = folder.path("data");
     let in_trash = [
         "Home/.Trash/Holiday",
+        "Home/.local/share/Trash/files/Holiday",
         "Stick/.Trash/1000/files/Holiday",
         "Stick/.Trash-1000/files/Holiday",
         "Stick/.Trashes/501/Holiday",
