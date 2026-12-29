@@ -26,7 +26,7 @@ pub enum Repair {
     /// A power cut left one file with two names, so that deleting either could damage the other.
     /// Everything stays where it is.
     ListedTwice {
-        /// Whether the original is neither in its place nor in the work folder.
+        /// Whether the original isn't known to be in its place or in the work folder.
         may_be_in_trash: bool,
         original: PathBuf,
         places: [PathBuf; 2],
@@ -34,7 +34,7 @@ pub enum Repair {
     /// Everything stays where it is.
     NotMade {
         kept: Vec<PathBuf>,
-        /// Whether an original is neither in its place nor in the work folder, as far as can be told.
+        /// Whether an original isn't known to be in its place or in the work folder.
         may_be_in_trash: bool,
         /// Nothing if there's no telling which original it was.
         original: Option<PathBuf>,
@@ -223,7 +223,7 @@ fn is_slot(entry: &Path) -> bool {
         .and_then(OsStr::to_str)
         .and_then(|name| name.split_once('-'))
         .is_some_and(|(process, number)| is_number(process) && is_number(number));
-    is_named_as_one && fs::symlink_metadata(entry).is_ok_and(|metadata| metadata.is_dir())
+    is_named_as_one && !fs::symlink_metadata(entry).is_ok_and(|metadata| !metadata.is_dir())
 }
 
 /// Repairs one slot. Gives nothing if its run had only the slot itself left to clear.
@@ -292,7 +292,7 @@ fn repair(slot: &Slot, work_folder: &Path) -> Option<Repair> {
 /// A record doesn't say how its original was to give up its place, so any that's missing may be there.
 fn may_be_in_trash(slot: &Slot, record: Option<&Record>) -> bool {
     let is_in_place = record.is_some_and(|record| is_at(record.original_stamp, &record.original));
-    !is_in_place && matches!(is_there(&slot.original()), Ok(false))
+    !is_in_place && !matches!(is_there(&slot.original()), Ok(true))
 }
 
 /// Finds a file that has two of the names it could be moved between. Disks such as FAT and exFAT

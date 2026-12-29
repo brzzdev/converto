@@ -297,9 +297,9 @@ pub enum Displaced {
 /// Moves an original out, then its result into its place. If the second step fails, the original
 /// is put back.
 ///
-/// Both places are recorded first, for a later run to repair whatever a crash leaves. Nothing
-/// deletes the result until it, or the very file it was made from, is known to be in place and
-/// unchanged.
+/// Both places are recorded first, for a later run to repair whatever a crash leaves. From then on,
+/// nothing deletes the result until it, or the very file it was made from, is known to be in place
+/// and unchanged.
 pub fn replace(
     removal: &Removal<'_, impl Trash>,
     checked: &Checked,

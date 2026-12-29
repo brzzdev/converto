@@ -521,10 +521,18 @@ fn the_trash_is_not_to_be_emptied_while_it_may_have_an_original_that_was_not_rep
     fs::write(&crashed.places[RESULT], "someone else's").unwrap();
     let trash = StandIn::new(crashed.folder.path("Trash"), |_| {});
 
-    for target in ["Holiday/beach.png", "Holiday"] {
+    let slot = crashed.waiting[RESULT].parent().unwrap();
+
+    for (target, mode) in [
+        ("Holiday/beach.png", 0o700),
+        ("Holiday", 0o700),
+        ("Holiday", 0o000),
+    ] {
         crashed.folder.png(DETAILED, "Holiday/beach.png");
         let target = crashed.folder.path(target);
+        fs::set_permissions(slot, Permissions::from_mode(mode)).unwrap();
         let summary = summary(run_with(&Installed::default(), &trash, &target).unwrap());
+        fs::set_permissions(slot, Permissions::from_mode(0o700)).unwrap();
 
         assert!(summary.contains("Before you empty the Trash"), "{summary}");
         fs::remove_file(crashed.folder.path("Holiday/beach.jxl")).unwrap();

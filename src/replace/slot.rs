@@ -82,9 +82,9 @@ impl Slot {
         self.path.join(ORIGINAL_NAME)
     }
 
-    /// Gives nothing if no original is known to have moved there.
+    /// Gives nothing if no original has moved there.
     pub fn moved_original(&self) -> Option<PathBuf> {
-        Some(self.original()).filter(|original| matches!(is_there(original), Ok(true)))
+        Some(self.original()).filter(|original| !matches!(is_there(original), Ok(false)))
     }
 
     pub fn result(&self) -> &Path {
@@ -231,8 +231,8 @@ impl Record {
     }
 }
 
-/// Where a result goes while it's moved back into its slot. Nothing deletes a file with this name,
-/// because another program's could be moved there by mistake.
+/// Where a result goes while it's moved back into its slot. Only an empty file with this name is
+/// ever deleted, because another program's could be moved there by mistake.
 pub fn aside(result: &Path) -> PathBuf {
     result.with_file_name(ASIDE_NAME)
 }

@@ -372,7 +372,7 @@ fn describe(path: &Path, outcome: &Outcome, is_trash_needed: bool) -> String {
 
 const fn looking_in_trash(may_be_in_trash: bool) -> &'static str {
     if may_be_in_trash {
-        " The original may be in the Trash, so look for it there before you empty it."
+        " The original may be in the Trash if its disk has one, so look there before you empty it."
     } else {
         ""
     }
