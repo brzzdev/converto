@@ -533,6 +533,7 @@ fn compare(original_size: u64, result_size: Option<u64>) -> String {
 /// Completes a sentence that starts with how many files there are.
 const fn describe_skipped(reason: SkipReason) -> &'static str {
     match reason {
+        SkipReason::ActiveFormat => "with Active Format Description, which would be lost",
         SkipReason::AlreadyConverted => "already converted",
         SkipReason::AlreadyJpegXl => "already in JPEG XL",
         SkipReason::AlreadyLossy => "already in an efficient lossy format",
@@ -558,6 +559,7 @@ const fn describe_skipped(reason: SkipReason) -> &'static str {
         }
         SkipReason::DynamicHdr => "in HDR10+ or a similar kind of HDR that would be lost",
         SkipReason::Edited => "with edits to speed, length, or sound that would be lost",
+        SkipReason::Encrypted => "encrypted",
         SkipReason::ExtendedXmp => "with more XMP metadata than converto can keep in this format",
         SkipReason::ExtraPicture => {
             "with an extra picture, such as an HDR gain map, that would be lost"
@@ -606,6 +608,9 @@ const fn describe_skipped(reason: SkipReason) -> &'static str {
             "with a transparent, stereo, 360°, or other special picture that would be lost"
         }
         SkipReason::SubtitleFormat => "with subtitles in a format that can't be copied",
+        SkipReason::SubtitleTimes => {
+            "with subtitles that count their times from before the video starts"
+        }
         SkipReason::TooDeepForWebP => "with more than the 8 bits a channel that a WebP can store",
         SkipReason::TooLargeForWebP => {
             "over 16,383 pixels a side, which is the most a WebP can store"

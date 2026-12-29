@@ -11,7 +11,9 @@ use crate::plan::{
     Conversion, Destination, Plan, SkipReason, Taken, kind_to_download, plan, would_read_video,
 };
 use crate::replace::WaitingRepair;
-use crate::scan::{Container, Contents, Image, Kind, ScannedFile, Unread, Video, read_video_edits};
+use crate::scan::{
+    Container, Contents, Image, Kind, ScannedFile, Unread, Video, read_video_description,
+};
 use crate::tools::{
     Tool, ToolError, check_installed, ffmpeg, ffprobe, heif, needed, needed_after_download,
 };
@@ -242,8 +244,11 @@ fn read_video(exec: &impl Exec, container: Container, path: &Path) -> Option<Vid
         return None;
     }
     let video = ffprobe::read(exec, container, path).ok()?;
-    let edits = read_video_edits(path, container).ok()?;
-    Some(Video { edits, ..video })
+    let description = read_video_description(path, container).ok()?;
+    Some(Video {
+        description,
+        ..video
+    })
 }
 
 fn is_heic(conversion: &Conversion) -> bool {

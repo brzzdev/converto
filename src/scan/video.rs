@@ -11,7 +11,7 @@ pub struct Video {
     pub audio_tracks: Vec<AudioTrack>,
     pub chapters: usize,
     pub cover_art: Vec<CoverArt>,
-    pub edits: Edits,
+    pub description: Description,
     /// Whether an edit starts partway through the chapters, which leaves one with no length.
     pub has_cut_chapters: bool,
     /// How many tracks hold other data that no player shows, such as a phone's motion.
@@ -26,14 +26,18 @@ pub struct Video {
     pub video_tracks: Vec<VideoTrack>,
 }
 
-/// How an editing app changed what the tracks play without encoding them again.
+/// Whether a container describes its tracks in a way that a result can keep.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum Edits {
+pub enum Description {
+    Compressed,
+    /// Part of it is missing or has the wrong size.
+    Damaged,
+    /// An editing app changed what the tracks play without encoding them again, in a way that would
+    /// be lost.
+    Edited,
+    Encrypted,
     #[default]
     Ordinary,
-    /// Some would be lost.
-    Special,
-    Unreadable,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]

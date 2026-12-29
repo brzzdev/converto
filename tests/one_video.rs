@@ -461,6 +461,7 @@ fn details_kept_in_less_common_places_survive() {
     let lens = b"\0\0\0\x10metalens\0\0\0\0";
     let track_notes = b"\0\0\0\x1Budta\0\0\0\x13\xA9cmt\0\x07\x55\xC4MyNotes";
     let nikon = b"\0\0\0\x0DNCDTNikon";
+    let language = b"\0\0\0\x12elng\0\0\0\0pt-BR\0";
     let frame_rate = b"\0\0\0\x14data\0\0\0\x17\0\0\0\0\x43\x70\0\0";
     let phone = [
         &b"\0\0\0\x7Cmeta\0\0\0\x21hdlr\0\0\0\0\0\0\0\0mdta"[..],
@@ -471,6 +472,7 @@ fn details_kept_in_less_common_places_survive() {
     ]
     .concat();
     insert(&original, &["moov", "udta"], nikon);
+    insert(&original, &["moov", "trak", "mdia"], language);
     insert(
         &original,
         &["moov", "trak"],
@@ -495,6 +497,7 @@ fn details_kept_in_less_common_places_survive() {
         lens,
         track_notes,
         nikon,
+        language,
         frame_rate,
     ] {
         assert!(
@@ -534,7 +537,12 @@ fn a_video_that_would_lose_something_is_skipped_with_the_reason() {
     let picture = plain.windows(4).position(|start| start == b"\0\0\x01\x65");
     let (settings, pictures) = plain.split_at(picture.unwrap());
     let captions = b"\0\0\x01\x06\x04\x0E\xB5\0\x31GA94\x03\x41\xFF\xFC\x94\x2C\xFF\x80";
+    let active_format = b"\0\0\x01\x06\x04\x09\xB5\0\x31DTG1\x41\xF9\x80";
     for (stream, name) in [
+        (
+            [settings, active_format, pictures].concat(),
+            "active-format.mp4",
+        ),
         ([&plain[..], &small].concat(), "resized.mp4"),
         ([&plain[..], &fuller_colour].concat(), "recoloured.mp4"),
         ([settings, captions, pictures].concat(), "captions.mp4"),
@@ -552,6 +560,7 @@ fn a_video_that_would_lose_something_is_skipped_with_the_reason() {
             "1 interlaced",
             "4 with colours that aren't stored as 8-bit or 10-bit 4:2:0",
             "1 with several video tracks",
+            "1 with Active Format Description",
             "1 with closed captions in the picture",
             "1 with an odd width or height, which H.265 can't store but recent versions of AV1's \
              encoder can (SVT-AV1 3 and later)",

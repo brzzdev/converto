@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::Output;
 
 use super::files::{FLAT, Folder, text, tool};
-use super::{H264, change_last_edit, frame_times, hashes, insert, probe, report};
+use super::{H264, assert_skipped, change_last_edit, frame_times, hashes, insert, probe, report};
 
 const MPEG2: &str = "-c:v mpeg2video -q:v 1";
 const CLIP: &str = "-f lavfi -i testsrc2=duration=1:rate=10:size=128x96";
@@ -283,6 +283,93 @@ fn a_mov_keeps_its_subtitles_chapters_and_cover_art_in_either_container() {
     assert_eq!(
         probe_tracks("v:1", is_cover, &result),
         "DISPOSITION:attached_pic=1\n"
+    );
+}
+
+/// Generates an MP4 in fragments, as streaming services store them.
+fn streamed(folder: &Folder, brand: &str, name: &str) -> PathBuf {
+    let path = folder.path(name);
+    let subtitles = subtitles(folder);
+    generate(
+        &format!(
+            "{CLIP} {SOUND} -i {} {H264} -g 5 -c:a aac -c:s ttml -metadata:s:a:0 language=fra \
+             -movflags empty_moov+default_base_moof+frag_keyframe -brand {brand}",
+            subtitles.display()
+        ),
+        &path,
+    );
+    path
+}
+
+#[test]
+fn a_streamed_mp4_keeps_its_tracks_whatever_its_brand() {
+    let folder = Folder::new();
+    for brand in ["cmfc", "msdh", "piff"] {
+        let original = streamed(&folder, brand, &format!("{brand}.mp4"));
+
+        converto(&original);
+
+        let result = folder.path(&format!("{brand} (converted).mp4"));
+        assert_eq!(frame_times(&result), frame_times(&original));
+        for kind in ["a", "s"] {
+            assert_eq!(hashes(kind, &result), hashes(kind, &original));
+        }
+        let language = "stream_tags=language";
+        assert_eq!(
+            probe_tracks("a", language, &result),
+            "TAG:language=fra\n",
+            "{brand}"
+        );
+    }
+}
+
+#[test]
+fn a_streamed_mp4_that_would_lose_something_is_skipped_with_the_reason() {
+    let folder = Folder::new();
+    let changed = |name: &str, change: &dyn Fn(&mut Vec<u8>)| {
+        let path = streamed(&folder, "cmfc", &format!("Clips/{name}"));
+        let mut bytes = fs::read(&path).unwrap();
+        change(&mut bytes);
+        fs::write(path, bytes).unwrap();
+    };
+    let starts = |bytes: &[u8], kind: &[u8; 4]| -> Vec<usize> {
+        let names = bytes.windows(4).enumerate();
+        names
+            .filter_map(|(start, name)| (name == kind).then_some(start))
+            .collect()
+    };
+    // `ffmpeg` stops there, and says nothing about the rest.
+    changed("bad-fragment.mp4", &|bytes| {
+        let fragment = starts(bytes, b"moof")[1];
+        bytes[fragment - 4..fragment].copy_from_slice(&4_u32.to_be_bytes());
+    });
+    changed("cut-short.mp4", &|bytes| {
+        let picture = starts(bytes, b"mdat")[1];
+        bytes.truncate(picture + 100);
+    });
+    changed("only-a-header.mp4", &|bytes| {
+        let fragment = starts(bytes, b"moof")[0];
+        bytes.truncate(fragment - 4);
+    });
+    changed("encrypted-sound.mp4", &|bytes| {
+        let format = starts(bytes, b"mp4a")[0];
+        bytes[format..format + 4].copy_from_slice(b"enca");
+    });
+    // A piece of a longer stream, whose tracks all start more than a second in.
+    changed("late-subtitles.mp4", &|bytes| {
+        for time in starts(bytes, b"tfdt") {
+            assert_eq!(bytes[time + 4], 1);
+            bytes[time + 13] += 1;
+        }
+    });
+
+    assert_skipped(
+        &folder,
+        &[
+            "1 encrypted",
+            "1 with subtitles that count their times from before the video starts",
+            "3 damaged",
+        ],
     );
 }
 

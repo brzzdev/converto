@@ -232,6 +232,10 @@ pub struct EarlierFile {
 
 #[derive(Clone, Copy, Debug, Eq, Error, Ord, PartialEq, PartialOrd)]
 pub enum SkipReason {
+    #[error(
+        "it has Active Format Description, which says which part of its picture matters and would be lost"
+    )]
+    ActiveFormat,
     #[error("it's already converted")]
     AlreadyConverted,
     #[error("it's already a JPEG XL")]
@@ -272,6 +276,8 @@ pub enum SkipReason {
     DynamicHdr,
     #[error("an editing app changed its speed, length, or sound in a way that would be lost")]
     Edited,
+    #[error("it's encrypted")]
+    Encrypted,
     #[error("it has more XMP metadata than converto can keep in this format")]
     ExtendedXmp,
     #[error(
@@ -334,6 +340,8 @@ pub enum SkipReason {
     SpecialPicture,
     #[error("its subtitles are in a format that converto can't copy")]
     SubtitleFormat,
+    #[error("its subtitles count their times from before it starts, which a copy would get wrong")]
+    SubtitleTimes,
     #[error("it has more than the 8 bits a channel that a WebP can store")]
     TooDeepForWebP,
     #[error("it's over 16,383 pixels a side, which is the most a WebP can store")]

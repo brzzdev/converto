@@ -36,7 +36,7 @@ mod xmp;
 use closed::ClosedFolders;
 pub use exif::{is_exif, reset_orientation};
 pub use video::{
-    AudioTrack, Colours, CoverArt, DolbyVision, Edits, FrameKind, FrameTimes, Frames, Hidden,
+    AudioTrack, Colours, CoverArt, Description, DolbyVision, FrameKind, FrameTimes, Frames, Hidden,
     MASTERING_DISPLAY, Rotation, STILL_HDR_DATA, Span, Storage, SubtitleTrack, Timeline, Video,
     VideoTrack,
 };
@@ -749,10 +749,10 @@ pub fn webp_metadata(path: &Path) -> io::Result<Vec<(MetadataKind, Vec<u8>)>> {
     webp::read_metadata(&mut BufReader::new(File::open(path)?))
 }
 
-pub fn read_video_edits(path: &Path, container: Container) -> io::Result<Edits> {
+pub fn read_video_description(path: &Path, container: Container) -> io::Result<Description> {
     match container {
-        Container::Mp4 => mp4::read_edits(&mut BufReader::new(File::open(path)?)),
-        _ => Ok(Edits::Ordinary),
+        Container::Mp4 => mp4::read_description(&mut BufReader::new(File::open(path)?)),
+        _ => Ok(Description::Ordinary),
     }
 }
 
@@ -818,7 +818,7 @@ fn brands(header: &[u8]) -> &[[u8; 4]] {
         .0
 }
 
-/// Reads the length and kind of the next box in a HEIC or a `.MOV`, where a length of 0 means that it
+/// Reads the length and kind of the next box in a HEIC, where a length of 0 means that it
 /// runs to the end of the file.
 fn read_box_header(reader: &mut impl Read) -> io::Result<Option<(u64, [u8; 4])>> {
     let Some([l1, l2, l3, l4, kind @ ..]) = read_array::<8>(reader)? else {
