@@ -55,7 +55,7 @@ impl Encoding {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MetadataStorage {
     Compressed,
-    /// Takes up more space, but converto can read it back. `djxl` 0.11 can't, for a lossy file.
+    /// Takes up more space, but can be read without `djxl`.
     Plain,
 }
 

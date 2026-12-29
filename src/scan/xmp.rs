@@ -3,7 +3,7 @@ use std::ops::Range;
 
 use roxmltree::{Document, Node};
 
-const EMPTY: &str = "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\
+pub const EMPTY: &[u8] = b"<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\
     <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"/></x:xmpmeta>";
 const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
 
@@ -12,16 +12,18 @@ pub enum Namespace {
     DublinCore,
     IptcCore,
     Photoshop,
+    Xmp,
 }
 
 impl Namespace {
-    const ALL: [Self; 3] = [Self::DublinCore, Self::IptcCore, Self::Photoshop];
+    const ALL: [Self; 4] = [Self::DublinCore, Self::IptcCore, Self::Photoshop, Self::Xmp];
 
     const fn prefix(self) -> &'static str {
         match self {
             Self::DublinCore => "dc",
             Self::IptcCore => "Iptc4xmpCore",
             Self::Photoshop => "photoshop",
+            Self::Xmp => "xmp",
         }
     }
 
@@ -30,6 +32,7 @@ impl Namespace {
             Self::DublinCore => "http://purl.org/dc/elements/1.1/",
             Self::IptcCore => "http://iptc.org/std/Iptc4xmpCore/1.0/xmlns/",
             Self::Photoshop => "http://ns.adobe.com/photoshop/1.0/",
+            Self::Xmp => "http://ns.adobe.com/xap/1.0/",
         }
     }
 }
@@ -61,8 +64,8 @@ pub struct Packet<'a> {
 
 impl<'a> Packet<'a> {
     /// Gives nothing if the XMP isn't laid out as its standard says.
-    pub fn read(xmp: Option<&'a [u8]>) -> Option<Self> {
-        let text = xmp.map_or(Ok(EMPTY), str::from_utf8).ok()?;
+    pub fn read(xmp: &'a [u8]) -> Option<Self> {
+        let text = str::from_utf8(xmp).ok().filter(|xmp| says_utf_8(xmp))?;
         let document = Document::parse(text).ok()?;
         let mut all_rdf = document
             .descendants()
@@ -75,8 +78,12 @@ impl<'a> Packet<'a> {
             if !description.has_tag_name((RDF, "Description")) {
                 return None;
             }
+            let subject = description.attribute((RDF, "about")).unwrap_or_default();
             if about.is_empty() {
-                about = description.attribute((RDF, "about")).unwrap_or_default();
+                about = subject;
+            }
+            if ![about, ""].contains(&subject) {
+                return None;
             }
             let attributes = description
                 .attributes()
@@ -123,6 +130,17 @@ impl<'a> Packet<'a> {
             .concat()
             .into_bytes()
     }
+}
+
+/// Whether a packet leaves out its encoding, which then has to be UTF-8, or says the same itself.
+fn says_utf_8(xmp: &str) -> bool {
+    let declaration = xmp
+        .trim_start_matches('\u{FEFF}')
+        .strip_prefix("<?xml")
+        .filter(|rest| rest.starts_with(|c: char| c.is_ascii_whitespace()))
+        .and_then(|rest| rest.split_once("?>"))
+        .map(|(declaration, _)| declaration.to_ascii_lowercase());
+    declaration.is_none_or(|text| !text.contains("encoding") || text.contains("utf-8"))
 }
 
 fn describe(about: &str, properties: &[Property]) -> String {

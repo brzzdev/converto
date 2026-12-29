@@ -1,17 +1,16 @@
 use super::Extra;
-use super::xmp::{Namespace, Packet, Property, Value, is_allowed};
+use super::xmp::{self, Namespace, Packet, Property, Value, is_allowed};
 
 const CODED_CHARACTER_SET: [u8; 2] = [1, 90];
 const ESCAPE: u8 = 0x1B;
+/// Chooses ASCII, which IPTC starts out with anyway.
+const ASCII: &[u8] = &[ESCAPE, b'(', b'B'];
 /// The control function that ISO 2022 gives to UTF-8.
 const UTF_8: &[u8] = &[ESCAPE, b'%', b'G'];
 
-const DATE_CREATED: u8 = 55;
-const TIME_CREATED: u8 = 60;
-
 /// Where the IPTC Photo Metadata Standard puts each field of the older format in XMP, by its number
-/// in that format's second record.
-const FIELDS: [(u8, Namespace, &str, Form); 23] = [
+/// in that format's second record. The date of digitising is only in Adobe's XMP Specification.
+const FIELDS: [(u8, Namespace, &str, Form); 24] = [
     (4, Namespace::IptcCore, "IntellectualGenre", Form::Genre),
     (5, Namespace::DublinCore, "title", Form::AnyLanguage),
     (10, Namespace::Photoshop, "Urgency", Form::Text),
@@ -26,10 +25,16 @@ const FIELDS: [(u8, Namespace, &str, Form); 23] = [
     (25, Namespace::DublinCore, "subject", Form::Unordered),
     (40, Namespace::Photoshop, "Instructions", Form::Text),
     (
-        DATE_CREATED,
+        55,
         Namespace::Photoshop,
         "DateCreated",
-        Form::Date,
+        Form::DateAndTime { time: 60 },
+    ),
+    (
+        62,
+        Namespace::Xmp,
+        "CreateDate",
+        Form::DateAndTime { time: 63 },
     ),
     (80, Namespace::DublinCore, "creator", Form::Ordered),
     (85, Namespace::Photoshop, "AuthorsPosition", Form::Text),
@@ -55,7 +60,10 @@ const FIELDS: [(u8, Namespace, &str, Form); 23] = [
 #[derive(Clone, Copy)]
 enum Form {
     AnyLanguage,
-    Date,
+    /// The time is in a field of its own.
+    DateAndTime {
+        time: u8,
+    },
     Genre,
     Ordered,
     SubjectCodes,
@@ -65,7 +73,7 @@ enum Form {
 
 /// Adds the fields that a JPEG has only as IPTC to its XMP. Gives nothing if there are none, or says
 /// what stops them from being added.
-pub fn add_to_xmp(resources: &[u8], xmp: Option<&[u8]>) -> Result<Option<Vec<u8>>, Extra> {
+pub fn add_to_xmp(resources: &[u8], packets: &[Vec<u8>]) -> Result<Option<Vec<u8>>, Extra> {
     let iptc = Iptc::find(resources).ok_or(Extra::IptcUnreadable)?;
     let mut fields = FIELDS
         .iter()
@@ -74,7 +82,12 @@ pub fn add_to_xmp(resources: &[u8], xmp: Option<&[u8]>) -> Result<Option<Vec<u8>
     if fields.peek().is_none() {
         return Ok(None);
     }
-    let packet = Packet::read(xmp).ok_or(Extra::IptcUnreadable)?;
+    let packet = match packets {
+        [] => Packet::read(xmp::EMPTY),
+        [packet] => Packet::read(packet),
+        _ => None,
+    };
+    let packet = packet.ok_or(Extra::IptcUnreadable)?;
     let mut properties = Vec::new();
     for &(number, namespace, name, form) in fields {
         if packet.has(namespace, name) {
@@ -158,16 +171,6 @@ impl<'a> Iptc<'a> {
             .filter(|value| !value.trim_ascii().is_empty())
     }
 
-    /// Gives the only value of a field, or nothing if there are several different ones.
-    fn only_value(&self, number: u8) -> Result<Option<&'a [u8]>, Extra> {
-        let mut values = self.values([2, number]);
-        let first = values.next();
-        if values.any(|value| Some(value) != first) {
-            return Err(Extra::IptcUnreadable);
-        }
-        Ok(first)
-    }
-
     fn value(&self, number: u8, form: Form) -> Result<Option<Value>, Extra> {
         let encoding = self.encoding();
         let texts = || {
@@ -175,15 +178,20 @@ impl<'a> Iptc<'a> {
                 .map(|value| decode(value, encoding))
                 .collect::<Result<_, _>>()
         };
-        let only_text = || {
-            self.only_value(number)?
+        // Fields that shouldn't repeat keep their first value, as do those with room for one in XMP.
+        let first = |number| self.values([2, number]).next();
+        let first_text = || {
+            first(number)
                 .map(|value| decode(value, encoding))
                 .transpose()
         };
         Ok(match form {
-            Form::AnyLanguage => only_text()?.map(Value::AnyLanguage),
-            Form::Date => self.date_created()?.map(Value::Text),
-            Form::Genre => only_text()?
+            Form::AnyLanguage => first_text()?.map(Value::AnyLanguage),
+            Form::DateAndTime { time } => match first(number) {
+                Some(date) => date_in_xmp(date, first(time))?.map(Value::Text),
+                None => None,
+            },
+            Form::Genre => first_text()?
                 .map(|genre| without_number(&genre).to_owned())
                 .filter(|genre| !genre.is_empty())
                 .map(Value::Text),
@@ -193,27 +201,21 @@ impl<'a> Iptc<'a> {
                 let codes: Option<_> = codes.collect();
                 Some(Value::Unordered(codes.ok_or(Extra::IptcUnreadable)?))
             }
-            Form::Text => only_text()?.map(Value::Text),
+            Form::Text => first_text()?.map(Value::Text),
             Form::Unordered => Some(Value::Unordered(texts()?)),
         })
     }
 
     fn encoding(&self) -> Encoding {
-        let markers: Vec<_> = self.values(CODED_CHARACTER_SET).collect();
-        match markers[..] {
-            [UTF_8] => Encoding::Utf8,
+        let marker = self.values(CODED_CHARACTER_SET).next().unwrap_or_default();
+        if marker == UTF_8 {
+            return Encoding::Utf8;
+        }
+        match marker.strip_prefix(ASCII).unwrap_or(marker) {
             // Each of these markers adds characters to ASCII without changing any.
-            [] | [[ESCAPE, b'-'..=b'/', _]] => Encoding::Ascii,
+            [] | [ESCAPE, b'-'..=b'/', _] => Encoding::Ascii,
             _ => Encoding::Unknown,
         }
-    }
-
-    fn date_created(&self) -> Result<Option<String>, Extra> {
-        let Some(date) = self.only_value(DATE_CREATED)? else {
-            return Ok(None);
-        };
-        let time = self.only_value(TIME_CREATED)?;
-        date_in_xmp(date, time)
     }
 }
 

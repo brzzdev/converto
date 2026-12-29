@@ -166,8 +166,8 @@ fn encode_and_check(
     let facts = Facts {
         animations,
         attributes_copied,
-        has_added_xmp,
         encoding_failure: encoded.other_failure.map(|failure| failure.to_string()),
+        has_added_xmp,
         original_dimensions: image.dimensions(),
         original_is_complete,
         original_is_unchanged: opened.is_unchanged()?,

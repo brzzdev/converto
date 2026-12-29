@@ -279,8 +279,12 @@ fn append(path: &Path, contents: &[u8]) {
 }
 
 fn insert_after_start(jpeg: &Path, segment: &[u8]) {
+    insert_at(2, jpeg, segment);
+}
+
+fn insert_at(position: usize, jpeg: &Path, segment: &[u8]) {
     let mut bytes = fs::read(jpeg).unwrap();
-    bytes.splice(2..2, segment.iter().copied());
+    bytes.splice(position..position, segment.iter().copied());
     fs::write(jpeg, bytes).unwrap();
 }
 

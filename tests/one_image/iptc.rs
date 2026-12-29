@@ -7,14 +7,17 @@ use converto::convert::{Failure, Outcome};
 
 use crate::files::{Folder, tool};
 use crate::{
-    DamagedAfterEncoding, assert_skipped, converto_to, jpeg_segment, metadata, run_with,
-    xmp_segment,
+    DamagedAfterEncoding, XMP, assert_skipped, converto_to, insert_at, jpeg_segment, metadata,
+    run_with, xmp_segment,
 };
 
 const DC: &str = "http://purl.org/dc/elements/1.1/";
 const IPTC_CORE: &str = "http://iptc.org/std/Iptc4xmpCore/1.0/xmlns/";
 const PHOTOSHOP: &str = "http://ns.adobe.com/photoshop/1.0/";
 const XMP_BASIC: &str = "http://ns.adobe.com/xap/1.0/";
+
+/// XMP that holds nothing but a rating.
+const RATING: &str = "xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" xmp:Rating=\"3\"/>";
 
 const CAPTION: u8 = 120;
 const CITY: u8 = 90;
@@ -84,9 +87,7 @@ fn expected(properties: &[(&str, &str, &[&str])]) -> BTreeMap<(String, String), 
 /// Inserts a segment where `cjxl` 0.13 accepts any kind, after the one that starts a JFIF file.
 fn insert(jpeg: &Path, segment: &[u8]) {
     const END_OF_JFIF: usize = 20;
-    let mut bytes = fs::read(jpeg).unwrap();
-    bytes.splice(END_OF_JFIF..END_OF_JFIF, segment.iter().copied());
-    fs::write(jpeg, bytes).unwrap();
+    insert_at(END_OF_JFIF, jpeg, segment);
 }
 
 fn assert_restores(jxl: &Path, original: &Path) {
@@ -103,12 +104,17 @@ fn details_that_a_jpeg_has_only_as_iptc_are_added_to_its_xmp() {
     insert(
         &bare,
         &iptc_segment(&[
+            ([1, 90], b"\x1B(B"),
             ([2, 0], b"\0\x04"),
             ([2, 5], b"Kites"),
             ([2, 25], b"sky"),
             ([2, 25], b"wind & sun"),
             ([2, 55], b"20240600"),
+            ([2, 62], b"20240605"),
+            ([2, 63], b"101112+0100"),
             ([2, 80], b"A. Photographer"),
+            ([2, 85], b"Staff"),
+            ([2, 85], b"Freelance"),
             ([2, CITY], b"Whitby"),
             ([2, 92], b"West Cliff"),
             ([2, 95], b"North Yorkshire"),
@@ -125,18 +131,19 @@ fn details_that_a_jpeg_has_only_as_iptc_are_added_to_its_xmp() {
         (DC, "subject", &["sky", "wind & sun"]),
         (DC, "title", &["Kites"]),
         (IPTC_CORE, "Location", &["West Cliff"]),
+        (PHOTOSHOP, "AuthorsPosition", &["Staff"]),
         (PHOTOSHOP, "City", &["Whitby"]),
         (PHOTOSHOP, "Country", &["England"]),
         (PHOTOSHOP, "Credit", &["The <Kite> Agency"]),
         (PHOTOSHOP, "DateCreated", &["2024-06"]),
         (PHOTOSHOP, "State", &["North Yorkshire"]),
+        (XMP_BASIC, "CreateDate", &["2024-06-05T10:11:12+01:00"]),
     ]);
 
     let rated = folder.jpeg("2", "rated.jpg");
     let caption = "Zoë’s kite".as_bytes();
     insert(&rated, &iptc_segment(&[IS_UTF_8, ([2, CAPTION], caption)]));
-    let rating = "xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" xmp:Rating=\"3\"/>";
-    insert(&rated, &xmp_segment(rating));
+    insert(&rated, &xmp_segment(RATING));
     let from_rated = expected(&[
         (DC, "description", &["Zoë’s kite"]),
         (XMP_BASIC, "Rating", &["3"]),
@@ -176,8 +183,6 @@ fn details_that_a_jpeg_has_only_as_iptc_are_added_to_its_xmp() {
 fn an_exact_repack_gains_xmp_only_where_the_jpeg_can_still_be_restored() {
     /// At a low quality, its smallest JPEG XL is an exact repack.
     const LARGE: &str = "mandelbrot=size=960x720:start_scale=0.3";
-    const RATING: &str = "xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" xmp:Rating=\"3\"/>";
-
     let folder = Folder::new();
     let args = ["-frames:v", "1", "-q:v", "8", "-update", "1"];
     let photo = |name: &str| folder.generate(LARGE, &args, name);
@@ -248,10 +253,33 @@ fn a_jpeg_whose_iptc_cannot_be_copied_safely_is_skipped_with_a_reason() {
         }
     }
 
-    let broken = folder.jpeg("2", "broken-xmp.jpg");
-    insert(&broken, &iptc_segment(&[([2, CAPTION], b"A kite")]));
-    insert(&broken, &xmp_segment("<not closed/>"));
-    assert_skipped(&folder, "broken-xmp.jpg", "jxl", UNREADABLE);
+    let caption = iptc_segment(&[([2, CAPTION], b"A kite")]);
+    let declaration = b"<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?>";
+    let start = b"http://ns.adobe.com/xap/1.0/\0";
+    let two_subjects = "rdf:about=\"a\"/><rdf:Description rdf:about=\"b\"/>";
+    for (name, packets) in [
+        ("broken-xmp.jpg", vec![xmp_segment("<not closed/>")]),
+        (
+            "latin-1.jpg",
+            vec![jpeg_segment(0xE1, &[start, declaration, XMP])],
+        ),
+        (
+            "two-packets.jpg",
+            vec![xmp_segment(RATING), jpeg_segment(0xE1, &[start, XMP])],
+        ),
+        ("two-subjects.jpg", vec![xmp_segment(two_subjects)]),
+    ] {
+        let original = folder.jpeg("2", name);
+        for segment in packets.iter().chain([&caption]) {
+            insert(&original, segment);
+        }
+        assert_skipped(&folder, name, "jxl", UNREADABLE);
+    }
+
+    let late = folder.jpeg("2", "late.jpg");
+    let end = fs::read(&late).unwrap().len() - 2;
+    insert_at(end, &late, &caption);
+    assert_skipped(&folder, "late.jpg", "jxl", UNREADABLE);
 }
 
 #[test]

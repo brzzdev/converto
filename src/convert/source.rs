@@ -36,7 +36,7 @@ impl Source {
         work_folder: &WorkFolder,
     ) -> Result<Self, Failure> {
         let original = &conversion.original.path;
-        let added_xmp = added_xmp(conversion)?;
+        let (original_xmp, added_xmp) = jpeg_xmp(conversion)?;
         let mut colours = None;
         let (copy, mut metadata) = match (conversion.format, conversion.image) {
             // `gif2webp` finds the metadata by itself.
@@ -102,8 +102,7 @@ impl Source {
                 (copy, metadata)
             }
             (ImageFormat::Jxl, Image::Jpeg { .. }) => {
-                let xmp = scan::jpeg_xmp(original)?.original;
-                let xmp = xmp.map(|xmp| (MetadataKind::Xmp, xmp));
+                let xmp = original_xmp.map(|xmp| (MetadataKind::Xmp, xmp));
                 (None, xmp.into_iter().collect())
             }
             (ImageFormat::Jxl | ImageFormat::JxlLossless, Image::WebP { .. }) => {
@@ -176,9 +175,10 @@ fn write_each(
         .collect()
 }
 
-fn added_xmp(conversion: &Conversion) -> Result<Option<AddedXmp>, Failure> {
+/// Gives the XMP that a JPEG has, and what it becomes if fields are added.
+fn jpeg_xmp(conversion: &Conversion) -> Result<(Option<Vec<u8>>, Option<AddedXmp>), Failure> {
     if !matches!(conversion.image, Image::Jpeg { .. }) {
-        return Ok(None);
+        return Ok((None, None));
     }
     let JpegXmp {
         original,
@@ -191,10 +191,11 @@ fn added_xmp(conversion: &Conversion) -> Result<Option<AddedXmp>, Failure> {
         // The plan would have skipped it.
         Err(_) => return Err(FailedCheck::OriginalChanged.into()),
     };
-    Ok(contents.map(|contents| AddedXmp {
+    let added = contents.map(|contents| AddedXmp {
         contents,
         replaces_original: original.is_some(),
-    }))
+    });
+    Ok((original, added))
 }
 
 /// A GIF or WebP can carry a profile for grey pictures, which `cjxl` refuses beside its RGB pixels
