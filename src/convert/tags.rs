@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{self, BufReader, ErrorKind, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use crate::scan::Container;
@@ -65,9 +65,6 @@ pub fn add_details(
     result: &Path,
     tags: &BTreeMap<String, String>,
 ) -> io::Result<()> {
-    let mut original = match container {
-        Container::Mp4 => BufReader::new(File::open(original)?),
-    };
     let mut result = File::options().read(true).write(true).open(result)?;
     let length = result.seek(SeekFrom::End(0))?;
     let unexpected = |file| {
@@ -78,12 +75,21 @@ pub fn add_details(
     let movie = mp4::last_box(&mut result)?
         .filter(|last| last.kind == *b"moov" && last.end == length)
         .ok_or_else(|| unexpected("result"))?;
-    let original_movie = mp4::all_of(b"moov", mp4::boxes(&mut original)?)
-        .next()
-        .ok_or_else(|| unexpected("original"))?;
 
-    let mut grown = with_details(&mut result, movie, &mut original, original_movie)?;
-    let apple_tags = apple_tags(&mut original, original_movie, tags)?;
+    let (mut grown, original_apple_tags) = match container {
+        Container::Mp4 => {
+            let mut original = BufReader::new(File::open(original)?);
+            let original_movie = mp4::all_of(b"moov", mp4::boxes(&mut original)?)
+                .next()
+                .ok_or_else(|| unexpected("original"))?;
+            (
+                with_details(&mut result, movie, &mut original, original_movie)?,
+                read_apple_tags(&mut original, original_movie)?,
+            )
+        }
+        _ => (mp4::read_contents(&mut result, movie)?, Vec::new()),
+    };
+    let apple_tags = apple_tags(original_apple_tags, tags)?;
     if !apple_tags.is_empty() {
         grown.extend(meta_box(&apple_tags)?);
     }
@@ -109,7 +115,8 @@ fn with_details(
         &LEFT_BEHIND_BY_MOVIES
     };
     let originals = mp4::boxes_in(original, original_parent)?;
-    let mut original_tracks: Vec<_> = mp4::all_of(b"trak", originals.clone()).collect();
+    let mut original_tracks = tracks(original, original_parent)?;
+    let result_tracks = tracks(result, parent)?;
     let mut contents = Vec::new();
     let mut user_data = Vec::new();
     for child in mp4::boxes_in(result, parent)? {
@@ -117,11 +124,10 @@ fn with_details(
             user_data.extend(mp4::read_contents(result, child)?);
             continue;
         }
-        let same_track = if child.kind == *b"trak" {
-            take_same_kind(result, child, original, &mut original_tracks)?
-        } else {
-            None
-        };
+        let kind = result_tracks.iter().find(|(_, track)| *track == child);
+        let same_track = kind
+            .and_then(|(kind, _)| original_tracks.iter().position(|(found, _)| found == kind))
+            .map(|number| original_tracks.remove(number).1);
         let child_contents = match same_track {
             Some(track) => with_details(result, child, original, track)?,
             None => mp4::read_contents(result, child)?,
@@ -153,32 +159,40 @@ fn copy(file: &mut BufReader<File>, found: Mp4Box) -> io::Result<Vec<u8>> {
     mp4_box(found.kind, &[&mp4::read_contents(file, found)?])
 }
 
-/// Takes the first of the original's tracks that holds the same as one of the result's, which are in
-/// the same order.
-fn take_same_kind(
-    result: &mut File,
-    track: Mp4Box,
-    original: &mut BufReader<File>,
-    original_tracks: &mut Vec<Mp4Box>,
-) -> io::Result<Option<Mp4Box>> {
-    let handler = mp4::handler(result, track)?;
-    for (number, &original_track) in original_tracks.iter().enumerate() {
-        if mp4::handler(original, original_track)? == handler {
-            return Ok(Some(original_tracks.remove(number)));
-        }
+/// Finds a movie's tracks and what each holds, as its handler. Both files have those of a kind in the
+/// same order. Subtitles go by several handlers, and chapters can share one with them.
+fn tracks(
+    file: &mut (impl Read + Seek),
+    movie: Mp4Box,
+) -> io::Result<Vec<(Option<[u8; 4]>, Mp4Box)>> {
+    let mut chapters = Vec::new();
+    for list in mp4::at_path(file, movie, &[b"trak", b"tref", b"chap"])? {
+        chapters.extend(mp4::read_contents(file, list)?);
     }
-    Ok(None)
+    let mut tracks = Vec::new();
+    for track in mp4::at_path(file, movie, &[b"trak"])? {
+        let id = mp4::track_id(file, track)?;
+        let holds_chapters = id.is_some_and(|id| chapters.chunks(4).any(|chapter| chapter == id));
+        let kind = match mp4::handler(file, track)? {
+            _ if holds_chapters => Some(*b"chap"),
+            Some([b's', b'u', b'b', b't'] | [b't', b'e', b'x', b't']) => Some(*b"sbtl"),
+            handler => handler,
+        };
+        tracks.push((kind, track));
+    }
+    Ok(tracks)
 }
 
 /// Gives every tag that Apple's software can read, or that `ffmpeg` doesn't write. They go in one box
 /// laid out as Apple does it, because its software doesn't read the one `ffmpeg` makes.
 fn apple_tags(
-    original: &mut BufReader<File>,
-    movie: Mp4Box,
+    mut found: Vec<AppleTag>,
     tags: &BTreeMap<String, String>,
 ) -> io::Result<Vec<AppleTag>> {
-    let is_written_by_ffmpeg = |name: &str| WRITTEN_BY_FFMPEG.contains(&name) || name == XMP;
-    let mut found = read_apple_tags(original, movie)?;
+    let is_written_by_ffmpeg = |name: &str| {
+        let is_written = |written: &&str| name.eq_ignore_ascii_case(written);
+        WRITTEN_BY_FFMPEG.iter().any(is_written) || name == XMP
+    };
     found.retain(|(name, _)| !str::from_utf8(name).is_ok_and(is_written_by_ffmpeg));
     let has = |name: &str| found.iter().any(|(found, _)| found == name.as_bytes());
     let mut others = Vec::new();
@@ -248,7 +262,7 @@ fn repeats_in_a_language(name: &str, tags: &BTreeMap<String, String>) -> bool {
 /// The name Apple's software knows a tag by, for those that older cameras and Android phones write
 /// under others.
 fn apple_name(name: &str) -> &str {
-    match name {
+    match name.to_ascii_lowercase().as_str() {
         "location" => "com.apple.quicktime.location.ISO6709",
         "make" => "com.apple.quicktime.make",
         "model" => "com.apple.quicktime.model",

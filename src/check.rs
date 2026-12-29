@@ -154,6 +154,10 @@ pub enum FailedCheck {
     AttributesNotCopied(String),
     #[error("the result's audio tracks aren't the same")]
     Audio,
+    #[error("the result's chapters aren't the same")]
+    Chapters,
+    #[error("the result's cover art or attached files aren't the same")]
+    CoverArt,
     #[error(
         "the result is {} × {} pixels instead of {} × {}",
         result.width, result.height, original.width, original.height
@@ -176,6 +180,8 @@ pub enum FailedCheck {
     OriginalCutShort,
     #[error("the result doesn't repeat as many times as the original")]
     Repeats,
+    #[error("the result's subtitles aren't the same")]
+    Subtitles,
     #[error("the result has the wrong tracks")]
     Tracks,
     #[error("the result is turned or stretched differently")]

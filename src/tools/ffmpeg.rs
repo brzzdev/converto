@@ -3,11 +3,14 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-use super::{Lines, Tool, ToolError, ToolFailure, refuse_errors, run, run_until};
+use super::{
+    Lines, Tool, ToolError, ToolFailure, refuse_errors, run, run_until, run_without_errors,
+};
 use crate::check::SampleSizes;
 use crate::cli::VideoFormat;
 use crate::exec::Exec;
-use crate::scan::{Container, Video};
+use crate::plan::video::ResultContainer;
+use crate::scan::{AudioTrack, Container, CoverArt, Video};
 
 pub const TOOLS: [Tool; 2] = [Tool::Ffmpeg, Tool::Ffprobe];
 
@@ -33,14 +36,12 @@ impl VideoFormat {
     const fn flags(self) -> &'static [&'static str] {
         match self {
             Self::Av1 => &["-preset", "6", "-crf", "25"],
-            // Apple's software opens H.265 only with this tag. x265 has a log level of its own.
+            // x265 has a log level of its own.
             Self::H265 => &[
                 "-preset",
                 "slow",
                 "-crf",
                 "20",
-                "-tag:v",
-                "hvc1",
                 "-x265-params",
                 "log-level=error",
             ],
@@ -80,6 +81,86 @@ pub fn check_encoder(exec: &impl Exec, format: VideoFormat) -> Result<(), ToolEr
     Ok(())
 }
 
+/// Whether a track of AAC changes its sample rate, channels, or kind of AAC partway, found by
+/// decoding it. Most containers describe those once for the whole track, so a copy would play the
+/// rest wrongly.
+pub fn aac_changes(
+    exec: &impl Exec,
+    container: Container,
+    original: &Path,
+    track: &AudioTrack,
+) -> Result<bool, ToolFailure> {
+    const CHANGE: &str = "Changing audio frame properties on the fly is not supported";
+
+    let mut command = command();
+    // Otherwise it adapts to a change.
+    command.args(["-reinit_filter", "0"]);
+    read_from(&mut command, container, original);
+    command
+        .args(["-map", &format!("0:{}", track.index)])
+        .args(["-f", "framecrc", "pipe:1"]);
+    let mut lines = Lines::default();
+    let mut lengths = Vec::new();
+    // Ignores errors that don't stop `ffmpeg`, since a copy has the same damage.
+    let ending = run(exec, Tool::Ffmpeg, command, &mut |bytes| {
+        lines.read(bytes, |line| lengths.extend(frame_length(line)));
+    });
+    match ending {
+        Err(ToolFailure::Failed { errors, .. }) if errors.contains(CHANGE) => Ok(true),
+        other => other.map(|()| length_changes(&lengths, container)),
+    }
+}
+
+/// How many samples are in a decoded frame, from a line such as
+/// `0, 1024, 1024, 1024, 4096, 0x99b65aac`.
+fn frame_length(line: &[u8]) -> Option<u64> {
+    let length = str::from_utf8(line).ok()?.split(',').nth(3)?;
+    length.trim().parse().ok()
+}
+
+/// Whether AAC goes between its ordinary and high-efficiency kinds, which decode to frames of
+/// different lengths. Some containers can cut the first and last frames short.
+fn length_changes(lengths: &[u64], container: Container) -> bool {
+    let differ = |lengths: &[u64]| lengths.windows(2).any(|pair| pair[0] != pair[1]);
+    match (container, lengths) {
+        (Container::Matroska | Container::Mp4 | Container::WebM, [first, middle @ .., last]) => {
+            let is_longer = |usual| first.max(last) > usual;
+            differ(middle) || middle.first().is_some_and(is_longer)
+        }
+        _ => differ(lengths),
+    }
+}
+
+/// Copies a picture out of a video.
+pub fn extract_cover_art(
+    exec: &impl Exec,
+    container: Container,
+    original: &Path,
+    cover: &CoverArt,
+    file: &Path,
+) -> Result<(), ToolFailure> {
+    let mut command = strict_command();
+    read_from(&mut command, container, original);
+    command
+        .args(["-map", &format!("0:{}", cover.index)])
+        .args(["-c", "copy", "-frames:v", "1", "-f", "rawvideo"])
+        .arg(file);
+    run_without_errors(exec, Tool::Ffmpeg, command, &mut |_| {})
+}
+
+pub struct Request<'a> {
+    pub container: Container,
+    /// Files of the video's cover art, in the same order. Only an MKV needs them.
+    pub cover_art: &'a [&'a Path],
+    pub format: VideoFormat,
+    /// In bytes.
+    pub largest_size: u64,
+    pub original: &'a Path,
+    pub result: &'a Path,
+    pub result_container: ResultContainer,
+    pub video: &'a Video,
+}
+
 #[derive(Debug)]
 pub enum Encoding {
     Finished,
@@ -87,45 +168,47 @@ pub enum Encoding {
     TooLarge,
 }
 
-/// Encodes the picture and copies the audio, stopping if the result passes its largest size.
-pub fn encode(
-    exec: &impl Exec,
-    format: VideoFormat,
-    container: Container,
-    original: &Path,
-    video: &Video,
-    result: &Path,
-    largest_size: u64,
-) -> Result<Encoding, ToolFailure> {
-    let mut command = command();
-    command
-        .args(["-y", "-progress", "pipe:1"])
-        // Otherwise damage is let through without an error if it's only a wrong checksum in H.265,
-        // or a frame that the decoder calls corrupt.
-        .args(["-err_detect", "crccheck", "-xerror"]);
+/// Encodes the picture and copies everything else but hidden data, stopping if the result passes its
+/// largest size.
+pub fn encode(exec: &impl Exec, request: &Request) -> Result<Encoding, ToolFailure> {
+    let Request {
+        container,
+        cover_art,
+        format,
+        largest_size,
+        original,
+        result,
+        result_container,
+        video,
+    } = *request;
+    let mut command = strict_command();
+    command.args(["-progress", "pipe:1"]);
     read_from(&mut command, container, original);
-    command.args(["-map", "0:V:0", "-map", "0:a?", "-c:a", "copy"]);
+    command.args([
+        "-map", "0:V:0", "-map", "0:a?", "-map", "0:s?", "-c", "copy",
+    ]);
     encode_picture(&mut command, format);
-    command.args(["-map_metadata", "0"]);
+    command
+        // Changes nothing, but otherwise `ffmpeg` marks a track of each kind as the one to play.
+        .args(["-disposition:v:0", "+0"])
+        .args(["-map_metadata", "0"]);
     if let Some(created) = video.tags.get(CREATION_TIME) {
         // A file can have the date twice, which `ffmpeg` joins into one that it can't read.
         let created = created.split(';').next().unwrap_or_default();
         command.args(["-metadata", &format!("{CREATION_TIME}={created}")]);
     }
     // The names of tracks are only written if they're given as titles.
-    for (number, track) in video.audio_tracks.iter().enumerate() {
-        if let Some(name) = &track.name {
-            command.args([&format!("-metadata:s:a:{number}"), &format!("title={name}")]);
-        }
+    let pictures = video.video_tracks.iter().map(|track| &track.name);
+    let sounds = video.audio_tracks.iter().map(|track| &track.name);
+    let subtitles = video.subtitle_tracks.iter().map(|track| &track.name);
+    add_names(&mut command, "v", pictures);
+    add_names(&mut command, "a", sounds);
+    add_names(&mut command, "s", subtitles);
+    match result_container {
+        ResultContainer::Mkv => add_mkv_flags(&mut command, video, cover_art),
+        ResultContainer::Mp4 => add_mp4_flags(&mut command, video, format),
     }
-    let picture_name = video
-        .video_tracks
-        .first()
-        .and_then(|track| track.name.as_ref());
-    if let Some(name) = picture_name {
-        command.args(["-metadata:s:v:0", &format!("title={name}")]);
-    }
-    command.args(["-f", "mp4"]).arg(result);
+    command.arg(result);
 
     let mut lines = Lines::default();
     let mut is_too_large = false;
@@ -176,6 +259,67 @@ pub fn encode_sample(
     Ok(sample_sizes(&String::from_utf8_lossy(&report)))
 }
 
+fn add_names<'a>(
+    command: &mut Command,
+    kind: &str,
+    names: impl Iterator<Item = &'a Option<String>>,
+) {
+    for (position, name) in names.enumerate() {
+        if let Some(name) = name {
+            command.args([
+                format!("-metadata:s:{kind}:{position}"),
+                format!("title={name}"),
+            ]);
+        }
+    }
+}
+
+fn add_mkv_flags(command: &mut Command, video: &Video, cover_art: &[&Path]) {
+    for index in &video.attachments {
+        command.args(["-map", &format!("0:{index}")]);
+    }
+    // Copied like any other track, cover art would become an ordinary video.
+    for (position, (cover, file)) in video.cover_art.iter().zip(cover_art).enumerate() {
+        let position = video.attachments.len() + position;
+        let (media_type, extension) = match cover.codec.as_deref().unwrap_or_default() {
+            "mjpeg" => ("image/jpeg".to_owned(), "jpg"),
+            codec => (format!("image/{codec}"), codec),
+        };
+        let media_type = cover.media_type.as_ref().unwrap_or(&media_type);
+        let default_name = format!("cover.{extension}");
+        let file_name = cover.file_name.as_ref().unwrap_or(&default_name);
+        let detail = format!("-metadata:s:t:{position}");
+        command
+            .arg("-attach")
+            .arg(file)
+            .args([&detail, &format!("mimetype={media_type}")])
+            .args([&detail, &format!("filename={file_name}")]);
+        if let Some(name) = &cover.name {
+            command.args([&detail, &format!("title={name}")]);
+        }
+    }
+    command.args(["-default_mode", "passthrough", "-f", "matroska"]);
+}
+
+fn add_mp4_flags(command: &mut Command, video: &Video, format: VideoFormat) {
+    for cover in &video.cover_art {
+        command.args(["-map", &format!("0:{}", cover.index)]);
+    }
+    if format == VideoFormat::H265 {
+        // Apple's software opens H.265 in an MP4 only with this tag.
+        command.args(["-tag:v:0", "hvc1"]);
+    }
+    command.args(["-f", "mp4"]);
+}
+
+/// Refuses damage, which is otherwise let through without an error if it's only a wrong checksum in
+/// H.265, or a frame that the decoder calls corrupt.
+fn strict_command() -> Command {
+    let mut command = command();
+    command.args(["-y", "-err_detect", "crccheck", "-xerror"]);
+    command
+}
+
 fn command() -> Command {
     let mut command = Command::new(Tool::Ffmpeg.command());
     command
@@ -191,13 +335,15 @@ fn read_from(command: &mut Command, container: Container, original: &Path) {
         .arg(original);
 }
 
+/// Encodes the first track of a result, which may have cover art too.
 fn encode_picture(command: &mut Command, format: VideoFormat) {
     command
-        .args(["-c:v", format.encoder()])
+        .args(["-c:v:0", format.encoder()])
         .args(format.flags())
-        .args(["-pix_fmt", "yuv420p10le"])
+        .args(["-pix_fmt:v:0", "yuv420p10le"])
         // Keeps the time of every frame, for a variable frame rate.
-        .args(["-fps_mode", "passthrough", "-enc_time_base", "demux"]);
+        .args(["-fps_mode:v:0", "passthrough"])
+        .args(["-enc_time_base:v:0", "demux"]);
 }
 
 /// Reads a line of `ffmpeg`'s progress, which gives the size as `total_size=1234`.
@@ -272,5 +418,48 @@ impl Packet {
                 shown
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Recorded, because the only encoder of high-efficiency AAC is Apple's.
+    #[test]
+    fn aac_that_becomes_high_efficiency_partway_is_noticed() {
+        let changes = |container, report: &str| {
+            let lengths: Vec<_> = report
+                .lines()
+                .filter_map(|line| frame_length(line.as_bytes()))
+                .collect();
+            length_changes(&lengths, container)
+        };
+
+        assert!(!changes(
+            Container::Mp4,
+            "#sample_rate 0: 48000\n\
+             0,          0,          0,      896,     3584, 0x7cc5e918\n\
+             0,        896,        896,     1024,     4096, 0xb265d8fd\n\
+             0,       1920,       1920,     1024,     4096, 0xbb9627ba\n\
+             0,      80768,      80768,      832,     3328, 0x06fc873c\n"
+        ));
+        assert!(changes(
+            Container::MpegTs,
+            "#sample_rate 0: 48000\n\
+             0,          0,          0,     1024,     4096, 0x36cbf8f9\n\
+             0,      48128,      48128,     1024,     4096, 0x42be36aa\n\
+             0,      49152,      49152,     2048,     8192, 0xb285e7a9\n\
+             0,      51072,      51072,     2048,     8192, 0xd31d99fb\n"
+        ));
+        // Only the first frame is high-efficiency, which no trim would lengthen.
+        for container in [Container::Mp4, Container::MpegTs] {
+            assert!(changes(
+                container,
+                "0,          0,          0,     2048,     8192, 0xb285e7a9\n\
+                 0,       2048,       2048,     1024,     4096, 0x36cbf8f9\n\
+                 0,       3072,       3072,     1024,     4096, 0x42be36aa\n"
+            ));
+        }
     }
 }

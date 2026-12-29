@@ -25,12 +25,20 @@ pub enum Outcome {
         original_size: u64,
         result: PathBuf,
         result_size: u64,
+        side_effects: SideEffects,
     },
     Dropped {
         original_size: u64,
     },
     Failed(Failure),
     Skipped(SkipReason),
+}
+
+/// How a kept result differs from its original.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SideEffects {
+    pub became_mkv: bool,
+    pub lost_hidden_data: bool,
 }
 
 #[derive(Debug, Error)]
@@ -104,7 +112,13 @@ fn encode_and_check(
     };
     let checked = candidate.check(facts)?;
 
-    keep_original(&checked, &original, destination, encoded.size)
+    keep_original(
+        &checked,
+        &original,
+        destination,
+        encoded.size,
+        SideEffects::default(),
+    )
 }
 
 /// Puts a result in place beside or apart from its original, which stays.
@@ -113,12 +127,14 @@ fn keep_original(
     original: &ScannedFile,
     destination: PathBuf,
     result_size: u64,
+    side_effects: SideEffects,
 ) -> Result<Outcome, Failure> {
     replace::put_in_place(checked, &original.path, &destination).map_err(Failure::NotPutInPlace)?;
     Ok(Outcome::Converted {
         original_size: original.stamp.size,
         result: destination,
         result_size,
+        side_effects,
     })
 }
 

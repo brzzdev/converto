@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use super::{Candidate, Checked, Efficiency, FailedCheck};
-use crate::scan::{AudioTrack, FrameTimes, Video, VideoTrack};
+use crate::scan::{AudioTrack, FrameTimes, Span, Timeline, Video, VideoTrack};
 
 /// How far apart the last frames may be shown. They matched exactly in both formats, at constant and
 /// variable frame rates.
@@ -9,9 +9,14 @@ const LAST_FRAME_TOLERANCE: Duration = Duration::from_millis(1);
 /// How many of the original's longest gap between frames the last frame's length may be off by.
 /// `ffmpeg` guesses that length, and was off by up to one such gap.
 const LONGEST_GAPS_TOLERANCE: u32 = 2;
-/// How many samples the length of audio may be off by. Copied tracks matched exactly, apart from the
-/// 1,024 that an encoder adds before the sound, which some files count and others don't.
+/// How far from when its original does the picture may start.
+const PICTURE_START_TOLERANCE: Duration = Duration::from_millis(50);
+/// How many samples from when its original does copied sound may start or end. It matched exactly,
+/// apart from the 1,024 that an encoder adds before the sound, which some files count and others
+/// don't.
 const AUDIO_TOLERANCE: f64 = 4096.0;
+/// How far from when its original does a copied track of subtitles may start or end.
+const SUBTITLE_TOLERANCE: Duration = Duration::from_millis(50);
 
 /// How far over the limit a prediction must be to rule out a video. Predictions for moving pictures
 /// ran up to 15% high.
@@ -40,9 +45,9 @@ pub struct VideoFacts {
     pub attributes_copied: Result<(), String>,
     /// The codec that the result was meant to have.
     pub codec: &'static str,
-    pub original: (Video, FrameTimes),
+    pub original: (Video, Timeline),
     pub original_is_unchanged: bool,
-    pub result: Result<(Video, FrameTimes), String>,
+    pub result: Result<(Video, Timeline), String>,
 }
 
 impl Candidate {
@@ -50,20 +55,15 @@ impl Candidate {
         if !facts.original_is_unchanged {
             return Err(FailedCheck::OriginalChanged);
         }
-        let (original, original_times) = facts.original;
-        let (result, result_times) = facts.result.map_err(FailedCheck::Unreadable)?;
-        let (original_track, result_track) = check_tracks(&original, &result, facts.codec)?;
-        check_picture(original_track, result_track)?;
-        check_audio(&original.audio_tracks, &result.audio_tracks)?;
-        let last_frames_match = original_times
-            .first_to_last
-            .abs_diff(result_times.first_to_last)
-            <= LAST_FRAME_TOLERANCE;
-        let last_lengths_match = original_times
-            .last_length
-            .abs_diff(result_times.last_length)
-            <= original_times.longest_gap * LONGEST_GAPS_TOLERANCE;
-        if !last_frames_match || !last_lengths_match {
+        let (original, original_timeline) = facts.original;
+        let (result, result_timeline) = facts.result.map_err(FailedCheck::Unreadable)?;
+        check_tracks(&original, &result, facts.codec)?;
+        let original_times = Times::of(&original, &original_timeline);
+        let result_times = Times::of(&result, &result_timeline);
+        if !original_times
+            .zip(result_times)
+            .is_some_and(|(original, result)| original.are_kept_by(&result))
+        {
             return Err(FailedCheck::Duration);
         }
         facts
@@ -75,39 +75,127 @@ impl Candidate {
     }
 }
 
-fn check_tracks<'a>(
-    original: &'a Video,
-    result: &'a Video,
-    codec: &str,
-) -> Result<(&'a VideoTrack, &'a VideoTrack), FailedCheck> {
+fn check_tracks(original: &Video, result: &Video, codec: &str) -> Result<(), FailedCheck> {
     match (&original.video_tracks[..], &result.video_tracks[..]) {
-        ([original], [result]) if result.codec.as_deref() == Some(codec) => Ok((original, result)),
-        _ => Err(FailedCheck::Tracks),
+        ([original], [result]) if result.codec.as_deref() == Some(codec) => {
+            check_picture(original, result)?;
+        }
+        _ => return Err(FailedCheck::Tracks),
     }
-}
 
-fn check_audio(original: &[AudioTrack], result: &[AudioTrack]) -> Result<(), FailedCheck> {
-    let is_same = |(original, result): (&AudioTrack, &AudioTrack)| {
-        original.codec == result.codec
-            && original.channels == result.channels
-            && original.sample_rate == result.sample_rate
-    };
-    if original.len() != result.len() || !original.iter().zip(result).all(is_same) {
+    let has_same_audio = original
+        .audio_tracks
+        .iter()
+        .map(audio_format)
+        .eq(result.audio_tracks.iter().map(audio_format));
+    let mut tracks = original.audio_tracks.iter().zip(&result.audio_tracks);
+    let has_same_layouts = tracks.all(|(original, result)| {
+        original.layout == result.layout
+            || original.layout.is_none()
+            || (result.layout.is_none() && original.has_usual_layout())
+    });
+    if !has_same_audio || !has_same_layouts {
         return Err(FailedCheck::Audio);
     }
-    if !original.iter().zip(result).all(lasts_as_long) {
-        return Err(FailedCheck::Duration);
+
+    let subtitles = original.subtitle_tracks.iter().map(|track| &track.codec);
+    if !subtitles.eq(result.subtitle_tracks.iter().map(|track| &track.codec)) {
+        return Err(FailedCheck::Subtitles);
+    }
+
+    let covers = original.cover_art.iter().map(|cover| &cover.codec);
+    if !covers.eq(result.cover_art.iter().map(|cover| &cover.codec))
+        || original.attachments.len() != result.attachments.len()
+    {
+        return Err(FailedCheck::CoverArt);
+    }
+    if original.chapters != result.chapters {
+        return Err(FailedCheck::Chapters);
     }
     Ok(())
 }
 
-fn lasts_as_long((original, result): (&AudioTrack, &AudioTrack)) -> bool {
-    let samples_apart = || {
-        let samples_a_second: f64 = original.sample_rate.as_ref()?.parse().ok()?;
-        let apart = original.duration?.abs_diff(result.duration?);
-        Some(apart.as_secs_f64() * samples_a_second)
-    };
-    samples_apart().is_some_and(|apart| apart <= AUDIO_TOLERANCE)
+fn audio_format(track: &AudioTrack) -> (Option<&str>, Option<u32>, Option<&str>) {
+    (
+        track.codec.as_deref(),
+        track.channels,
+        track.sample_rate.as_deref(),
+    )
+}
+
+/// When each track is played, counted from the start of the first one, because a recording's clock
+/// needn't start at zero but its result's does.
+struct Times {
+    copied: Vec<CopiedTimes>,
+    frames: FrameTimes,
+}
+
+struct CopiedTimes {
+    /// Nothing for a track without any packets.
+    span: Option<Span>,
+    tolerance: Duration,
+}
+
+impl Times {
+    fn of(video: &Video, timeline: &Timeline) -> Option<Self> {
+        let start = timeline.start(video);
+        let copied = |index, tolerance| CopiedTimes {
+            span: timeline.spans.get(&index).map(|span| Span {
+                end: span.end - start,
+                last: span.last - start,
+                start: span.start - start,
+            }),
+            tolerance,
+        };
+        let mut all_copied = Vec::new();
+        for track in &video.audio_tracks {
+            let samples_a_second: f64 = track.sample_rate.as_ref()?.parse().ok()?;
+            let tolerance = Duration::try_from_secs_f64(AUDIO_TOLERANCE / samples_a_second).ok()?;
+            all_copied.push(copied(track.index, tolerance));
+        }
+        for track in &video.subtitle_tracks {
+            all_copied.push(copied(track.index, SUBTITLE_TOLERANCE));
+        }
+        Some(Self {
+            copied: all_copied,
+            frames: FrameTimes {
+                first: timeline.frame_times.first - start,
+                ..timeline.frame_times
+            },
+        })
+    }
+
+    fn are_kept_by(&self, result: &Self) -> bool {
+        let (original, result_frames) = (self.frames, result.frames);
+        let guess_tolerance = original.longest_gap * LONGEST_GAPS_TOLERANCE;
+        // An AVI says when a frame is decoded, which can be a frame or two before it's shown.
+        let first_tolerance = guess_tolerance.max(PICTURE_START_TOLERANCE);
+
+        original.first_to_last.abs_diff(result_frames.first_to_last) <= LAST_FRAME_TOLERANCE
+            && original.last_length.abs_diff(result_frames.last_length) <= guess_tolerance
+            && between(original.first, result_frames.first) <= first_tolerance
+            && self
+                .copied
+                .iter()
+                .zip(&result.copied)
+                .all(|(original, result)| original.is_kept_by(result))
+    }
+}
+
+impl CopiedTimes {
+    fn is_kept_by(&self, result: &Self) -> bool {
+        let (Some(original), Some(result)) = (self.span, result.span) else {
+            return self.span.is_none() && result.span.is_none();
+        };
+        let is_close = |original, result| between(original, result) <= self.tolerance;
+        // Containers can divide sound into other packets, or not say how long the last one lasts.
+        is_close(original.start, result.start)
+            && (is_close(original.end, result.end) || is_close(original.last, result.last))
+    }
+}
+
+fn between(first: i64, last: i64) -> Duration {
+    Duration::from_micros(first.abs_diff(last))
 }
 
 fn check_picture(original: &VideoTrack, result: &VideoTrack) -> Result<(), FailedCheck> {
@@ -131,25 +219,34 @@ mod tests {
     use std::path::Path;
 
     use super::*;
-    use crate::scan::Dimensions;
+    use crate::scan::{CoverArt, Dimensions, SubtitleTrack};
 
-    const TIMES: FrameTimes = FrameTimes {
-        first_to_last: Duration::from_millis(59_960),
-        last_length: Duration::from_millis(40),
-        longest_gap: Duration::from_millis(40),
-    };
+    const MINUTE: i64 = 60_000_000;
 
-    fn video(codec: &str) -> Video {
-        let duration = Some(Duration::from_mins(1));
-        let audio_track = AudioTrack {
+    fn video(codec: &str) -> (Video, Timeline) {
+        let audio_track = |index| AudioTrack {
             channels: Some(2),
             codec: Some("aac".to_owned()),
-            duration,
+            index,
+            layout: Some("stereo".to_owned()),
             sample_rate: Some("48000".to_owned()),
             ..AudioTrack::default()
         };
-        Video {
-            audio_tracks: vec![audio_track.clone(), audio_track],
+        let video = Video {
+            attachments: vec![4],
+            audio_tracks: vec![audio_track(1), audio_track(2)],
+            chapters: 2,
+            cover_art: vec![CoverArt {
+                codec: Some("png".to_owned()),
+                index: 5,
+                ..CoverArt::default()
+            }],
+            subtitle_tracks: vec![SubtitleTrack {
+                codec: Some("subrip".to_owned()),
+                index: 3,
+                ..SubtitleTrack::default()
+            }],
+            track_count: 6,
             video_tracks: vec![VideoTrack {
                 codec: Some(codec.to_owned()),
                 dimensions: Some(Dimensions {
@@ -160,7 +257,24 @@ mod tests {
                 ..VideoTrack::default()
             }],
             ..Video::default()
-        }
+        };
+        let span = Span {
+            end: MINUTE,
+            last: MINUTE,
+            start: 0,
+        };
+        let timeline = Timeline {
+            frame_times: FrameTimes {
+                first: 0,
+                first_to_last: Duration::from_millis(59_960),
+                last_length: Duration::from_millis(40),
+                longest_gap: Duration::from_millis(40),
+            },
+            spans: (0..4).map(|index| (index, span)).collect(),
+            track_count: 6,
+            ..Timeline::default()
+        };
+        (video, timeline)
     }
 
     fn check(facts: VideoFacts) -> bool {
@@ -173,9 +287,76 @@ mod tests {
         VideoFacts {
             attributes_copied: Ok(()),
             codec: "hevc",
-            original: (video("h264"), TIMES),
+            original: video("h264"),
             original_is_unchanged: true,
-            result: Ok((video("hevc"), TIMES)),
+            result: Ok(video("hevc")),
+        }
+    }
+
+    #[test]
+    fn any_doubt_fails_a_video() {
+        let changed = |change: &dyn Fn(&mut Video, &mut Timeline)| {
+            let (mut result, mut timeline) = video("hevc");
+            change(&mut result, &mut timeline);
+            VideoFacts {
+                result: Ok((result, timeline)),
+                ..sound()
+            }
+        };
+        let moved = |index: usize, change: &dyn Fn(&mut Span)| {
+            changed(&|_, timeline| change(timeline.spans.get_mut(&index).unwrap()))
+        };
+        assert!(check(sound()));
+        assert!(check(changed(&|_, timeline| {
+            timeline.frame_times.last_length = Duration::from_millis(80);
+        })));
+
+        for doubtful in [
+            VideoFacts {
+                attributes_copied: Err("the disk is full".to_owned()),
+                ..sound()
+            },
+            VideoFacts {
+                original_is_unchanged: false,
+                ..sound()
+            },
+            VideoFacts {
+                result: Err("moov atom not found".to_owned()),
+                ..sound()
+            },
+            changed(&|result, _| result.video_tracks[0].codec = Some("h264".to_owned())),
+            changed(&|_, timeline| {
+                timeline.frame_times.first_to_last -= Duration::from_millis(40);
+            }),
+            changed(&|_, timeline| {
+                timeline.frame_times.last_length = Duration::from_millis(140);
+            }),
+            moved(1, &|sound| {
+                sound.end -= 100_000;
+                sound.last -= 100_000;
+            }),
+            moved(2, &|sound| sound.start += 100_000),
+            changed(&|_, timeline| timeline.frame_times.first += 100_000),
+            changed(&|_, timeline| {
+                timeline.spans.remove(&2);
+            }),
+            changed(&|result, _| result.attachments.clear()),
+            changed(&|result, _| result.audio_tracks.truncate(1)),
+            changed(&|result, _| result.audio_tracks[0].channels = Some(1)),
+            changed(&|result, _| result.audio_tracks[0].layout = Some("mono".to_owned())),
+            changed(&|result, _| result.chapters = 1),
+            changed(&|result, _| result.cover_art.clear()),
+            changed(&|result, _| result.subtitle_tracks.clear()),
+            changed(&|result, _| result.video_tracks.clear()),
+            changed(&|result, _| result.video_tracks[0].rotation = None),
+            changed(&|result, _| {
+                result.video_tracks[0].dimensions = Some(Dimensions {
+                    height: 1920,
+                    width: 1080,
+                });
+            }),
+        ] {
+            assert!(!check(doubtful.clone()), "{doubtful:?}");
         }
     }
 
@@ -193,54 +374,5 @@ mod tests {
         assert!(are_too_large(1036, Efficiency::Ordinary));
         assert!(!are_too_large(575, Efficiency::Efficient));
         assert!(are_too_large(576, Efficiency::Efficient));
-    }
-
-    #[test]
-    fn any_doubt_fails_a_video() {
-        let changed = |change: &dyn Fn(&mut Video, &mut FrameTimes)| {
-            let (mut result, mut times) = (video("hevc"), TIMES);
-            change(&mut result, &mut times);
-            VideoFacts {
-                result: Ok((result, times)),
-                ..sound()
-            }
-        };
-        let seconds = |seconds| Some(Duration::from_secs_f64(seconds));
-        assert!(check(sound()));
-        assert!(check(changed(&|_, times| {
-            times.last_length = Duration::from_millis(80);
-        })));
-
-        for doubtful in [
-            VideoFacts {
-                attributes_copied: Err("the disk is full".to_owned()),
-                ..sound()
-            },
-            VideoFacts {
-                original_is_unchanged: false,
-                ..sound()
-            },
-            VideoFacts {
-                result: Err("moov atom not found".to_owned()),
-                ..sound()
-            },
-            changed(&|result, _| *result = video("h264")),
-            changed(&|_, times| times.first_to_last -= Duration::from_millis(40)),
-            changed(&|_, times| times.last_length = Duration::from_millis(200)),
-            changed(&|result, _| result.audio_tracks[1].duration = seconds(59.8)),
-            changed(&|result, _| result.audio_tracks[1].duration = None),
-            changed(&|result, _| result.audio_tracks.truncate(1)),
-            changed(&|result, _| result.audio_tracks[0].channels = Some(1)),
-            changed(&|result, _| result.video_tracks.clear()),
-            changed(&|result, _| result.video_tracks[0].rotation = None),
-            changed(&|result, _| {
-                result.video_tracks[0].dimensions = Some(Dimensions {
-                    height: 1920,
-                    width: 1080,
-                });
-            }),
-        ] {
-            assert!(!check(doubtful.clone()), "{doubtful:?}");
-        }
     }
 }

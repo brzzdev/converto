@@ -8,13 +8,14 @@ pub const SOUND: [u8; 4] = *b"soun";
 /// What the first box can be in a MOV file from before there were brands.
 const UNBRANDED_BOXES: [&[u8]; 6] = [b"free", b"mdat", b"moov", b"pnot", b"skip", b"wide"];
 
-/// The brands of MP4 and MOV video. Photos, music, raw photos, and 3GP have others.
+/// The brands of MP4 and MOV video. Photos, music, and raw photos have others.
 const VIDEO_BRANDS: [&[u8]; 21] = [
     b"CAEP", b"M4V ", b"M4VH", b"M4VP", b"MSNV", b"XAVC", b"av01", b"avc1", b"caqv", b"dash",
     b"dby1", b"f4v ", b"hev1", b"hvc1", b"mmp4", b"mp41", b"mp42", b"mp71", b"niko", b"pana",
     b"qt  ",
 ];
-const ISO_VIDEO_BRANDS: &[u8] = b"iso";
+/// What the brands of MP4 and 3GP start with when they have a version number.
+const VERSIONED_VIDEO_BRANDS: [&[u8]; 2] = [b"3g", b"iso"];
 
 /// One of the boxes that an MP4 file is made of, which can hold others.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -33,7 +34,12 @@ pub fn is_video(signature: &[u8]) -> bool {
     if kind != b"ftyp" {
         return UNBRANDED_BOXES.contains(&kind);
     }
-    brand.is_some_and(|brand| brand.starts_with(ISO_VIDEO_BRANDS) || VIDEO_BRANDS.contains(&brand))
+    brand.is_some_and(|brand| {
+        VIDEO_BRANDS.contains(&brand)
+            || VERSIONED_VIDEO_BRANDS
+                .iter()
+                .any(|start| brand.starts_with(start))
+    })
 }
 
 /// Whether the last of the picture and sound is missing.
@@ -129,6 +135,18 @@ pub fn handler(file: &mut (impl Read + Seek), track: Mp4Box) -> io::Result<Optio
     Ok(read_contents(file, handler)?
         .get(8..12)
         .and_then(|kind| kind.try_into().ok()))
+}
+
+/// Finds the number that other tracks refer to a track by.
+pub fn track_id(file: &mut (impl Read + Seek), track: Mp4Box) -> io::Result<Option<[u8; 4]>> {
+    let Some(header) = at_path(file, track, &[b"tkhd"])?.pop() else {
+        return Ok(None);
+    };
+    let contents = read_contents(file, header)?;
+    let start = if contents.first() == Some(&1) { 20 } else { 12 };
+    Ok(contents
+        .get(start..start + 4)
+        .and_then(|id| id.try_into().ok()))
 }
 
 /// How many ticks of a track's own clock are in a second.

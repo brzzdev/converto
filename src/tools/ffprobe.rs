@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::Command;
-use std::time::Duration;
+use std::str::FromStr;
 
 use serde::Deserialize;
 
@@ -9,30 +9,58 @@ use super::ffmpeg::CREATION_TIME;
 use super::{Lines, Tool, ToolFailure, run, run_without_errors};
 use crate::exec::Exec;
 use crate::scan::{
-    AudioTrack, Container, Dimensions, FrameKind, FrameTimes, Frames, Rotation, Storage, Video,
-    VideoTrack,
+    AudioTrack, Container, CoverArt, Dimensions, FrameKind, FrameTimes, Frames, Rotation, Span,
+    Storage, SubtitleTrack, Timeline, Video, VideoTrack,
 };
 
+/// The type of the hidden track that an MP4 keeps its chapters' titles in.
+const CHAPTER_TITLES: &str = "text";
+/// The types of tracks that no player shows, such as motion, places, and timecodes in an MP4. The
+/// numbers are the interactive services of a broadcast.
+const HIDDEN_DATA_TAGS: [&str; 13] = [
+    "[11][0][0][0]",
+    "[13][0][0][0]",
+    "[5][0][0][0]",
+    "camm",
+    "dbgi",
+    "djmd",
+    "fdsc",
+    "gpmd",
+    "mebx",
+    "mett",
+    "rtmd",
+    "rtp ",
+    "tmcd",
+];
+/// The same, where the codec tells and not the type.
+const HIDDEN_DATA_CODECS: [&str; 5] = ["dvd_nav_packet", "epg", "klv", "scte_35", "timed_id3"];
 const DISPLAY_MATRIX: &str = "Display Matrix";
 /// How a square pixel is written, or one whose shape isn't known.
 const ORDINARY_PIXEL_SHAPES: [&str; 2] = ["0:1", "1:1"];
-const WANTED: &str = "chapter=id\
+const WANTED: &str = "chapter=start_time\
     :format_tags\
-    :stream=channels,codec_name,codec_type,color_transfer,duration,field_order,\
-height,pix_fmt,sample_aspect_ratio,sample_rate,view_ids_available,width\
-    :stream_disposition=attached_pic\
+    :stream=channel_layout,channels,codec_name,codec_tag_string,codec_type,color_transfer,field_order,height,\
+index,pix_fmt,sample_aspect_ratio,sample_rate,view_ids_available,width\
+    :stream_disposition=attached_pic,timed_thumbnails\
     :stream_side_data=displaymatrix,side_data_type\
-    :stream_tags=creation_time,name,title";
+    :stream_tags=alpha_mode,creation_time,filename,mimetype,name,title";
 const FRAMES: &str = "frame=best_effort_timestamp_time,color_transfer,duration_time,height,interlaced_frame,pix_fmt,width\
     :frame_side_data=side_data_type";
-const FRAME_TIMES: &str = "packet=duration_time,flags,pts_time";
+const PACKETS: &str = "packet=dts_time,duration_time,flags,pts_time,stream_index\
+    :packet_side_data=skip_samples:format=nb_streams";
 const UNKNOWN: &str = "unknown";
 
 impl Container {
     /// The name that `ffmpeg` and `ffprobe` read it by.
     pub(super) const fn format(self) -> &'static str {
         match self {
+            Self::Asf => "asf",
+            Self::Avi => "avi",
+            Self::Flv => "flv",
+            Self::Matroska | Self::WebM => "matroska",
             Self::Mp4 => "mov",
+            Self::MpegPs => "mpeg",
+            Self::MpegTs => "mpegts",
         }
     }
 }
@@ -41,8 +69,10 @@ impl Container {
 /// it gives one for a sound video that uses a track for its chapters.
 pub fn read(exec: &impl Exec, container: Container, video: &Path) -> Result<Video, ToolFailure> {
     let mut command = command(container);
+    if container == Container::Mp4 {
+        command.args(["-export_xmp", "1"]);
+    }
     command
-        .args(["-export_xmp", "1"])
         .args(["-show_entries", WANTED, "-of", "json"])
         .arg(video);
 
@@ -67,33 +97,51 @@ pub fn read_frames(
     let mut command = command(container);
     // Otherwise it decodes on one thread.
     command.args(["-threads", "0"]);
+    // Unlike a lowercase one, this passes over cover art.
+    command.args(["-select_streams", "V:0"]);
     let mut kinds = BTreeSet::new();
     let mut times = Vec::new();
-    read_first_track(exec, command, FRAMES, video, |line| {
+    read_lines(exec, command, FRAMES, video, |line| {
         kinds.extend(frame_kind(line));
-        times.extend(time_and_length(line, "best_effort_timestamp_time"));
+        if line.starts_with("frame|") {
+            let shown = microseconds(line, "best_effort_timestamp_time");
+            times.push(shown.map(|shown| (shown, length(line))));
+        }
     })?;
+    let times: Option<Vec<_>> = times.into_iter().collect();
     Ok(Frames {
         kinds,
-        times: FrameTimes::new(times),
+        times: times.map(FrameTimes::new),
     })
 }
 
-/// Finds when the first video track's frames are shown, without decoding them. That's enough for a
-/// result, but some of an original's may be left out when it's decoded.
-pub fn read_frame_times(
+/// Finds when every packet of a video is played, without decoding any. That's enough for the frames
+/// of a result, but some of an original's may be left out when it's decoded.
+pub fn read_timeline(
     exec: &impl Exec,
     container: Container,
-    video: &Path,
-) -> Result<FrameTimes, ToolFailure> {
-    let mut times = Vec::new();
-    read_first_track(exec, command(container), FRAME_TIMES, video, |line| {
-        times.extend(packet_time(line));
+    file: &Path,
+    video: &Video,
+) -> Result<Timeline, ToolFailure> {
+    let picture = video.video_tracks.first().map(|track| track.index);
+    let mut frame_times = Vec::new();
+    let mut timeline = Timeline::default();
+    read_lines(exec, command(container), PACKETS, file, |line| {
+        if let Some(count) = number(line, "nb_streams") {
+            timeline.track_count = count;
+        }
+        if let Some(packet) = packet(line) {
+            if picture == Some(packet.track) && !packet.is_hidden {
+                frame_times.push((packet.start, packet.duration));
+            }
+            add_packet(&mut timeline, &packet);
+        }
     })?;
-    Ok(FrameTimes::new(times))
+    timeline.frame_times = FrameTimes::new(frame_times);
+    Ok(timeline)
 }
 
-fn read_first_track(
+fn read_lines(
     exec: &impl Exec,
     mut command: Command,
     wanted: &str,
@@ -101,9 +149,7 @@ fn read_first_track(
     mut read_line: impl FnMut(&str),
 ) -> Result<(), ToolFailure> {
     command
-        // Unlike a lowercase one, this passes over cover art.
-        .args(["-select_streams", "V:0", "-of", "compact"])
-        .args(["-show_entries", wanted])
+        .args(["-of", "compact", "-show_entries", wanted])
         .arg(video);
     let mut lines = Lines::default();
     run_without_errors(exec, Tool::Ffprobe, command, &mut |bytes| {
@@ -111,22 +157,70 @@ fn read_first_track(
     })
 }
 
-/// When a packet's frame is shown and how long for, unless an edit hides it.
-fn packet_time(line: &str) -> Option<(i64, i64)> {
-    const HIDDEN: char = 'D';
-    if field(line, "flags")?.contains(HIDDEN) {
-        return None;
-    }
-    time_and_length(line, "pts_time")
+/// A piece of a track, with its times in microseconds.
+struct Packet {
+    duration: i64,
+    /// How many samples to leave out from here on, which can go past this packet.
+    hidden_samples: u64,
+    is_hidden: bool,
+    start: i64,
+    track: usize,
 }
 
-fn time_and_length(line: &str, time: &str) -> Option<(i64, i64)> {
+fn packet(line: &str) -> Option<Packet> {
+    const HIDDEN: char = 'D';
+    let line = line.strip_prefix("packet|")?;
+    Some(Packet {
+        duration: length(line),
+        hidden_samples: line
+            .split('|')
+            .find_map(|field| field.split_once("skip_samples=")?.1.parse().ok())
+            .unwrap_or_default(),
+        is_hidden: field(line, "flags")?.contains(HIDDEN),
+        // Some containers give a packet's place in the file, but not when it's shown.
+        start: microseconds(line, "pts_time").or_else(|| microseconds(line, "dts_time"))?,
+        track: number(line, "stream_index")?,
+    })
+}
+
+/// How long a frame or packet lasts, which not every container says.
+fn length(line: &str) -> i64 {
+    microseconds(line, "duration_time").unwrap_or_default()
+}
+
+fn microseconds(line: &str, name: &str) -> Option<i64> {
     // Seconds always have six decimal places.
-    let microseconds = |name| field(line, name)?.replace('.', "").parse().ok();
-    Some((
-        microseconds(time)?,
-        microseconds("duration_time").unwrap_or_default(),
-    ))
+    field(line, name)?.replace('.', "").parse().ok()
+}
+
+fn add_packet(timeline: &mut Timeline, packet: &Packet) {
+    let span = timeline.spans.get_mut(&packet.track);
+    let hidden = timeline.hidden.entry(packet.track).or_default();
+    if span.is_none() {
+        hidden.samples_before_start += packet.hidden_samples;
+        // Otherwise, what's left out comes before the start of the video.
+        hidden.is_delayed |= packet.hidden_samples > 0 && packet.start > 0;
+    }
+    if packet.is_hidden {
+        if span.is_some() {
+            hidden.has_later_packets = true;
+        } else {
+            hidden.packets_before_start += 1;
+        }
+        return;
+    }
+    let start = packet.start;
+    let end = start.saturating_add(packet.duration);
+    let Some(span) = span else {
+        let last = start;
+        timeline
+            .spans
+            .insert(packet.track, Span { end, last, start });
+        return;
+    };
+    span.end = span.end.max(end);
+    span.last = span.last.max(start);
+    span.start = span.start.min(start);
 }
 
 fn frame_kind(line: &str) -> Option<FrameKind> {
@@ -138,8 +232,8 @@ fn frame_kind(line: &str) -> Option<FrameKind> {
     };
     Some(FrameKind {
         dimensions: Dimensions {
-            height: field(line, "height")?.parse().ok()?,
-            width: field(line, "width")?.parse().ok()?,
+            height: number(line, "height")?,
+            width: number(line, "width")?,
         },
         is_interlaced: field(line, "interlaced_frame") != Some("0"),
         storage: Storage {
@@ -151,6 +245,10 @@ fn frame_kind(line: &str) -> Option<FrameKind> {
                 .collect(),
         },
     })
+}
+
+fn number<T: FromStr>(line: &str, name: &str) -> Option<T> {
+    field(line, name)?.parse().ok()
 }
 
 fn field<'a>(line: &'a str, name: &str) -> Option<&'a str> {
@@ -167,11 +265,16 @@ fn command(container: Container) -> Command {
 #[derive(Deserialize)]
 struct Report {
     #[serde(default)]
-    chapters: Vec<serde::de::IgnoredAny>,
+    chapters: Vec<Chapter>,
     #[serde(default)]
     format: Format,
     #[serde(default)]
     streams: Vec<Stream>,
+}
+
+#[derive(Deserialize)]
+struct Chapter {
+    start_time: String,
 }
 
 #[derive(Default, Deserialize)]
@@ -182,15 +285,17 @@ struct Format {
 
 #[derive(Deserialize)]
 struct Stream {
+    channel_layout: Option<String>,
     channels: Option<u32>,
     codec_name: Option<String>,
+    codec_tag_string: Option<String>,
     codec_type: Option<String>,
     color_transfer: Option<String>,
     #[serde(default)]
     disposition: Disposition,
-    duration: Option<String>,
     field_order: Option<String>,
     height: Option<u32>,
+    index: usize,
     pix_fmt: Option<String>,
     sample_aspect_ratio: Option<String>,
     sample_rate: Option<String>,
@@ -207,13 +312,25 @@ struct Stream {
 struct Disposition {
     #[serde(default)]
     attached_pic: u32,
+    #[serde(default)]
+    timed_thumbnails: u32,
 }
 
 #[derive(Default, Deserialize)]
 struct StreamTags {
+    alpha_mode: Option<String>,
     creation_time: Option<String>,
+    filename: Option<String>,
+    mimetype: Option<String>,
     name: Option<String>,
     title: Option<String>,
+}
+
+impl StreamTags {
+    /// An MP4 keeps a track's name apart from its title.
+    fn track_name(self) -> Option<String> {
+        self.name.or(self.title)
+    }
 }
 
 #[derive(Deserialize)]
@@ -227,9 +344,15 @@ impl Report {
     fn into_video(self) -> Video {
         let mut video = Video {
             chapters: self.chapters.len(),
+            has_cut_chapters: self
+                .chapters
+                .iter()
+                .any(|chapter| chapter.start_time.starts_with('-')),
             tags: self.format.tags,
+            track_count: self.streams.len(),
             ..Video::default()
         };
+        let mut chapter_tracks: usize = 0;
         for stream in self.streams {
             // Some cameras give the date only to the tracks.
             if let Some(created) = &stream.tags.creation_time {
@@ -240,25 +363,73 @@ impl Report {
                     .or_insert(created);
             }
             match stream.codec_type.as_deref() {
-                Some("audio") => video.audio_tracks.push(stream.into_audio_track()),
-                Some("video") if stream.disposition.attached_pic == 0 => {
-                    video.video_tracks.push(stream.into_video_track());
+                Some("attachment") => video.attachments.push(stream.index),
+                // The number of channels stays unknown if `ffprobe` found no sound to go by.
+                Some("audio") if stream.channels.unwrap_or(0) > 0 => {
+                    video.audio_tracks.push(stream.into_audio_track());
                 }
-                _ => video.other_tracks += 1,
+                Some("data") | None if stream.is_hidden_data() => video.hidden_tracks += 1,
+                Some("data") if video.chapters > 0 && stream.has_tag(CHAPTER_TITLES) => {
+                    chapter_tracks += 1;
+                }
+                Some("subtitle") => video.subtitle_tracks.push(stream.into_subtitle_track()),
+                Some("video") if stream.is_cover_art() => {
+                    video.cover_art.push(stream.into_cover_art());
+                }
+                Some("video") => video.video_tracks.push(stream.into_video_track()),
+                _ => video.unidentified_tracks += 1,
             }
         }
+        // `ffprobe` only gives the chapters of one of them.
+        video.unidentified_tracks += chapter_tracks.saturating_sub(1);
         video
     }
 }
 
 impl Stream {
+    fn has_tag(&self, tag: &str) -> bool {
+        self.codec_tag_string.as_deref() == Some(tag)
+    }
+
+    /// Whether it's data that `ffprobe` knows. It calls sound and subtitles data too if it can't
+    /// tell what they are.
+    fn is_hidden_data(&self) -> bool {
+        let has_codec = |codec: &&str| self.codec_name.as_deref() == Some(*codec);
+        HIDDEN_DATA_TAGS.iter().any(|tag| self.has_tag(tag))
+            || HIDDEN_DATA_CODECS.iter().any(has_codec)
+    }
+
+    /// Pictures for a video's chapters are marked as cover art too.
+    const fn is_cover_art(&self) -> bool {
+        self.disposition.attached_pic != 0 && self.disposition.timed_thumbnails == 0
+    }
+
     fn into_audio_track(self) -> AudioTrack {
         AudioTrack {
             channels: self.channels,
             codec: self.codec_name,
-            duration: duration(self.duration.as_deref()),
-            name: self.tags.name.or(self.tags.title),
+            index: self.index,
+            layout: self.channel_layout.filter(|layout| layout != UNKNOWN),
+            name: self.tags.track_name(),
             sample_rate: self.sample_rate,
+        }
+    }
+
+    fn into_cover_art(self) -> CoverArt {
+        CoverArt {
+            codec: self.codec_name,
+            file_name: self.tags.filename,
+            index: self.index,
+            media_type: self.tags.mimetype,
+            name: self.tags.title,
+        }
+    }
+
+    fn into_subtitle_track(self) -> SubtitleTrack {
+        SubtitleTrack {
+            codec: self.codec_name,
+            index: self.index,
+            name: self.tags.track_name(),
         }
     }
 
@@ -274,8 +445,14 @@ impl Stream {
                 .zip(self.width)
                 .map(|(height, width)| Dimensions { height, width }),
             field_order: self.field_order,
-            has_layers: self.view_ids_available.contains(','),
-            name: self.tags.name.or(self.tags.title),
+            has_layers: self.view_ids_available.contains(',')
+                || self
+                    .tags
+                    .alpha_mode
+                    .as_ref()
+                    .is_some_and(|mode| mode != "0"),
+            index: self.index,
+            name: self.tags.track_name(),
             pixel_shape: self
                 .sample_aspect_ratio
                 .filter(|shape| !ORDINARY_PIXEL_SHAPES.contains(&shape.as_str())),
@@ -289,10 +466,6 @@ impl Stream {
             },
         }
     }
-}
-
-fn duration(seconds: Option<&str>) -> Option<Duration> {
-    Duration::try_from_secs_f64(seconds?.parse().ok()?).ok()
 }
 
 /// Reads a matrix printed as three numbered rows of three.

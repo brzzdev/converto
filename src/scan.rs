@@ -9,6 +9,7 @@ use std::time::SystemTime;
 use thiserror::Error;
 
 mod closed;
+mod container;
 mod exif;
 mod extra;
 mod gif;
@@ -28,10 +29,13 @@ mod webp;
 use closed::ClosedFolders;
 pub use exif::reset_orientation;
 pub use video::{
-    AudioTrack, Edits, FrameKind, FrameTimes, Frames, Rotation, Storage, Video, VideoTrack,
+    AudioTrack, CoverArt, Edits, FrameKind, FrameTimes, Frames, Hidden, Rotation, Span, Storage,
+    SubtitleTrack, Timeline, Video, VideoTrack,
 };
 pub use walk::{RESULTS_SUFFIX, ScannedFolder, UnreadableFile, UnreadableFolder};
 
+/// Those of sound in a container that can also hold video.
+const AUDIO_EXTENSIONS: [&str; 6] = ["m4a", "m4b", "m4r", "mka", "weba", "wma"];
 const IMAGE_EXTENSIONS: [&str; 16] = [
     "apng", "avif", "bmp", "gif", "heic", "heif", "hif", "jfif", "jpe", "jpeg", "jpg", "jxl",
     "png", "tif", "tiff", "webp",
@@ -115,8 +119,16 @@ impl Unread {
 /// A video container, known from the start of its file. The tracks in it aren't known yet.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Container {
-    /// MOV too, which has the same structure.
+    /// WMV.
+    Asf,
+    Avi,
+    Flv,
+    Matroska,
+    /// MOV and 3GP too, which have the same structure.
     Mp4,
+    MpegPs,
+    MpegTs,
+    WebM,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -287,19 +299,25 @@ impl Extension {
         let Some(extension) = path.extension() else {
             return Self::Missing;
         };
-        let is_among = |extensions: &[&str]| {
-            extensions
-                .iter()
-                .any(|common| extension.eq_ignore_ascii_case(OsStr::new(common)))
-        };
-        if is_among(&IMAGE_EXTENSIONS) {
+        if is_among(extension, &IMAGE_EXTENSIONS) {
             Self::Common(Kind::Image)
-        } else if is_among(&VIDEO_EXTENSIONS) {
+        } else if is_among(extension, &VIDEO_EXTENSIONS) {
             Self::Common(Kind::Video)
         } else {
             Self::Unfamiliar
         }
     }
+}
+
+fn has_audio_extension(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| is_among(extension, &AUDIO_EXTENSIONS))
+}
+
+fn is_among(extension: &OsStr, extensions: &[&str]) -> bool {
+    extensions
+        .iter()
+        .any(|common| extension.eq_ignore_ascii_case(OsStr::new(common)))
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -487,12 +505,14 @@ pub fn webp_metadata(path: &Path) -> io::Result<Vec<(MetadataKind, Vec<u8>)>> {
 pub fn read_video_edits(path: &Path, container: Container) -> io::Result<Edits> {
     match container {
         Container::Mp4 => mp4::read_edits(&mut BufReader::new(File::open(path)?)),
+        _ => Ok(Edits::Ordinary),
     }
 }
 
 pub fn video_is_cut_short(path: &Path, container: Container) -> io::Result<bool> {
     match container {
         Container::Mp4 => mp4::is_cut_short(&mut BufReader::new(File::open(path)?)),
+        _ => Ok(false),
     }
 }
 
@@ -513,7 +533,7 @@ fn identify(path: &Path) -> io::Result<Contents> {
     let mut header = Vec::new();
     reader
         .by_ref()
-        .take(unsupported::HEADER_LENGTH)
+        .take(container::HEADER_LENGTH)
         .read_to_end(&mut header)?;
     reader.rewind()?;
 
@@ -529,10 +549,9 @@ fn identify(path: &Path) -> io::Result<Contents> {
         webp::read_header(&mut reader)?
     } else if unsupported::is_image(&header) {
         return Ok(Contents::UnsupportedImage);
-    } else if mp4::is_video(&header) {
-        return Ok(Contents::Video(Container::Mp4));
     } else {
-        return Ok(Contents::Unsupported);
+        let video = container::identify(&header).filter(|_| !has_audio_extension(path));
+        return Ok(video.map_or(Contents::Unsupported, Contents::Video));
     };
     Ok(image.map_or(Contents::Damaged, Contents::Image))
 }

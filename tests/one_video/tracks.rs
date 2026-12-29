@@ -1,0 +1,445 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Output;
+
+use super::files::{FLAT, Folder, text, tool};
+use super::{H264, change_last_edit, frame_times, hashes, insert, probe, report};
+
+const MPEG2: &str = "-c:v mpeg2video -q:v 1";
+const CLIP: &str = "-f lavfi -i testsrc2=duration=1:rate=10:size=128x96";
+const SOUND: &str = "-f lavfi -i sine=duration=1";
+
+/// Runs `ffmpeg` on arguments separated by spaces.
+fn generate(args: &str, path: &Path) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let args: Vec<_> = "-v error -y"
+        .split(' ')
+        .chain(args.split_whitespace())
+        .collect();
+    tool("ffmpeg", &args, path);
+}
+
+fn converto(target: &Path) -> Output {
+    let output = super::converto(target, "h265");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    output
+}
+
+/// What `ffprobe` finds in the tracks of a kind.
+fn probe_tracks(kind: &str, entries: &str, video: &Path) -> String {
+    let args = [
+        "-v",
+        "error",
+        "-of",
+        "default=nw=1",
+        "-select_streams",
+        kind,
+    ];
+    report(
+        "ffprobe",
+        &[&args[..], &["-show_entries", entries]].concat(),
+        video,
+    )
+}
+
+/// Moves an MP4's tags, cover art among them, ahead of its tracks, so that `ffprobe` lists it first.
+fn move_tags_first(video: &Path) {
+    let mut bytes = fs::read(video).unwrap();
+    let start = |bytes: &[u8], kind: &[u8; 4]| {
+        let name = bytes.windows(4).position(|name| name == kind);
+        name.unwrap() - 4
+    };
+    let movie = start(&bytes, b"moov");
+    let tracks = movie + start(&bytes[movie..], b"trak");
+    let tags = movie + start(&bytes[movie..], b"udta");
+    assert!(tracks < tags);
+    let size = u32::from_be_bytes(*bytes[tags..].first_chunk().unwrap()) as usize;
+    bytes[tracks..tags + size].rotate_right(size);
+    fs::write(video, bytes).unwrap();
+}
+
+fn subtitles(folder: &Folder) -> PathBuf {
+    let path = folder.path("subtitles.srt");
+    let lines =
+        "1\n00:00:00,200 --> 00:00:00,500\nHello\n\n2\n00:00:00,700 --> 00:00:00,900\nBye\n";
+    fs::write(&path, lines).unwrap();
+    path
+}
+
+fn chapters(folder: &Folder) -> PathBuf {
+    let path = folder.path("chapters.txt");
+    let chapter = |start, end, title| {
+        format!("[CHAPTER]\nTIMEBASE=1/1000\nSTART={start}\nEND={end}\ntitle={title}\n")
+    };
+    let both = [chapter(0, 500, "One"), chapter(500, 1000, "Two")].concat();
+    fs::write(&path, format!(";FFMETADATA1\n{both}")).unwrap();
+    path
+}
+
+#[test]
+fn every_container_becomes_an_mp4_unless_its_audio_needs_an_mkv() {
+    let folder = Folder::new();
+    let clips = [
+        ("3gp", H264, "-c:a aac", "clip.mp4"),
+        (
+            "avi",
+            "-c:v mpeg4 -q:v 1 -bf 2",
+            "-c:a libmp3lame",
+            "clip.avi.mkv",
+        ),
+        ("flv", H264, "-c:a aac", "clip.flv.mp4"),
+        (
+            "m2ts",
+            H264,
+            "-c:a ac3 -mpegts_m2ts_mode 1",
+            "clip.m2ts.mp4",
+        ),
+        ("mkv", H264, "-c:a aac", "clip.mkv.mkv"),
+        ("mov", H264, "-c:a pcm_s16be", "clip.mov.mp4"),
+        ("mpg", MPEG2, "-c:a mp2", "clip.mpg.mkv"),
+        ("ts", MPEG2, "-c:a eac3", "clip.ts.mp4"),
+        ("vob", MPEG2, "-c:a ac3", "clip.vob.mp4"),
+        (
+            "webm",
+            "-c:v libvpx -crf 4 -b:v 10M",
+            "-c:a libopus",
+            "clip.webm.mp4",
+        ),
+        ("wmv", "-c:v wmv2 -q:v 1", "-c:a wmav2", "clip.wmv.mkv"),
+    ];
+    for (extension, picture, sound, _) in clips {
+        generate(
+            &format!("{CLIP} {SOUND} {picture} {sound}"),
+            &folder.path(&format!("Clips/clip.{extension}")),
+        );
+    }
+
+    let output = converto(&folder.path("Clips"));
+
+    let summary = text(&output.stdout);
+    assert!(
+        summary.contains("11 converted, 0 left as they were, 0 failed, 0 skipped"),
+        "{summary}"
+    );
+    assert!(
+        summary.contains("3 videos became MKV, which QuickTime can't open."),
+        "{summary}"
+    );
+    for (extension, _, _, name) in clips {
+        let original = folder.path(&format!("Clips/clip.{extension}"));
+        let result = folder.path(&format!("Clips (converted)/{name}"));
+        let container = probe("format=format_name", &result);
+        assert_eq!(
+            container.contains("matroska"),
+            name.ends_with("mkv"),
+            "{name}: {container}"
+        );
+        // FLV stores AAC packets as MP4 does.
+        assert_eq!(hashes("a", &result), hashes("a", &original), "{name}");
+        assert_eq!(frame_times(&result).len(), 10, "{name}");
+    }
+}
+
+#[test]
+fn an_mkv_keeps_every_track_chapter_cover_and_attachment() {
+    let folder = Folder::new();
+    let [subtitles, chapters] = [subtitles(&folder), chapters(&folder)];
+    let cover = folder.png(FLAT, "cover.png");
+    let small_cover = folder.jpeg("2", "small.jpg");
+    let font = folder.path("font.ttf");
+    fs::write(&font, "not much of a font").unwrap();
+    let [subtitles, chapters, cover, small_cover, font] =
+        [&subtitles, &chapters, &cover, &small_cover, &font].map(|path| path.to_str().unwrap());
+    let original = folder.path("film.mkv");
+    // No audio track is marked as the one to play first, and one subtitle track is forced.
+    generate(
+        &format!(
+            "{CLIP} {SOUND} -f lavfi -i sine=440:duration=1 -i {subtitles} -i {chapters} \
+             -map 0 -map 1 -map 2 -map 3 -map 3 -map_metadata 4 {H264} \
+             -c:a:0 flac -c:a:1 alac -c:s:0 subrip -c:s:1 ass \
+             -metadata:s:a:0 language=eng -metadata:s:a:1 language=fra -metadata:s:a:1 title=Commentary \
+             -metadata:s:s:0 language=deu -metadata:s:s:1 title=Signs \
+             -disposition:a:0 0 -disposition:a:1 comment \
+             -disposition:s:0 0 -disposition:s:1 forced -default_mode passthrough \
+             -attach {cover} -metadata:s:t:0 mimetype=image/png -metadata:s:t:0 filename=cover.png \
+             -metadata:s:t:0 title=Front \
+             -attach {small_cover} -metadata:s:t:1 mimetype=image/jpeg \
+             -metadata:s:t:1 filename=small_cover.jpg \
+             -attach {font} -metadata:s:t:2 mimetype=application/x-truetype-font \
+             -metadata:s:t:2 filename=font.ttf"
+        ),
+        &original,
+    );
+
+    converto(&original);
+
+    let result = folder.path("film (converted).mkv");
+    for kind in ["a", "s", "t"] {
+        let details = "stream=codec_name,codec_type\
+             :stream_disposition=attached_pic,comment,default,forced\
+             :stream_tags=filename,language,mimetype,title:chapter=start_time,end_time:chapter_tags=title";
+        assert_eq!(
+            probe_tracks(kind, details, &result),
+            probe_tracks(kind, details, &original)
+        );
+    }
+    let covers = "stream=codec_name\
+        :stream_disposition=attached_pic:stream_tags=filename,mimetype,title";
+    assert_eq!(
+        probe_tracks("v", covers, &result),
+        "codec_name=hevc\nDISPOSITION:attached_pic=0\n\
+         codec_name=png\nDISPOSITION:attached_pic=1\nTAG:filename=cover.png\nTAG:mimetype=image/png\nTAG:title=Front\n\
+         codec_name=mjpeg\nDISPOSITION:attached_pic=1\nTAG:filename=small_cover.jpg\nTAG:mimetype=image/jpeg\n"
+    );
+    for tracks in ["a", "s", "v:1", "v:2"] {
+        assert_eq!(
+            hashes(tracks, &result),
+            hashes(tracks, &original),
+            "{tracks}"
+        );
+    }
+}
+
+#[test]
+fn a_mov_keeps_its_subtitles_chapters_and_cover_art_in_either_container() {
+    let folder = Folder::new();
+    let [subtitles, chapters] = [subtitles(&folder), chapters(&folder)];
+    let cover = folder.png(FLAT, "cover.png");
+    let [subtitles, chapters, cover] =
+        [&subtitles, &chapters, &cover].map(|path| path.to_str().unwrap());
+    let details = "chapter=start_time,end_time:chapter_tags=title";
+
+    let original = folder.path("with-subtitles.mp4");
+    generate(
+        &format!(
+            "{CLIP} {SOUND} -i {subtitles} -i {cover} -i {chapters} -map 0 -map 1 -map 2 -map 3 \
+             -map_metadata 4 {H264} -c:a aac -c:s mov_text -metadata:s:s:0 language=fra \
+             -metadata location=+51.5007-000.1246/ \
+             -c:v:1 copy -disposition:v:1 attached_pic"
+        ),
+        &original,
+    );
+    let output = converto(&original);
+    assert!(!text(&output.stdout).contains("hidden data"), "{output:?}");
+    let result = folder.path("with-subtitles (converted).mp4");
+    assert_eq!(probe(details, &result), probe(details, &original));
+    let subtitle = "stream=codec_name:stream_tags=language";
+    assert_eq!(
+        probe_tracks("s", subtitle, &result),
+        "codec_name=mov_text\nTAG:language=fra\n"
+    );
+    for tracks in ["a", "s", "v:1"] {
+        assert_eq!(
+            hashes(tracks, &result),
+            hashes(tracks, &original),
+            "{tracks}"
+        );
+    }
+
+    // A MOV's chapters share a handler with its subtitles, whose label says who they're for.
+    let original = folder.path("for-the-deaf.mov");
+    generate(
+        &format!(
+            "{CLIP} {SOUND} -i {subtitles} -i {chapters} -map 2 -map 1 -map 0 -map_metadata 3 \
+             {H264} -c:a aac -c:s mov_text"
+        ),
+        &original,
+    );
+    let label = b"\0\0\0\x3Eudta\0\0\0\x36tagcpublic.accessibility.describes-music-and-sound";
+    insert(&original, &["moov", "trak"], label);
+    converto(&original);
+    let bytes = fs::read(folder.path("for-the-deaf (converted).mp4")).unwrap();
+    let has = |track: &[u8], part: &[u8]| track.windows(part.len()).any(|found| found == part);
+    let starts = bytes.windows(4).enumerate();
+    let starts = starts.filter(|(_, name)| name == b"trak");
+    let labelled: Vec<_> = starts
+        .map(|(start, _)| {
+            let size = u32::from_be_bytes(*bytes[start - 4..].first_chunk().unwrap());
+            &bytes[start..start - 4 + size as usize]
+        })
+        .filter(|track| has(track, &label[16..]))
+        .collect();
+    assert_eq!(labelled.len(), 1);
+    assert!(has(labelled[0], b"sbtl"));
+
+    let original = folder.path("with-mp3.mp4");
+    generate(
+        &format!(
+            "{CLIP} {SOUND} -i {cover} -i {chapters} -map 0 -map 1 -map 2 -map_metadata 3 {H264} \
+             -c:a libmp3lame -c:v:1 copy -disposition:v:1 attached_pic"
+        ),
+        &original,
+    );
+    move_tags_first(&original);
+    converto(&original);
+    let result = folder.path("with-mp3 (converted).mkv");
+    assert_eq!(probe(details, &result), probe(details, &original));
+    assert_eq!(frame_times(&result).len(), 10);
+    for (tracks, original_tracks) in [("a", "a"), ("v:1", "v:0")] {
+        assert_eq!(
+            hashes(tracks, &result),
+            hashes(original_tracks, &original),
+            "{tracks}"
+        );
+    }
+    let is_cover = "stream_disposition=attached_pic";
+    assert_eq!(
+        probe_tracks("v:1", is_cover, &result),
+        "DISPOSITION:attached_pic=1\n"
+    );
+}
+
+#[test]
+fn a_video_that_loses_hidden_data_says_so() {
+    let folder = Folder::new();
+    let original = folder.path("Clips/clip.mov");
+    generate(&format!("{CLIP} -timecode 01:00:00:00 {H264}"), &original);
+    // A phone's motion data, as far as `ffmpeg` can tell.
+    let mut bytes = fs::read(&original).unwrap();
+    while let Some(start) = bytes.windows(4).position(|name| name == b"tmcd") {
+        bytes[start..start + 4].copy_from_slice(b"mebx");
+    }
+    fs::write(&original, bytes).unwrap();
+    generate(
+        &format!("{CLIP} -timecode 01:00:00:00 {H264}"),
+        &folder.path("Clips/timecode.mov"),
+    );
+
+    let one = converto(&original);
+    let both = converto(&folder.path("Clips"));
+
+    assert!(
+        text(&one.stdout).contains("It lost a hidden data track, such as motion data."),
+        "{one:?}"
+    );
+    assert!(
+        text(&both.stdout).contains("1 video lost a hidden data track, such as motion data."),
+        "{both:?}"
+    );
+}
+
+#[test]
+fn a_track_that_a_result_cannot_hold_rules_a_video_out() {
+    let folder = Folder::new();
+    let subtitles = subtitles(&folder);
+    let subtitles = subtitles.to_str().unwrap();
+    let cover = folder.png(FLAT, "cover.png");
+    let clip = |args: &str, name: &str| generate(args, &folder.path(&format!("Clips/{name}")));
+
+    clip(&format!("{CLIP} {SOUND} {H264} -c:a pcm_s8"), "8-bit.mov");
+    // Only an MP4 can hold the subtitles, and only an MKV the audio.
+    clip(
+        &format!("{CLIP} {SOUND} -i {subtitles} {H264} -c:a libmp3lame -c:s mov_text"),
+        "both.mp4",
+    );
+    clip(
+        &format!(
+            "{SOUND} -i {} -map 0 -map 1 -c:a aac -c:v copy -disposition:v attached_pic",
+            cover.display()
+        ),
+        "song.mp4",
+    );
+    clip(&format!("{SOUND} -c:a aac -brand isom -f mp4"), "music.m4a");
+    // Players would guess that the third speaker of a copy is a subwoofer.
+    clip(
+        &format!("{CLIP} {SOUND} {H264} -c:a pcm_s32le -af aformat=channel_layouts=3.0"),
+        "centre-speaker.mov",
+    );
+    // `ffprobe` can't tell that this is sound.
+    clip(&format!("{CLIP} {SOUND} {H264} -c:a flac"), "flac.ts");
+    let parts = [1, 2].map(|channels| {
+        let part = folder.path(&format!("{channels}.ts"));
+        generate(
+            &format!("{CLIP} {SOUND} {H264} -c:a aac -ac {channels}"),
+            &part,
+        );
+        format!("file {}\n", part.display())
+    });
+    let list = folder.path("parts.txt");
+    fs::write(&list, parts.concat()).unwrap();
+    clip(
+        &format!("-f concat -safe 0 -i {} -c copy", list.display()),
+        "mono-then-stereo.ts",
+    );
+    // Sound that starts after `ffprobe` has stopped looking for tracks, and that the header leaves out.
+    clip(
+        "-f lavfi -i testsrc2=duration=10:rate=5:size=64x64 -itsoffset 9 -f lavfi -i sine=duration=1 \
+         -map 0 -map 1 -c:v flv1 -c:a libmp3lame",
+        "late.flv",
+    );
+    let late = folder.path("Clips/late.flv");
+    let mut bytes = fs::read(&late).unwrap();
+    assert_eq!(bytes[4], 0b101);
+    bytes[4] = 0b001;
+    fs::write(&late, bytes).unwrap();
+
+    let output = converto(&folder.path("Clips"));
+
+    let summary = text(&output.stdout);
+    for reason in [
+        "1 because its audio is in a format that converto can't copy",
+        "1 because its audio changes its format partway",
+        "1 because its audio is for an unusual set of speakers",
+        "1 because its subtitles are in a format that converto can't copy",
+        "1 because it has no video track",
+        "2 because it has a track that ffmpeg can't identify",
+    ] {
+        assert!(summary.contains(reason), "{reason}: {summary}");
+    }
+    assert_eq!(summary.matches(" because ").count(), 6, "{summary}");
+    assert!(!folder.path("Clips (converted)").exists());
+}
+
+#[test]
+fn a_video_is_skipped_if_an_edit_cuts_into_a_track_that_a_copy_would_change() {
+    let folder = Folder::new();
+    let [subtitles, chapters] = [subtitles(&folder), chapters(&folder)];
+    let [subtitles, chapters] = [&subtitles, &chapters].map(|path| path.to_str().unwrap());
+    let clip = |args: &str, name: &str| generate(args, &folder.path(&format!("Clips/{name}")));
+
+    // An MKV would play the half a second of sound that this hides.
+    let whole = folder.path("whole.mp4");
+    generate(&format!("{CLIP} {SOUND} {H264} -c:a libmp3lame"), &whole);
+    clip(
+        &format!("-ss 0.5 -i {} -c copy", whole.display()),
+        "trimmed.mp4",
+    );
+    // Shorter than a packet, and than the silence that some encoders add.
+    let whole = folder.path("whole.mov");
+    generate(
+        &format!("{CLIP} {SOUND} -map 0 -map 1 -map 1 {H264} -c:a:0 pcm_s16le -c:a:1 libmp3lame"),
+        &whole,
+    );
+    clip(
+        &format!("-ss 0.001 -i {} -map 0 -c copy", whole.display()),
+        "barely-trimmed.mov",
+    );
+    // Edits that start partway through the first subtitle, the first chapter, and late sound.
+    let whole = folder.path("subtitled.mp4");
+    generate(
+        &format!("{CLIP} {SOUND} -i {subtitles} {H264} -c:a aac -c:s mov_text"),
+        &whole,
+    );
+    clip(
+        &format!("-ss 0.3 -i {} -map 0 -c copy", whole.display()),
+        "trimmed-subtitle.mp4",
+    );
+    clip(
+        &format!("{CLIP} {SOUND} -i {chapters} {H264} -c:a aac"),
+        "trimmed-chapter.mp4",
+    );
+    let instant = 100_i32.to_be_bytes();
+    change_last_edit(&folder.path("Clips/trimmed-chapter.mp4"), 2, 8, &instant);
+    clip(
+        &format!("{CLIP} -itsoffset 0.2 {SOUND} {H264} -c:a pcm_s16le"),
+        "late-and-trimmed.mov",
+    );
+    let short = 3_000_i32.to_be_bytes();
+    change_last_edit(&folder.path("Clips/late-and-trimmed.mov"), 1, 8, &short);
+
+    let output = converto(&folder.path("Clips"));
+
+    let summary = text(&output.stdout);
+    let reason = "5 because an edit cuts into its sound, subtitles, or chapters";
+    assert!(summary.contains(reason), "{summary}");
+}
