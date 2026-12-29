@@ -8,7 +8,7 @@ use crate::cli::{Choices, Cloud};
 use crate::convert::{Failure, Outcome, Stage};
 use crate::exec::Exec;
 use crate::plan::{Conversion, Destination, SkipReason, Taken, VideoConversion};
-use crate::scan::{Contents, ScannedFile};
+use crate::scan::{Contents, Kind, ScannedFile};
 use crate::space::Space;
 use crate::tools::download::download;
 
@@ -105,9 +105,9 @@ impl<'a, E: Exec> Arrivals<'a, E> {
 
     fn plan(&self, path: PathBuf) -> Result<Planned, Outcome> {
         let file = ScannedFile::read_again(path).map_err(failed)?;
-        let left_out = match file.contents {
-            Contents::Video(_) => SkipReason::VideosLeftOut,
-            _ => SkipReason::ImagesLeftOut,
+        let kind = match file.contents {
+            Contents::Video(_) => Kind::Video,
+            _ => Kind::Image,
         };
         let files = [file];
         let planner = Planner::new(self.tools, &files, 1);
@@ -124,7 +124,10 @@ impl<'a, E: Exec> Arrivals<'a, E> {
             return Ok(Planned::Video(conversion));
         }
         // One whose extension was for the other kind isn't in the plan if its own is left out.
-        let reason = plan.skipped.pop().map_or(left_out, |(_, reason)| reason);
+        let reason = plan
+            .skipped
+            .pop()
+            .map_or(SkipReason::left_out(kind), |(_, reason)| reason);
         Err(Outcome::Skipped(reason))
     }
 }

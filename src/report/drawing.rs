@@ -165,11 +165,16 @@ impl Drawing {
 
     pub fn follow(&mut self, event: &Event) {
         let now = self.clock.elapsed();
-        if let &Event::Planned { images, videos } = event {
+        if let Event::Planned {
+            downloads,
+            images,
+            videos,
+        } = event
+        {
             let painter = Painter::start(Arc::clone(&self.canvas));
             // Leaves out any time spent on questions.
             self.clock = Clock::start();
-            self.started = Some((painter, Progress::new(images, videos)));
+            self.started = Some((painter, Progress::new(*images, *videos, downloads)));
         }
         let Some((_, progress)) = &mut self.started else {
             return;
@@ -430,7 +435,7 @@ mod tests {
             bytes: 800 * MB,
             files: 12,
         };
-        let mut progress = Progress::new(images, videos);
+        let mut progress = Progress::new(images, videos, &[]);
         for (name, size) in [
             ("large.png", 50 * MB),
             ("cut-short.png", 0),

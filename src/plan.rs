@@ -319,6 +319,16 @@ impl SkipReason {
     }
 }
 
+impl SkipReason {
+    #[must_use]
+    pub const fn left_out(kind: Kind) -> Self {
+        match kind {
+            Kind::Image => Self::ImagesLeftOut,
+            Kind::Video => Self::VideosLeftOut,
+        }
+    }
+}
+
 impl From<Unread> for SkipReason {
     fn from(unread: Unread) -> Self {
         match unread {
@@ -596,7 +606,14 @@ fn convertible_image(
         Contents::AnimatedHeic => Err(SkipReason::Animated),
         Contents::Damaged => Err(SkipReason::Damaged),
         Contents::Image(image) => Ok(image),
-        Contents::Unread(unread) => return Err(unread.into()),
+        Contents::Unread(unread) => {
+            return Err(match file.extension {
+                Extension::Common(kind) if file.is_only_in_cloud() && !choices.include(kind) => {
+                    SkipReason::left_out(kind)
+                }
+                _ => unread.into(),
+            });
+        }
         Contents::Unsupported | Contents::UnsupportedImage | Contents::Video(_) => {
             return Err(SkipReason::Unsupported);
         }

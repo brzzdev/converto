@@ -122,6 +122,8 @@ impl FinishedRun {
                 format!("{name} failed: {displaced}.")
             }
             Outcome::Failed(failure) => {
+                let failure = failure.to_string();
+                let failure = failure.trim_end_matches('.');
                 format!("{name} failed, and was left as it was: {failure}.")
             }
             Outcome::Skipped(reason) => format!("{name} was skipped, because {reason}."),

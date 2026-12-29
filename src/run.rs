@@ -53,6 +53,8 @@ pub enum Event {
     Interrupted(Interruption),
     /// Sent once a run is ready to convert, which it isn't if there's nothing to.
     Planned {
+        /// The kinds with files that are only in the cloud, whose turns come after the others.
+        downloads: Vec<Kind>,
         images: Tally,
         videos: Tally,
     },
@@ -212,7 +214,11 @@ pub fn run(
     let taken = mem::take(&mut plan.taken);
     let skipped = mem::take(&mut plan.skipped);
     let (images, videos) = turns(plan);
+    let batches = [(Kind::Image, &images), (Kind::Video, &videos)];
+    let batches = batches.into_iter();
+    let to_download = batches.filter(|(_, turns)| turns.iter().any(Turn::is_download));
     let planned = Event::Planned {
+        downloads: to_download.map(|(kind, _)| kind).collect(),
         images: batch(Kind::Image, &images, &unreadable_files),
         videos: batch(Kind::Video, &videos, &unreadable_files),
     };
@@ -278,7 +284,7 @@ fn convert_all<E: Exec, T: Trash>(
             let path = path.clone();
             send(Event::Progressed { path, stage });
         };
-        let is_here = matches!(turn, Turn::Convert(_));
+        let is_here = !turn.is_download();
         let outcome = unless_interrupted(exec, location, || {
             let planned = match turn {
                 Turn::Convert(planned) => *planned,
@@ -331,6 +337,10 @@ enum Turn {
 }
 
 impl Turn {
+    const fn is_download(&self) -> bool {
+        matches!(self, Self::Download(_))
+    }
+
     fn original(&self) -> &ScannedFile {
         match self {
             Self::Convert(planned) => planned.original(),
