@@ -29,7 +29,8 @@ impl Source {
     ) -> Result<Self, Failure> {
         let original = &conversion.original.path;
         let (copy, metadata) = match (conversion.format, conversion.image) {
-            (ImageFormat::Webp, Image::JpegXl { .. }) => {
+            // `cjxl` reads JPEG XL itself, but before 0.12 it can turn a rotated picture twice.
+            (_, Image::JpegXl { .. }) => {
                 let png = work_folder.create_unfinished()?;
                 jxl::decode_to_png(exec, original, png.path())?;
                 (Some(png), Vec::new())
@@ -62,10 +63,7 @@ impl Source {
                 });
                 (Some(png), metadata)
             }
-            (
-                ImageFormat::Jxl | ImageFormat::JxlLossless,
-                Image::JpegXl { .. } | Image::Png { .. },
-            ) => (None, Vec::new()),
+            (ImageFormat::Jxl | ImageFormat::JxlLossless, Image::Png { .. }) => (None, Vec::new()),
         };
 
         let metadata = metadata
