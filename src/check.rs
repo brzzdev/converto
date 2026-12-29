@@ -6,7 +6,7 @@ use crate::scan::{Animation, Dimensions, Image};
 
 mod video;
 
-pub use video::{PIXEL_FORMAT, SampleSizes, VideoFacts};
+pub use video::{PIXEL_FORMAT, SUBTITLE_TOLERANCE, SampleSizes, VideoFacts};
 
 /// How well an original's format compresses, which sets its required saving.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

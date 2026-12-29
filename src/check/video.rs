@@ -19,7 +19,7 @@ const PICTURE_START_TOLERANCE: Duration = Duration::from_millis(50);
 /// don't.
 const AUDIO_TOLERANCE: f64 = 4096.0;
 /// How far from when its original does a copied track of subtitles may start or end.
-const SUBTITLE_TOLERANCE: Duration = Duration::from_millis(50);
+pub const SUBTITLE_TOLERANCE: Duration = Duration::from_millis(50);
 
 /// How far over the limit a prediction must be to rule out a video. Predictions for moving pictures
 /// ran up to 15% high.
@@ -154,6 +154,8 @@ struct Times {
 }
 
 struct CopiedTimes {
+    /// Whether it has subtitles without a length, which might show for no time at all.
+    lacks_length: bool,
     /// Nothing for a track without any packets.
     span: Option<Span>,
     tolerance: Duration,
@@ -162,7 +164,8 @@ struct CopiedTimes {
 impl Times {
     fn of(video: &Video, timeline: &Timeline) -> Option<Self> {
         let start = timeline.start(video);
-        let copied = |index, tolerance| CopiedTimes {
+        let copied = |index, tolerance, lacks_length| CopiedTimes {
+            lacks_length,
             span: timeline.spans.get(&index).map(|span| Span {
                 end: span.end - start,
                 last: span.last - start,
@@ -174,10 +177,11 @@ impl Times {
         for track in &video.audio_tracks {
             let samples_a_second: f64 = track.sample_rate.as_ref()?.parse().ok()?;
             let tolerance = Duration::try_from_secs_f64(AUDIO_TOLERANCE / samples_a_second).ok()?;
-            all_copied.push(copied(track.index, tolerance));
+            all_copied.push(copied(track.index, tolerance, false));
         }
         for track in &video.subtitle_tracks {
-            all_copied.push(copied(track.index, SUBTITLE_TOLERANCE));
+            let lacks_length = timeline.without_length.contains(&track.index);
+            all_copied.push(copied(track.index, SUBTITLE_TOLERANCE, lacks_length));
         }
         Some(Self {
             copied: all_copied,
@@ -207,6 +211,9 @@ impl Times {
 
 impl CopiedTimes {
     fn is_kept_by(&self, result: &Self) -> bool {
+        if result.lacks_length && !self.lacks_length {
+            return false;
+        }
         let (Some(original), Some(result)) = (self.span, result.span) else {
             return self.span.is_none() && result.span.is_none();
         };
@@ -409,6 +416,9 @@ mod tests {
             changed(&|_, timeline| timeline.frame_times.first += 100_000),
             changed(&|_, timeline| {
                 timeline.spans.remove(&2);
+            }),
+            changed(&|_, timeline| {
+                timeline.without_length.insert(3);
             }),
             changed(&|result, _| result.attachments.clear()),
             changed(&|result, _| result.audio_tracks.truncate(1)),

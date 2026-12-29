@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::Output;
 
 use super::files::{FLAT, Folder, text, tool};
-use super::{H264, change_last_edit, frame_times, hashes, insert, probe, report};
+use super::{H264, assert_skipped, change_last_edit, frame_times, hashes, insert, probe, report};
 
 const MPEG2: &str = "-c:v mpeg2video -q:v 1";
 const CLIP: &str = "-f lavfi -i testsrc2=duration=1:rate=10:size=128x96";
@@ -284,6 +284,150 @@ fn a_mov_keeps_its_subtitles_chapters_and_cover_art_in_either_container() {
         probe_tracks("v:1", is_cover, &result),
         "DISPOSITION:attached_pic=1\n"
     );
+}
+
+/// Generates an MP4 in fragments, as streaming services store them.
+fn streamed(folder: &Folder, brand: &str, name: &str) -> PathBuf {
+    let path = folder.path(name);
+    generate(
+        &format!(
+            "{CLIP} {SOUND} {H264} -g 5 -c:a aac -metadata:s:a:0 language=fra \
+             -movflags empty_moov+default_base_moof+frag_keyframe+global_sidx -brand {brand}"
+        ),
+        &path,
+    );
+    path
+}
+
+/// Finds where each box of a kind says so.
+fn starts(bytes: &[u8], kind: &[u8]) -> Vec<usize> {
+    let names = bytes.windows(4).enumerate();
+    names
+        .filter_map(|(start, name)| (name == kind).then_some(start))
+        .collect()
+}
+
+#[test]
+fn a_streamed_mp4_keeps_its_tracks_whatever_its_brand() {
+    let folder = Folder::new();
+    for brand in ["cmfc", "msdh", "piff"] {
+        let original = streamed(&folder, brand, &format!("{brand}.mp4"));
+
+        converto(&original);
+
+        let result = folder.path(&format!("{brand} (converted).mp4"));
+        assert_eq!(frame_times(&result), frame_times(&original));
+        assert_eq!(hashes("a", &result), hashes("a", &original));
+        let language = "stream_tags=language";
+        assert_eq!(
+            probe_tracks("a", language, &result),
+            "TAG:language=fra\n",
+            "{brand}"
+        );
+    }
+}
+
+#[test]
+fn a_streamed_mp4_that_would_lose_something_is_skipped_with_the_reason() {
+    let folder = Folder::new();
+    let changed = |name: &str, change: &dyn Fn(&mut Vec<u8>)| {
+        let path = streamed(&folder, "cmfc", &format!("Clips/{name}"));
+        let mut bytes = fs::read(&path).unwrap();
+        change(&mut bytes);
+        fs::write(path, bytes).unwrap();
+    };
+    // `ffmpeg` stops there, and says nothing about the rest.
+    changed("bad-fragment.mp4", &|bytes| {
+        let fragment = starts(bytes, b"moof")[1];
+        bytes[fragment - 4..fragment].copy_from_slice(&4_u32.to_be_bytes());
+    });
+    changed("cut-short.mp4", &|bytes| {
+        let picture = starts(bytes, b"mdat")[1];
+        bytes.truncate(picture + 100);
+    });
+    changed("cut-between-fragments.mp4", &|bytes| {
+        let fragment = starts(bytes, b"moof")[1];
+        bytes.truncate(fragment - 4);
+    });
+    changed("hidden-fragment.mp4", &|bytes| {
+        let picture = starts(bytes, b"mdat")[0];
+        let end = starts(bytes, b"mfra")[0];
+        let length = u32::try_from(end - picture).unwrap();
+        bytes[picture - 4..picture].copy_from_slice(&length.to_be_bytes());
+    });
+    changed("missing-picture.mp4", &|bytes| {
+        let picture = starts(bytes, b"mdat")[1];
+        bytes.truncate(picture - 4);
+    });
+    changed("only-a-header.mp4", &|bytes| {
+        let fragment = starts(bytes, b"moof")[0];
+        bytes.truncate(fragment - 4);
+    });
+    changed("encrypted-sound.mp4", &|bytes| {
+        let format = starts(bytes, b"mp4a")[0];
+        bytes[format..format + 4].copy_from_slice(b"enca");
+    });
+
+    assert_skipped(&folder, &["1 encrypted", "6 damaged"]);
+}
+
+/// Older versions of `ffmpeg` can't write one.
+const STREAMED_TTML: &[u8] = include_bytes!("../files/streamed-ttml.mp4");
+
+#[test]
+fn streamed_subtitles_are_kept_unless_ffmpeg_cannot_tell_how_long_they_last() {
+    let folder = Folder::new();
+    let text = folder.path("text.mp4");
+    generate(
+        &format!(
+            "{CLIP} -i {} {H264} -g 5 -c:s mov_text \
+             -movflags empty_moov+default_base_moof+frag_keyframe",
+            subtitles(&folder).display()
+        ),
+        &text,
+    );
+    let ttml = folder.path("ttml.mp4");
+    fs::write(&ttml, STREAMED_TTML).unwrap();
+
+    for original in [text, ttml] {
+        let output = converto(&original);
+
+        let name = original.file_stem().unwrap().to_str().unwrap();
+        let result = folder.path(&format!("{name} (converted).mp4"));
+        let lengths = probe_tracks("s", "packet=duration_time", &original);
+        if lengths.starts_with("duration_time=N/A") {
+            let reason = "the installed ffmpeg can't tell how long its subtitles last";
+            assert!(super::text(&output.stdout).contains(reason), "{output:?}");
+            assert!(!result.exists());
+            continue;
+        }
+        assert_eq!(frame_times(&result), frame_times(&original));
+        assert_eq!(hashes("s", &result), hashes("s", &original));
+        // The hashes don't cover these.
+        let without_length = |lengths: &str| lengths.matches("N/A").count();
+        assert_eq!(
+            without_length(&probe_tracks("s", "packet=duration_time", &result)),
+            without_length(&lengths)
+        );
+    }
+}
+
+#[test]
+fn subtitles_that_would_count_from_the_wrong_time_are_skipped() {
+    let folder = Folder::new();
+    let mut bytes = STREAMED_TTML.to_vec();
+    // A piece of a longer stream, whose picture and subtitles both start 5 seconds in.
+    let clocks = [10_240, 1_000_000].into_iter().cycle();
+    for (name, ticks_a_second) in starts(&bytes, b"tfdt").into_iter().zip(clocks) {
+        let time = &mut bytes[name + 8..name + 16];
+        let ticks = u64::from_be_bytes(time.try_into().unwrap());
+        time.copy_from_slice(&(ticks + 5 * ticks_a_second).to_be_bytes());
+    }
+    fs::create_dir(folder.path("Clips")).unwrap();
+    fs::write(folder.path("Clips/late.mp4"), bytes).unwrap();
+
+    let reason = "1 with subtitles that count their times from before the video starts";
+    assert_skipped(&folder, &[reason]);
 }
 
 #[test]

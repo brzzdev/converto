@@ -1,9 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 use super::SkipReason;
+use crate::check::SUBTITLE_TOLERANCE;
 use crate::cli::VideoFormat;
 use crate::scan::{
-    AudioTrack, Colours, Container, DolbyVision, Edits, FrameKind, Hidden, MASTERING_DISPLAY,
+    AudioTrack, Colours, Container, Description, DolbyVision, FrameKind, Hidden, MASTERING_DISPLAY,
     STILL_HDR_DATA, Storage, SubtitleTrack, Timeline, Video, VideoTrack,
 };
 
@@ -21,6 +23,8 @@ const SDR_TRANSFERS: [&str; 9] = [
     "smpte170m",
     "smpte240m",
 ];
+/// Which part of the picture matters, for a screen of another shape.
+const ACTIVE_FORMAT: &str = "Active format description";
 const CLOSED_CAPTIONS: &str = "ATSC A53 Part 4 Closed Captions";
 /// Dolby Vision that also plays as HDR10 or as HLG.
 const DOLBY_VISION_PROFILE: u32 = 8;
@@ -57,7 +61,9 @@ const MP4_AUDIO: [&str; 10] = [
 ];
 const MP4_COVER_ART: [&str; 3] = ["bmp", "mjpeg", "png"];
 /// Leaves out DVD subtitles, which lose their colours and some of their pictures in an MP4.
-const MP4_SUBTITLES: [&str; 2] = ["mov_text", "ttml"];
+const MP4_SUBTITLES: [&str; 2] = ["mov_text", TTML];
+/// Subtitles that say inside their text when they're shown.
+const TTML: &str = "ttml";
 
 const MKV_AUDIO: [&str; 35] = [
     "aac",
@@ -152,6 +158,13 @@ pub fn accept(
     container: Container,
     format: VideoFormat,
 ) -> Result<ResultContainer, SkipReason> {
+    match video.description {
+        Description::Compressed => return Err(SkipReason::CompressedDescription),
+        Description::Damaged => return Err(SkipReason::Damaged),
+        Description::Edited => return Err(SkipReason::Edited),
+        Description::Encrypted => return Err(SkipReason::Encrypted),
+        Description::Ordinary => {}
+    }
     let track = match &video.video_tracks[..] {
         [] => return Err(SkipReason::NoVideoTrack),
         [track] => track,
@@ -177,11 +190,7 @@ pub fn accept(
     if video.audio_tracks.iter().any(loses_speakers) {
         return Err(SkipReason::UnusualSpeakers);
     }
-    match video.edits {
-        Edits::Ordinary => Ok(result),
-        Edits::Special => Err(SkipReason::Edited),
-        Edits::Unreadable => Err(SkipReason::CompressedDescription),
-    }
+    Ok(result)
 }
 
 /// Whether every track was found before a video was read to its end, and would play the same if
@@ -219,7 +228,35 @@ pub fn accept_timeline(
     {
         return Err(SkipReason::HiddenByEdit);
     }
+    let has_own_times = |track: &SubtitleTrack| track.codec.as_deref() == Some(TTML);
+    if video.subtitle_tracks.iter().any(has_own_times)
+        && Duration::from_micros(moved_by(video, timeline).unsigned_abs()) > SUBTITLE_TOLERANCE
+    {
+        return Err(SkipReason::SubtitleTimes);
+    }
+    // Some versions of `ffmpeg` can't read this from every MP4, such as one in fragments, and a copy
+    // would then show the subtitles for no time at all. An MKV can leave it out on purpose.
+    let has_no_length = |track: &SubtitleTrack| timeline.without_length.contains(&track.index);
+    if result == ResultContainer::Mp4 && video.subtitle_tracks.iter().any(has_no_length) {
+        return Err(SkipReason::SubtitleLength);
+    }
     Ok(())
+}
+
+/// How much earlier everything is in a result, in microseconds. `ffmpeg` moves whatever starts first
+/// to zero, but only counts subtitles that start less than a second before the picture and sound.
+fn moved_by(video: &Video, timeline: &Timeline) -> i64 {
+    const LONGEST_LEAD: i64 = 1_000_000;
+
+    let start = timeline.start(video);
+    video
+        .subtitle_tracks
+        .iter()
+        .filter_map(|track| timeline.spans.get(&track.index))
+        .map(|span| span.start)
+        .min()
+        .filter(|subtitles| (1..LONGEST_LEAD).contains(&start.saturating_sub(*subtitles)))
+        .unwrap_or(start)
 }
 
 /// Whether a result can keep every kind of frame that a track has, given how its container
@@ -341,6 +378,9 @@ fn accept_storage(storage: &Storage, dolby_vision: Option<DolbyVision>) -> Resul
     }
     if has(CLOSED_CAPTIONS) {
         return Err(SkipReason::ClosedCaptions);
+    }
+    if has(ACTIVE_FORMAT) {
+        return Err(SkipReason::ActiveFormat);
     }
     let has_special_transfer = storage.colours.transfer.as_deref().is_some_and(|transfer| {
         !HDR_TRANSFERS.contains(&transfer) && !SDR_TRANSFERS.contains(&transfer)

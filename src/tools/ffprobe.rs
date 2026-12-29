@@ -52,7 +52,7 @@ color_transfer,duration_time,height,interlaced_frame,pix_fmt,width\
 /// The numbers in [`STILL_HDR_DATA`](crate::scan::STILL_HDR_DATA).
 const HDR_DETAILS: &str = "blue_x,blue_y,green_x,green_y,max_average,max_content,max_luminance,\
 min_luminance,red_x,red_y,white_point_x,white_point_y";
-const PACKETS: &str = "packet=dts_time,duration_time,flags,pts_time,stream_index\
+const PACKETS: &str = "packet=dts_time,duration_time,flags,pts_time,size,stream_index\
     :packet_side_data=skip_samples:format=nb_streams";
 const SIDE_DATA_TYPE: &str = "side_data_type";
 /// Names for a number that has no meaning.
@@ -191,6 +191,7 @@ struct Packet {
     /// How many samples to leave out from here on, which can go past this packet.
     hidden_samples: u64,
     is_hidden: bool,
+    size: usize,
     start: i64,
     track: usize,
 }
@@ -205,6 +206,7 @@ fn packet(line: &str) -> Option<Packet> {
             .find_map(|field| field.split_once("skip_samples=")?.1.parse().ok())
             .unwrap_or_default(),
         is_hidden: field(line, "flags")?.contains(HIDDEN),
+        size: number(line, "size")?,
         // Some containers give a packet's place in the file, but not when it's shown.
         start: microseconds(line, "pts_time").or_else(|| microseconds(line, "dts_time"))?,
         track: number(line, "stream_index")?,
@@ -222,6 +224,12 @@ fn microseconds(line: &str, name: &str) -> Option<i64> {
 }
 
 fn add_packet(timeline: &mut Timeline, packet: &Packet) {
+    /// An MP4 ends a subtitle with one that has no text, only the length of it.
+    const EMPTY_SUBTITLE: usize = 2;
+
+    if packet.duration == 0 && packet.size > EMPTY_SUBTITLE {
+        timeline.without_length.insert(packet.track);
+    }
     let span = timeline.spans.get_mut(&packet.track);
     let hidden = timeline.hidden.entry(packet.track).or_default();
     if span.is_none() {

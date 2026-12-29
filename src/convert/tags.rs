@@ -128,10 +128,16 @@ fn with_details(
         let same_track = kind
             .and_then(|(kind, _)| original_tracks.iter().position(|(found, _)| found == kind))
             .map(|number| original_tracks.remove(number).1);
-        let child_contents = match same_track {
+        let mut child_contents = match same_track {
             Some(track) => with_details(result, child, original, track)?,
             None => mp4::read_contents(result, child)?,
         };
+        if child.kind == *b"mdia" {
+            // The language in full, such as `pt-BR`.
+            for language in mp4::at_path(original, original_parent, &[b"mdia", b"elng"])? {
+                child_contents.extend(copy(original, language)?);
+            }
+        }
         contents.extend(mp4_box(child.kind, &[&child_contents])?);
     }
 
@@ -211,21 +217,15 @@ fn apple_tags(
 
 /// Reads the tags already laid out as Apple does it, whose values can be numbers.
 fn read_apple_tags(file: &mut BufReader<File>, movie: Mp4Box) -> io::Result<Vec<AppleTag>> {
-    /// A version, and how many names there are.
-    const BEFORE_NAMES: u64 = 8;
-
     let mut metas = mp4::at_path(file, movie, &[b"meta"])?;
     metas.extend(mp4::at_path(file, movie, &[b"udta", b"meta"])?);
     let mut tags: Vec<AppleTag> = Vec::new();
     for meta in metas {
         let earlier = tags.len();
-        let mut children = mp4::boxes_in(file, meta)?;
-        if children.iter().all(|child| child.kind != *b"hdlr") {
-            children = mp4::boxes_in(file, after(meta, 4))?;
-        }
+        let children = mp4::boxes_in_meta(file, meta)?;
         let mut names = Vec::new();
         for keys in mp4::all_of(b"keys", children.clone()) {
-            for key in mp4::boxes_in(file, after(keys, BEFORE_NAMES))? {
+            for key in mp4::boxes_in(file, mp4::after(keys, mp4::BEFORE_LIST))? {
                 names.push(mp4::read_contents(file, key)?);
             }
         }
@@ -243,14 +243,6 @@ fn read_apple_tags(file: &mut BufReader<File>, movie: Mp4Box) -> io::Result<Vec<
         }
     }
     Ok(tags)
-}
-
-/// The same box without the first of its contents.
-const fn after(parent: Mp4Box, length: u64) -> Mp4Box {
-    Mp4Box {
-        contents: parent.contents + length,
-        ..parent
-    }
 }
 
 /// Whether a tag such as `make-eng` says the same as `make`.
