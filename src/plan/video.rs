@@ -236,7 +236,7 @@ pub fn accept_timeline(
     }
     // Some versions of `ffmpeg` can't read this from every MP4, such as one in fragments, and a copy
     // would then show the subtitles for no time at all. An MKV can leave it out on purpose.
-    let has_no_length = |track: &SubtitleTrack| timeline.without_length.contains(&track.index);
+    let has_no_length = |track: &SubtitleTrack| timeline.without_length.contains_key(&track.index);
     if result == ResultContainer::Mp4 && video.subtitle_tracks.iter().any(has_no_length) {
         return Err(SkipReason::SubtitleLength);
     }

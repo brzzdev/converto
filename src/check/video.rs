@@ -161,12 +161,12 @@ enum CopiedKind {
 
 struct CopiedTimes {
     kind: CopiedKind,
-    /// Whether it has subtitles without a length, which might show for no time at all.
-    lacks_length: bool,
     /// Nothing for a track without any packets.
     span: Option<Span>,
     texts: Vec<Text>,
     tolerance: Duration,
+    /// How many subtitles have no length, which might show for no time at all.
+    without_length: usize,
 }
 
 impl Times {
@@ -174,7 +174,6 @@ impl Times {
         let start = timeline.start(video);
         let copied = |index, tolerance, kind| CopiedTimes {
             kind,
-            lacks_length: kind == CopiedKind::Subtitles && timeline.without_length.contains(&index),
             span: timeline.spans.get(&index).map(|span| Span {
                 end: span.end - start,
                 last: span.last - start,
@@ -192,6 +191,10 @@ impl Times {
                 })
                 .collect(),
             tolerance,
+            without_length: match kind {
+                CopiedKind::Sound => 0,
+                CopiedKind::Subtitles => timeline.without_length.get(&index).copied().unwrap_or(0),
+            },
         };
         let mut all_copied = Vec::new();
         for track in &video.audio_tracks {
@@ -234,7 +237,7 @@ impl Times {
 
 impl CopiedTimes {
     fn is_kept_by(&self, result: &Self) -> bool {
-        if (result.lacks_length && !self.lacks_length) || !self.has_same_texts(result) {
+        if result.without_length > self.without_length || !self.has_same_texts(result) {
             return false;
         }
         let has_texts = !self.texts.is_empty();
@@ -384,6 +387,7 @@ mod tests {
             spans: (0..4).map(|index| (index, span)).collect(),
             texts: [(3, texts.into())].into(),
             track_count: 6,
+            without_length: [(3, 1)].into(),
             ..Timeline::default()
         };
         (video, timeline)
@@ -466,7 +470,7 @@ mod tests {
                 timeline.spans.remove(&2);
             }),
             changed(&|_, timeline| {
-                timeline.without_length.insert(3);
+                timeline.without_length.insert(3, 2);
             }),
             changed(&|result, _| result.attachments.clear()),
             changed(&|result, _| result.audio_tracks.truncate(1)),

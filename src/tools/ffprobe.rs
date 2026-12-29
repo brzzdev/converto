@@ -217,7 +217,7 @@ pub fn read_timeline(
             && let Some(&length) = text_lengths.get(&(packet.track, packet.position))
             && Duration::from_micros(length.abs_diff(packet.duration)) > SUBTITLE_TOLERANCE
         {
-            timeline.without_length.insert(packet.track);
+            *timeline.without_length.entry(packet.track).or_default() += 1;
         }
     })?;
     Ok(timeline)
@@ -288,7 +288,7 @@ fn microseconds(line: &str, name: &str) -> Option<i64> {
 
 fn add_packet(timeline: &mut Timeline, packet: &Packet, is_empty: bool) {
     if packet.duration == 0 && !is_empty {
-        timeline.without_length.insert(packet.track);
+        *timeline.without_length.entry(packet.track).or_default() += 1;
     }
     let span = timeline.spans.get_mut(&packet.track);
     let hidden = timeline.hidden.entry(packet.track).or_default();
