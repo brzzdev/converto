@@ -1,14 +1,14 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use converto::check::FailedCheck;
 use converto::convert::{Failure, Outcome};
 
 use crate::files::{Folder, tool};
 use crate::{
-    DamagedAfterEncoding, XMP, assert_skipped, converto_to, insert_at, jpeg_segment, metadata,
-    run_with, xmp_segment,
+    DamagedAfterEncoding, XMP, append, assert_skipped, converto_to, insert_at, jpeg_segment,
+    metadata, run_with, xmp_segment,
 };
 
 const DC: &str = "http://purl.org/dc/elements/1.1/";
@@ -94,6 +94,20 @@ fn insert(jpeg: &Path, segment: &[u8]) {
     insert_at(END_OF_JFIF, jpeg, segment);
 }
 
+/// Repacks a JPEG exactly, as `cjxl` does by default.
+fn repack(jpeg: &Path) -> PathBuf {
+    let name = jpeg.file_stem().unwrap().to_str().unwrap();
+    let repacked = jpeg.with_file_name(format!("{name}-repacked.jxl"));
+    let args = ["--quiet", "-j", "1", "-d", "0", jpeg.to_str().unwrap()];
+    tool("cjxl", &args, &repacked);
+    repacked
+}
+
+fn append_box(jxl: &Path, kind: [u8; 4], contents: &[u8]) {
+    let length = u32::try_from(8 + contents.len()).unwrap().to_be_bytes();
+    append(jxl, &[&length, &kind, contents].concat());
+}
+
 fn assert_restores(jxl: &Path, original: &Path) {
     let restored = jxl.with_file_name("restored.jpg");
     tool("djxl", &["--quiet", jxl.to_str().unwrap()], &restored);
@@ -101,7 +115,7 @@ fn assert_restores(jxl: &Path, original: &Path) {
 }
 
 #[test]
-fn details_that_a_jpeg_has_only_as_iptc_are_added_to_its_xmp() {
+fn details_that_a_jpeg_has_only_as_iptc_are_added_to_its_xmp_even_inside_a_jpeg_xl() {
     let folder = Folder::new();
     // At this quality, the smallest JPEG XL isn't an exact repack.
     let bare = folder.jpeg("2", "bare.jpg");
@@ -163,7 +177,25 @@ fn details_that_a_jpeg_has_only_as_iptc_are_added_to_its_xmp() {
         (PHOTOSHOP, "City", &["Whitby"]),
     ]);
 
+    // Its XMP isn't in the JPEG inside.
+    let packet = [
+        b"<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF \
+            xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description ",
+        OTHER_CAPTION.as_bytes(),
+        b"</rdf:RDF></x:xmpmeta>",
+    ]
+    .concat();
+    let described = folder.path("described.jxl");
+    fs::rename(repack(&bare), &described).unwrap();
+    append_box(&described, *b"xml ", &packet);
+    let mut from_described = from_bare.clone();
+    from_described.extend(expected(&[(DC, "description", &["Another"])]));
+
     for (original, expected) in [
+        (repack(&bare), from_bare.clone()),
+        (repack(&rated), from_rated.clone()),
+        (repack(&captioned), from_captioned.clone()),
+        (described, from_described),
         (bare, from_bare),
         (rated, from_rated),
         (captioned, from_captioned),
@@ -248,9 +280,13 @@ fn a_jpeg_whose_iptc_cannot_be_copied_safely_is_skipped_with_a_reason() {
         ),
         ("too-long.jpg", too_long, UNREADABLE),
     ] {
-        insert(&folder.jpeg("2", name), &segment);
+        let original = folder.jpeg("2", name);
+        insert(&original, &segment);
+        let repacked = repack(&original);
+        let repacked = repacked.file_name().unwrap().to_str().unwrap();
         for format in ["jxl", "webp"] {
             assert_skipped(&folder, name, format, reason);
+            assert_skipped(&folder, repacked, format, reason);
         }
     }
 
@@ -282,6 +318,21 @@ fn a_jpeg_whose_iptc_cannot_be_copied_safely_is_skipped_with_a_reason() {
         assert_skipped(&folder, name, "jxl", UNREADABLE);
     }
 
+    let captioned = folder.jpeg("2", "captioned.jpg");
+    insert(&captioned, &caption);
+    let hidden = repack(&captioned);
+    // An empty Brotli stream.
+    append_box(&hidden, *b"brob", b"xml \x06");
+    let rated = folder.jpeg("2", "rated.jpg");
+    insert(&rated, &caption);
+    insert(&rated, &xmp_segment(RATING));
+    let doubled = repack(&rated);
+    append_box(&doubled, *b"xml ", XMP);
+    for repacked in [hidden, doubled] {
+        let name = repacked.file_name().unwrap().to_str().unwrap();
+        assert_skipped(&folder, name, "webp", UNREADABLE);
+    }
+
     for (name, details) in [
         ("late-iptc.jpg", caption.clone()),
         ("late.jpg", [xmp_segment(OTHER_CAPTION), caption].concat()),
@@ -310,11 +361,15 @@ fn a_result_without_the_details_that_were_added_to_its_xmp_fails() {
         }
     };
 
-    let outcome = run_with(&DamagedAfterEncoding(without_xmp), &original).unwrap();
+    let repacked = repack(&original);
 
-    assert!(
-        matches!(outcome, Outcome::Failed(Failure::Check(FailedCheck::Iptc))),
-        "{outcome:?}"
-    );
-    assert_eq!(folder.names(), ["photo.jpg"]);
+    for original in [original, repacked] {
+        let outcome = run_with(&DamagedAfterEncoding(without_xmp), &original).unwrap();
+
+        assert!(
+            matches!(outcome, Outcome::Failed(Failure::Check(FailedCheck::Iptc))),
+            "{outcome:?}"
+        );
+    }
+    assert_eq!(folder.names(), ["photo-repacked.jxl", "photo.jpg"]);
 }

@@ -711,12 +711,20 @@ pub fn jpeg_reaches_end_marker(path: &Path) -> io::Result<bool> {
 }
 
 pub fn jpeg_xmp(path: &Path) -> io::Result<JpegXmp> {
-    jpeg::read_xmp(&mut BufReader::new(File::open(path)?))
+    jpeg::read_xmp(&mut BufReader::new(File::open(path)?), Vec::new())
+}
+
+/// Reads the XMP of a JPEG XL, and what it becomes with the IPTC of the JPEG that was restored from
+/// it.
+pub fn repacked_jpeg_xmp(jpeg: &Path, jxl: &Path) -> io::Result<JpegXmp> {
+    let packets = jxl::read_xmp(&mut BufReader::new(File::open(jxl)?))?;
+    jpeg::read_xmp(&mut BufReader::new(File::open(jpeg)?), packets)
 }
 
 /// Reads the XMP of a JPEG XL. Gives nothing if it's compressed.
 pub fn jxl_plain_xmp(path: &Path) -> io::Result<Option<Vec<u8>>> {
-    jxl::read_plain_xmp(&mut BufReader::new(File::open(path)?))
+    let packets = jxl::read_xmp(&mut BufReader::new(File::open(path)?))?;
+    Ok(packets.into_iter().next().flatten())
 }
 
 /// Reads a whole JPEG XL, and adds XMP to it. Gives nothing for one without a container.

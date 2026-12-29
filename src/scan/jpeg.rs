@@ -47,8 +47,24 @@ pub fn reaches_end_marker(reader: &mut (impl BufRead + Seek)) -> io::Result<bool
     Ok(none_if_cut_short(skip_to_end_marker(reader).map(Some))?.is_some())
 }
 
-pub fn read_xmp(reader: &mut (impl BufRead + Seek)) -> io::Result<JpegXmp> {
-    let details = none_if_cut_short(read_details(reader).map(Some))?.unwrap_or_default();
+/// Prefers the XMP of the JPEG XL that the JPEG was restored from, if there's any. Each packet comes
+/// without its contents if it's compressed.
+pub fn read_xmp(
+    reader: &mut (impl BufRead + Seek),
+    packets_in_jxl: Vec<Option<Vec<u8>>>,
+) -> io::Result<JpegXmp> {
+    let mut details = none_if_cut_short(read_details(reader).map(Some))?.unwrap_or_default();
+    let keeps_own = match packets_in_jxl[..] {
+        [] => true,
+        // The JPEG got its own from there.
+        [None] => !details.packets.is_empty(),
+        _ => details.packets.len() > 1,
+    };
+    if !keeps_own {
+        // An empty packet counts as one that can't be read.
+        let packets = packets_in_jxl.into_iter().map(Option::unwrap_or_default);
+        details.packets = packets.collect();
+    }
     Ok(JpegXmp {
         with_iptc: details.xmp_with_iptc(),
         original: details.packets.into_iter().next(),
