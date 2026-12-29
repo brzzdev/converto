@@ -489,17 +489,18 @@ fn a_result_whose_last_subtitle_is_lost_or_cut_short_fails() {
 
 /// Gives it a second before the start, and then the 900 ms that `subtitles` last.
 fn delay_first_track(video: &Path) {
-    let edits = [
-        2_u32.to_be_bytes(),
-        1000_u32.to_be_bytes(),
-        (-1_i32).to_be_bytes(),
-        [0, 1, 0, 0],
-        900_u32.to_be_bytes(),
-        [0; 4],
-        [0, 1, 0, 0],
-    ]
-    .concat();
-    insert(video, &["moov", "trak", "edts", "elst"], &[0; 12]);
+    replace_first_edit(video, &[(1000, -1), (900, 0)]);
+}
+
+/// Each new one is how many milliseconds it lasts, and where it starts in the track. That's in
+/// microseconds for subtitles, or -1 to wait.
+fn replace_first_edit(video: &Path, new: &[(u32, i32)]) {
+    let mut edits = u32::try_from(new.len()).unwrap().to_be_bytes().to_vec();
+    for (length, start) in new {
+        edits.extend([length.to_be_bytes(), start.to_be_bytes(), [0, 1, 0, 0]].concat());
+    }
+    let added = vec![0; 12 * (new.len() - 1)];
+    insert(video, &["moov", "trak", "edts", "elst"], &added);
     change_last_edit(video, 0, edits.len(), &edits);
 }
 
@@ -522,20 +523,17 @@ fn an_mp4_converts_with_an_empty_text_track_unless_an_edit_spoils_its_text() {
     clip("beside", "-map 0 -map 1 -map 2");
     delay_first_track(&clip("delayed", "-map 1 -map 0"));
     clip("unused", "-map 0 -map 1");
-    // How many milliseconds it lasts, and where it starts in the track, in microseconds.
     let edits = [
         // Hidden like the one empty subtitle in the others.
-        ("hidden", 0_u32, 0_u32),
-        ("ends before any text", 200, 0),
+        ("hidden", vec![(0, 0)]),
+        ("ends before any text", vec![(200, 0)]),
         // `ffmpeg` would show the first text too early.
-        ("starts before the text", 800, 100_000),
-        // Some versions of `ffmpeg` give the text the length of the gap before it.
-        ("has only one text", 300, 200_000),
+        ("starts before the text", vec![(800, 100_000)]),
+        // Some versions of `ffmpeg` give the first of these the length of the gap before it.
+        ("shows a text twice", vec![(300, 200_000); 2]),
     ];
-    for (name, length, start) in edits {
-        let clip = clip(name, "-map 2 -map 0");
-        let edit = [length.to_be_bytes(), start.to_be_bytes()].concat();
-        change_last_edit(&clip, 0, 12, &edit);
+    for (name, edits) in edits {
+        replace_first_edit(&clip(name, "-map 2 -map 0"), &edits);
     }
 
     let output = converto(&folder.path("Clips"));
@@ -547,11 +545,11 @@ fn an_mp4_converts_with_an_empty_text_track_unless_an_edit_spoils_its_text() {
     for name in ["hidden", "ends before any text", "starts before the text"] {
         assert!(!result(name).exists(), "{name}: {output:?}");
     }
-    let one = result("has only one text");
-    if one.exists() {
-        let times = probe_tracks("s", "packet=pts_time,duration_time", &one);
+    let twice = result("shows a text twice");
+    if twice.exists() {
+        let times = probe_tracks("s", "packet=pts_time,duration_time", &twice);
         assert!(
-            times.contains("pts_time=0.000000\nduration_time=0.300000"),
+            times.contains("pts_time=0.000000\nduration_time=0.300000\npts_time=0.300000\nduration_time=0.300000"),
             "{times}"
         );
     }

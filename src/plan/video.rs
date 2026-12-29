@@ -2,11 +2,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use super::SkipReason;
-use crate::check::SUBTITLE_TOLERANCE;
+use crate::check::{SUBTITLE_TOLERANCE, sound_tolerance};
 use crate::cli::VideoFormat;
 use crate::scan::{
-    AudioTrack, Colours, Container, Description, DolbyVision, FrameKind, Hidden, MASTERING_DISPLAY,
-    STILL_HDR_DATA, Storage, SubtitleTrack, Timeline, Video, VideoTrack,
+    AudioTrack, Colours, Container, Description, DolbyVision, EditTimes, FrameKind, Hidden,
+    MASTERING_DISPLAY, STILL_HDR_DATA, Storage, SubtitleTrack, Timeline, Video, VideoTrack,
 };
 
 /// 4:2:0 in 8 bits, with either range of brightness, or in 10.
@@ -243,27 +243,56 @@ pub fn accept_timeline(
     Ok(())
 }
 
-/// Whether every subtitle is shown to its end. An edit can stop partway through one, but `ffmpeg`
-/// shows the whole of it.
-pub fn accept_stops(
+/// Whether everything plays only when its edits say. `ffmpeg` can't follow some of them, and shows the
+/// whole of a subtitle that one stops partway through.
+pub fn accept_edits(
     video: &Video,
     timeline: &Timeline,
-    stops: &BTreeMap<u32, Vec<i64>>,
+    edit_times: &BTreeMap<u32, Vec<EditTimes>>,
 ) -> Result<(), SkipReason> {
+    let edits = |number: Option<u32>| {
+        let edits = number.and_then(|number| edit_times.get(&number));
+        edits.into_iter().flatten()
+    };
+    let gap = |from: i64, to: i64| {
+        Duration::from_micros(u64::try_from(to.saturating_sub(from)).unwrap_or(0))
+    };
+    let frames = &timeline.frame_times;
+    let last_frame = i64::try_from(frames.first_to_last.as_micros()).unwrap_or(i64::MAX);
+    let last_frame = frames.first.saturating_add(last_frame);
+    let pictures = video.video_tracks.iter();
+    let pictures = pictures.map(|track| (track.number, frames.first, last_frame, Duration::ZERO));
+    let sounds = video.audio_tracks.iter().map(|track| {
+        let padding = sound_tolerance(track).unwrap_or_default();
+        (track.number, track.index, padding)
+    });
+    let subtitles = video.subtitle_tracks.iter();
+    let subtitles = subtitles.map(|track| (track.number, track.index, Duration::ZERO));
+    let copied = sounds
+        .chain(subtitles)
+        .filter_map(|(number, index, padding)| {
+            let span = timeline.spans.get(&index)?;
+            Some((number, span.start, span.last, padding))
+        });
+    let is_outside = |(number, first, last, padding): (_, _, _, Duration)| {
+        edits(number).any(|EditTimes { start, stops }| {
+            let is_late = |&stop| last >= stop && gap(stop, last) >= padding;
+            gap(first, *start) > padding.max(SUBTITLE_TOLERANCE)
+                || stops.last().is_some_and(is_late)
+        })
+    };
+    if pictures.chain(copied).any(is_outside) {
+        return Err(SkipReason::Edited);
+    }
     let is_cut = |track: &SubtitleTrack| {
-        let Some(stops) = track.number.and_then(|number| stops.get(&number)) else {
-            return false;
-        };
         let texts = timeline.texts.get(&track.index).into_iter().flatten();
         let whole = timeline.spans.get(&track.index);
         let mut shown = texts
             .map(|text| (text.start, text.end))
             .chain(whole.map(|span| (span.last, span.end)));
         shown.any(|(start, end)| {
-            stops.iter().any(|&stop| {
-                let hidden = u64::try_from(end.saturating_sub(stop)).unwrap_or(0);
-                start < stop && Duration::from_micros(hidden) > SUBTITLE_TOLERANCE
-            })
+            let is_cut_by = |&stop| start < stop && gap(stop, end) > SUBTITLE_TOLERANCE;
+            edits(track.number).any(|edits| edits.stops.iter().any(is_cut_by))
         })
     };
     if video.subtitle_tracks.iter().any(is_cut) {

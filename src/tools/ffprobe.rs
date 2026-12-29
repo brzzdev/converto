@@ -166,7 +166,7 @@ pub fn read_timeline(
         .map(|track| track.index)
         .collect();
     let mut frame_times = Vec::new();
-    let mut text_lengths = BTreeMap::new();
+    let mut text_lengths: BTreeMap<_, Vec<_>> = BTreeMap::new();
     let mut timeline = Timeline::default();
     read_lines(exec, command(container), PACKETS, file, |line| {
         if let Some(count) = number(line, "nb_streams") {
@@ -190,7 +190,11 @@ pub fn read_timeline(
             }
             add_packet(&mut timeline, &packet);
             if is_text && !packet.is_hidden {
-                text_lengths.insert((packet.track, packet.position), packet.duration);
+                // Edits can show the same one again.
+                text_lengths
+                    .entry((packet.track, packet.position))
+                    .or_default()
+                    .push(packet.duration);
                 timeline.texts.entry(packet.track).or_default().push(Text {
                     end: packet.end(),
                     size: packet.size,
@@ -231,9 +235,11 @@ pub fn read_timeline(
             let hidden = timeline.hidden.entry(packet.track).or_default();
             hidden.packets_before_start += 1;
         }
-        if let Some(&length) = text_lengths.get(&(packet.track, packet.position))
-            && Duration::from_micros(length.abs_diff(packet.duration)) > SUBTITLE_TOLERANCE
-        {
+        let is_misread = |length: &i64| {
+            Duration::from_micros(length.abs_diff(packet.duration)) > SUBTITLE_TOLERANCE
+        };
+        let lengths = text_lengths.get(&(packet.track, packet.position));
+        if lengths.is_some_and(|lengths| lengths.iter().any(is_misread)) {
             *timeline.without_length.entry(packet.track).or_default() += 1;
         }
     })?;
@@ -547,6 +553,7 @@ impl Stream {
             index: self.index,
             layout: known(self.channel_layout),
             name: self.tags.track_name(),
+            number: track_number(self.id.as_deref()),
             sample_rate: self.sample_rate,
         }
     }
@@ -566,9 +573,7 @@ impl Stream {
             codec: self.codec_name,
             index: self.index,
             name: self.tags.track_name(),
-            number: self
-                .id
-                .and_then(|id| u32::from_str_radix(id.strip_prefix("0x")?, 16).ok()),
+            number: track_number(self.id.as_deref()),
         }
     }
 
@@ -600,6 +605,7 @@ impl Stream {
             is_transparent,
             index: self.index,
             name: self.tags.track_name(),
+            number: track_number(self.id.as_deref()),
             pixel_shape: self
                 .sample_aspect_ratio
                 .filter(|shape| !ORDINARY_PIXEL_SHAPES.contains(&shape.as_str())),
@@ -626,6 +632,11 @@ impl Stream {
             },
         }
     }
+}
+
+/// An MP4's own number for a track.
+fn track_number(id: Option<&str>) -> Option<u32> {
+    u32::from_str_radix(id?.strip_prefix("0x")?, 16).ok()
 }
 
 fn known(name: Option<String>) -> Option<String> {
