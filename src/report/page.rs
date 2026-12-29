@@ -86,7 +86,6 @@ impl Page {
         }
     }
 
-    /// Writes plain text with a mark in place of the rail.
     pub fn say_at(&mut self, mark: Mark, style: Option<Style>, text: &str) {
         let lines = self.wrapped(0, style, text);
         self.say_lines_at(mark, &lines);

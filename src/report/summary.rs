@@ -76,7 +76,8 @@ struct DroppedFile {
 }
 
 impl<'a> FolderSummary<'a> {
-    fn new(folder: &'a FoundFolder, ended: Vec<(PathBuf, Outcome)>) -> Self {
+    fn new(folder: &'a FoundFolder, mut ended: Vec<(PathBuf, Outcome)>) -> Self {
+        ended.sort_by(|(one, _), (other, _)| one.cmp(other));
         let mut summary = Self {
             converted: None,
             displaced: Vec::new(),
@@ -126,16 +127,8 @@ impl<'a> FolderSummary<'a> {
                 }
             }
         }
-        summary
-            .displaced
-            .sort_by(|(one, _), (other, _)| one.cmp(other));
-        summary.dropped.sort_by(|one, other| {
-            (one.original_size, &one.path).cmp(&(other.original_size, &other.path))
-        });
-        summary
-            .failed
-            .sort_by(|(one, _), (other, _)| one.cmp(other));
-        summary.no_room.sort();
+        // Files of the same size stay in the order of their paths.
+        summary.dropped.sort_by_key(|file| file.original_size);
         summary
     }
 
@@ -161,28 +154,31 @@ impl<'a> FolderSummary<'a> {
     }
 
     fn write_lists(&self, page: &mut Page) {
-        let title = match self.dropped.len() {
-            1 => "Left as it was, because the result wasn't enough smaller",
-            _ => "Left as they were, because the results weren't enough smaller",
-        };
+        let title = one_or_many(
+            self.dropped.len(),
+            "Left as it was, because the result wasn't enough smaller",
+            "Left as they were, because the results weren't enough smaller",
+        );
         let rows = self.dropped.iter().map(|file| {
             let detail = compare(file.original_size, file.result_size);
             (self.name(&file.path), detail)
         });
         write_list(page, None, title, rows);
 
-        let title = match self.failed.len() {
-            1 => "Failed, and left as it was",
-            _ => "Failed, and left as they were",
-        };
+        let title = one_or_many(
+            self.failed.len(),
+            "Failed, and left as it was",
+            "Failed, and left as they were",
+        );
         let rows = self.failed.iter();
         let rows = rows.map(|(path, failure)| (self.name(path), failure.to_string()));
         write_list(page, Some(Style::Red), title, rows);
 
-        let title = match self.displaced.len() {
-            1 => "Failed, and no longer where it was",
-            _ => "Failed, and no longer where they were",
-        };
+        let title = one_or_many(
+            self.displaced.len(),
+            "Failed, and may not be where it was",
+            "Failed, and may not be where they were",
+        );
         let rows = self.displaced.iter();
         let rows = rows.map(|(path, displaced)| (self.name(path), displaced.to_string()));
         write_list(page, Some(Style::Red), title, rows);
@@ -195,10 +191,11 @@ impl<'a> FolderSummary<'a> {
         let rows = self.folder.unreadable_folders.iter();
         let rows =
             rows.map(|UnreadableFolder { error, path }| (self.name(path), error.to_string()));
-        let title = match self.folder.unreadable_folders.len() {
-            1 => "Not opened, because it couldn't be read",
-            _ => "Not opened, because they couldn't be read",
-        };
+        let title = one_or_many(
+            self.folder.unreadable_folders.len(),
+            "Not opened, because it couldn't be read",
+            "Not opened, because they couldn't be read",
+        );
         write_list(page, Some(Style::Yellow), title, rows);
     }
 
@@ -234,10 +231,11 @@ impl<'a> FolderSummary<'a> {
         }
         page.leave_a_line();
         write_count(page, (Style::Green, "✓"), self.converted(), "converted");
-        let left = match self.dropped.len() {
-            1 => "left as it was, listed above",
-            _ => "left as they were, listed above",
-        };
+        let left = one_or_many(
+            self.dropped.len(),
+            "left as it was, listed above",
+            "left as they were, listed above",
+        );
         write_count(page, (Style::Yellow, "−"), self.dropped.len(), left);
         let failed = self.displaced.len() + self.failed.len();
         write_count(page, (Style::Red, "✗"), failed, "failed, listed above");
@@ -251,20 +249,19 @@ impl<'a> FolderSummary<'a> {
             write_detail(page, count, describe_skipped(reason));
         }
 
-        let folders = match not_opened {
-            1 => "folder not opened",
-            _ => "folders not opened",
-        };
+        let folders = one_or_many(not_opened, "folder not opened", "folders not opened");
         write_count(page, (Style::Grey, "○"), not_opened, folders);
-        let closed = match self.folder.closed_folders {
-            1 => "belongs to an app, a disc, or a camcorder",
-            _ => "belong to an app, a disc, or a camcorder",
-        };
+        let closed = one_or_many(
+            self.folder.closed_folders,
+            "belongs to an app, a disc, or a camcorder",
+            "belong to an app, a disc, or a camcorder",
+        );
         write_detail(page, self.folder.closed_folders, closed);
-        let repositories = match self.folder.repositories {
-            1 => "Git repository",
-            _ => "Git repositories",
-        };
+        let repositories = one_or_many(
+            self.folder.repositories,
+            "Git repository",
+            "Git repositories",
+        );
         write_detail(page, self.folder.repositories, repositories);
         let unreadable = self.folder.unreadable_folders.len();
         write_detail(page, unreadable, "couldn't be read, listed above");
@@ -299,7 +296,6 @@ impl<'a> FolderSummary<'a> {
 }
 
 impl Converted {
-    /// Writes how much smaller the results are.
     fn write_saving(&self, page: &mut Page, time_taken: Option<Duration>) {
         let saved = self.original_size - self.result_size;
         let share = u128::from(saved) * 100 / u128::from(self.original_size);
@@ -338,8 +334,8 @@ impl Converted {
             (OriginalPlace::Deleted, _) => {
                 "The originals were deleted, so their space is free now."
             }
-            (OriginalPlace::Kept, 1) => "The original is still there, so nothing is freed yet.",
-            (OriginalPlace::Kept, _) => "The originals are still there, so nothing is freed yet.",
+            (OriginalPlace::Kept, 1) => "The original was kept, so nothing is freed yet.",
+            (OriginalPlace::Kept, _) => "The originals were kept, so nothing is freed yet.",
             (OriginalPlace::Trash, _) => {
                 return format!("Empty the Trash to free {original_size}.");
             }
@@ -348,7 +344,6 @@ impl Converted {
     }
 }
 
-/// Writes how the only file of a run ended.
 fn write_file(
     page: &mut Page,
     path: &Path,
@@ -365,9 +360,6 @@ fn write_file(
     if let Some(cause) = cut_short {
         write_stopped(page, cause, path);
     }
-    let again = cut_short.map_or_else(String::new, |cause| {
-        format!(" {}", running_again(cause, "this file again"))
-    });
     let reason = match outcome {
         Outcome::Converted {
             original_place,
@@ -395,11 +387,7 @@ fn write_file(
             page.say_wrapped(0, None, &became);
             return;
         }
-        Outcome::NotReached => {
-            let text = format!("{NOTHING_SAVED}, and {name} wasn't converted.{again}");
-            page.say_wrapped(0, None, &text);
-            return;
-        }
+        Outcome::NotReached => format!("{name} wasn't converted."),
         Outcome::Dropped {
             result_size: None, ..
         } => format!(
@@ -420,8 +408,13 @@ fn write_file(
         }
         Outcome::Skipped(reason) => format!("{name} was skipped, because {reason}."),
     };
+    if let Some(cause) = cut_short {
+        let again = running_again(cause, "this file again");
+        page.say_wrapped(0, None, &format!("{NOTHING_SAVED}. {reason} {again}"));
+        return;
+    }
     page.say_at(NOTHING, Some(Style::Bold), NOTHING_SAVED);
-    page.say_wrapped(0, None, &(reason + &again));
+    page.say_wrapped(0, None, &reason);
 }
 
 /// Gives what ended a run early, unless every file had ended by then and the target is still there.
@@ -446,7 +439,6 @@ fn running_again(cause: Interruption, on: &str) -> String {
     format!("Run converto on {on}.")
 }
 
-/// Compares a result that wasn't kept with its original.
 fn compare(original_size: u64, result_size: Option<u64>) -> String {
     let Some(result_size) = result_size else {
         return "given up on early".to_owned();
@@ -479,6 +471,10 @@ const fn describe_skipped(reason: SkipReason) -> &'static str {
         SkipReason::UnfamiliarExtension => "with an unfamiliar extension",
         SkipReason::Unsupported => "in an unsupported format",
     }
+}
+
+const fn one_or_many(count: usize, one: &'static str, many: &'static str) -> &'static str {
+    if count == 1 { one } else { many }
 }
 
 fn write_list(
@@ -657,7 +653,7 @@ mod tests {
 │  broken.png
 │    a file couldn't be read or written: no storage space
 │
-◇  Failed, and no longer where it was
+◇  Failed, and may not be where it was
 │  lost.png
 │    the result couldn't be put in place (entity already exists), and then the original wasn't
 │    in the Trash any more. The result is /Holiday/.converto/3.jxl
@@ -699,7 +695,7 @@ mod tests {
 │    a file couldn't be read or
 │    written: no storage space
 │
-◇  Failed, and no longer where it
+◇  Failed, and may not be where it
 │  was
 │  lost.png
 │    the result couldn't be put in
@@ -756,7 +752,7 @@ mod tests {
             "\
 Stopped early, because /Holiday disappeared
 The results are 6.0 kB smaller (75%) in 2 h 3 min
-  They take up 2.0 kB, in “Holiday (converted)”. The originals are still there, so nothing is freed yet.
+  They take up 2.0 kB, in “Holiday (converted)”. The originals were kept, so nothing is freed yet.
 
   ✓      2  converted
   ■      2  not reached
@@ -787,15 +783,14 @@ Nothing saved
                 Some(Interruption::TerminalClosed),
                 "\
 Stopped early, because the terminal was closed
-  Nothing saved, and beach.png wasn't converted. Run converto on this file again.",
+  Nothing saved. beach.png wasn't converted. Run converto on this file again.",
             ),
             (
                 Outcome::Failed(Failure::NotReplaced(ReplaceError::Displaced(not_in_trash()))),
                 Some(Interruption::AskedToQuit),
                 "\
 Stopped early, because converto was asked to quit
-Nothing saved
-  beach.png failed: the result couldn't be put in place (entity already exists), and then the original wasn't in the Trash any more. The result is /Holiday/.converto/3.jxl. Run converto on this file again.",
+  Nothing saved. beach.png failed: the result couldn't be put in place (entity already exists), and then the original wasn't in the Trash any more. The result is /Holiday/.converto/3.jxl. Run converto on this file again.",
             ),
         ] {
             let run = FinishedRun {
