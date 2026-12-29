@@ -20,7 +20,6 @@ const BESIDE_COUNT: usize = 1 + 1 + COUNT_COLUMNS + 2;
 const HIDDEN_DATA: &str = "a hidden data track, such as motion data";
 const MKV: &str = "MKV, which QuickTime can't open";
 const NOTHING_SAVED: &str = "Nothing saved";
-const RECONNECT: &str = "If its disk was disconnected, connect it.";
 
 const LIST: Mark = (Style::Grey, "◇");
 const NOTHING: Mark = (Style::Yellow, "◆");
@@ -35,6 +34,8 @@ pub struct FinishedRun {
     pub interruption: Option<Interruption>,
     /// Whether the Trash may have the only good copy of an original that an earlier run left.
     pub is_trash_needed: bool,
+    /// The target's folder, if that or the target had disappeared by the end.
+    pub lost_folder: Option<PathBuf>,
     /// Nothing if it didn't get as far as converting.
     pub time_taken: Option<Duration>,
 }
@@ -43,7 +44,12 @@ impl FinishedRun {
     pub fn summary(self, look: Look) -> Vec<String> {
         let mut page = Page::new(look);
         if let Some(folder) = &self.folder {
-            let summary = FolderSummary::new(folder, self.ended, self.is_trash_needed);
+            let summary = FolderSummary::new(
+                folder,
+                self.ended,
+                self.is_trash_needed,
+                self.lost_folder.as_deref(),
+            );
             summary.write(&mut page, self.interruption, self.time_taken);
         } else if let Some((path, outcome)) = self.ended.first() {
             self.write_file(&mut page, path, outcome);
@@ -55,6 +61,8 @@ impl FinishedRun {
     }
 
     fn write_file(&self, page: &mut Page, path: &Path, outcome: &Outcome) {
+        const AGAIN: &str = "this file again";
+
         let name = file_name(path);
         let is_unfinished = matches!(
             outcome,
@@ -90,12 +98,9 @@ impl FinishedRun {
                 if side_effects.became_mkv {
                     sentences.push(format!("It's now {MKV}."));
                 }
-                if self.interruption == Some(Interruption::TargetLost) {
-                    sentences.push(format!(
-                        "Its folder has disappeared since then. {RECONNECT}"
-                    ));
-                }
-                sentences.push(converted.describe_space(self.interruption, self.is_trash_needed));
+                let lost_folder = self.lost_folder.as_deref();
+                sentences.extend(next_steps(None, lost_folder, AGAIN));
+                sentences.push(converted.describe_space(self.is_trash_needed, lost_folder));
                 page.say_wrapped(0, None, &sentences.join(" "));
                 return;
             }
@@ -121,10 +126,10 @@ impl FinishedRun {
             }
             Outcome::Skipped(reason) => format!("{name} was skipped, because {reason}."),
         };
-        if let Some(cause) = self.interruption.filter(|_| is_unfinished) {
+        if is_unfinished && let Some(cause) = self.interruption {
             write_stopped(page, cause, path);
-            let again = running_again(cause, "this file again");
-            page.say_wrapped(0, None, &format!("{NOTHING_SAVED}. {reason} {again}"));
+            let next = next_steps(Some(cause), self.lost_folder.as_deref(), AGAIN).join(" ");
+            page.say_wrapped(0, None, &format!("{NOTHING_SAVED}. {reason} {next}"));
             return;
         }
         page.say_at(NOTHING, Some(Style::Bold), NOTHING_SAVED);
@@ -142,6 +147,7 @@ struct FolderSummary<'a> {
     folder: &'a FoundFolder,
     /// Whether the Trash may have the only good copy of an original.
     is_trash_needed: bool,
+    lost_folder: Option<&'a Path>,
     lost_hidden_data: usize,
     no_room: Vec<PathBuf>,
     not_reached: usize,
@@ -167,6 +173,7 @@ impl<'a> FolderSummary<'a> {
         folder: &'a FoundFolder,
         mut ended: Vec<(PathBuf, Outcome)>,
         is_trash_needed: bool,
+        lost_folder: Option<&'a Path>,
     ) -> Self {
         ended.sort_by(|(one, _), (other, _)| one.cmp(other));
         let mut summary = Self {
@@ -177,6 +184,7 @@ impl<'a> FolderSummary<'a> {
             failed: Vec::new(),
             folder,
             is_trash_needed,
+            lost_folder,
             lost_hidden_data: 0,
             no_room: Vec::new(),
             not_reached: 0,
@@ -242,18 +250,14 @@ impl<'a> FolderSummary<'a> {
         if let Some(cause) = cut_short {
             write_stopped(page, cause, &self.folder.path);
         }
-        self.write_saving(page, interruption, time_taken);
+        self.write_saving(page, time_taken);
         self.write_counts(page);
-        let next = match (cut_short, interruption) {
-            (Some(cause), _) => running_again(cause, "this folder again to do the rest"),
-            (None, Some(Interruption::TargetLost)) => {
-                let folder = self.folder.path.display();
-                format!("{folder} has disappeared since then. {RECONNECT}")
-            }
-            _ => return,
-        };
-        page.leave_a_line();
-        page.say_wrapped(0, Some(Style::Yellow), &next);
+        let again = "this folder again to do the rest";
+        let next = next_steps(cut_short, self.lost_folder, again);
+        if !next.is_empty() {
+            page.leave_a_line();
+            page.say_wrapped(0, Some(Style::Yellow), &next.join(" "));
+        }
     }
 
     fn write_lists(&self, page: &mut Page) {
@@ -298,16 +302,11 @@ impl<'a> FolderSummary<'a> {
         write_list(page, Some(Style::Yellow), title, rows);
     }
 
-    fn write_saving(
-        &self,
-        page: &mut Page,
-        interruption: Option<Interruption>,
-        time_taken: Option<Duration>,
-    ) {
+    fn write_saving(&self, page: &mut Page, time_taken: Option<Duration>) {
         if let Some(converted) = &self.converted {
             converted.write_saving(page, time_taken);
             let sizes = converted.describe_sizes(&self.folder.results);
-            let space = converted.describe_space(interruption, self.is_trash_needed);
+            let space = converted.describe_space(self.is_trash_needed, self.lost_folder);
             page.say_wrapped(0, None, &format!("{sizes} {space}"));
             return;
         }
@@ -445,7 +444,7 @@ impl Converted {
     }
 
     /// Says what became of the space that the originals took up.
-    fn describe_space(&self, interruption: Option<Interruption>, is_trash_needed: bool) -> String {
+    fn describe_space(&self, is_trash_needed: bool, lost_folder: Option<&Path>) -> String {
         let text = match (self.original_place, self.files) {
             (OriginalPlace::Deleted, 1) => "The original was deleted, so its space is free now.",
             (OriginalPlace::Deleted, _) => {
@@ -456,17 +455,13 @@ impl Converted {
             (OriginalPlace::Trash, _) => {
                 let mut precautions = Vec::new();
                 if is_trash_needed {
-                    precautions.push(
-                        "take out any originals of the files that failed or couldn't be repaired",
-                    );
+                    let failed =
+                        "take out any originals of the files that failed or couldn't be repaired";
+                    precautions.push(failed.to_owned());
                 }
-                // A lost target may have been moved to the Trash itself.
-                if interruption == Some(Interruption::TargetLost) {
-                    precautions.push(one_or_many(
-                        self.files,
-                        "make sure that the result isn't in there too",
-                        "make sure that the results aren't in there too",
-                    ));
+                if let Some(folder) = lost_folder {
+                    let folder = file_name(folder);
+                    precautions.push(format!("make sure that “{folder}” isn't in there too"));
                 }
                 let original_size = bytes(self.original_size);
                 if precautions.is_empty() {
@@ -492,11 +487,27 @@ fn write_stopped(page: &mut Page, cause: Interruption, target: &Path) {
     page.say_at(STOPPED, Some(Style::Bold), &format!("Stopped early{cause}"));
 }
 
-fn running_again(cause: Interruption, on: &str) -> String {
-    if cause == Interruption::TargetLost {
-        return format!("{RECONNECT} Then run converto on {on}.");
+/// Gives sentences on how to get back a folder that disappeared, and to finish a run that was cut
+/// short.
+fn next_steps(
+    cut_short: Option<Interruption>,
+    lost_folder: Option<&Path>,
+    on: &str,
+) -> Vec<String> {
+    let mut sentences = Vec::new();
+    let mut run = "Run";
+    if let Some(folder) = lost_folder {
+        if cut_short != Some(Interruption::TargetLost) {
+            let folder = folder.display();
+            sentences.push(format!("{folder} has disappeared since then."));
+        }
+        sentences.push("If its disk was disconnected, connect it.".to_owned());
+        run = "Then run";
     }
-    format!("Run converto on {on}.")
+    if cut_short.is_some() {
+        sentences.push(format!("{run} converto on {on}."));
+    }
+    sentences
 }
 
 fn compare(original_size: u64, result_size: Option<u64>) -> String {
@@ -721,6 +732,7 @@ mod tests {
             }),
             interruption: None,
             is_trash_needed: false,
+            lost_folder: None,
             time_taken: Some(Duration::from_mins(123)),
         }
     }
@@ -898,6 +910,7 @@ mod tests {
             ("2.png", Outcome::NotReached),
         ]);
         run.interruption = Some(Interruption::TargetLost);
+        run.lost_folder = Some("/Holiday".into());
 
         assert_eq!(
             run.summary(Look::Plain).join("\n"),
@@ -910,6 +923,40 @@ The results are 6.0 kB smaller (75%) in 2 h 3 min
   ■      2  not reached
 
   If its disk was disconnected, connect it. Then run converto on this folder again to do the rest."
+        );
+    }
+
+    #[test]
+    fn a_folder_that_may_be_in_the_trash_is_looked_for_before_that_is_emptied() {
+        let trashed = || ("beach.png", converted(OriginalPlace::Trash, 3000, 1000));
+        let mut finished = folder_run([trashed()]);
+        let mut interrupted = folder_run([trashed(), ("1.png", Outcome::NotReached)]);
+        interrupted.interruption = Some(Interruption::CtrlC);
+        for run in [&mut finished, &mut interrupted] {
+            run.lost_folder = Some("/Holiday".into());
+        }
+
+        assert_eq!(
+            finished.summary(Look::Plain).join("\n"),
+            "\
+Saved 2.0 kB (66%) in 2 h 3 min
+  3.0 kB is now 1.0 kB. Before you empty the Trash to free 3.0 kB, make sure that “Holiday” isn't in there too.
+
+  ✓      1  converted
+
+  /Holiday has disappeared since then. If its disk was disconnected, connect it."
+        );
+        assert_eq!(
+            interrupted.summary(Look::Plain).join("\n"),
+            "\
+Stopped early
+Saved 2.0 kB (66%) in 2 h 3 min
+  3.0 kB is now 1.0 kB. Before you empty the Trash to free 3.0 kB, make sure that “Holiday” isn't in there too.
+
+  ✓      1  converted
+  ■      1  not reached
+
+  /Holiday has disappeared since then. If its disk was disconnected, connect it. Then run converto on this folder again to do the rest."
         );
     }
 
@@ -933,12 +980,12 @@ Saved 2.0 kB (66%) in 12 s
   beach.png became “beach.jxl”, which takes up 1.0 kB. Before you empty the Trash to free 3.0 kB, take out any originals of the files that failed or couldn't be repaired.",
             ),
             (
-                converted(OriginalPlace::Trash, 3000, 1000),
+                converted(OriginalPlace::Kept, 3000, 1000),
                 false,
                 Some(Interruption::TargetLost),
                 "\
-Saved 2.0 kB (66%) in 12 s
-  beach.png became “beach.jxl”, which takes up 1.0 kB. Its folder has disappeared since then. If its disk was disconnected, connect it. Before you empty the Trash to free 3.0 kB, make sure that the result isn't in there too.",
+The result is 2.0 kB smaller (66%) in 12 s
+  beach.png became “beach.jxl” beside it, which takes up 1.0 kB. /Holiday has disappeared since then. If its disk was disconnected, connect it. The original was kept, so nothing is freed yet.",
             ),
             (
                 dropped(1000, 1030),
@@ -970,6 +1017,8 @@ Stopped early, because converto was asked to quit
                 folder: None,
                 interruption,
                 is_trash_needed,
+                lost_folder: (interruption == Some(Interruption::TargetLost))
+                    .then(|| "/Holiday".into()),
                 time_taken: Some(Duration::from_secs(12)),
             };
             assert_eq!(run.summary(Look::Plain).join("\n"), summary);

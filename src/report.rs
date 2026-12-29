@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use crate::cli::Choices;
 use crate::convert::{Failure, Outcome};
+use crate::exec::Interruption;
 use crate::offer::{Found, LowSpace};
 use crate::replace::{LeftBehind, Repair};
 use crate::run::{Event, FoundFolder};
@@ -94,11 +95,21 @@ pub fn summarise(
             .count()
             + not_repaired,
     };
+    let target_folder = match &folder {
+        Some(folder) => Some(folder.path.as_path()),
+        None => ended.first().and_then(|(path, _)| path.parent()),
+    };
+    // It may have disappeared after another interruption, or too late for the run to notice.
+    let is_lost = |folder: &&Path| {
+        interruption == Some(Interruption::TargetLost) || matches!(folder.try_exists(), Ok(false))
+    };
+    let lost_folder = target_folder.filter(is_lost).map(Path::to_owned);
     let run = FinishedRun {
         ended,
         folder,
         interruption,
         is_trash_needed,
+        lost_folder,
         time_taken: started.map(|started| started.elapsed()),
     };
     for line in run.summary(look()) {
