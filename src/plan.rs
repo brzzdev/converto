@@ -55,7 +55,8 @@ impl Destination {
         }
     }
 
-    fn folder_for(&self, original: &Path) -> PathBuf {
+    #[must_use]
+    pub fn folder_for(&self, original: &Path) -> PathBuf {
         match self {
             Self::Beside(folder) => folder.clone(),
             Self::Separate { originals, results } => {
@@ -143,6 +144,15 @@ impl From<Extra> for SkipReason {
         match extra {
             Extra::Picture => Self::ExtraPicture,
             Extra::Video => Self::MotionPhoto,
+        }
+    }
+}
+
+impl From<Unread> for SkipReason {
+    fn from(unread: Unread) -> Self {
+        match unread {
+            Unread::OnlyInCloud => Self::OnlyInCloud,
+            Unread::SeveralHardLinks => Self::SeveralHardLinks,
         }
     }
 }
@@ -260,8 +270,7 @@ fn convertible_image(
     let image = match file.contents {
         Contents::Damaged => Err(SkipReason::Damaged),
         Contents::Image(image) => Ok(image),
-        Contents::Unread(Unread::OnlyInCloud) => return Err(SkipReason::OnlyInCloud),
-        Contents::Unread(Unread::SeveralHardLinks) => return Err(SkipReason::SeveralHardLinks),
+        Contents::Unread(unread) => return Err(unread.into()),
         Contents::Unsupported | Contents::UnsupportedImage => return Err(SkipReason::Unsupported),
     };
     let Some(format) = choices.images else {

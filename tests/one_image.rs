@@ -11,6 +11,7 @@ use converto::check::FailedCheck;
 use converto::cli::Cli;
 use converto::convert::{Failure, Outcome};
 use converto::exec::{Ending, Exec, Installed};
+use converto::plan::SkipReason;
 use converto::run::{Event, RunError};
 
 use files::{DETAILED, FLAT, Folder, Without, cut_short, text, tool};
@@ -1035,6 +1036,21 @@ impl<F: Fn(&Path) + Sync> Exec for DamagedAfterEncoding<F> {
     }
 }
 
+/// Adds the link when a tool is first asked for its version, which is after the scan.
+struct LinkedBeforeEncoding<'a> {
+    link: &'a Path,
+    original: &'a Path,
+}
+
+impl Exec for LinkedBeforeEncoding<'_> {
+    fn run(&self, command: Command, on_output: &mut dyn FnMut(&[u8])) -> io::Result<Ending> {
+        if !self.link.exists() {
+            fs::hard_link(self.original, self.link)?;
+        }
+        Installed.run(command, on_output)
+    }
+}
+
 /// Answers a question about a tool's version with what a real build prints.
 struct Reports(&'static str);
 
@@ -1105,6 +1121,28 @@ fn an_original_that_changes_while_it_is_converted_fails() {
         "{outcome:?}"
     );
     assert_eq!(folder.names(), ["photo.png"]);
+}
+
+#[test]
+fn an_original_that_gains_a_hard_link_after_the_scan_is_skipped() {
+    let folder = Folder::new();
+    let original = folder.png(DETAILED, "photo.png");
+    let link = folder.path("link.png");
+
+    let outcome = run_with(
+        &LinkedBeforeEncoding {
+            link: &link,
+            original: &original,
+        },
+        &original,
+    )
+    .unwrap();
+
+    assert!(
+        matches!(outcome, Outcome::Skipped(SkipReason::SeveralHardLinks)),
+        "{outcome:?}"
+    );
+    assert_eq!(folder.names(), ["link.png", "photo.png"]);
 }
 
 #[test]
