@@ -25,13 +25,10 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     env:
+      NAME: converto-${{ matrix.target }}
       PROGRAM: target/${{ matrix.target }}/release/converto
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: |
-          toolchain="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
-          echo "RUSTUP_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
-          rustup toolchain install "$toolchain" --profile minimal --target ${{ matrix.target }}
       - run: cargo build --locked --release --target ${{ matrix.target }}
       - name: Sign
         if: runner.os == 'macOS'
@@ -46,7 +43,8 @@ jobs:
           security set-keychain-settings -lut 21600 "$keychain"
           security unlock-keychain -p "" "$keychain"
           security import "$certificate" -k "$keychain" -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign
-          security set-key-partition-list -S apple-tool:,apple: -s -k "" "$keychain"
+          # Its output names the certificate's owner.
+          security set-key-partition-list -S apple-tool:,apple: -s -k "" "$keychain" > /dev/null
           security list-keychains -d user -s "$keychain" login.keychain-db
           codesign --sign "Developer ID Application" --identifier com.brzzdev.converto \
             --options runtime --timestamp "$PROGRAM"
@@ -67,20 +65,17 @@ jobs:
             xcrun notarytool log "$(jq --raw-output .id <<< "$result")" "${account[@]}"
             exit 1
           fi
-      # Without `COPYFILE_DISABLE`, a Mac adds hidden files that Linux would unpack.
-      - env:
-          COPYFILE_DISABLE: 1
-          NAME: converto-${{ matrix.target }}
-        run: |
+      - run: |
           mkdir "$NAME"
           cp -R "$PROGRAM" LICENSE completions "$NAME"
           tar -czf "$NAME.tar.gz" "$NAME"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: converto-${{ matrix.target }}
-          path: converto-${{ matrix.target }}.tar.gz
+          name: ${{ env.NAME }}
+          path: ${{ env.NAME }}.tar.gz
 
   try:
+    name: try (${{ matrix.target }})
     needs: build
     strategy:
       matrix:
