@@ -803,6 +803,7 @@ fn files_that_suit_only_some_formats_are_skipped_for_the_others() {
 fn photos_whose_colours_a_webp_would_lose_are_skipped() {
     const DISPLAY_P3: [u32; 8] = [31270, 32900, 68000, 32000, 26500, 69000, 15000, 6000];
     const SRGB: [u32; 8] = [31270, 32900, 64000, 33000, 30000, 60000, 15000, 6000];
+    const SMPTE_C: [u32; 8] = [31270, 32900, 63000, 34000, 31000, 59500, 15500, 7000];
     let points = |points: [u32; 8]| points.map(u32::to_be_bytes).concat();
     let gamma = |gamma: u32| gamma.to_be_bytes().to_vec();
     let folder = Folder::new();
@@ -828,9 +829,18 @@ fn photos_whose_colours_a_webp_would_lose_are_skipped() {
         let args = ["--quiet", "-d", "0", "-x", &colours, picture];
         tool("cjxl", &args, &folder.path(name));
     }
+    // `djxl` writes both a profile and `cICP`, as macOS does.
+    let wide = folder.path("wide.jxl");
+    let args = ["--quiet", wide.to_str().unwrap()];
+    tool("djxl", &args, &folder.path("wide-by-both.png"));
     for (name, chunks) in [
         ("by-number.png", &[(b"cICP", vec![12, 13, 0, 1])][..]),
         ("by-points.png", &[(b"cHRM", points(DISPLAY_P3))]),
+        ("television.png", &[(b"cHRM", points(SMPTE_C))]),
+        (
+            "bright-with-profile.png",
+            &[(b"gAMA", gamma(100_000)), (b"iCCP", b"rgb\0\0".to_vec())],
+        ),
         ("bright.png", &[(b"gAMA", gamma(100_000))]),
         (
             "bright-by-both.png",
@@ -851,6 +861,7 @@ fn photos_whose_colours_a_webp_would_lose_are_skipped() {
 
     for name in [
         "bright-by-both.png",
+        "bright-with-profile.png",
         "bright.jxl",
         "brighter.jxl",
         "by-number.png",
@@ -858,6 +869,7 @@ fn photos_whose_colours_a_webp_would_lose_are_skipped() {
         "grey.jpg",
         "grey.jxl",
         "grey.png",
+        "television.png",
     ] {
         assert_skipped(&folder, name, "webp", "colours are described");
     }
@@ -869,6 +881,7 @@ fn photos_whose_colours_a_webp_would_lose_are_skipped() {
         "srgb.png",
         "usual.jxl",
         "usual-by-chunks.png",
+        "wide-by-both.png",
         "wide.jxl",
     ] {
         let output = converto_to("webp", &folder.path(name));

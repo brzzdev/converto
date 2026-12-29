@@ -10,16 +10,17 @@ const HEADER_END: usize = 33;
 /// Set in the kind of pixels that a PNG has, unless they're grey.
 const HAS_COLOURS: u8 = 1 << 1;
 
-/// Its gamma and coordinates are in hundred-thousandths.
+/// Every value that a PNG gives, even where a decoder would ignore a repeated or misplaced one. The
+/// coordinates and gammas are in hundred-thousandths.
 #[derive(Default)]
 struct Colours {
-    /// The white point, then the red, green, and blue ones.
-    coordinates: Option<[u8; 32]>,
-    gamma: Option<u32>,
+    /// Each is the white point, then the red, green, and blue ones.
+    coordinates: Vec<[u8; 32]>,
+    gammas: Vec<u32>,
     has_profile: bool,
     is_srgb: bool,
     /// Those that H.273 gives to primary colours and brightness curves.
-    numbers: Option<[u8; 2]>,
+    numbers: Vec<[u8; 2]>,
 }
 
 impl Colours {
@@ -27,22 +28,24 @@ impl Colours {
         const SRGB_NUMBERS: [u8; 2] = [1, 13];
         // `cwebp` applies a gamma even if a profile or numbers replace it.
         let applies_gamma =
-            !self.is_srgb && self.gamma.is_some_and(|gamma| !is_gamma_of_srgb(gamma));
+            !self.is_srgb && !self.gammas.iter().all(|&gamma| is_gamma_of_srgb(gamma));
+        // macOS writes numbers beside a profile, and they describe the same colours.
         if self.has_profile {
             return is_grey || applies_gamma;
         }
-        if let Some(numbers) = self.numbers {
-            return numbers != SRGB_NUMBERS || applies_gamma;
+        if !self.numbers.is_empty() {
+            return applies_gamma || self.numbers.iter().any(|numbers| *numbers != SRGB_NUMBERS);
         }
         !self.is_srgb && self.has_unusual_coordinates()
     }
 
     /// Whether they're sRGB, but described only by a gamma.
     fn are_srgb_by_gamma(&self) -> bool {
-        self.gamma.is_some_and(is_gamma_of_srgb)
+        !self.gammas.is_empty()
+            && self.gammas.iter().all(|&gamma| is_gamma_of_srgb(gamma))
             && !self.has_profile
             && !self.is_srgb
-            && self.numbers.is_none()
+            && self.numbers.is_empty()
             && !self.has_unusual_coordinates()
     }
 
@@ -50,8 +53,9 @@ impl Colours {
         const SRGB: [u32; 8] = [
             31_270, 32_900, 64_000, 33_000, 30_000, 60_000, 15_000, 6_000,
         ];
-        const TOLERANCE: u32 = 1_000;
-        self.coordinates.is_some_and(|coordinates| {
+        /// Leaves out the colours of analogue television, which differ by 1,000.
+        const TOLERANCE: u32 = 500;
+        self.coordinates.iter().any(|coordinates| {
             let (coordinates, _) = coordinates.as_chunks();
             coordinates
                 .iter()
@@ -134,7 +138,7 @@ pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>>
                 frames = u32::from_be_bytes(count);
             }
             b"cHRM" => {
-                colours.coordinates = read_array(reader)?;
+                colours.coordinates.extend(read_array(reader)?);
                 read = 32;
             }
             b"cICP" => {
@@ -142,15 +146,16 @@ pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>>
                     break;
                 };
                 read = 2;
-                colours.numbers = Some([primaries, curve]);
+                colours.numbers.push([primaries, curve]);
                 features.range = Range::of_curve(curve.into());
             }
             b"gAMA" => {
-                colours.gamma = read_array(reader)?.map(u32::from_be_bytes);
+                let gamma = read_array(reader)?.map(u32::from_be_bytes);
+                colours.gammas.extend(gamma);
                 read = 4;
             }
             b"iCCP" => colours.has_profile = true,
-            b"sRGB" => colours.is_srgb = true,
+            b"sRGB" if !reached_pixels => colours.is_srgb = true,
             b"eXIf" => {
                 let mut tiff = Vec::new();
                 read = reader

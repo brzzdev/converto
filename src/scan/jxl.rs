@@ -292,8 +292,9 @@ impl<'a> Bits<'a> {
         Some(FLOATING_POINT)
     }
 
-    /// Reads how bright the colours can be, and whether they'd change in a WebP. `djxl` describes any
-    /// unusual curve with both a profile and a gamma, and `cwebp` applies the gamma but keeps the profile.
+    /// Reads how bright the colours can be, and whether they'd change in a WebP. `djxl` writes a profile
+    /// for any unusual curve, often with a gamma, which `cwebp` applies as well. macOS shows the other
+    /// curves differently by name and by profile.
     fn range_and_loss_as_webp(&mut self) -> Option<(Range, bool)> {
         let all_default = self.flag()?;
         if all_default {
