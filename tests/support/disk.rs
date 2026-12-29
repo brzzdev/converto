@@ -3,7 +3,10 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use crate::files::{text, tool};
+use crate::files::text;
+
+/// One program on CI machines looks at every disk, and took 11 seconds over a test's.
+const LONGEST_WAIT: Duration = Duration::from_secs(60);
 
 /// A disk image, which macOS can create and mount without a password.
 pub struct Disk {
@@ -38,22 +41,34 @@ fn create(format: &str, image: &Path) {
         .output()
         .unwrap();
     if output.status.code() == Some(USAGE_ERROR) {
-        // On macOS 15, `diskutil` has no `--fs`, and `hdiutil` isn't deprecated yet.
-        let create = [
-            "create", "-size", "20m", "-fs", format, "-volname", "Photos",
-        ];
-        tool("hdiutil", &create, image);
+        create_on_macos_15(format, image);
         return;
     }
     assert!(output.status.success(), "{output:?}");
 }
 
-impl Drop for Disk {
-    /// A disk stays busy while another program looks at it, even once its folder is unmounted. One on
-    /// CI machines looks at every disk, and took 11 seconds over these.
-    fn drop(&mut self) {
-        const LONGEST_WAIT: Duration = Duration::from_secs(60);
+/// Uses `hdiutil`, since `diskutil` has no `--fs` there. `hdiutil` attaches the image to format it. If
+/// another program is looking at the disk as it detaches, it deletes the image and fails.
+fn create_on_macos_15(format: &str, image: &Path) {
+    let start = Instant::now();
+    loop {
+        let output = Command::new("hdiutil")
+            .args(["create", "-size", "20m", "-fs", format])
+            .args(["-volname", "Photos"])
+            .arg(image)
+            .output()
+            .unwrap();
+        if output.status.success() {
+            return;
+        }
+        let busy = text(&output.stderr).contains("Resource busy");
+        assert!(busy && start.elapsed() < LONGEST_WAIT, "{output:?}");
+    }
+}
 
+impl Drop for Disk {
+    /// A disk stays busy while another program looks at it, even once its folder is unmounted.
+    fn drop(&mut self) {
         let start = Instant::now();
         loop {
             let output = Command::new("diskutil")
