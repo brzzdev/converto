@@ -3,6 +3,8 @@ use std::path::PathBuf;
 use clap::error::ErrorKind;
 use clap::{CommandFactory, Error, Parser, ValueEnum};
 
+use crate::scan::{Kind, Subfolders};
+
 #[derive(Debug, Parser)]
 #[command(about, arg_required_else_help = true, version)]
 pub struct Cli {
@@ -84,7 +86,18 @@ pub enum VideoFormat {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Choices {
     pub images: Option<ImageFormat>,
+    pub subfolders: Subfolders,
     pub videos: Option<VideoFormat>,
+}
+
+impl Choices {
+    #[must_use]
+    pub const fn include(&self, kind: Kind) -> bool {
+        match kind {
+            Kind::Image => self.images.is_some(),
+            Kind::Video => self.videos.is_some(),
+        }
+    }
 }
 
 impl Cli {
@@ -108,6 +121,11 @@ impl Cli {
         }
         Ok(Choices {
             images: self.images,
+            subfolders: if self.no_subfolders {
+                Subfolders::LeftOut
+            } else {
+                Subfolders::Included
+            },
             videos: self.videos,
         })
     }
@@ -150,7 +168,6 @@ impl Cli {
             ),
             (self.images == Some(ImageFormat::Webp), "--images webp"),
             (self.mode == Some(Mode::Gentle), "--mode gentle"),
-            (self.no_subfolders, "--no-subfolders"),
             (
                 self.originals == Some(Originals::Delete),
                 "--originals delete",
@@ -191,6 +208,7 @@ mod tests {
             images,
             Ok(Choices {
                 images: Some(ImageFormat::Jxl),
+                subfolders: Subfolders::Included,
                 videos: None,
             })
         );
@@ -198,6 +216,7 @@ mod tests {
             videos,
             Ok(Choices {
                 images: None,
+                subfolders: Subfolders::Included,
                 videos: Some(VideoFormat::Av1),
             })
         );
@@ -230,7 +249,6 @@ mod tests {
             (&format!("{complete} --only images"), ArgumentConflict),
             (&format!("{complete} --only videos"), ArgumentConflict),
             (&format!("{complete} --cloud leave"), InvalidValue),
-            (&format!("{complete} --no-subfolders"), InvalidValue),
             (
                 "--images jxl --videos h265 --originals keep --dry-run",
                 InvalidValue,

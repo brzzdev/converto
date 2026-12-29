@@ -1,9 +1,12 @@
+use std::collections::BTreeMap;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 
-use crate::convert::Outcome;
-use crate::run::Event;
+use crate::convert::{Failure, Outcome};
+use crate::plan::SkipReason;
+use crate::run::{Event, FoundFolder};
+use crate::scan::{Kind, UnreadableFolder};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Totals {
@@ -11,14 +14,165 @@ pub struct Totals {
 }
 
 pub fn summarise(events: Receiver<Event>, output: &mut impl Write) -> io::Result<Totals> {
-    let mut totals = Totals::default();
-    for Event::Ended { outcome, path } in events {
-        if matches!(outcome, Outcome::Failed(_)) {
-            totals.failed += 1;
+    let mut folder = None;
+    let mut ended = Vec::new();
+    for event in events {
+        match event {
+            Event::Ended { outcome, path } => ended.push((path, outcome)),
+            Event::FolderScanned(found) => folder = Some(found),
         }
+    }
+
+    let totals = Totals {
+        failed: ended
+            .iter()
+            .filter(|(_, outcome)| matches!(outcome, Outcome::Failed(_)))
+            .count(),
+    };
+    if let Some(folder) = folder {
+        FolderSummary::new(&folder, ended).write(output)?;
+        return Ok(totals);
+    }
+    for (path, outcome) in ended {
         writeln!(output, "{}", describe(&path, &outcome))?;
     }
     Ok(totals)
+}
+
+struct FolderSummary<'a> {
+    converted: usize,
+    dropped: Vec<(u64, PathBuf)>,
+    failed: Vec<(PathBuf, Failure)>,
+    folder: &'a FoundFolder,
+    original_size: u64,
+    result_size: u64,
+    skipped: BTreeMap<SkipReason, usize>,
+}
+
+impl<'a> FolderSummary<'a> {
+    fn new(folder: &'a FoundFolder, ended: Vec<(PathBuf, Outcome)>) -> Self {
+        let mut summary = Self {
+            converted: 0,
+            dropped: Vec::new(),
+            failed: Vec::new(),
+            folder,
+            original_size: 0,
+            result_size: 0,
+            skipped: BTreeMap::new(),
+        };
+        for (path, outcome) in ended {
+            match outcome {
+                Outcome::Converted {
+                    original_size,
+                    result_size,
+                    ..
+                } => {
+                    summary.converted += 1;
+                    summary.original_size += original_size;
+                    summary.result_size += result_size;
+                }
+                Outcome::Dropped { original_size } => summary.dropped.push((original_size, path)),
+                Outcome::Failed(failure) => summary.failed.push((path, failure)),
+                Outcome::Skipped(reason) => *summary.skipped.entry(reason).or_default() += 1,
+            }
+        }
+        summary.dropped.sort();
+        summary
+            .failed
+            .sort_by(|(one, _), (other, _)| one.cmp(other));
+        summary
+    }
+
+    fn write(&self, output: &mut impl Write) -> io::Result<()> {
+        if !self.dropped.is_empty() {
+            writeln!(
+                output,
+                "Left as they were, because the results weren't enough smaller:"
+            )?;
+            for (size, path) in &self.dropped {
+                writeln!(output, "  {} ({})", self.name(path), bytes(*size))?;
+            }
+            writeln!(output)?;
+        }
+        if !self.failed.is_empty() {
+            writeln!(output, "Failed, and left as they were:")?;
+            for (path, failure) in &self.failed {
+                writeln!(output, "  {}: {failure}", self.name(path))?;
+            }
+            writeln!(output)?;
+        }
+        if !self.skipped.is_empty() {
+            writeln!(output, "Skipped:")?;
+            for (reason, count) in &self.skipped {
+                writeln!(output, "  {count} because {reason}")?;
+            }
+            writeln!(output)?;
+        }
+        if !self.folder.unreadable_folders.is_empty() {
+            for UnreadableFolder { error, path } in &self.folder.unreadable_folders {
+                writeln!(
+                    output,
+                    "The folder {} couldn't be read: {error}",
+                    self.name(path)
+                )?;
+            }
+            writeln!(output)?;
+        }
+        self.write_totals(output)
+    }
+
+    fn write_totals(&self, output: &mut impl Write) -> io::Result<()> {
+        let skipped: usize = self.skipped.values().sum();
+        let tried = self.converted + self.dropped.len() + self.failed.len();
+        if tried + skipped == 0 {
+            return writeln!(output, "No {} here.", self.kinds());
+        }
+        if tried == 0 {
+            return writeln!(output, "There was nothing to convert. Nothing saved.");
+        }
+
+        if self.converted == 0 {
+            writeln!(output, "Nothing saved.")?;
+        } else {
+            writeln!(
+                output,
+                "The results are {}, in “{}”.\nThe originals are still there, so nothing is freed yet.",
+                smaller(self.original_size, self.result_size),
+                file_name(&self.folder.results),
+            )?;
+        }
+        writeln!(
+            output,
+            "{} converted, {} left as they were, {} failed, {skipped} skipped.",
+            self.converted,
+            self.dropped.len(),
+            self.failed.len(),
+        )
+    }
+
+    fn kinds(&self) -> &'static str {
+        let choices = self.folder.choices;
+        match (choices.include(Kind::Image), choices.include(Kind::Video)) {
+            (true, false) => "images",
+            (false, true) => "videos",
+            _ => "images or videos",
+        }
+    }
+
+    fn name<'p>(&self, path: &'p Path) -> std::path::Display<'p> {
+        path.strip_prefix(&self.folder.path)
+            .unwrap_or(path)
+            .display()
+    }
+}
+
+fn smaller(original_size: u64, result_size: u64) -> String {
+    let saved = original_size - result_size;
+    format!(
+        "{} smaller ({}%)",
+        bytes(saved),
+        u128::from(saved) * 100 / u128::from(original_size)
+    )
 }
 
 fn describe(path: &Path, outcome: &Outcome) -> String {
@@ -29,16 +183,14 @@ fn describe(path: &Path, outcome: &Outcome) -> String {
             result,
             result_size,
         } => {
-            let saved = original_size - result_size;
             format!(
-                "{name} became “{}” beside it, which is {} smaller ({}%).\n\
+                "{name} became “{}” beside it, which is {}.\n\
                  The original is still there, so nothing is freed yet.",
                 file_name(result),
-                bytes(saved),
-                u128::from(saved) * 100 / u128::from(*original_size),
+                smaller(*original_size, *result_size),
             )
         }
-        Outcome::Dropped => format!(
+        Outcome::Dropped { .. } => format!(
             "{name} was left as it was, because the result wasn't enough smaller.\nNothing saved."
         ),
         Outcome::Failed(failure) => {
@@ -72,4 +224,88 @@ fn bytes(size: u64) -> String {
         return format!("{whole} {name}");
     }
     format!("{whole}.{tenth} {name}")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::ErrorKind;
+    use std::sync::mpsc;
+
+    use super::*;
+    use crate::cli::{Choices, ImageFormat};
+    use crate::scan::Subfolders;
+
+    #[test]
+    fn the_summary_of_a_folder_has_its_lists_first_and_its_totals_last() {
+        let ended = |name: &str, outcome| Event::Ended {
+            outcome,
+            path: Path::new("/Holiday").join(name),
+        };
+        let converted = |original_size, result_size| Outcome::Converted {
+            original_size,
+            result: "/Holiday (converted)/a.jxl".into(),
+            result_size,
+        };
+        let (events, received) = mpsc::channel();
+        for event in [
+            Event::FolderScanned(FoundFolder {
+                choices: Choices {
+                    images: Some(ImageFormat::Jxl),
+                    subfolders: Subfolders::Included,
+                    videos: None,
+                },
+                path: "/Holiday".into(),
+                results: "/Holiday (converted)".into(),
+                unreadable_folders: vec![UnreadableFolder {
+                    error: ErrorKind::PermissionDenied.into(),
+                    path: "/Holiday/private".into(),
+                }],
+            }),
+            ended("a.png", converted(3000, 1000)),
+            ended(
+                "large.png",
+                Outcome::Dropped {
+                    original_size: 9000,
+                },
+            ),
+            ended("b.png", Outcome::Skipped(SkipReason::Damaged)),
+            ended(
+                "broken.png",
+                Outcome::Failed(Failure::File(ErrorKind::StorageFull.into())),
+            ),
+            ended("c.png", Outcome::Skipped(SkipReason::AlreadyConverted)),
+            ended("June/small.png", Outcome::Dropped { original_size: 80 }),
+            ended("d.png", Outcome::Skipped(SkipReason::AlreadyConverted)),
+            ended("e.png", converted(5000, 1000)),
+        ] {
+            events.send(event).unwrap();
+        }
+        drop(events);
+
+        let mut output = Vec::new();
+        let totals = summarise(received, &mut output).unwrap();
+
+        assert_eq!(totals.failed, 1);
+        assert_eq!(
+            str::from_utf8(&output).unwrap(),
+            "\
+Left as they were, because the results weren't enough smaller:
+  June/small.png (80 bytes)
+  large.png (9.0 kB)
+
+Failed, and left as they were:
+  broken.png: a file couldn't be read or written: no storage space
+
+Skipped:
+  2 because it's already converted
+  1 because it's damaged
+
+The folder private couldn't be read: permission denied
+
+The results are 6.0 kB smaller (75%), in “Holiday (converted)”.
+The originals are still there, so nothing is freed yet.
+2 converted, 2 left as they were, 1 failed, 3 skipped.
+"
+        );
+    }
 }

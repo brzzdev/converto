@@ -10,23 +10,41 @@ use thiserror::Error;
 mod exif;
 mod jpeg;
 mod png;
+mod walk;
 
-const COMMON_EXTENSIONS: [&str; 34] = [
-    "3g2", "3gp", "apng", "asf", "avi", "avif", "bmp", "flv", "gif", "heic", "heif", "hif", "jfif",
-    "jpe", "jpeg", "jpg", "jxl", "m2ts", "m4v", "mkv", "mov", "mp4", "mpe", "mpeg", "mpg", "mts",
-    "png", "tif", "tiff", "ts", "vob", "webm", "webp", "wmv",
+pub use walk::{ScannedFolder, UnreadableFile, UnreadableFolder};
+
+const IMAGE_EXTENSIONS: [&str; 16] = [
+    "apng", "avif", "bmp", "gif", "heic", "heif", "hif", "jfif", "jpe", "jpeg", "jpg", "jxl",
+    "png", "tif", "tiff", "webp",
+];
+const VIDEO_EXTENSIONS: [&str; 18] = [
+    "3g2", "3gp", "asf", "avi", "flv", "m2ts", "m4v", "mkv", "mov", "mp4", "mpe", "mpeg", "mpg",
+    "mts", "ts", "vob", "webm", "wmv",
 ];
 
 #[derive(Debug, Error)]
 pub enum ScanError {
-    #[error("{} is a folder, and converting folders isn't built yet", .0.display())]
-    Folder(PathBuf),
+    #[error("{} holds the results of an earlier run, and its originals are still there", .0.display())]
+    HoldsResults(PathBuf),
     #[error("{} doesn't exist", .0.display())]
     Missing(PathBuf),
-    #[error("{} isn't an ordinary file", .0.display())]
-    NotAFile(PathBuf),
+    #[error("{} isn't a folder or an ordinary file", .0.display())]
+    NotAFileOrFolder(PathBuf),
     #[error("{} couldn't be read: {source}", path.display())]
     Unreadable { path: PathBuf, source: io::Error },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Subfolders {
+    Included,
+    LeftOut,
+}
+
+#[derive(Debug)]
+pub enum Scanned {
+    File(ScannedFile),
+    Folder(ScannedFolder),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -79,8 +97,14 @@ pub enum Motion {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Kind {
+    Image,
+    Video,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Extension {
-    Common,
+    Common(Kind),
     Missing,
     Unfamiliar,
 }
@@ -90,11 +114,15 @@ impl Extension {
         let Some(extension) = path.extension() else {
             return Self::Missing;
         };
-        let is_common = COMMON_EXTENSIONS
-            .iter()
-            .any(|common| extension.eq_ignore_ascii_case(OsStr::new(common)));
-        if is_common {
-            Self::Common
+        let is_among = |extensions: &[&str]| {
+            extensions
+                .iter()
+                .any(|common| extension.eq_ignore_ascii_case(OsStr::new(common)))
+        };
+        if is_among(&IMAGE_EXTENSIONS) {
+            Self::Common(Kind::Image)
+        } else if is_among(&VIDEO_EXTENSIONS) {
+            Self::Common(Kind::Video)
         } else {
             Self::Unfamiliar
         }
@@ -141,7 +169,7 @@ impl Stamp {
     }
 }
 
-pub fn scan(target: &Path) -> Result<ScannedFile, ScanError> {
+pub fn scan(target: &Path, subfolders: Subfolders) -> Result<Scanned, ScanError> {
     let unreadable = |source: io::Error| match source.kind() {
         ErrorKind::NotADirectory | ErrorKind::NotFound => ScanError::Missing(target.to_owned()),
         _ => ScanError::Unreadable {
@@ -153,22 +181,32 @@ pub fn scan(target: &Path) -> Result<ScannedFile, ScanError> {
     let path = fs::canonicalize(target).map_err(unreadable)?;
     let metadata = fs::metadata(&path).map_err(unreadable)?;
     if metadata.is_dir() {
-        return Err(ScanError::Folder(target.to_owned()));
+        if walk::holds_results(&path).map_err(unreadable)? {
+            return Err(ScanError::HoldsResults(target.to_owned()));
+        }
+        return walk::walk(path, subfolders)
+            .map(Scanned::Folder)
+            .map_err(unreadable);
     }
     if !metadata.is_file() {
-        return Err(ScanError::NotAFile(target.to_owned()));
+        return Err(ScanError::NotAFileOrFolder(target.to_owned()));
     }
-
-    Ok(ScannedFile {
-        contents: identify(&path).map_err(unreadable)?,
-        extension: Extension::of(&path),
-        stamp: Stamp::of(&metadata).map_err(unreadable)?,
-        path,
-    })
+    read_file(path, &metadata)
+        .map(Scanned::File)
+        .map_err(unreadable)
 }
 
 pub fn jpeg_reaches_end_marker(path: &Path) -> io::Result<bool> {
     jpeg::reaches_end_marker(&mut BufReader::new(File::open(path)?))
+}
+
+fn read_file(path: PathBuf, metadata: &Metadata) -> io::Result<ScannedFile> {
+    Ok(ScannedFile {
+        contents: identify(&path)?,
+        extension: Extension::of(&path),
+        stamp: Stamp::of(metadata)?,
+        path,
+    })
 }
 
 fn identify(path: &Path) -> io::Result<Contents> {

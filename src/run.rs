@@ -1,20 +1,37 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::mpsc::Sender;
+use std::thread;
 
 use thiserror::Error;
 
 use crate::cli::Choices;
-use crate::convert::{Outcome, convert};
+use crate::convert::{Failure, Outcome, convert};
 use crate::exec::Exec;
-use crate::plan::{Step, plan};
+use crate::plan::{Conversion, Destination, EarlierFile, plan};
 use crate::replace::{WorkFolder, WorkFolderError};
-use crate::scan::{ScanError, scan};
+use crate::scan::{ScanError, Scanned, UnreadableFolder, scan};
 use crate::tools::{ToolError, check_installed, jxl};
+
+const THREADS_PER_IMAGE: usize = 2;
 
 #[derive(Debug)]
 pub enum Event {
-    Ended { outcome: Outcome, path: PathBuf },
+    Ended {
+        outcome: Outcome,
+        path: PathBuf,
+    },
+    /// Sent first, and only if the target is a folder.
+    FolderScanned(FoundFolder),
+}
+
+#[derive(Debug)]
+pub struct FoundFolder {
+    pub choices: Choices,
+    pub path: PathBuf,
+    pub results: PathBuf,
+    pub unreadable_folders: Vec<UnreadableFolder>,
 }
 
 /// A problem that stops the run.
@@ -28,26 +45,109 @@ pub enum RunError {
     WorkFolder(#[from] WorkFolderError),
 }
 
+/// Sends nothing if it stops before converting.
 pub fn run(
     exec: &impl Exec,
     target: &Path,
     choices: Choices,
     events: &Sender<Event>,
 ) -> Result<(), RunError> {
-    let file = scan(target)?;
-    let path = file.path.clone();
-    let exists = |path: &Path| fs::symlink_metadata(path).is_ok();
-
-    let outcome = match plan(file, choices, exists) {
-        Step::Skip(reason) => Outcome::Skipped(reason),
-        Step::Convert(conversion) => {
-            check_installed(exec, &jxl::TOOLS)?;
-            let folder = path.parent().unwrap_or(Path::new("/"));
-            let work_folder = WorkFolder::open(folder)?;
-            convert(exec, conversion, &work_folder)
+    let mut found = Vec::new();
+    let (files, destination) = match scan(target, choices.subfolders)? {
+        Scanned::File(file) => {
+            let folder = file.path.parent().unwrap_or(Path::new("/")).to_owned();
+            (vec![file], Destination::Beside(folder))
+        }
+        Scanned::Folder(folder) => {
+            let destination = Destination::Separate {
+                originals: folder.path.clone(),
+                results: folder.results.clone(),
+            };
+            found.push(Event::FolderScanned(FoundFolder {
+                choices,
+                path: folder.path,
+                results: folder.results,
+                unreadable_folders: folder.unreadable_folders,
+            }));
+            let unreadable_files = folder.unreadable_files.into_iter();
+            found.extend(
+                unreadable_files
+                    .filter(|file| choices.include(file.kind))
+                    .map(|file| Event::Ended {
+                        outcome: Outcome::Failed(Failure::File(file.error)),
+                        path: file.path,
+                    }),
+            );
+            (folder.files, destination)
         }
     };
+
+    let plan = plan(files, choices, &destination, files_in);
+    found.extend(plan.skipped.into_iter().map(|(path, reason)| Event::Ended {
+        outcome: Outcome::Skipped(reason),
+        path,
+    }));
     // Nobody is listening only if reporting has already failed.
-    let _ = events.send(Event::Ended { outcome, path });
+    let send = |event| {
+        let _ = events.send(event);
+    };
+    if plan.conversions.is_empty() {
+        found.into_iter().for_each(send);
+        return Ok(());
+    }
+
+    check_installed(exec, &jxl::TOOLS)?;
+    let work_folder = WorkFolder::open(destination.folder())?;
+    found.into_iter().for_each(send);
+    let cores = thread::available_parallelism().map_or(1, usize::from);
+    convert_together(plan.conversions, images_at_once(cores), |conversion| {
+        let path = conversion.original.path.clone();
+        let outcome = convert(exec, conversion, &work_folder);
+        send(Event::Ended { outcome, path });
+    });
     Ok(())
+}
+
+fn convert_together(
+    conversions: Vec<Conversion>,
+    at_once: usize,
+    convert: impl Fn(Conversion) + Sync,
+) {
+    let workers = at_once.min(conversions.len());
+    let waiting = Mutex::new(conversions.into_iter());
+    let next = || {
+        let mut waiting = waiting.lock().expect("taking the next one doesn't panic");
+        waiting.next()
+    };
+    thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                while let Some(conversion) = next() {
+                    convert(conversion);
+                }
+            });
+        }
+    });
+}
+
+fn images_at_once(cores: usize) -> usize {
+    (cores / THREADS_PER_IMAGE).max(1)
+}
+
+/// Leaves out whatever can't be read, which costs a conversion but never a file, because nothing is
+/// overwritten.
+fn files_in(folder: &Path) -> Vec<EarlierFile> {
+    let Ok(entries) = fs::read_dir(folder) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let metadata = entry.metadata().ok()?;
+            (!metadata.is_dir()).then_some(EarlierFile {
+                modified: metadata.modified().ok()?,
+                name: entry.file_name(),
+            })
+        })
+        .collect()
 }
