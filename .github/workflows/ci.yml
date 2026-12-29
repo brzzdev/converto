@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 5 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo fmt --check
+      - run: |
+          cargo clippy --locked --all-targets \
+            --target aarch64-apple-darwin \
+            --target x86_64-unknown-linux-musl \
+            -- -D warnings
+
+  test-debian:
+    runs-on: ubuntu-latest
+    container:
+      image: debian:13
+      options: --init
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: apt-get update
+      - run: apt-get install --yes ffmpeg libjxl-tools webp libheif-examples libheif-plugin-libde265
+      - run: apt-get install --yes gcc libheif-plugin-x265 rustup
+      # Root ignores file permissions, so the tests run as an ordinary user.
+      - run: |
+          useradd --create-home tester
+          chown --recursive tester .
+          runuser --user tester -- env HOME=/home/tester \
+            cargo test --locked --target x86_64-unknown-linux-musl
+
+  test-macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26, xcode-27]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: brew install ffmpeg jpeg-xl libheif webp
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo test --locked
+
+  test-ubuntu:
+    runs-on: ubuntu-26.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: sudo apt-get update
+      - run: sudo apt-get install --yes ffmpeg libjxl-tools webp libheif-examples libheif-plugin-libde265
+      - run: sudo apt-get install --yes libheif-plugin-x265
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo test --locked --target aarch64-unknown-linux-musl
+
+  ci-passed:
+    if: always()
+    needs: [lint, test-debian, test-macos, test-ubuntu]
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: jq --exit-status 'all(.result == "success")' <<< "$NEEDS"
