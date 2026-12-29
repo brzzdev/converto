@@ -12,10 +12,11 @@ use crate::plan::{
 };
 use crate::replace::WaitingRepair;
 use crate::scan::{
-    Container, Contents, Image, Kind, READS_AT_ONCE, ScannedFile, Unread, Video, kind_of_result,
-    read_video_description,
+    Container, Contents, Description, Image, Kind, READS_AT_ONCE, ScannedFile, Unread, Video,
+    has_misread_date, kind_of_result, read_video_description,
 };
 use crate::threads::{map_together, work_together};
+use crate::tools::ffmpeg::CREATION_TIME;
 use crate::tools::{
     Tool, ToolError, check_installed, ffmpeg, ffprobe, heif, needed, needed_after_download,
 };
@@ -287,8 +288,11 @@ fn read_video(exec: &impl Exec, container: Container, path: &Path) -> Option<Vid
     if !matches!(Unread::check(path), Ok(None)) {
         return None;
     }
-    let video = ffprobe::read(exec, container, path).ok()?;
+    let mut video = ffprobe::read(exec, container, path).ok()?;
     let description = read_video_description(path, container).ok()?;
+    if description == Description::Ordinary && has_misread_date(path, container).ok()? {
+        video.tags.remove(CREATION_TIME);
+    }
     Some(Video {
         description,
         ..video

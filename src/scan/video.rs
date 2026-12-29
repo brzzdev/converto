@@ -32,12 +32,16 @@ pub enum Description {
     Compressed,
     /// Part of it is missing or has the wrong size.
     Damaged,
+    /// Parts of the picture have pixels of different shapes.
+    DifferentPixelShapes,
     /// An editing app changed what the tracks play without encoding them again, in a way that would
     /// be lost.
     Edited,
     Encrypted,
     #[default]
     Ordinary,
+    /// Whole videos follow each other in one file, and `ffmpeg` only reads the first.
+    SeveralVideos,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -174,16 +178,24 @@ pub struct DolbyVision {
 /// The four numbers of a display matrix that turn or flip a picture.
 pub type Rotation = [i64; 4];
 
+/// The rotation of a picture that isn't turned or flipped.
+pub const UPRIGHT: Rotation = [1 << 16, 0, 0, 1 << 16];
+
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct FrameKind {
     pub dimensions: Dimensions,
     pub is_interlaced: bool,
+    /// As for a [`VideoTrack`].
+    pub pixel_shape: Option<String>,
+    /// As for a [`VideoTrack`], but not every frame repeats it.
+    pub rotation: Option<Rotation>,
     pub storage: Storage,
 }
 
 /// The frames that are shown.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Frames {
+    pub count: u64,
     /// Each different kind.
     pub kinds: BTreeSet<FrameKind>,
     /// Nothing if some have no time, as in an AVI.

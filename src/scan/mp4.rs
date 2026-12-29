@@ -14,6 +14,8 @@ pub const BEFORE_LIST: u64 = 8;
 /// How much of a picture or sound format comes before the boxes in it.
 const BEFORE_BOXES_OF_PICTURE: u64 = 78;
 const BEFORE_BOXES_OF_SOUND: u64 = 28;
+/// The length of a header's version and flags.
+const BEFORE_DATES: usize = 4;
 const PICTURE: [u8; 4] = *b"vide";
 pub const SOUND: [u8; 4] = *b"soun";
 
@@ -100,6 +102,8 @@ fn describe(file: &mut (impl Read + Seek)) -> io::Result<Description> {
     let mut is_edited = false;
     let mut is_encrypted = false;
     let mut is_in_fragments = false;
+    let mut is_reshaped = false;
+    let has_several_videos = movies.len() > 1;
     let mut has_samples = false;
     let mut are_edits_followed = true;
     for movie in movies {
@@ -111,20 +115,25 @@ fn describe(file: &mut (impl Read + Seek)) -> io::Result<Description> {
             is_edited |= would_lose_edits(file, track)?
                 || (!are_edits_followed && has_several_edits(file, track)?);
             is_encrypted |= check_formats(file, track)?;
+            is_reshaped |= changes_pixel_shape(file, track)?;
             has_samples |= has_own_samples(file, track)?;
         }
     }
-    if is_in_fragments {
+    if is_in_fragments && !has_several_videos {
         check_fragments(file, &found, has_samples)?;
     }
     check_boxes(file, found)?;
 
-    Ok(if is_compressed {
+    Ok(if has_several_videos {
+        Description::SeveralVideos
+    } else if is_compressed {
         Description::Compressed
     } else if is_encrypted {
         Description::Encrypted
     } else if is_edited {
         Description::Edited
+    } else if is_reshaped {
+        Description::DifferentPixelShapes
     } else {
         Description::Ordinary
     })
@@ -308,6 +317,35 @@ fn check_formats(file: &mut (impl Read + Seek), track: Mp4Box) -> io::Result<boo
     Ok(is_encrypted)
 }
 
+/// Whether the parts of a picture that an editing app joined have pixels of different shapes.
+/// `ffmpeg` goes by the last one for them all.
+fn changes_pixel_shape(file: &mut (impl Read + Seek), track: Mp4Box) -> io::Result<bool> {
+    const SQUARE: (u64, u64) = (1, 1);
+
+    if handler(file, track)? != Some(PICTURE) {
+        return Ok(false);
+    }
+    let mut shapes = Vec::new();
+    for list in at_path(file, track, &[b"mdia", b"minf", b"stbl", b"stsd"])? {
+        for format in boxes_in(file, after(list, BEFORE_LIST))? {
+            if has_palette(&read_start(file, format, BEFORE_BOXES_OF_PICTURE)?) {
+                continue;
+            }
+            let details = boxes_in(file, after(format, BEFORE_BOXES_OF_PICTURE))?;
+            let shape = match all_of(b"pasp", details).next() {
+                Some(shape) => {
+                    let shape = read_start(file, shape, 8)?;
+                    (number(&shape, 0..4)?, number(&shape, 4..8)?)
+                }
+                None => SQUARE,
+            };
+            shapes.push(shape);
+        }
+    }
+    let differ = |pair: &[(u64, u64)]| pair[0].0 * pair[1].1 != pair[1].0 * pair[0].1;
+    Ok(shapes.windows(2).any(differ))
+}
+
 /// Whether a list of colours comes before the boxes in a picture format, as in some old MOVs.
 fn has_palette(details: &[u8]) -> bool {
     matches!(details.get(74..), Some([_, depth, 0, 0]) if depth & 0x1f <= 8)
@@ -391,6 +429,65 @@ pub fn read_edit_times(file: &mut (impl Read + Seek)) -> io::Result<BTreeMap<u32
         }
     }
     Ok(times)
+}
+
+/// Whether any date is one that `ffprobe` takes to count from 1970, as some cameras do, although an
+/// MP4's should count from 1904. It could be either, so a date before 1970 comes out wrong.
+pub fn has_misread_date(file: &mut (impl Read + Seek)) -> io::Result<bool> {
+    const SECONDS_UNTIL_1970: u64 = 2_082_844_800;
+
+    for movie in all_of(b"moov", boxes(file)?) {
+        let mut headers = at_path(file, movie, &[b"mvhd"])?;
+        headers.extend(at_path(file, movie, &[b"trak", b"tkhd"])?);
+        headers.extend(at_path(file, movie, &[b"trak", b"mdia", b"mdhd"])?);
+        for header in headers {
+            let [created, _] = read_dates(&read_start(file, header, 20)?)?;
+            if (1..SECONDS_UNTIL_1970).contains(&created) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Reads when a movie or track was created and modified, from the header of either.
+pub fn read_dates(header: &[u8]) -> io::Result<[u64; 2]> {
+    let length = date_length(header);
+    let start = BEFORE_DATES + length;
+    Ok([
+        number(header, BEFORE_DATES..start)?,
+        number(header, start..start + length)?,
+    ])
+}
+
+/// Overwrites what [`read_dates`] reads, apart from a date that this kind of header has no room for.
+pub fn write_dates(header: &mut [u8], dates: [u64; 2]) -> io::Result<()> {
+    let length = date_length(header);
+    for (position, date) in dates.into_iter().enumerate() {
+        let start = BEFORE_DATES + position * length;
+        let place = header.get_mut(start..start + length);
+        let bytes = date.to_be_bytes();
+        let (left_out, written) = bytes.split_at(bytes.len() - length);
+        if left_out.iter().all(|&byte| byte == 0) {
+            place.ok_or_else(malformed)?.copy_from_slice(written);
+        }
+    }
+    Ok(())
+}
+
+/// Finds which part of a track's header says where it goes in the picture, and its size there.
+pub fn place(header: &[u8]) -> io::Result<Range<usize>> {
+    const LENGTH: usize = 44;
+
+    // After two dates, a length that takes as much, and 28 bytes of other things.
+    let start = 28 + 3 * date_length(header);
+    let place = start..start + LENGTH;
+    header.get(place.clone()).ok_or_else(malformed)?;
+    Ok(place)
+}
+
+fn date_length(header: &[u8]) -> usize {
+    if header.first() == Some(&1) { 8 } else { 4 }
 }
 
 struct Edit {
@@ -711,6 +808,35 @@ mod tests {
         }
         let palette = [0, 0, 0, 2, 255, 255, 0, 0, 0, 0, 0, 0];
         assert!(!is_damaged(0, b"vide", &picture([0, 8, 0, 0]), &palette));
+    }
+
+    #[test]
+    fn joined_parts_with_pixels_of_different_shapes_are_noticed() {
+        const IN_24_BITS: [u8; 4] = [0, 24, 0xff, 0xff];
+
+        let format = |shape: Option<[u8; 2]>| {
+            let shape =
+                shape.map(|[width, height]| whole(*b"pasp", &[0, 0, 0, width, 0, 0, 0, height]));
+            whole(
+                *b"avc1",
+                &[&[0; 74], &IN_24_BITS[..], &shape.unwrap_or_default()].concat(),
+            )
+        };
+        let differ = |shapes: &[Option<[u8; 2]>]| {
+            let formats: Vec<_> = shapes.iter().copied().flat_map(format).collect();
+            let list = whole(*b"stsd", &[&[0; 8], &formats[..]].concat());
+            let handler = whole(*b"hdlr", &[&[0; 8], &b"vide"[..]].concat());
+            let list = whole(*b"minf", &whole(*b"stbl", &list));
+            let track = whole(*b"trak", &whole(*b"mdia", &[handler, list].concat()));
+            let movie = whole(*b"moov", &track);
+            let description = read_description(&mut Cursor::new(movie)).unwrap();
+            description == Description::DifferentPixelShapes
+        };
+
+        assert!(differ(&[Some([1, 1]), Some([2, 1])]));
+        assert!(differ(&[None, Some([4, 3])]));
+        assert!(!differ(&[None, Some([1, 1])]));
+        assert!(!differ(&[Some([4, 3]), Some([8, 6])]));
     }
 
     #[test]

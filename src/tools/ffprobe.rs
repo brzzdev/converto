@@ -49,8 +49,8 @@ color_range,color_space,color_transfer,field_order,height,id,index,pix_fmt,sampl
     :stream_side_data=displaymatrix,dv_bl_signal_compatibility_id,dv_profile,el_present_flag,\
 side_data_type";
 const FRAMES: &str = "frame=best_effort_timestamp_time,color_primaries,color_range,color_space,\
-color_transfer,duration_time,height,interlaced_frame,pix_fmt,width\
-    :frame_side_data=side_data_type";
+color_transfer,duration_time,height,interlaced_frame,pix_fmt,sample_aspect_ratio,width\
+    :frame_side_data=displaymatrix,side_data_type";
 /// The numbers in [`STILL_HDR_DATA`](crate::scan::STILL_HDR_DATA).
 const HDR_DETAILS: &str = "blue_x,blue_y,green_x,green_y,max_average,max_content,max_luminance,\
 min_luminance,red_x,red_y,white_point_x,white_point_y";
@@ -61,6 +61,7 @@ pub(super) const MP4_TEXT: &str = "mov_text";
 pub(super) const EMPTY_TEXT: usize = 2;
 const PACKETS: &str = "packet=dts_time,duration_time,flags,pos,pts_time,size,stream_index\
     :packet_side_data=skip_samples:format=nb_streams";
+const MATRIX: &str = "displaymatrix";
 const SIDE_DATA_TYPE: &str = "side_data_type";
 /// Names for a number that has no meaning.
 const UNKNOWN: [&str; 2] = ["reserved", "unknown"];
@@ -143,8 +144,10 @@ pub fn read_frames(
             times.push(shown.map(|shown| (shown, length(line))));
         }
     })?;
+    let count = u64::try_from(times.len()).unwrap_or(u64::MAX);
     let times: Option<Vec<_>> = times.into_iter().collect();
     Ok(Frames {
+        count,
         kinds,
         times: times.map(FrameTimes::new),
     })
@@ -246,6 +249,68 @@ pub fn read_timeline(
     Ok(timeline)
 }
 
+/// Whether any of a track's sound can't be decoded, apart from a packet at either end, since a
+/// recording can start or stop partway through one.
+pub fn has_damaged_sound(
+    exec: &impl Exec,
+    container: Container,
+    video: &Path,
+    index: usize,
+) -> Result<bool, ToolFailure> {
+    const PACKETS_WITH_FRAMES: &str = "packet=size:packet_side_data=skip_samples:frame=nb_samples";
+
+    let mut command = command(container);
+    command
+        .args(["-select_streams", &index.to_string()])
+        .args(["-of", "compact", "-show_entries", PACKETS_WITH_FRAMES])
+        .arg(video);
+    let mut lines = Lines::default();
+    let mut sound = DecodedSound::default();
+    run(exec, Tool::Ffprobe, command, &mut |bytes| {
+        lines.read(bytes, |line| sound.read(&String::from_utf8_lossy(line)));
+    })?;
+    Ok(sound.is_damaged())
+}
+
+/// Which packets of a track of sound gave any.
+#[derive(Default)]
+struct DecodedSound {
+    frame_length: u64,
+    /// How many samples are left out at the start, which can be whole packets.
+    hidden_samples: u64,
+    is_decoded: Vec<bool>,
+}
+
+impl DecodedSound {
+    /// Reads a line for a packet, or for a frame that the packet before it gave.
+    fn read(&mut self, line: &str) {
+        if line.starts_with("packet|") {
+            if self.is_decoded.is_empty() {
+                self.hidden_samples = hidden_samples(line);
+            }
+            self.is_decoded.push(false);
+        } else if let Some(length) = number(line, "nb_samples")
+            && let Some(is_decoded) = self.is_decoded.last_mut()
+        {
+            *is_decoded = true;
+            self.frame_length = self.frame_length.max(length);
+        }
+    }
+
+    fn is_damaged(&self) -> bool {
+        let mut packets = self.is_decoded.iter();
+        let (Some(first), Some(last)) = (
+            packets.clone().position(|is_decoded| *is_decoded),
+            packets.rposition(|is_decoded| *is_decoded),
+        ) else {
+            return true;
+        };
+        let hidden = self.hidden_samples / self.frame_length.max(1);
+        let after_last = self.is_decoded.len() - 1 - last;
+        first as u64 > hidden + 1 || after_last > 1 || self.is_decoded[first..last].contains(&false)
+    }
+}
+
 fn read_lines(
     exec: &impl Exec,
     mut command: Command,
@@ -286,10 +351,7 @@ fn packet(line: &str) -> Option<Packet> {
     let line = line.strip_prefix("packet|")?;
     Some(Packet {
         duration: length(line),
-        hidden_samples: line
-            .split('|')
-            .find_map(|field| field.split_once("skip_samples=")?.1.parse().ok())
-            .unwrap_or_default(),
+        hidden_samples: hidden_samples(line),
         is_hidden: field(line, "flags")?.contains(HIDDEN),
         position: number(line, "pos"),
         size: number(line, "size")?,
@@ -297,6 +359,12 @@ fn packet(line: &str) -> Option<Packet> {
         start: microseconds(line, "pts_time").or_else(|| microseconds(line, "dts_time"))?,
         track: number(line, "stream_index")?,
     })
+}
+
+fn hidden_samples(line: &str) -> u64 {
+    line.split('|')
+        .find_map(|field| field.split_once("skip_samples=")?.1.parse().ok())
+        .unwrap_or_default()
 }
 
 /// How long a frame or packet lasts, which not every container says.
@@ -361,6 +429,12 @@ fn frame_kind(line: &str) -> Option<FrameKind> {
             width: number(line, "width")?,
         },
         is_interlaced: field(line, "interlaced_frame") != Some("0"),
+        pixel_shape: unusual_pixel_shape(field(line, "sample_aspect_ratio").map(str::to_owned)),
+        // Where a frame has several, `ffmpeg` goes by the first.
+        rotation: details
+            .iter()
+            .find(|(name, _)| *name == MATRIX)
+            .and_then(|(_, matrix)| rotation(&matrix.replace("\\n", " "))),
         storage: Storage {
             colours: Colours {
                 matrix: known("color_space"),
@@ -370,6 +444,7 @@ fn frame_kind(line: &str) -> Option<FrameKind> {
             },
             hdr_details: details
                 .into_iter()
+                .filter(|(name, _)| *name != MATRIX)
                 .map(|(name, value)| (name.to_owned(), value.to_owned()))
                 .collect(),
             pixel_format: known("pix_fmt"),
@@ -606,9 +681,7 @@ impl Stream {
             index: self.index,
             name: self.tags.track_name(),
             number: track_number(self.id.as_deref()),
-            pixel_shape: self
-                .sample_aspect_ratio
-                .filter(|shape| !ORDINARY_PIXEL_SHAPES.contains(&shape.as_str())),
+            pixel_shape: unusual_pixel_shape(self.sample_aspect_ratio),
             rotation: matrices
                 .iter()
                 .find_map(|data| rotation(data.displaymatrix.as_deref()?)),
@@ -641,6 +714,10 @@ fn track_number(id: Option<&str>) -> Option<u32> {
 
 fn known(name: Option<String>) -> Option<String> {
     name.filter(|name| !UNKNOWN.contains(&name.as_str()))
+}
+
+fn unusual_pixel_shape(shape: Option<String>) -> Option<String> {
+    shape.filter(|shape| !ORDINARY_PIXEL_SHAPES.contains(&shape.as_str()))
 }
 
 /// Reads a matrix printed as three numbered rows of three.

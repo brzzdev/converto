@@ -616,6 +616,7 @@ const fn describe_skipped(reason: SkipReason) -> &'static str {
              encoder can (SVT-AV1 3 and later)"
         }
         SkipReason::OnlyInCloud => "only in the cloud",
+        SkipReason::PictureShapeChanges => "with pixel shapes or rotations that change or disagree",
         SkipReason::PictureSizeChanges => "with a picture size that changes partway",
         SkipReason::PixelFormat => "with colours that aren't stored as 8-bit or 10-bit 4:2:0",
         SkipReason::PossibleLivePhotoInCloud => {
@@ -633,6 +634,7 @@ const fn describe_skipped(reason: SkipReason) -> &'static str {
         SkipReason::ResultUnclear => "with a result that could be from another file, listed above",
         SkipReason::SeveralHardLinks => "with several hard links, so no space would be freed",
         SkipReason::SeveralVideoTracks => "with several video tracks",
+        SkipReason::SeveralVideos => "with several videos in one file, where ffmpeg reads only one",
         SkipReason::SpecialPicture => {
             "with a transparent, stereo, 360°, or other special picture that would be lost"
         }

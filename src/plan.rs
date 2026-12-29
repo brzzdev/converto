@@ -453,6 +453,8 @@ pub enum SkipReason {
     OddSizeForH265,
     #[error("it's only in the cloud")]
     OnlyInCloud,
+    #[error("its pixel shape or rotation changes partway, or is given in two different ways")]
+    PictureShapeChanges,
     #[error("its picture size changes partway")]
     PictureSizeChanges,
     #[error("its colours aren't stored as 8-bit or 10-bit 4:2:0")]
@@ -475,6 +477,8 @@ pub enum SkipReason {
     SeveralHardLinks,
     #[error("it has several video tracks")]
     SeveralVideoTracks,
+    #[error("it's several videos joined into one file, and ffmpeg only reads the first")]
+    SeveralVideos,
     #[error(
         "its picture is transparent, stereo, 360°, or special in another way that would be lost"
     )]

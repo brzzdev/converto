@@ -54,6 +54,7 @@ pub struct VideoFacts {
     pub hdr_data: BTreeSet<String>,
     /// Whether every frame of the result has Dolby Vision data, if the original has any.
     pub keeps_dolby_vision: bool,
+    pub keeps_subtitle_places: bool,
     pub original: (Video, Timeline),
     pub original_is_unchanged: bool,
     pub result: Result<(Video, Timeline), String>,
@@ -74,6 +75,9 @@ impl Candidate {
         {
             return Err(FailedCheck::DolbyVision);
         }
+        if !facts.keeps_subtitle_places {
+            return Err(FailedCheck::Subtitles);
+        }
         let original_times = Times::of(&original, &original_timeline);
         let result_times = Times::of(&result, &result_timeline);
         if !original_times
@@ -81,6 +85,10 @@ impl Candidate {
             .is_some_and(|(original, result)| original.are_kept_by(&result))
         {
             return Err(FailedCheck::Duration);
+        }
+        // Every frame that `ffmpeg` decodes becomes one of the result's.
+        if result_timeline.frame_times.count < original_timeline.frame_times.count {
+            return Err(FailedCheck::Frames);
         }
         facts
             .attributes_copied
@@ -408,6 +416,7 @@ mod tests {
             colours: storage().colours,
             hdr_data: storage().side_data,
             keeps_dolby_vision: true,
+            keeps_subtitle_places: true,
             original: video("h264"),
             original_is_unchanged: true,
             result: Ok(video("hevc")),
@@ -443,6 +452,10 @@ mod tests {
                 ..sound()
             },
             VideoFacts {
+                keeps_subtitle_places: false,
+                ..sound()
+            },
+            VideoFacts {
                 original_is_unchanged: false,
                 ..sound()
             },
@@ -451,6 +464,7 @@ mod tests {
                 ..sound()
             },
             changed(&|result, _| result.video_tracks[0].codec = Some("h264".to_owned())),
+            changed(&|_, timeline| timeline.frame_times.count -= 1),
             changed(&|_, timeline| {
                 timeline.frame_times.first_to_last -= Duration::from_millis(40);
             }),
