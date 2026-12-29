@@ -28,7 +28,7 @@ use crate::tools::output_of;
 use crate::tools::{read, report, tool};
 
 #[path = "one_image/iptc.rs"]
-mod iptc;
+pub mod iptc;
 
 const CHOICES: [&str; 6] = ["--only", "images", "--originals", "keep", "--mode", "fast"];
 
@@ -2866,10 +2866,13 @@ fn an_acl_that_forbids_deleting_carries_over_and_leaves_nothing_behind() {
 
     let listing = output_of(Command::new("ls").arg("-le").arg(&result));
     // Otherwise the temporary folder couldn't be deleted either.
-    for file in [&original, &result] {
-        output_of(Command::new("chmod").arg("-N").arg(file));
-    }
+    let cleared =
+        [&original, &result].map(|file| output_of(Command::new("chmod").arg("-N").arg(file)));
     assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(
+        cleared.iter().all(|chmod| chmod.status.success()),
+        "{cleared:?}"
+    );
     let listing = text(&listing.stdout);
     assert!(listing.contains(RULE), "{listing}");
     assert_eq!(folder.names(), ["photo (converted).jxl", "photo.png"]);

@@ -30,7 +30,7 @@ mod dry_run;
 #[path = "folder/estimate.rs"]
 pub mod estimate;
 #[path = "folder/interruption.rs"]
-mod interruption;
+pub mod interruption;
 #[path = "folder/progress.rs"]
 mod progress;
 #[path = "folder/space.rs"]

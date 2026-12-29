@@ -3,14 +3,18 @@ use std::process::Command;
 use std::sync::Mutex;
 use std::{fs, io, mem};
 
+use converto::cli::ImageFormat;
 use converto::convert::Outcome;
 use converto::exec::{Ending, Exec, Installed, Stop};
+use converto::memory::Memory;
 use converto::plan::SkipReason;
 use converto::run::Event;
 
 use crate::files::{DETAILED, Folder};
-use crate::folder::estimate::run_after_estimating;
+use crate::folder::estimate::measure_within;
+use crate::folder::interruption::LONGEST_WAIT;
 use crate::folder::{PLENTY, run_with_memory};
+use crate::one_image::iptc::{self, CITY, iptc_segment};
 use crate::one_video::HLG;
 use crate::tools::{tool, warnings};
 use crate::videos::{CLIP, H264};
@@ -24,13 +28,13 @@ struct Talkative {
 }
 
 impl Talkative {
-    fn run(
+    fn record(
         &self,
         command: &Command,
         run: impl FnOnce(Command) -> io::Result<Ending>,
     ) -> io::Result<Ending> {
+        let ending = run(with_warnings(command))?;
         let command = with_warnings(command);
-        let ending = run(with_warnings(&command))?;
         let (Ending::Failed { errors } | Ending::Finished { errors }) = &ending else {
             return Ok(ending);
         };
@@ -60,7 +64,7 @@ impl Exec for Talkative {
         command: Command,
         on_output: &mut dyn FnMut(&[u8]) -> ControlFlow<()>,
     ) -> io::Result<Ending> {
-        self.run(&command, |command| self.installed.run(command, on_output))
+        self.record(&command, |command| self.installed.run(command, on_output))
     }
 
     fn run_with_input(
@@ -70,7 +74,7 @@ impl Exec for Talkative {
         stop: &Stop,
         on_output: &mut dyn FnMut(&[u8]) -> ControlFlow<()>,
     ) -> io::Result<Ending> {
-        self.run(&command, |command| {
+        self.record(&command, |command| {
             self.installed
                 .run_with_input(command, input, stop, on_output)
         })
@@ -95,43 +99,25 @@ fn with_warnings(command: &Command) -> Command {
 #[test]
 fn no_tool_warns_about_how_converto_runs_it() {
     let folder = Folder::new();
-    let png = folder.png(DETAILED, "Holiday/png.png");
-    let png = png.to_str().unwrap();
-    folder.jpeg("2", "Holiday/jpeg.jpg");
-    folder.generate(CLIP, &[], "Holiday/gif.gif");
-    folder.generate(DETAILED, &["-frames:v", "1"], "Holiday/still.gif");
-    let path = |name: &str| folder.path(&format!("Holiday/{name}"));
-    tool("cjxl", &["--quiet", "-d", "0", png], &path("jxl.jxl"));
-    tool(
-        "cwebp",
-        &["-quiet", "-z", "0", png, "-o"],
-        &path("webp.webp"),
-    );
-    tool("heif-enc", &["-q", "100", png, "-o"], &path("heic.heic"));
-    let subtitles = folder.path("subtitles.srt");
-    fs::write(&subtitles, "1\n00:00:00,200 --> 00:00:00,800\nHello\n").unwrap();
-    let subtitles = subtitles.to_str().unwrap();
-    for (container, codec) in [("mkv", "subrip"), ("mov", "mov_text"), ("mp4", "mov_text")] {
-        let sound = ["-f", "lavfi", "-i", "sine=duration=1", "-i", subtitles];
-        let encoders = format!("{H264} -c:a aac -c:s {codec}");
-        let args: Vec<_> = sound.into_iter().chain(encoders.split(' ')).collect();
-        folder.generate(CLIP, &args, &format!("Holiday/{container}.{container}"));
-    }
-    folder.dolby_vision_clip(HLG, "", [8, 4, 0], "Holiday/dolby vision.mp4");
     let holiday = folder.path("Holiday");
-    let results = folder.path("Holiday (converted)");
+    add_images(&folder);
     let exec = Talkative::default();
 
-    let estimates = run_after_estimating(&exec, &holiday, &Stop::default());
+    let estimates = measure_within(LONGEST_WAIT, &exec, &ImageFormat::OFFERED, &holiday);
 
     assert!(estimates.is_some());
     exec.assert_none();
-    fs::remove_dir_all(&results).unwrap();
 
-    for (images, videos) in [("jxl", "h265"), ("jxl-lossless", "av1"), ("webp", "h265")] {
+    add_videos(&folder);
+    let little = Memory { installed: 1 << 28 };
+    for (images, videos, memory) in [
+        ("jxl", "h265", PLENTY),
+        ("jxl-lossless", "av1", PLENTY),
+        ("webp", "av1", little),
+    ] {
         let choices = format!("--images {images} --videos {videos} --originals keep --mode fast");
 
-        let events = run_with_memory(&exec, &holiday, &choices, PLENTY).unwrap();
+        let events = run_with_memory(&exec, &holiday, &choices, memory).unwrap();
 
         let outcomes = events.into_iter().filter_map(|event| match event {
             Event::Ended { outcome, .. } => Some(outcome),
@@ -149,6 +135,43 @@ fn no_tool_warns_about_how_converto_runs_it() {
             assert!(is_expected, "{outcome:?}");
         }
         exec.assert_none();
-        fs::remove_dir_all(&results).unwrap();
+        fs::remove_dir_all(folder.path("Holiday (converted)")).unwrap();
     }
+}
+
+fn add_images(folder: &Folder) {
+    let png = folder.png(DETAILED, "Holiday/png.png");
+    let png = png.to_str().unwrap();
+    let jpeg = folder.jpeg("2", "Holiday/jpeg.jpg");
+    // converto writes it as XMP, which it adds by itself.
+    iptc::insert(&jpeg, &iptc_segment(&[([2, CITY], b"Paris")]));
+    folder.generate(CLIP, &[], "Holiday/gif.gif");
+    folder.generate(DETAILED, &["-frames:v", "1"], "Holiday/still.gif");
+    let path = |name: &str| folder.path(&format!("Holiday/{name}"));
+    tool("cjxl", &["--quiet", "-d", "0", png], &path("jxl.jxl"));
+    tool(
+        "cwebp",
+        &["-quiet", "-z", "0", png, "-o"],
+        &path("webp.webp"),
+    );
+    tool("heif-enc", &["-q", "100", png, "-o"], &path("heic.heic"));
+}
+
+fn add_videos(folder: &Folder) {
+    let subtitles = folder.path("subtitles.srt");
+    fs::write(&subtitles, "1\n00:00:00,200 --> 00:00:00,800\nHello\n").unwrap();
+    let subtitles = subtitles.to_str().unwrap();
+    // converto tries samples only of the longest.
+    for (container, codec, seconds) in [
+        ("mkv", "subrip", 1),
+        ("mov", "mov_text", 1),
+        ("mp4", "mov_text", 21),
+    ] {
+        let clip = format!("testsrc2=duration={seconds}:rate=5:size=128x96");
+        let sound = ["-f", "lavfi", "-i", "sine=duration=1", "-i", subtitles];
+        let encoders = format!("{H264} -c:a aac -c:s {codec}");
+        let args: Vec<_> = sound.into_iter().chain(encoders.split(' ')).collect();
+        folder.generate(&clip, &args, &format!("Holiday/{container}.{container}"));
+    }
+    folder.dolby_vision_clip(HLG, "", [8, 4, 0], "Holiday/dolby vision.mp4");
 }

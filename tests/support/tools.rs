@@ -34,6 +34,8 @@ const HARMLESS: &[&str] = &[
     "No accelerated colorspace conversion found from yuv420p to rgb48be.",
     // A test needs a track that converto refuses.
     "Stream 1, codec flac, is muxed as a private data stream and may not be recognized upon reading.",
+    // That's a name inside version 2. The option for it is still `lp` in version 4, and does the same.
+    "Svt[warn]: logical_processors will be deprecated in v3.0. Use level_of_parallelism instead. Input mapped to level_of_parallelism.",
     // It reads this again in another way, which works.
     "UDTA parsing failed retrying raw",
     // Chapters, fonts, and TTML subtitles are only copied.

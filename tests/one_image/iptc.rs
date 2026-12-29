@@ -25,11 +25,11 @@ const OTHER_CAPTION: &str = "xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\
         </dc:description></rdf:Description>";
 
 const CAPTION: u8 = 120;
-const CITY: u8 = 90;
+pub const CITY: u8 = 90;
 
 const IS_UTF_8: ([u8; 2], &[u8]) = ([1, 90], b"\x1B%G");
 
-fn iptc_segment(fields: &[([u8; 2], &[u8])]) -> Vec<u8> {
+pub fn iptc_segment(fields: &[([u8; 2], &[u8])]) -> Vec<u8> {
     let mut block = Vec::new();
     for ([record, number], value) in fields {
         let length = u16::try_from(value.len()).unwrap().to_be_bytes();
@@ -90,7 +90,7 @@ fn expected(properties: &[(&str, &str, &[&str])]) -> BTreeMap<(String, String), 
 }
 
 /// Inserts a segment where `cjxl` 0.13 accepts any kind, after the one that starts a JFIF file.
-fn insert(jpeg: &Path, segment: &[u8]) {
+pub fn insert(jpeg: &Path, segment: &[u8]) {
     const END_OF_JFIF: usize = 20;
     insert_at(END_OF_JFIF, jpeg, segment);
 }
