@@ -214,7 +214,10 @@ fn read_boxes(reader: &mut (impl Read + Seek)) -> io::Result<Boxes> {
         }
         match &kind {
             b"Exif" => boxes.metadata.push((MetadataKind::Exif, contents..end)),
-            b"jbrd" => boxes.restoration = Some(contents..end),
+            b"jbrd" => {
+                // `djxl` goes by the first.
+                boxes.restoration.get_or_insert(contents..end);
+            }
             b"jhgm" => boxes.has_gain_map = true,
             b"xml " => boxes.metadata.push((MetadataKind::Xmp, contents..end)),
             b"jxlc" | b"jxlp" => {

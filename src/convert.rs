@@ -348,6 +348,7 @@ fn read_jpeg(
             }
             if scan::repacked_jpeg_has_spare_bytes(original)?
                 || !scan::jpeg_has_every_scan(jpeg.path())?
+                || !scan::jpeg_reaches_end_marker(jpeg.path())?
             {
                 return Ok(Err(SkipReason::DamagedJpeg));
             }

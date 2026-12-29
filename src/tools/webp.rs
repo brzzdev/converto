@@ -1,10 +1,11 @@
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::process::Command;
 
 use super::pam::{Measure, Picture};
 use super::sample::{Sample, Sampler};
-use super::{Tool, ToolFailure, run, run_and_read_errors};
-use crate::exec::Exec;
+use super::{Tool, ToolFailure, conclude, run};
+use crate::exec::{Ending, Exec};
 use crate::scan::{AnimatedWebp, Dimensions, MetadataKind};
 
 pub const TOOLS: [Tool; 3] = [Tool::Cwebp, Tool::Dwebp, Tool::Webpmux];
@@ -54,13 +55,13 @@ pub fn encode<'a>(
         .arg(result)
         .args(encoding.flags())
         .args(["-metadata", "all", "-mt", "-quiet"]);
-    let ending = run_and_read_errors(exec, Tool::Cwebp, command, &mut |_| {});
-    if let Ok(errors) | Err(ToolFailure::Failed { errors, .. }) = &ending
+    let ending = exec.run(command, &mut |_| ControlFlow::Continue(()));
+    if let Ok(Ending::Failed { errors } | Ending::Finished { errors }) = &ending
         && SIGNS_OF_DAMAGE.iter().any(|sign| errors.contains(sign))
     {
         return Err(ToolFailure::DamagedOriginal);
     }
-    ending?;
+    conclude(Tool::Cwebp, ending)?;
 
     // `webpmux` adds only one at a time.
     for (kind, contents) in metadata {
