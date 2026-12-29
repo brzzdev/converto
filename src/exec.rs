@@ -7,6 +7,8 @@ use std::thread;
 use crate::cli::Mode;
 use group::Group;
 
+#[cfg_attr(target_os = "linux", path = "exec/gentle/linux.rs")]
+#[cfg_attr(target_os = "macos", path = "exec/gentle/macos.rs")]
 mod gentle;
 mod group;
 mod signals;
