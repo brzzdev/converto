@@ -194,6 +194,8 @@ pub struct Timeline {
     pub spans: BTreeMap<usize, Span>,
     /// This includes any tracks that only came to light partway through.
     pub track_count: usize,
+    /// The index of each track with a packet that isn't empty but has no known length.
+    pub without_length: BTreeSet<usize>,
 }
 
 impl Timeline {

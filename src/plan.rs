@@ -340,6 +340,8 @@ pub enum SkipReason {
     SpecialPicture,
     #[error("its subtitles are in a format that converto can't copy")]
     SubtitleFormat,
+    #[error("the installed ffmpeg can't tell how long its subtitles last, but a newer one might")]
+    SubtitleLength,
     #[error("its subtitles count their times from before it starts, which a copy would get wrong")]
     SubtitleTimes,
     #[error("it has more than the 8 bits a channel that a WebP can store")]

@@ -608,6 +608,9 @@ const fn describe_skipped(reason: SkipReason) -> &'static str {
             "with a transparent, stereo, 360°, or other special picture that would be lost"
         }
         SkipReason::SubtitleFormat => "with subtitles in a format that can't be copied",
+        SkipReason::SubtitleLength => {
+            "with subtitles that the installed ffmpeg can't time, but a newer one might"
+        }
         SkipReason::SubtitleTimes => {
             "with subtitles that count their times from before the video starts"
         }
