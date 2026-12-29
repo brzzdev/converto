@@ -25,6 +25,8 @@ cat <<FORMULA
 class Converto < Formula
   desc "Shrink the images and videos in a folder"
   homepage "$repo"
+  url "$release/$mac"
+  sha256 "$mac_sum"
   license "AGPL-3.0-or-later"
 
   depends_on "ffmpeg"
@@ -33,9 +35,6 @@ class Converto < Formula
   depends_on "webp"
 
   on_macos do
-    url "$release/$mac"
-    sha256 "$mac_sum"
-
     depends_on arch: :arm64
   end
 
