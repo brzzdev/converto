@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use super::{Candidate, Checked, Efficiency, FailedCheck};
-use crate::scan::{AudioTrack, Colours, FrameTimes, Span, Timeline, Video, VideoTrack};
+use crate::scan::{AudioTrack, Colours, FrameTimes, Span, Text, Timeline, Video, VideoTrack};
 
 /// How every result stores its picture: 4:2:0 in 10 bits.
 pub const PIXEL_FORMAT: &str = "yuv420p10le";
@@ -165,6 +165,7 @@ struct CopiedTimes {
     lacks_length: bool,
     /// Nothing for a track without any packets.
     span: Option<Span>,
+    texts: Vec<Text>,
     tolerance: Duration,
 }
 
@@ -179,6 +180,17 @@ impl Times {
                 last: span.last - start,
                 start: span.start - start,
             }),
+            texts: timeline
+                .texts
+                .get(&index)
+                .into_iter()
+                .flatten()
+                .map(|text| Text {
+                    end: text.end - start,
+                    start: text.start - start,
+                    ..*text
+                })
+                .collect(),
             tolerance,
         };
         let mut all_copied = Vec::new();
@@ -222,17 +234,30 @@ impl Times {
 
 impl CopiedTimes {
     fn is_kept_by(&self, result: &Self) -> bool {
-        if result.lacks_length && !self.lacks_length {
+        if (result.lacks_length && !self.lacks_length) || !self.has_same_texts(result) {
             return false;
         }
+        let has_texts = !self.texts.is_empty();
         let (Some(original), Some(result)) = (self.span, result.span) else {
             return self.span.is_none() && result.span.is_none();
         };
         let is_close = |original, result| between(original, result) <= self.tolerance;
         // Containers can divide sound into other packets, or not say how long the last one lasts.
-        is_close(original.start, result.start)
+        let has_same_start = is_close(original.start, result.start)
+            // `ffmpeg` fills a delay with an empty subtitle.
+            || (has_texts && (0..original.start).contains(&result.start));
+        has_same_start
             && (is_close(original.end, result.end)
                 || (self.kind == CopiedKind::Sound && is_close(original.last, result.last)))
+    }
+
+    fn has_same_texts(&self, result: &Self) -> bool {
+        let is_same = |(original, result): (&Text, &Text)| {
+            original.size == result.size
+                && between(original.start, result.start) <= self.tolerance
+                && between(original.end, result.end) <= self.tolerance
+        };
+        self.texts.len() == result.texts.len() && self.texts.iter().zip(&result.texts).all(is_same)
     }
 }
 
@@ -343,6 +368,11 @@ mod tests {
             last: MINUTE,
             start: 0,
         };
+        let texts = [0, MINUTE / 2].map(|start| Text {
+            end: start + MINUTE / 2,
+            size: 7,
+            start,
+        });
         let timeline = Timeline {
             frame_times: FrameTimes {
                 count: 1500,
@@ -352,6 +382,7 @@ mod tests {
                 longest_gap: Duration::from_millis(40),
             },
             spans: (0..4).map(|index| (index, span)).collect(),
+            texts: [(3, texts.into())].into(),
             track_count: 6,
             ..Timeline::default()
         };
@@ -426,6 +457,10 @@ mod tests {
             }),
             moved(2, &|sound| sound.start += 100_000),
             moved(3, &|subtitles| subtitles.end -= 100_000),
+            changed(&|_, timeline| timeline.texts.clear()),
+            changed(&|_, timeline| timeline.texts.get_mut(&3).unwrap()[0].start += 100_000),
+            changed(&|_, timeline| timeline.texts.get_mut(&3).unwrap()[0].end -= 100_000),
+            changed(&|_, timeline| timeline.texts.get_mut(&3).unwrap()[0].size -= 1),
             changed(&|_, timeline| timeline.frame_times.first += 100_000),
             changed(&|_, timeline| {
                 timeline.spans.remove(&2);

@@ -76,6 +76,8 @@ pub struct SubtitleTrack {
     pub codec: Option<String>,
     pub index: usize,
     pub name: Option<String>,
+    /// An MP4's own number for it.
+    pub number: Option<u32>,
 }
 
 /// The screen that an HDR video was made on, by the name `ffprobe` gives it.
@@ -192,6 +194,8 @@ pub struct Timeline {
     pub hidden: BTreeMap<usize, Hidden>,
     /// Those of each track that has any packets, by its index.
     pub spans: BTreeMap<usize, Span>,
+    /// The subtitles with any text in each track of an MP4's own kind, by its index.
+    pub texts: BTreeMap<usize, Vec<Text>>,
     /// This includes any tracks that only came to light partway through.
     pub track_count: usize,
     /// The index of each track with a packet that isn't empty but has no known length.
@@ -208,6 +212,14 @@ impl Timeline {
             .filter_map(|track| self.spans.get(&track.index))
             .fold(self.frame_times.first, |first, span| first.min(span.start))
     }
+}
+
+/// A subtitle, with its times in microseconds.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Text {
+    pub end: i64,
+    pub size: usize,
+    pub start: i64,
 }
 
 /// The times in a track, in microseconds.

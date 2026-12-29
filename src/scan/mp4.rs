@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
 use std::ops::Range;
 
@@ -309,12 +310,42 @@ fn would_lose_edits(file: &mut (impl Read + Seek), track: Mp4Box) -> io::Result<
     }
     let is_delayed = parts.len() < edits.len();
     // An encoder adds a little before the sound, which every file cuts. Apple's adds the most.
-    let longest_padding = (ticks_a_second(file, track)? / 10).max(2112);
+    let longest_padding = (ticks_a_second(file, track, &[b"mdia", b"mdhd"])? / 10).max(2112);
     let is_cut = parts.iter().any(|part| part.start > longest_padding);
     Ok(parts.len() > 1 || (is_delayed && is_cut))
 }
 
+/// Finds when the edits of each track stop showing it, in microseconds, by the track's number. That's
+/// at the end and before each wait, but a part without a length goes on for as long as it can.
+pub fn read_stops(file: &mut (impl Read + Seek)) -> io::Result<BTreeMap<u32, Vec<i64>>> {
+    let mut stops: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for movie in all_of(b"moov", boxes(file)?) {
+        let ticks_a_second = i128::from(ticks_a_second(file, movie, &[b"mvhd"])?.max(1));
+        for track in all_of(b"trak", boxes_in(file, movie)?) {
+            let edits = read_track_edits(file, track)?;
+            let Some(number) = track_id(file, track)? else {
+                continue;
+            };
+            let stops = stops.entry(u32::from_be_bytes(number)).or_default();
+            let mut ticks = 0;
+            for (place, edit) in edits.iter().enumerate() {
+                if edit.length == 0 && !edit.is_wait() {
+                    break;
+                }
+                ticks += i128::from(edit.length);
+                if !edit.is_wait() && edits.get(place + 1).is_none_or(Edit::is_wait) {
+                    let stop = ticks * 1_000_000 / ticks_a_second;
+                    stops.push(stop.try_into().unwrap_or(i64::MAX));
+                }
+            }
+        }
+    }
+    Ok(stops)
+}
+
 struct Edit {
+    /// In ticks of the whole video's clock.
+    length: u64,
     speed: [u8; 4],
     start: i64,
 }
@@ -327,7 +358,11 @@ impl Edit {
 
 fn read_track_edits(file: &mut (impl Read + Seek), track: Mp4Box) -> io::Result<Vec<Edit>> {
     let mut edits = Vec::new();
-    for list in at_path(file, track, &[b"edts", b"elst"])? {
+    let lists = at_path(file, track, &[b"edts", b"elst"])?;
+    if lists.len() > 1 {
+        return Err(malformed());
+    }
+    for list in lists {
         let contents = read_contents(file, list)?;
         let Some((&[version, _, _, _, c1, c2, c3, c4], entries)) = contents.split_first_chunk()
         else {
@@ -343,6 +378,7 @@ fn read_track_edits(file: &mut (impl Read + Seek), track: Mp4Box) -> io::Result<
             let (times, speed) = entry.split_at(2 * time_length);
             let start = &times[time_length..];
             edits.push(Edit {
+                length: number(times, 0..time_length)?,
                 speed: speed.try_into().map_err(io::Error::other)?,
                 start: match *start {
                     [s1, s2, s3, s4] => i32::from_be_bytes([s1, s2, s3, s4]).into(),
@@ -376,9 +412,13 @@ pub fn track_id(file: &mut (impl Read + Seek), track: Mp4Box) -> io::Result<Opti
         .and_then(|id| id.try_into().ok()))
 }
 
-/// How many ticks of a track's own clock are in a second.
-fn ticks_a_second(file: &mut (impl Read + Seek), track: Mp4Box) -> io::Result<i64> {
-    let Some(header) = at_path(file, track, &[b"mdia", b"mdhd"])?.pop() else {
+/// How many ticks are in a second of the clock that a header describes.
+fn ticks_a_second(
+    file: &mut (impl Read + Seek),
+    parent: Mp4Box,
+    header: &[&[u8; 4]],
+) -> io::Result<i64> {
+    let Some(header) = at_path(file, parent, header)?.pop() else {
         return Ok(0);
     };
     let contents = read_contents(file, header)?;
