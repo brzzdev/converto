@@ -140,7 +140,7 @@ impl Conversation {
         self.repairs.extend(page.node(&mark, text, None));
         self.repairs.push(page.rail());
         // On a line of its own, it can be copied whole.
-        if let Some(command) = waiting.map(download_command) {
+        if let Some(command) = waiting.and_then(download_command) {
             let command = self.paint.paint(Style::Grey, &command);
             self.repairs.extend([command, page.rail()]);
         }

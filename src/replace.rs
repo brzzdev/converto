@@ -25,7 +25,7 @@ mod slot;
 mod trash;
 
 pub use repair::{
-    BlockedRepair, InTrash, LeftBehind, Repair, WaitingRepair, find_left_in, has_work_folder,
+    InTrash, LeftBehind, Repair, WaitingRepair, WaitsFor, find_left_in, has_work_folder,
     repair_left_in,
 };
 pub use slot::checksum;

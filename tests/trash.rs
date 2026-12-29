@@ -585,7 +585,8 @@ fn a_repair_that_cannot_be_made_leaves_every_copy_where_it_is_and_says_where() {
         fs::write(&taken, contents_there).unwrap();
         let before = contents(&holiday);
         let move_it = format!(
-            "another file is now at {}. Move or rename that file, then run converto again.",
+            "doesn't recognise is now at {}. Move or rename that file, but keep it, then run converto \
+             again.",
             fs::canonicalize(&taken).unwrap().display()
         );
 
@@ -617,7 +618,7 @@ fn a_repair_that_cannot_be_made_leaves_every_copy_where_it_is_and_says_where() {
             }
             // Whatever has its place now, the original itself went to the Trash or was edited.
             assert_eq!(
-                text(&ended.stderr).contains("may be in the Trash"),
+                said.contains("the Trash"),
                 !crashed.waiting[ORIGINAL].exists(),
                 "{case}"
             );
@@ -639,6 +640,29 @@ fn a_repair_that_cannot_be_made_leaves_every_copy_where_it_is_and_says_where() {
         assert_eq!(ended.status.code(), Some(0), "{case}");
         crashed.assert_only_survivor(survivor, &case);
     }
+}
+
+#[test]
+fn a_run_takes_no_name_that_a_repair_needs_once_the_file_in_its_way_has_moved() {
+    use Place::{Nowhere, WorkFolder};
+
+    const TO_WEBP: &str = "--images webp --videos h265 --originals trash --mode fast";
+    let crashed = Crashed::leaving(Folder::new(), "photo.webp", [Nowhere, WorkFolder]);
+    let holiday = crashed.folder.path("Holiday");
+    let [original, result] = &crashed.places;
+    fs::write(result, "someone else's").unwrap();
+    crashed.folder.png(DETAILED, "Holiday/photo.png");
+    let trash = StandIn::new(crashed.folder.path("Trash"), |_| {});
+
+    run_choosing(TO_WEBP, &Installed::default(), &trash, &holiday).unwrap();
+
+    assert!(holiday.join("photo.png.webp").exists());
+    assert!(!original.exists());
+
+    fs::rename(result, crashed.folder.path("moved")).unwrap();
+    let ended = crashed.next_run();
+    assert_eq!(ended.status.code(), Some(0), "{ended:?}");
+    assert_eq!(fs::read(result).unwrap(), crashed.contents[RESULT]);
 }
 
 #[test]

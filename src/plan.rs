@@ -244,7 +244,7 @@ pub enum SkipReason {
     AudioFormat,
     #[error("its audio changes its format partway, which a copy can't follow")]
     AudioFormatChanges,
-    #[error("a repair that may need it has to wait for a download")]
+    #[error("a repair that may need it has to wait")]
     AwaitsRepair,
     #[error("it has closed captions inside its picture, which would be lost")]
     ClosedCaptions,

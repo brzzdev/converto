@@ -263,7 +263,7 @@ mod tests {
     use super::*;
     use crate::cli::{Mode, Originals};
     use crate::exec::Installed;
-    use crate::replace::InTrash;
+    use crate::replace::{InTrash, WaitsFor};
     use crate::scan::{Dimensions, Extension, Features, Motion, Orientation, Stamp, Subfolders};
 
     #[test]
@@ -335,10 +335,10 @@ mod tests {
         ] {
             let files = names.map(file);
             let waiting = WaitingRepair {
-                files: vec![folder.join(".converto/1-0/result")],
                 in_trash: InTrash::OnlyGoodCopy,
                 places: places.cloned(),
                 root: folder.to_owned(),
+                waits_for: WaitsFor::Download(vec![folder.join(".converto/1-0/result")]),
             };
             let planner = Planner::new(&tools, &files, 1).around(&[waiting]);
             let plan = planner.plan(choices, destination, &Taken::default());

@@ -533,9 +533,7 @@ const fn describe_skipped(reason: SkipReason) -> &'static str {
         SkipReason::Animated => "animated, and the animation would be lost",
         SkipReason::AudioFormat => "with audio in a format that can't be copied",
         SkipReason::AudioFormatChanges => "with audio that changes its format partway",
-        SkipReason::AwaitsRepair => {
-            "that may be needed by a repair, which has to wait for a download"
-        }
+        SkipReason::AwaitsRepair => "that may be needed by a repair, which has to wait",
         SkipReason::ClosedCaptions => "with closed captions in the picture, which would be lost",
         SkipReason::Cmyk => "in CMYK, which neither image encoder can read",
         SkipReason::ColoursDiffer => "with colours or HDR details that change partway, or disagree",

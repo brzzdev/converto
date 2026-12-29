@@ -31,8 +31,6 @@ pub enum InTrash {
 /// What was done about something that an earlier run left in its work folder.
 #[derive(Debug)]
 pub enum Repair {
-    /// Everything stays where it is.
-    Blocked(BlockedRepair),
     /// Unfinished results were deleted. Their originals had never moved.
     Cleared {
         work_folder: PathBuf,
@@ -78,64 +76,41 @@ pub enum Repair {
     Waiting(WaitingRepair),
 }
 
-/// A repair that another file is in the way of.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct BlockedRepair {
-    pub in_the_way: PathBuf,
-    pub in_trash: InTrash,
-    pub original: PathBuf,
-}
-
-impl BlockedRepair {
-    fn new(in_the_way: &Path, slot: &Slot, record: &Record) -> Self {
-        Self {
-            in_the_way: in_the_way.to_owned(),
-            in_trash: in_trash(slot, Some(record), || true),
-            original: record.original.clone(),
-        }
-    }
-}
-
-/// A repair that can't be settled without reading files that are only in the cloud.
+/// A repair that can't be made until the user has done something.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WaitingRepair {
-    /// What has to be downloaded first.
-    pub files: Vec<PathBuf>,
     pub in_trash: InTrash,
     /// Where the original and its result belong. Nothing if there's no telling which original it was.
     pub places: Option<[PathBuf; 2]>,
     /// The folder that the original is in, or in a subfolder of.
     pub root: PathBuf,
+    pub waits_for: WaitsFor,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum WaitsFor {
+    /// Files that are only in the cloud, and would have to be read.
+    Download(Vec<PathBuf>),
+    /// A file that's in the way.
+    Move(PathBuf),
 }
 
 impl WaitingRepair {
-    /// Finds everything to download at once, with the file that the repair stopped at.
-    fn new(stopped_at: &Path, slot: &Slot, record: Option<&Record>) -> Self {
-        let in_place = record.into_iter().flat_map(|record| {
-            [
-                (record.original_stamp, &record.original),
-                (record.result_stamp, &record.destination),
-            ]
-        });
-        let in_place = in_place.filter(|(stamp, place)| matches!(is_at(*stamp, place), Ok(true)));
-        let mut files: Vec<_> = slot
-            .files()
-            .into_iter()
-            .chain(in_place.map(|(_, place)| place.clone()))
-            .filter(|file| {
-                check_on_disk(file).is_err_and(|error| file_to_download(&error).is_some())
-            })
-            .collect();
-        if !files.iter().any(|file| file == stopped_at) {
-            files.push(stopped_at.to_owned());
-        }
-        Self {
-            files,
-            // No disk that can list a file twice has files that are only in the cloud.
-            in_trash: in_trash(slot, record, || false),
+    /// Finds whether the user can do something about what a repair stopped at.
+    fn of(error: &io::Error, slot: &Slot, record: Option<&Record>) -> Option<Self> {
+        let waits_for = if let Some(file) = file_to_download(error) {
+            WaitsFor::Download(files_to_download(file, slot, record))
+        } else {
+            WaitsFor::Move(file_in_the_way(error)?.to_owned())
+        };
+        // No disk that can list a file twice has files that are only in the cloud.
+        let may_be_listed_twice = || matches!(waits_for, WaitsFor::Move(_));
+        Some(Self {
+            in_trash: in_trash(slot, record, may_be_listed_twice),
             places: record.map(|record| [record.original.clone(), record.destination.clone()]),
             root: slot.root().to_owned(),
-        }
+            waits_for,
+        })
     }
 
     /// Finds whether a work folder can't be used because its lock has to be downloaded first.
@@ -145,10 +120,10 @@ impl WaitingRepair {
         };
         let lock = file_to_download(source)?;
         Some(Self {
-            files: vec![lock.to_owned()],
             in_trash: InTrash::OnlyGoodCopy,
             places: None,
             root: root.to_owned(),
+            waits_for: WaitsFor::Download(vec![lock.to_owned()]),
         })
     }
 
@@ -156,10 +131,7 @@ impl WaitingRepair {
     #[must_use]
     pub fn may_need(&self, file: &Path) -> bool {
         match &self.places {
-            Some(places) => places
-                .iter()
-                .chain(&self.files)
-                .any(|needed| needed == file),
+            Some(places) => places.iter().any(|place| place == file),
             None => file.starts_with(&self.root),
         }
     }
@@ -170,20 +142,40 @@ impl WaitingRepair {
     }
 }
 
+/// Finds everything to download at once, with the file that a repair stopped at.
+fn files_to_download(stopped_at: &Path, slot: &Slot, record: Option<&Record>) -> Vec<PathBuf> {
+    let in_place = record.into_iter().flat_map(|record| {
+        [
+            (record.original_stamp, &record.original),
+            (record.result_stamp, &record.destination),
+        ]
+    });
+    let in_place = in_place.filter(|(stamp, place)| matches!(is_at(*stamp, place), Ok(true)));
+    let mut files: Vec<_> = slot
+        .files()
+        .into_iter()
+        .chain(in_place.map(|(_, place)| place.clone()))
+        .filter(|file| check_on_disk(file).is_err_and(|error| file_to_download(&error).is_some()))
+        .collect();
+    if !files.iter().any(|file| file == stopped_at) {
+        files.push(stopped_at.to_owned());
+    }
+    files
+}
+
 impl Repair {
     /// Whether nothing is left of it for a later run.
     #[must_use]
     pub const fn is_made(&self) -> bool {
         !matches!(
             self,
-            Self::Blocked(_) | Self::ListedTwice { .. } | Self::NotMade { .. } | Self::Waiting(_)
+            Self::ListedTwice { .. } | Self::NotMade { .. } | Self::Waiting(_)
         )
     }
 
     #[must_use]
     pub const fn in_trash(&self) -> InTrash {
         match self {
-            Self::Blocked(blocked) => blocked.in_trash,
             Self::ListedTwice { in_trash, .. } | Self::NotMade { in_trash, .. } => *in_trash,
             Self::MayShareTrash { .. } => InTrash::SameFile,
             Self::Cleared { .. }
@@ -207,7 +199,6 @@ impl Repair {
     #[must_use]
     pub fn original(&self) -> Option<&Path> {
         match self {
-            Self::Blocked(blocked) => Some(&blocked.original),
             Self::Cleared { .. } => None,
             Self::ListedTwice { original, .. }
             | Self::MayShareTrash { original }
@@ -224,7 +215,6 @@ impl Repair {
 /// What an earlier run left in its work folder, for the next one to repair or clear.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LeftBehind {
-    Blocked(BlockedRepair),
     /// An original that may be out of its place, or have an unused result.
     Original {
         can_be_repaired: bool,
@@ -249,7 +239,6 @@ impl LeftBehind {
     #[must_use]
     pub fn original(&self) -> Option<&Path> {
         match self {
-            Self::Blocked(blocked) => Some(&blocked.original),
             Self::Original { path, .. } => Some(path),
             Self::UnusableWorkFolder(_) | Self::WorkFolder(_) => None,
             Self::Waiting(waiting) => waiting.original(),
@@ -364,9 +353,10 @@ pub fn find_left_in(folders: &[&Path]) -> Result<Vec<LeftBehind>, WorkFolderErro
                 Ok(None) => (None, Err(unfamiliar_contents())),
                 Err(error) => (None, Err(error)),
             };
-            let waits_for = foreseen.as_ref().err().and_then(file_to_download);
-            if let Some(file) = waits_for {
-                let waiting = WaitingRepair::new(file, &slot, record.as_ref());
+            let stopped_at = foreseen.as_ref().err();
+            let waiting =
+                stopped_at.and_then(|error| WaitingRepair::of(error, &slot, record.as_ref()));
+            if let Some(waiting) = waiting {
                 left.push(LeftBehind::Waiting(waiting));
                 continue;
             }
@@ -374,11 +364,6 @@ pub fn find_left_in(folders: &[&Path]) -> Result<Vec<LeftBehind>, WorkFolderErro
                 has_others = true;
                 continue;
             };
-            if let Some(file) = foreseen.as_ref().err().and_then(file_in_the_way) {
-                let blocked = BlockedRepair::new(file, &slot, &record);
-                left.push(LeftBehind::Blocked(blocked));
-                continue;
-            }
             if matches!(foreseen, Ok(false)) {
                 continue;
             }
@@ -488,12 +473,8 @@ fn is_slot(entry: &Path) -> io::Result<bool> {
 /// Repairs one slot. Gives nothing if its run had only the slot itself left to clear.
 fn repair(slot: &Slot, work_folder: &Path) -> Option<Repair> {
     let not_made = |record: Option<Record>, reason: io::Error| {
-        if let Some(file) = file_to_download(&reason) {
-            let waiting = WaitingRepair::new(file, slot, record.as_ref());
+        if let Some(waiting) = WaitingRepair::of(&reason, slot, record.as_ref()) {
             return Some(Repair::Waiting(waiting));
-        }
-        if let (Some(file), Some(record)) = (file_in_the_way(&reason), &record) {
-            return Some(Repair::Blocked(BlockedRepair::new(file, slot, record)));
         }
         let is_left = |path: &Path| !matches!(is_there(path), Ok(false));
         let mut kept: Vec<_> = [slot.original(), slot.result().to_owned()]
@@ -564,7 +545,7 @@ fn repair(slot: &Slot, work_folder: &Path) -> Option<Repair> {
 }
 
 #[derive(Debug, Error)]
-#[error("another file is now at {}", .0.display())]
+#[error("{} is in the way", .0.display())]
 struct InTheWay(PathBuf);
 
 /// The file that has to be moved first, if that's why a repair failed.
@@ -783,7 +764,7 @@ fn foresee(slot: &Slot, record: &Record) -> io::Result<bool> {
             found => matches!(found, Ok(true)),
         };
         (has_whole_result && matches!(can_go_to(destination), Ok(true)))
-            || (can_go_to(original)? && is_result_unedited()?)
+            || (is_result_unedited()? && can_go_to(original)?)
     };
     if is_possible {
         Ok(true)
@@ -842,13 +823,19 @@ fn finish_or_put_back(slot: &Slot, record: &Record) -> io::Result<Repair> {
         });
     };
     let put_back = rename_without_overwriting(&waiting, &record.original)
-        .map_err(|error| name_if_taken(&record.original, error))
         .and_then(|()| write_folder_above_to_disk(&record.original));
     // The result may still take the place that its original couldn't, once it's been downloaded.
     if file_to_download(&not_placed).is_some() {
         return Err(not_placed);
     }
-    put_back?;
+    if let Err(error) = put_back {
+        // A result with its original's name may be what's there.
+        if matches!(is_at(record.result_stamp, &record.original), Ok(true)) {
+            return Err(not_placed);
+        }
+        check_result_unedited(slot, record)?;
+        return Err(name_if_taken(&record.original, error));
+    }
     if !record.has_original_at(&record.original)? {
         return Err(changed());
     }
@@ -980,7 +967,11 @@ mod tests {
             let before = names(&root);
 
             let waiting = foresee_and_wait(&root, &case);
-            assert_eq!(waiting.files, in_cloud, "{case}");
+            assert_eq!(
+                waiting.waits_for,
+                WaitsFor::Download(in_cloud.clone()),
+                "{case}"
+            );
             assert_eq!(names(&root), before, "{case}");
 
             for file in &in_cloud {
@@ -1013,7 +1004,11 @@ mod tests {
             evict(&result);
 
             let waiting = foresee_and_wait(&root, "");
-            assert_eq!(waiting.files, [result.as_path()], "{newer:?}");
+            assert_eq!(
+                waiting.waits_for,
+                WaitsFor::Download(vec![result.clone()]),
+                "{newer:?}"
+            );
             let left = names(&root);
             let is_left = |name| left.contains(&root.join(name));
             assert!(left_while_waiting.into_iter().all(is_left), "{left:?}");
