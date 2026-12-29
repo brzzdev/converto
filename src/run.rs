@@ -331,10 +331,12 @@ fn convert_all<E: Exec, T: Trash>(
         let outcome = unless_interrupted(exec, location, || {
             let planned = match turn {
                 Turn::Convert(planned) => *planned,
-                Turn::Download(file) => match arrivals.bring(&shared.space, file, start, move_on) {
-                    Err(outcome) => return outcome,
-                    Ok(planned) => planned,
-                },
+                Turn::Download(file) => {
+                    match arrivals.bring(&shared.space, &file, start, move_on) {
+                        Err(outcome) => return outcome,
+                        Ok(planned) => planned,
+                    }
+                }
             };
             // A download can turn out to be a video that was named as an image.
             let _only_video = matches!(planned, Planned::Video(_)).then(|| {

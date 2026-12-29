@@ -15,7 +15,7 @@ use super::{
     Opened, PRIVATE_FOLDER, create_private_file, is_unsupported, remove_placeholder,
     write_folder_to_disk, write_to_disk,
 };
-use crate::known_folder::KnownFolder;
+use crate::known_folder::{KnownFolder, goes_through_link};
 use crate::scan::{Stamp, is_only_in_cloud};
 
 const ASIDE_NAME: &str = "result.aside";
@@ -149,9 +149,10 @@ impl Slot {
     }
 
     /// Whether a recorded path still leads somewhere in the folder that it's recorded from. A link
-    /// put there since may lead out of it.
+    /// put there since may lead out of it, or to a folder in it that converto leaves alone.
     pub fn is_inside_root(&self, path: &Path) -> bool {
         path.parent()
+            .filter(|folder| !goes_through_link(folder))
             .and_then(|folder| fs::canonicalize(folder).ok())
             .is_some_and(|folder| folder.starts_with(&self.root))
     }
@@ -395,14 +396,14 @@ pub fn kept_changing() -> io::Error {
 /// What changes with any edit, even one that keeps the size and modification date. Some disks don't
 /// keep the date of the last change of any kind, and then it always looks the same.
 #[derive(Debug, Eq, PartialEq)]
-struct State {
+pub struct State {
     changed: (i64, i64),
     modified: (i64, i64),
     size: u64,
 }
 
 impl State {
-    fn of(file: &File) -> io::Result<Self> {
+    pub fn of(file: &File) -> io::Result<Self> {
         let metadata = file.metadata()?;
         Ok(Self {
             changed: (metadata.ctime(), metadata.ctime_nsec()),

@@ -234,7 +234,7 @@ fn encode_and_check(
         has_added_xmp,
         original_dimensions: image.dimensions(),
         original_is_complete,
-        original_is_unchanged: opened.is_unchanged()?,
+        original_is_unchanged: opened.is_untouched()?,
         orientation,
         pixels,
         restored_jpeg,
@@ -287,7 +287,7 @@ fn open_original(original: &ScannedFile) -> Result<Result<Opened, Unread>, Failu
         return Ok(Err(unread));
     }
     let opened = Opened::new(&original.path)?;
-    if opened.stamp() != original.stamp {
+    if !opened.is(original)? {
         return Err(FailedCheck::OriginalChanged.into());
     }
     Ok(Ok(opened))

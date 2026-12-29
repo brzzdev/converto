@@ -112,6 +112,7 @@ fn main() -> ExitCode {
         });
     }
     match reported {
+        Ok(totals) if totals.has_lost_folder => ExitCode::from(NEEDS_FIXING),
         Ok(totals) if totals.failed == 0 => ExitCode::SUCCESS,
         Ok(_) => ExitCode::from(SOME_FILES_FAILED),
         Err(error) => {

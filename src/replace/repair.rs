@@ -873,7 +873,7 @@ fn put_result_in_place<'a>(
 #[cfg(test)]
 mod tests {
     use std::fs::Permissions;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{PermissionsExt, symlink};
 
     use super::super::slot::checksum;
     use super::*;
@@ -956,7 +956,7 @@ mod tests {
             let case = format!("{original:?} {result} {in_cloud:?}");
             let folder = tempfile::tempdir().unwrap();
             let root = fs::canonicalize(folder.path()).unwrap();
-            leave(&root, original, result);
+            leave(&root, "", original, result);
             if in_cloud == [LOCK] {
                 fs::write(root.join(LOCK), "").unwrap();
             }
@@ -997,7 +997,7 @@ mod tests {
             let folder = tempfile::tempdir().unwrap();
             let root = fs::canonicalize(folder.path()).unwrap();
             let [result, photo] = [RESULT, PHOTO].map(|name| root.join(name));
-            leave(&root, Some(ORIGINAL), RESULT);
+            leave(&root, "", Some(ORIGINAL), RESULT);
             if let Some(newer) = newer {
                 fs::write(&photo, newer).unwrap();
             }
@@ -1025,6 +1025,44 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_repair_never_follows_a_link_that_took_the_place_of_a_folder() {
+        for original in [Some(ORIGINAL), None] {
+            let folder = tempfile::tempdir().unwrap();
+            let root = fs::canonicalize(folder.path()).unwrap();
+            let june = root.join("June");
+            let library = root.join("Photos.photoslibrary");
+            fs::create_dir(&june).unwrap();
+            leave(&root, "June", original, RESULT);
+            fs::rename(&june, &library).unwrap();
+            symlink(&library, &june).unwrap();
+            let before = names(&root);
+
+            let foreseen = find_left_in(&[&root]).unwrap();
+            let repairs = next_run(&root);
+
+            assert!(
+                matches!(
+                    foreseen[..],
+                    [LeftBehind::Original {
+                        can_be_repaired: false,
+                        ..
+                    }]
+                ),
+                "{foreseen:?}"
+            );
+            let [Repair::NotMade { kept, .. }] = &repairs[..] else {
+                panic!("{repairs:?}");
+            };
+            let waiting = original.into_iter().chain([RESULT]);
+            assert!(
+                kept.iter()
+                    .eq(&waiting.map(|name| root.join(name)).collect::<Vec<_>>())
+            );
+            assert_eq!(names(&root), before);
+        }
+    }
+
     /// Gives what a repair waits for, once a preview has said the same.
     fn foresee_and_wait(root: &Path, case: &str) -> WaitingRepair {
         let foreseen = find_left_in(&[root]).unwrap();
@@ -1040,11 +1078,11 @@ mod tests {
     }
 
     /// Leaves an original and its result where a crash could have, with a record of both.
-    fn leave(root: &Path, original: Option<&str>, result: &str) {
+    fn leave(root: &Path, folder: &str, original: Option<&str>, result: &str) {
         let slot = root.join(WORK_FOLDER_NAME).join("1-0");
         fs::create_dir_all(&slot).unwrap();
         let slot = Slot::at(root, slot);
-        let [photo, converted] = ["photo.jpg", "photo.jxl"].map(|name| root.join(name));
+        let [photo, converted] = [PHOTO, RESULT_IN_PLACE].map(|name| root.join(folder).join(name));
         fs::write(&photo, "the original").unwrap();
         fs::write(&converted, "the result").unwrap();
         let stamp = |path: &Path| Stamp::of(&fs::metadata(path).unwrap()).unwrap();
