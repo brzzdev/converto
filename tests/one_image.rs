@@ -359,6 +359,58 @@ fn an_acl_that_forbids_deleting_carries_over_and_leaves_nothing_behind() {
 }
 
 #[test]
+fn a_result_is_not_shared_with_people_its_original_is_not_shared_with() {
+    let folder = Folder::new();
+    let original = folder.png(DETAILED, "photo.png");
+    fs::set_permissions(&original, Permissions::from_mode(0o640)).unwrap();
+    share_new_files_in(folder.0.path());
+
+    assert_eq!(converto(&original).status.code(), Some(0));
+
+    assert!(!has_acl(&folder.path("photo (converted).jxl")));
+}
+
+#[cfg(target_os = "macos")]
+fn has_acl(file: &Path) -> bool {
+    let listing = Command::new("ls").arg("-le").arg(file).output().unwrap();
+    text(&listing.stdout).lines().count() > 1
+}
+
+#[cfg(target_os = "linux")]
+fn has_acl(file: &Path) -> bool {
+    xattr::get(file, "system.posix_acl_access")
+        .unwrap()
+        .is_some()
+}
+
+#[cfg(target_os = "macos")]
+fn share_new_files_in(folder: &Path) {
+    let rule = "group:everyone allow read,file_inherit,directory_inherit";
+    tool("chmod", &["+a", rule], folder);
+}
+
+/// Sets `u::rw-,u:12345:r--,g::r--,m::r--,o::---` as the folder's default ACL.
+#[cfg(target_os = "linux")]
+fn share_new_files_in(folder: &Path) {
+    const NO_ID: u32 = u32::MAX;
+    const VERSION: u32 = 2;
+    let entries: [(u16, u16, u32); 5] = [
+        (0x01, 6, NO_ID),
+        (0x02, 4, 12345),
+        (0x04, 4, NO_ID),
+        (0x10, 4, NO_ID),
+        (0x20, 0, NO_ID),
+    ];
+    let mut acl = VERSION.to_le_bytes().to_vec();
+    for (tag, permissions, id) in entries {
+        acl.extend(tag.to_le_bytes());
+        acl.extend(permissions.to_le_bytes());
+        acl.extend(id.to_le_bytes());
+    }
+    xattr::set(folder, "system.posix_acl_default", &acl).unwrap();
+}
+
+#[test]
 fn a_file_already_in_the_work_folder_is_left_there() {
     let folder = Folder::new();
     let original = folder.png(DETAILED, "photo.png");
@@ -401,9 +453,12 @@ impl<F: Fn(&Path) + Sync> Exec for DamagedAfterEncoding<F> {
     fn run(&self, command: Command, on_output: &mut dyn FnMut(&[u8])) -> io::Result<Ending> {
         let result = command
             .get_args()
-            .nth(1)
-            .filter(|_| command.get_program() == "cjxl")
-            .map(PathBuf::from);
+            .map(PathBuf::from)
+            .find(|path| {
+                path.parent()
+                    .is_some_and(|folder| folder.ends_with(".converto"))
+            })
+            .filter(|_| command.get_program() == "cjxl");
         let ending = Installed.run(command, on_output)?;
         if let Some(result) = result {
             self.0(&result);

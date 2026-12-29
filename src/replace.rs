@@ -1,6 +1,9 @@
+#[cfg(target_os = "macos")]
+mod acl;
+
 use std::fs::{self, DirBuilder, File, FileTimes};
 use std::io::{self, ErrorKind};
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -12,6 +15,7 @@ use thiserror::Error;
 use crate::check::Checked;
 
 const WORK_FOLDER_NAME: &str = ".converto";
+const PRIVATE_FILE: u32 = 0o600;
 const PRIVATE_FOLDER: u32 = 0o700;
 
 #[derive(Debug, Error)]
@@ -40,14 +44,20 @@ impl WorkFolder {
         }
     }
 
-    /// Creates an empty file for a result to be written to.
+    /// Creates an empty file for a result to be written to, which only its owner can read.
     pub fn create_unfinished(&self) -> io::Result<Unfinished> {
         loop {
             let number = self.files_named.fetch_add(1, Ordering::Relaxed);
             let path = self.path.join(format!("{}-{number}", process::id()));
-            match File::create_new(&path) {
+            match create_private_file(&path) {
                 Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
-                other => return other.map(|_| Unfinished { path }),
+                Err(error) => return Err(error),
+                Ok(()) => {
+                    let unfinished = Unfinished { path };
+                    #[cfg(target_os = "macos")]
+                    acl::clear(unfinished.path())?;
+                    return Ok(unfinished);
+                }
             }
         }
     }
@@ -91,12 +101,8 @@ pub fn put_in_place(checked: &Checked, _: &Path, destination: &Path) -> io::Resu
 /// The original's ACL is copied only after the move, because it can forbid moving or deleting.
 #[cfg(target_os = "macos")]
 pub fn put_in_place(checked: &Checked, original: &Path, destination: &Path) -> io::Result<()> {
-    use rustix::fs::CopyfileFlags;
-
-    let original = File::open(original)?;
-    let result = File::open(checked.result())?;
     rename_without_overwriting(checked.result(), destination)?;
-    copy_with_copyfile(&original, &result, CopyfileFlags::ACL).inspect_err(|_| {
+    acl::copy(original, destination).inspect_err(|_| {
         let _ = fs::remove_file(destination);
     })
 }
@@ -138,6 +144,15 @@ fn create_folder(path: &Path) -> io::Result<()> {
     }
 }
 
+fn create_private_file(path: &Path) -> io::Result<()> {
+    File::options()
+        .create_new(true)
+        .mode(PRIVATE_FILE)
+        .write(true)
+        .open(path)
+        .map(drop)
+}
+
 fn is_unsupported(error: Errno) -> bool {
     [Errno::INVAL, Errno::NOSYS, Errno::NOTSUP, Errno::OPNOTSUPP].contains(&error)
 }
@@ -156,13 +171,24 @@ fn rename_over_placeholder(result: &Path, destination: &Path) -> io::Result<()> 
 
 #[cfg(target_os = "linux")]
 fn copy_extended_attributes(original: &File, result: &File) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
     use xattr::FileExt;
 
-    let names = match original.list_xattr() {
+    const ACL: &str = "system.posix_acl_access";
+
+    let names: Vec<_> = match original.list_xattr() {
         Err(error) if error.kind() == ErrorKind::Unsupported => return Ok(()),
-        other => other?,
+        other => other?.collect(),
     };
+    // A folder can give new files an ACL that the original doesn't have.
+    if !names.iter().any(|name| name == ACL) && result.list_xattr()?.any(|name| name == ACL) {
+        result.remove_xattr(ACL)?;
+    }
     for name in names {
+        // The system labels files by where they are, and refuses most changes to a label.
+        if name.as_bytes().starts_with(b"security.") {
+            continue;
+        }
         let value = original.get_xattr(&name)?;
         // Setting some system attributes is refused even when nothing would change.
         if result.get_xattr(&name)? == value {
@@ -177,22 +203,13 @@ fn copy_extended_attributes(original: &File, result: &File) -> io::Result<()> {
 
 #[cfg(target_os = "macos")]
 fn copy_extended_attributes(original: &File, result: &File) -> io::Result<()> {
-    copy_with_copyfile(original, result, rustix::fs::CopyfileFlags::XATTR)
-}
-
-#[cfg(target_os = "macos")]
-fn copy_with_copyfile(
-    original: &File,
-    result: &File,
-    flags: rustix::fs::CopyfileFlags,
-) -> io::Result<()> {
-    use rustix::fs::{copyfile_state_alloc, copyfile_state_free, fcopyfile};
+    use rustix::fs::{CopyfileFlags, copyfile_state_alloc, copyfile_state_free, fcopyfile};
 
     let state = copyfile_state_alloc()?;
     // SAFETY: `state` was allocated above, and is freed once, after its only use.
     let (copied, freed) = unsafe {
         (
-            fcopyfile(original, result, state, flags),
+            fcopyfile(original, result, state, CopyfileFlags::XATTR),
             copyfile_state_free(state),
         )
     };
