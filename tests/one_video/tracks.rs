@@ -487,6 +487,45 @@ fn a_result_whose_last_subtitle_is_lost_or_cut_short_fails() {
     }
 }
 
+/// Gives it a second before the start, and then the 900 ms that `subtitles` last.
+fn delay_first_track(video: &Path) {
+    let edits = [
+        2_u32.to_be_bytes(),
+        1000_u32.to_be_bytes(),
+        (-1_i32).to_be_bytes(),
+        [0, 1, 0, 0],
+        900_u32.to_be_bytes(),
+        [0; 4],
+        [0, 1, 0, 0],
+    ]
+    .concat();
+    insert(video, &["moov", "trak", "edts", "elst"], &[0; 12]);
+    change_last_edit(video, 0, edits.len(), &edits);
+}
+
+#[test]
+fn an_mp4_converts_with_a_text_track_that_was_never_filled() {
+    let folder = Folder::new();
+    let unused = folder.path("unused.vtt");
+    fs::write(&unused, "WEBVTT\n").unwrap();
+    let clip = |name: &str, tracks: &str| {
+        let path = folder.path(name);
+        let format = format!("{H264} -c:s mov_text -movie_timescale 1000");
+        generate(&format!("{CLIP} {tracks} {format}"), &path);
+        path
+    };
+    let unused = format!("-i {}", unused.display());
+    let delayed = clip("delayed.mp4", &format!("{unused} -map 1 -map 0"));
+    delay_first_track(&delayed);
+
+    let output = super::converto(&delayed, "h265");
+
+    assert!(
+        folder.path("delayed (converted).mp4").exists(),
+        "{output:?}"
+    );
+}
+
 #[test]
 fn delayed_subtitles_keep_their_times_or_the_video_is_skipped() {
     let folder = Folder::new();
@@ -498,19 +537,7 @@ fn delayed_subtitles_keep_their_times_or_the_video_is_skipped() {
         ),
         &original,
     );
-    // A second before the start, and then everything up to the end of the last subtitle.
-    let edits = [
-        2_u32.to_be_bytes(),
-        1000_u32.to_be_bytes(),
-        (-1_i32).to_be_bytes(),
-        [0, 1, 0, 0],
-        900_u32.to_be_bytes(),
-        [0; 4],
-        [0, 1, 0, 0],
-    ]
-    .concat();
-    insert(&original, &["moov", "trak", "edts", "elst"], &[0; 12]);
-    change_last_edit(&original, 0, edits.len(), &edits);
+    delay_first_track(&original);
     let cut = folder.path("cut.mp4");
     fs::copy(&original, &cut).unwrap();
     // Ends partway through the last subtitle, but `ffmpeg` would show the whole of it.

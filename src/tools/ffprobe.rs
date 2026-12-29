@@ -176,19 +176,22 @@ pub fn read_timeline(
             if picture == Some(packet.track) && !packet.is_hidden {
                 frame_times.push((packet.start, packet.duration));
             }
-            let is_empty = packet.size <= EMPTY_TEXT && texts.contains(&packet.track);
-            add_packet(&mut timeline, &packet, is_empty);
-            if !texts.contains(&packet.track) || packet.is_hidden {
-                return;
-            }
-            let shown = timeline.texts.entry(packet.track).or_default();
+            let is_text = texts.contains(&packet.track);
             // Where edits join two parts, one can start before the length of the last one is over.
-            if let Some(last) = shown.last_mut() {
+            if !packet.is_hidden
+                && let Some(shown) = timeline.texts.get_mut(&packet.track)
+                && let Some(last) = shown.last_mut()
+            {
                 last.end = last.end.min(packet.start);
             }
-            if !is_empty {
+            // One that's hidden still counts, since the same edit can hide text too.
+            if is_text && packet.size <= EMPTY_TEXT && !packet.is_hidden {
+                return;
+            }
+            add_packet(&mut timeline, &packet);
+            if is_text && !packet.is_hidden {
                 text_lengths.insert((packet.track, packet.position), packet.duration);
-                shown.push(Text {
+                timeline.texts.entry(packet.track).or_default().push(Text {
                     end: packet.end(),
                     size: packet.size,
                     start: packet.start,
@@ -286,8 +289,8 @@ fn microseconds(line: &str, name: &str) -> Option<i64> {
     field(line, name)?.replace('.', "").parse().ok()
 }
 
-fn add_packet(timeline: &mut Timeline, packet: &Packet, is_empty: bool) {
-    if packet.duration == 0 && !is_empty {
+fn add_packet(timeline: &mut Timeline, packet: &Packet) {
+    if packet.duration == 0 && !packet.is_hidden {
         *timeline.without_length.entry(packet.track).or_default() += 1;
     }
     let span = timeline.spans.get_mut(&packet.track);
@@ -314,9 +317,7 @@ fn add_packet(timeline: &mut Timeline, packet: &Packet, is_empty: bool) {
             .insert(packet.track, Span { end, last, start });
         return;
     };
-    if !is_empty {
-        span.end = span.end.max(end);
-    }
+    span.end = span.end.max(end);
     span.last = span.last.max(start);
     span.start = span.start.min(start);
 }
