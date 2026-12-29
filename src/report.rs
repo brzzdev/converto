@@ -23,9 +23,6 @@ pub use listing::{conclude, describe_notice, list};
 pub use page::Look;
 use summary::FinishedRun;
 
-const HIDDEN_DATA: &str = "a hidden data track, such as motion data";
-const MKV: &str = "MKV, which QuickTime can't open";
-
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Totals {
     /// Includes any file that couldn't be repaired after a crash.
@@ -101,7 +98,7 @@ pub fn summarise(
         ended,
         folder,
         interruption,
-        not_repaired,
+        is_trash_needed,
         time_taken: started.map(|started| started.elapsed()),
     };
     for line in run.summary(look()) {

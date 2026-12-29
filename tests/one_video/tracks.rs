@@ -117,12 +117,9 @@ fn every_container_becomes_an_mp4_unless_its_audio_needs_an_mkv() {
     let output = converto(&folder.path("Clips"));
 
     let summary = text(&output.stdout);
+    assert!(summary.contains("✓     11  converted"), "{summary}");
     assert!(
-        summary.contains("11 converted, 0 left as they were, 0 failed, 0 skipped"),
-        "{summary}"
-    );
-    assert!(
-        summary.contains("3 videos became MKV, which QuickTime can't open."),
+        summary.contains("3 videos became MKV, which QuickTime can't open"),
         "{summary}"
     );
     for (extension, _, _, name) in clips {
@@ -313,7 +310,7 @@ fn a_video_that_loses_hidden_data_says_so() {
         "{one:?}"
     );
     assert!(
-        text(&both.stdout).contains("1 video lost a hidden data track, such as motion data."),
+        text(&both.stdout).contains("1 video lost a hidden data track, such as motion data"),
         "{both:?}"
     );
 }
@@ -377,16 +374,16 @@ fn a_track_that_a_result_cannot_hold_rules_a_video_out() {
 
     let summary = text(&output.stdout);
     for reason in [
-        "1 because its audio is in a format that converto can't copy",
-        "1 because its audio changes its format partway",
-        "1 because its audio is for an unusual set of speakers",
-        "1 because its subtitles are in a format that converto can't copy",
-        "1 because it has no video track",
-        "2 because it has a track that ffmpeg can't identify",
+        "1 with audio in a format that can't be copied",
+        "1 with audio that changes its format partway",
+        "1 with audio for an unusual set of speakers",
+        "1 with subtitles in a format that can't be copied",
+        "1 with no video track",
+        "2 with a track that ffmpeg can't identify",
     ] {
         assert!(summary.contains(reason), "{reason}: {summary}");
     }
-    assert_eq!(summary.matches(" because ").count(), 6, "{summary}");
+    assert!(summary.contains("○      7  skipped"), "{summary}");
     assert!(!folder.path("Clips (converted)").exists());
 }
 
@@ -440,6 +437,6 @@ fn a_video_is_skipped_if_an_edit_cuts_into_a_track_that_a_copy_would_change() {
     let output = converto(&folder.path("Clips"));
 
     let summary = text(&output.stdout);
-    let reason = "5 because an edit cuts into its sound, subtitles, or chapters";
+    let reason = "5 with sound, subtitles, or chapters cut in a way that can't be copied";
     assert!(summary.contains(reason), "{summary}");
 }

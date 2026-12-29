@@ -90,7 +90,7 @@ fn encode_and_check(
         move_on,
     )?;
     if samples.is_some_and(|sizes| sizes.rule_out(efficiency)) {
-        return Ok(Outcome::Dropped { original_size });
+        return Ok(Outcome::dropped(original_size, None));
     }
 
     let cover_art = if result_container == ResultContainer::Mkv {
@@ -116,7 +116,7 @@ fn encode_and_check(
         |frames| move_on(encoding(timeline.frame_times, frames)),
     )?;
     if let Encoding::TooLarge = encoding {
-        return Ok(Outcome::Dropped { original_size });
+        return Ok(Outcome::dropped(original_size, None));
     }
     move_on(Stage::Checking);
     if result_container == ResultContainer::Mp4 {
@@ -124,7 +124,7 @@ fn encode_and_check(
     }
     let result_size = fs::metadata(result)?.len();
     let Some(candidate) = Candidate::new(result, result_size, original_size, efficiency) else {
-        return Ok(Outcome::Dropped { original_size });
+        return Ok(Outcome::dropped(original_size, Some(result_size)));
     };
 
     let result_checksum = replace::checksum(result)?;

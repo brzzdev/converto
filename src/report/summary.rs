@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use super::page::{Look, Mark, NARROWEST_FOR_TWO_SIDES, Page};
 use super::{bytes, file_name, grouped, kinds, length_of_time, name_in};
-use crate::convert::{Failure, OriginalPlace, Outcome};
+use crate::convert::{Failure, OriginalPlace, Outcome, SideEffects};
 use crate::exec::Interruption;
 use crate::plan::SkipReason;
 use crate::replace::{Displaced, ReplaceError};
@@ -17,6 +17,8 @@ use crate::terminal::text::{Style, printable, width};
 const COUNT_COLUMNS: usize = 6;
 /// What a mark and a count take up, with the spaces between and after them.
 const BESIDE_COUNT: usize = 1 + 1 + COUNT_COLUMNS + 2;
+const HIDDEN_DATA: &str = "a hidden data track, such as motion data";
+const MKV: &str = "MKV, which QuickTime can't open";
 const NOTHING_SAVED: &str = "Nothing saved";
 
 const LIST: Mark = (Style::Grey, "◇");
@@ -30,8 +32,8 @@ pub struct FinishedRun {
     /// Nothing if the target is a file.
     pub folder: Option<FoundFolder>,
     pub interruption: Option<Interruption>,
-    /// How many files an earlier run left that couldn't be repaired.
-    pub not_repaired: usize,
+    /// Whether the Trash may have the only good copy of an original that an earlier run left.
+    pub is_trash_needed: bool,
     /// Nothing if it didn't get as far as converting.
     pub time_taken: Option<Duration>,
 }
@@ -40,7 +42,7 @@ impl FinishedRun {
     pub fn summary(self, look: Look) -> Vec<String> {
         let mut page = Page::new(look);
         if let Some(folder) = &self.folder {
-            let summary = FolderSummary::new(folder, self.ended, self.not_repaired);
+            let summary = FolderSummary::new(folder, self.ended, self.is_trash_needed);
             summary.write(&mut page, self.interruption, self.time_taken);
         } else if let Some((path, outcome)) = self.ended.first() {
             self.write_file(&mut page, path, outcome);
@@ -67,9 +69,16 @@ impl FinishedRun {
                 original_size,
                 result,
                 result_size,
+                side_effects,
             } => {
+                let SideEffects {
+                    became_mkv,
+                    lost_hidden_data,
+                } = *side_effects;
                 let converted = Converted {
+                    became_mkv: became_mkv.into(),
                     files: 1,
+                    lost_hidden_data: lost_hidden_data.into(),
                     original_place: *original_place,
                     original_size: *original_size,
                     result_size: *result_size,
@@ -79,11 +88,17 @@ impl FinishedRun {
                     OriginalPlace::Deleted | OriginalPlace::Trash => "",
                     OriginalPlace::Kept => " beside it",
                 };
+                let changes = match (became_mkv, lost_hidden_data) {
+                    (false, false) => String::new(),
+                    (false, true) => format!(" It lost {HIDDEN_DATA}."),
+                    (true, false) => format!(" It's now {MKV}."),
+                    (true, true) => format!(" It lost {HIDDEN_DATA}. It's now {MKV}."),
+                };
                 let became = format!(
-                    "{name} became “{}”{place}, which takes up {}. {}",
+                    "{name} became “{}”{place}, which takes up {}.{changes} {}",
                     file_name(result),
                     bytes(*result_size),
-                    converted.describe_space(self.not_repaired)
+                    converted.describe_space(self.is_trash_needed)
                 );
                 page.say_wrapped(0, None, &became);
                 return;
@@ -126,15 +141,18 @@ struct FolderSummary<'a> {
     dropped: Vec<DroppedFile>,
     failed: Vec<(PathBuf, Failure)>,
     folder: &'a FoundFolder,
+    /// Whether the Trash may have the only good copy of an original.
+    is_trash_needed: bool,
     no_room: Vec<PathBuf>,
     not_reached: usize,
-    not_repaired: usize,
     /// Includes those there was no room for.
     skipped: BTreeMap<SkipReason, usize>,
 }
 
 struct Converted {
+    became_mkv: usize,
     files: usize,
+    lost_hidden_data: usize,
     original_place: OriginalPlace,
     original_size: u64,
     result_size: u64,
@@ -150,7 +168,7 @@ impl<'a> FolderSummary<'a> {
     fn new(
         folder: &'a FoundFolder,
         mut ended: Vec<(PathBuf, Outcome)>,
-        not_repaired: usize,
+        is_trash_needed: bool,
     ) -> Self {
         ended.sort_by(|(one, _), (other, _)| one.cmp(other));
         let mut summary = Self {
@@ -159,9 +177,9 @@ impl<'a> FolderSummary<'a> {
             dropped: Vec::new(),
             failed: Vec::new(),
             folder,
+            is_trash_needed,
             no_room: Vec::new(),
             not_reached: 0,
-            not_repaired,
             skipped: BTreeMap::new(),
         };
         for (path, outcome) in ended {
@@ -170,15 +188,20 @@ impl<'a> FolderSummary<'a> {
                     original_place,
                     original_size,
                     result_size,
+                    side_effects,
                     ..
                 } => {
                     let converted = summary.converted.get_or_insert(Converted {
+                        became_mkv: 0,
                         files: 0,
+                        lost_hidden_data: 0,
                         original_place,
                         original_size: 0,
                         result_size: 0,
                     });
+                    converted.became_mkv += usize::from(side_effects.became_mkv);
                     converted.files += 1;
+                    converted.lost_hidden_data += usize::from(side_effects.lost_hidden_data);
                     converted.original_size += original_size;
                     converted.result_size += result_size;
                 }
@@ -191,6 +214,7 @@ impl<'a> FolderSummary<'a> {
                     result_size,
                 }),
                 Outcome::Failed(Failure::NotReplaced(ReplaceError::Displaced(displaced))) => {
+                    summary.is_trash_needed = true;
                     summary.displaced.push((path, displaced));
                 }
                 Outcome::Failed(failure) => summary.failed.push((path, failure)),
@@ -250,8 +274,8 @@ impl<'a> FolderSummary<'a> {
 
         let title = one_or_many(
             self.displaced.len(),
-            "Failed, and may not be where it was",
-            "Failed, and may not be where they were",
+            "Failed, and needs sorting out",
+            "Failed, and need sorting out",
         );
         write_list(page, Some(Style::Red), title, self.explain(&self.displaced));
 
@@ -275,7 +299,7 @@ impl<'a> FolderSummary<'a> {
         if let Some(converted) = &self.converted {
             converted.write_saving(page, time_taken);
             let sizes = converted.describe_sizes(&self.folder.results);
-            let space = converted.describe_space(self.displaced.len() + self.not_repaired);
+            let space = converted.describe_space(self.is_trash_needed);
             page.say_wrapped(0, None, &format!("{sizes} {space}"));
             return;
         }
@@ -303,6 +327,14 @@ impl<'a> FolderSummary<'a> {
         }
         page.leave_a_line();
         write_count(page, (Style::Green, "✓"), self.converted(), "converted");
+        if let Some(converted) = &self.converted {
+            let lost = converted.lost_hidden_data;
+            let videos = one_or_many(lost, "video", "videos");
+            write_detail(page, lost, &format!("{videos} lost {HIDDEN_DATA}"));
+            let videos = one_or_many(converted.became_mkv, "video", "videos");
+            let became = format!("{videos} became {MKV}");
+            write_detail(page, converted.became_mkv, &became);
+        }
         let left = one_or_many(
             self.dropped.len(),
             "left as it was, listed above",
@@ -406,9 +438,8 @@ impl Converted {
         format!("{subject} up {result_size}, in “{}”.", file_name(results))
     }
 
-    /// Says what became of the space that the originals took up. The Trash may also hold the only
-    /// copy of a stranded original.
-    fn describe_space(&self, stranded: usize) -> String {
+    /// Says what became of the space that the originals took up.
+    fn describe_space(&self, is_trash_needed: bool) -> String {
         let text = match (self.original_place, self.files) {
             (OriginalPlace::Deleted, 1) => "The original was deleted, so its space is free now.",
             (OriginalPlace::Deleted, _) => {
@@ -418,10 +449,10 @@ impl Converted {
             (OriginalPlace::Kept, _) => "The originals were kept, so nothing is freed yet.",
             (OriginalPlace::Trash, _) => {
                 let original_size = bytes(self.original_size);
-                if stranded > 0 {
+                if is_trash_needed {
                     return format!(
                         "Before you empty the Trash to free {original_size}, take out any \
-                         original that an unfinished replacement left there."
+                         originals of the files that failed or couldn't be repaired."
                     );
                 }
                 return format!("Empty the Trash to free {original_size}.");
@@ -472,18 +503,80 @@ fn compare(original_size: u64, result_size: Option<u64>) -> String {
 const fn describe_skipped(reason: SkipReason) -> &'static str {
     match reason {
         SkipReason::AlreadyConverted => "already converted",
+        SkipReason::AlreadyJpegXl => "already in JPEG XL",
+        SkipReason::AlreadyLossy => "already in an efficient lossy format",
         SkipReason::Animated => "animated, and the animation would be lost",
-        SkipReason::Cmyk => "in CMYK, which cjxl can't read",
+        SkipReason::AudioFormat => "with audio in a format that can't be copied",
+        SkipReason::AudioFormatChanges => "with audio that changes its format partway",
+        SkipReason::ClosedCaptions => "with closed captions in the picture, which would be lost",
+        SkipReason::Cmyk => "in CMYK, which neither image encoder can read",
+        SkipReason::ColoursDiffer => "with colours or HDR details that change partway, or disagree",
+        SkipReason::ColoursUnknown => "with no mention of what the colours are",
+        SkipReason::ColoursUnsupported => "with colours that the chosen format can't store",
+        SkipReason::CompressedDescription => {
+            "with compressed track details, which can't be checked for edits"
+        }
+        SkipReason::CoverArtFormat => "with cover art in a format that can't be copied",
         SkipReason::Damaged => "damaged",
+        SkipReason::DolbyVision => "in a kind of Dolby Vision that would be lost",
+        SkipReason::DolbyVisionForH265 => {
+            "in Dolby Vision with no details of its screen, which H.265 needs but AV1 doesn't"
+        }
+        SkipReason::DynamicHdr => "in HDR10+ or a similar kind of HDR that would be lost",
+        SkipReason::Edited => "with edits to speed, length, or sound that would be lost",
+        SkipReason::ExtendedXmp => "with more XMP metadata than converto can keep in this format",
+        SkipReason::ExtraPicture => {
+            "with an extra picture, such as an HDR gain map, that would be lost"
+        }
+        SkipReason::HdrForWebP => "in HDR, which a WebP can't store",
+        SkipReason::HiddenByEdit => {
+            "with sound, subtitles, or chapters cut in a way that can't be copied"
+        }
         SkipReason::ImagesLeftOut => "left out of this run, which only converts videos",
+        SkipReason::Interlaced => "interlaced",
+        SkipReason::LivePhoto => "in a Live Photo, whose two files belong together",
         SkipReason::MissingExtension => "with no extension",
+        SkipReason::MotionPhoto => "with a motion photo's video, which would be lost",
         SkipReason::NamesTaken => "with no free name for a result",
+        SkipReason::NoHeicDecoder => "in HEIC, which the installed `heif-dec` can't decode",
         SkipReason::NoRoom => "too large for the free space, listed above",
+        SkipReason::NoVideoTrack => "with no video track",
+        SkipReason::OddSizeForH265 => {
+            "with an odd width or height, which H.265 can't store but AV1 can"
+        }
         SkipReason::OnlyInCloud => "only in the cloud",
+        SkipReason::PictureSizeChanges => "with a picture size that changes partway",
+        SkipReason::PixelFormat => "with colours that aren't stored as 8-bit or 10-bit 4:2:0",
+        SkipReason::PossibleLivePhotoInCloud => {
+            "that may be in a Live Photo, part of which is only in the cloud"
+        }
+        SkipReason::PossibleLivePhotoUnread => {
+            "that may be in a Live Photo, which couldn't be checked"
+        }
+        SkipReason::PossibleLivePhotoWithoutFfprobe => {
+            "that may be in a Live Photo, which only `ffprobe` can tell"
+        }
         SkipReason::ResultDiffers => "with a result already there that has another date",
         SkipReason::SeveralHardLinks => "with several hard links, so no space would be freed",
+        SkipReason::SeveralVideoTracks => "with several video tracks",
+        SkipReason::SpecialPicture => {
+            "with a transparent, stereo, 360°, or other special picture that would be lost"
+        }
+        SkipReason::SubtitleFormat => "with subtitles in a format that can't be copied",
+        SkipReason::TooDeepForWebP => "with more than the 8 bits a channel that a WebP can store",
+        SkipReason::TooLargeForWebP => {
+            "over 16,383 pixels a side, which is the most a WebP can store"
+        }
+        SkipReason::TooPrecise => "with colours more precise than converto can keep",
+        SkipReason::UndecodableVideo => "that the installed ffmpeg can't decode",
         SkipReason::UnfamiliarExtension => "with an unfamiliar extension",
+        SkipReason::UnidentifiedTrack => "with a track that ffmpeg can't identify",
+        SkipReason::UnreadableVideo => "that ffprobe can't read, and may be damaged",
+        SkipReason::UnrestorableJpeg => "with a JPEG inside that can't be restored",
         SkipReason::Unsupported => "in an unsupported format",
+        SkipReason::UnsupportedHeic => "that would look different, or lose some details",
+        SkipReason::UnusualSpeakers => "with audio for an unusual set of speakers",
+        SkipReason::VideosLeftOut => "left out of this run, which only converts images",
     }
 }
 
@@ -576,6 +669,7 @@ mod tests {
             original_size,
             result: "/Holiday (converted)/beach.jxl".into(),
             result_size,
+            side_effects: SideEffects::default(),
         }
     }
 
@@ -606,19 +700,29 @@ mod tests {
                 unreadable_folders: Vec::new(),
             }),
             interruption: None,
-            not_repaired: 0,
+            is_trash_needed: false,
             time_taken: Some(Duration::from_mins(123)),
         }
     }
 
-    fn not_in_trash() -> Displaced {
-        Displaced::NotInTrash {
+    fn edited() -> Displaced {
+        Displaced::Edited {
             result: "/Holiday/.converto/3.jxl".into(),
             result_error: ErrorKind::AlreadyExists.into(),
         }
     }
 
     fn mixed_run() -> FinishedRun {
+        let changed = Outcome::Converted {
+            original_place: OriginalPlace::Trash,
+            original_size: 5_000_000,
+            result: "/Holiday/pier.mkv".into(),
+            result_size: 1_000_000,
+            side_effects: SideEffects {
+                became_mkv: true,
+                lost_hidden_data: true,
+            },
+        };
         let mut run = folder_run([
             (
                 "beach.png",
@@ -634,16 +738,11 @@ mod tests {
             ("June/a photo of the harbour.png", dropped(80, 80)),
             (
                 "lost.png",
-                Outcome::Failed(Failure::NotReplaced(
-                    ReplaceError::Displaced(not_in_trash()),
-                )),
+                Outcome::Failed(Failure::NotReplaced(ReplaceError::Displaced(edited()))),
             ),
             ("June/2.png", Outcome::Skipped(SkipReason::OnlyInCloud)),
             ("huge.png", Outcome::Skipped(SkipReason::NoRoom)),
-            (
-                "pier.png",
-                converted(OriginalPlace::Trash, 5_000_000, 1_000_000),
-            ),
+            ("pier.mov", changed),
         ]);
         let folder = run.folder.as_mut().unwrap();
         folder.closed_folders = 1;
@@ -656,7 +755,7 @@ mod tests {
     }
 
     #[test]
-    fn a_folder_has_its_lists_first_and_its_totals_last_however_wide_the_terminal_is() {
+    fn a_folder_has_its_lists_first_and_its_totals_last() {
         assert_eq!(
             mixed_run().summary(terminal(200)).join("\n"),
             "\
@@ -668,10 +767,11 @@ mod tests {
 │  broken.png
 │    a file couldn't be read or written: no storage space
 │
-◇  Failed, and may not be where it was
+◇  Failed, and needs sorting out
 │  lost.png
-│    the result couldn't be put in place (entity already exists), and then the original wasn't
-│    in the Trash any more. The result is /Holiday/.converto/3.jxl
+│    the result couldn't be put in place (entity already exists). The original is back in its
+│    place, but it changed after it was converted, so the result was kept. It is
+│    /Holiday/.converto/3.jxl
 │
 ◇  Skipped, because there wasn't enough free space
 │  huge.png
@@ -680,10 +780,12 @@ mod tests {
 │  private                                         permission denied
 │
 ◆  Saved 6.0 MB (75%) in 2 h 3 min
-│  8.0 MB is now 2.0 MB. Before you empty the Trash to free 8.0 MB, take out any original that
-│  an unfinished replacement left there.
+│  8.0 MB is now 2.0 MB. Before you empty the Trash to free 8.0 MB, take out any originals of
+│  the files that failed or couldn't be repaired.
 │
 │  ✓      2  converted
+│            1 video lost a hidden data track, such as motion data
+│            1 video became MKV, which QuickTime can't open
 │  −      2  left as they were, listed above
 │  ✗      2  failed, listed above
 │  ○      4  skipped
@@ -696,6 +798,10 @@ mod tests {
 │            1 couldn't be read, listed above
 └"
         );
+    }
+
+    #[test]
+    fn every_part_of_the_summary_wraps_in_a_narrow_terminal() {
         assert_eq!(
             mixed_run().summary(terminal(36)).join("\n"),
             "\
@@ -711,14 +817,15 @@ mod tests {
 │    a file couldn't be read or
 │    written: no storage space
 │
-◇  Failed, and may not be where it
-│  was
+◇  Failed, and needs sorting out
 │  lost.png
 │    the result couldn't be put in
-│    place (entity already exists),
-│    and then the original wasn't in
-│    the Trash any more. The result
-│    is /Holiday/.converto/3.jxl
+│    place (entity already exists).
+│    The original is back in its
+│    place, but it changed after it
+│    was converted, so the result
+│    was kept. It is
+│    /Holiday/.converto/3.jxl
 │
 ◇  Skipped, because there wasn't
 │  enough free space
@@ -732,11 +839,17 @@ mod tests {
 ◆  Saved 6.0 MB (75%) in 2 h 3 min
 │  8.0 MB is now 2.0 MB. Before you
 │  empty the Trash to free 8.0 MB,
-│  take out any original that an
-│  unfinished replacement left
-│  there.
+│  take out any originals of the
+│  files that failed or couldn't be
+│  repaired.
 │
 │  ✓      2  converted
+│            1 video lost a hidden
+│            data track, such as
+│            motion data
+│            1 video became MKV,
+│            which QuickTime can't
+│            open
 │  −      2  left as they were,
 │            listed above
 │  ✗      2  failed, listed above
@@ -782,10 +895,10 @@ The results are 6.0 kB smaller (75%) in 2 h 3 min
 
     #[test]
     fn a_single_file_gets_a_line_or_two() {
-        for (outcome, not_repaired, interruption, summary) in [
+        for (outcome, is_trash_needed, interruption, summary) in [
             (
                 converted(OriginalPlace::Trash, 3000, 1000),
-                0,
+                false,
                 None,
                 "\
 Saved 2.0 kB (66%) in 12 s
@@ -793,15 +906,15 @@ Saved 2.0 kB (66%) in 12 s
             ),
             (
                 converted(OriginalPlace::Trash, 3000, 1000),
-                1,
+                true,
                 None,
                 "\
 Saved 2.0 kB (66%) in 12 s
-  beach.png became “beach.jxl”, which takes up 1.0 kB. Before you empty the Trash to free 3.0 kB, take out any original that an unfinished replacement left there.",
+  beach.png became “beach.jxl”, which takes up 1.0 kB. Before you empty the Trash to free 3.0 kB, take out any originals of the files that failed or couldn't be repaired.",
             ),
             (
                 dropped(1000, 1030),
-                0,
+                false,
                 None,
                 "\
 Nothing saved
@@ -809,26 +922,26 @@ Nothing saved
             ),
             (
                 Outcome::NotReached,
-                0,
+                false,
                 Some(Interruption::TerminalClosed),
                 "\
 Stopped early, because the terminal was closed
   Nothing saved. beach.png wasn't converted. Run converto on this file again.",
             ),
             (
-                Outcome::Failed(Failure::NotReplaced(ReplaceError::Displaced(not_in_trash()))),
-                0,
+                Outcome::Failed(Failure::NotReplaced(ReplaceError::Displaced(edited()))),
+                false,
                 Some(Interruption::AskedToQuit),
                 "\
 Stopped early, because converto was asked to quit
-  Nothing saved. beach.png failed: the result couldn't be put in place (entity already exists), and then the original wasn't in the Trash any more. The result is /Holiday/.converto/3.jxl. Run converto on this file again.",
+  Nothing saved. beach.png failed: the result couldn't be put in place (entity already exists). The original is back in its place, but it changed after it was converted, so the result was kept. It is /Holiday/.converto/3.jxl. Run converto on this file again.",
             ),
         ] {
             let run = FinishedRun {
                 ended: vec![("/Holiday/beach.png".into(), outcome)],
                 folder: None,
                 interruption,
-                not_repaired,
+                is_trash_needed,
                 time_taken: Some(Duration::from_secs(12)),
             };
             assert_eq!(run.summary(Look::Plain).join("\n"), summary);

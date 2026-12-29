@@ -1286,7 +1286,7 @@ fn a_heic_needs_a_result_of_half_its_size() {
     let output = converto(&original);
 
     assert_eq!(output.status.code(), Some(0), "{output:?}");
-    assert!(text(&output.stdout).contains("wasn't enough smaller"));
+    assert!(text(&output.stdout).contains("left as it was, because its result was only "));
     assert_eq!(folder.names(), names);
 }
 

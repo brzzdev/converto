@@ -625,7 +625,7 @@ fn both_halves_of_a_live_photo_are_left_alone_whatever_the_run_converts() {
             assert_eq!(output.status.code(), Some(0), "{output:?}");
             let summary = text(&output.stdout);
             assert!(
-                summary.contains("half of a Live Photo"),
+                summary.contains("a Live Photo, whose two files belong together"),
                 "{target:?} {formats}: {summary}"
             );
         }
@@ -778,7 +778,7 @@ fn a_mixed_folder_converts_from_start_to_finish_or_one_kind_at_a_time() {
     assert!(notices.contains(" and 2 videos ("), "{notices}");
     assert_eq!(notices.lines().count(), 1, "{notices}");
     let summary = text(&both.stdout);
-    assert!(summary.contains("4 converted, 0 left as they were, 0 failed, 0 skipped"));
+    assert!(summary.contains("✓      4  converted\n"));
     assert_eq!(tree(&results), everything);
 
     fs::remove_dir_all(&results).unwrap();
@@ -790,10 +790,7 @@ fn a_mixed_folder_converts_from_start_to_finish_or_one_kind_at_a_time() {
             .output()
             .unwrap();
         let summary = text(&output.stdout);
-        assert!(
-            summary.contains("2 converted, 0 left as they were, 0 failed, 0 skipped"),
-            "{summary}"
-        );
+        assert!(summary.contains("✓      2  converted\n"), "{summary}");
     }
     assert_eq!(tree(&results), everything);
 }
