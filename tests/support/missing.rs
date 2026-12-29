@@ -1,4 +1,5 @@
 use std::io;
+use std::ops::ControlFlow;
 use std::process::Command;
 
 use converto::exec::{Ending, Exec, Installed};
@@ -7,7 +8,11 @@ use converto::exec::{Ending, Exec, Installed};
 pub struct Without(pub &'static str);
 
 impl Exec for Without {
-    fn run(&self, command: Command, on_output: &mut dyn FnMut(&[u8])) -> io::Result<Ending> {
+    fn run(
+        &self,
+        command: Command,
+        on_output: &mut dyn FnMut(&[u8]) -> ControlFlow<()>,
+    ) -> io::Result<Ending> {
         if command.get_program() == self.0 {
             return Err(io::ErrorKind::NotFound.into());
         }

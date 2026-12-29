@@ -6,7 +6,7 @@ use crate::scan::Dimensions;
 
 mod video;
 
-pub use video::VideoFacts;
+pub use video::{SampleSizes, VideoFacts};
 
 /// How well an original's format compresses, which sets its required saving.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -21,6 +21,11 @@ impl Efficiency {
             Self::Efficient => 50,
             Self::Ordinary => 90,
         }
+    }
+
+    pub(crate) fn largest_result(self, original_size: u64) -> u64 {
+        let size = u128::from(original_size) * self.largest_percentage_of_original() / 100;
+        u64::try_from(size).expect("a result is never allowed to be larger than its original")
     }
 }
 
@@ -39,8 +44,7 @@ impl Candidate {
         original_size: u64,
         original: Efficiency,
     ) -> Option<Self> {
-        let is_small_enough = u128::from(result_size) * 100
-            <= u128::from(original_size) * original.largest_percentage_of_original();
+        let is_small_enough = result_size <= original.largest_result(original_size);
         is_small_enough.then(|| Self {
             result: result.to_owned(),
         })

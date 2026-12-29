@@ -6,7 +6,7 @@ use std::time::Duration;
 use serde::Deserialize;
 
 use super::ffmpeg::CREATION_TIME;
-use super::{Tool, ToolFailure, run, run_without_errors};
+use super::{Lines, Tool, ToolFailure, run, run_without_errors};
 use crate::exec::Exec;
 use crate::scan::{
     AudioTrack, Container, Dimensions, FrameKind, FrameTimes, Frames, Rotation, Storage, Video,
@@ -105,16 +105,9 @@ fn read_first_track(
         .args(["-select_streams", "V:0", "-of", "compact"])
         .args(["-show_entries", wanted])
         .arg(video);
-    let mut line = Vec::new();
+    let mut lines = Lines::default();
     run_without_errors(exec, Tool::Ffprobe, command, &mut |bytes| {
-        for &byte in bytes {
-            if byte != b'\n' {
-                line.push(byte);
-                continue;
-            }
-            read_line(&String::from_utf8_lossy(&line));
-            line.clear();
-        }
+        lines.read(bytes, |line| read_line(&String::from_utf8_lossy(line)));
     })
 }
 

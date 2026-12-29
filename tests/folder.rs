@@ -1,5 +1,6 @@
 use std::fs::{self, File, FileTimes, Permissions};
 use std::io;
+use std::ops::ControlFlow;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, chown, symlink};
 use std::path::Path;
 use std::process::{Command, Output};
@@ -520,7 +521,11 @@ fn kind_encoded_by(command: &Command) -> Option<Kind> {
 }
 
 impl Exec for Gathering {
-    fn run(&self, command: Command, on_output: &mut dyn FnMut(&[u8])) -> io::Result<Ending> {
+    fn run(
+        &self,
+        command: Command,
+        on_output: &mut dyn FnMut(&[u8]) -> ControlFlow<()>,
+    ) -> io::Result<Ending> {
         const LONG_ENOUGH: Duration = Duration::from_secs(20);
 
         let Some(kind) = kind_encoded_by(&command) else {
