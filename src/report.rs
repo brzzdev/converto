@@ -108,6 +108,7 @@ impl<'a> FolderSummary<'a> {
             }
             writeln!(output)?;
         }
+        self.write_not_opened(output)?;
         if !self.folder.unreadable_folders.is_empty() {
             for UnreadableFolder { error, path } in &self.folder.unreadable_folders {
                 writeln!(
@@ -119,6 +120,35 @@ impl<'a> FolderSummary<'a> {
             writeln!(output)?;
         }
         self.write_totals(output)
+    }
+
+    fn write_not_opened(&self, output: &mut impl Write) -> io::Result<()> {
+        let FoundFolder {
+            closed_folders,
+            repositories,
+            ..
+        } = self.folder;
+        if closed_folders + repositories == 0 {
+            return Ok(());
+        }
+        writeln!(output, "Not opened:")?;
+        match closed_folders {
+            0 => {}
+            1 => writeln!(
+                output,
+                "  1 folder that belongs to an app, a disc, or a camcorder"
+            )?,
+            count => writeln!(
+                output,
+                "  {count} folders that belong to an app, a disc, or a camcorder"
+            )?,
+        }
+        match repositories {
+            0 => {}
+            1 => writeln!(output, "  1 Git repository")?,
+            count => writeln!(output, "  {count} Git repositories")?,
+        }
+        writeln!(output)
     }
 
     fn write_totals(&self, output: &mut impl Write) -> io::Result<()> {
@@ -254,7 +284,9 @@ mod tests {
                     subfolders: Subfolders::Included,
                     videos: None,
                 },
+                closed_folders: 1,
                 path: "/Holiday".into(),
+                repositories: 2,
                 results: "/Holiday (converted)".into(),
                 unreadable_folders: vec![UnreadableFolder {
                     error: ErrorKind::PermissionDenied.into(),
@@ -299,6 +331,10 @@ Failed, and left as they were:
 Skipped:
   2 because it's already converted
   1 because it's damaged
+
+Not opened:
+  1 folder that belongs to an app, a disc, or a camcorder
+  2 Git repositories
 
 The folder private couldn't be read: permission denied
 

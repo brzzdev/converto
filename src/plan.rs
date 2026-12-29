@@ -6,7 +6,9 @@ use std::time::SystemTime;
 use thiserror::Error;
 
 use crate::cli::Choices;
-use crate::scan::{Contents, Extension, Image, Ink, Kind, Motion, RESULTS_SUFFIX, ScannedFile};
+use crate::scan::{
+    Contents, Extension, Image, Ink, Kind, Motion, RESULTS_SUFFIX, ScannedFile, Unread,
+};
 
 const JPEG_XL_EXTENSION: &str = "jxl";
 
@@ -103,8 +105,12 @@ pub enum SkipReason {
     MissingExtension,
     #[error("other results already have the names its own could have")]
     NamesTaken,
+    #[error("it's only in the cloud")]
+    OnlyInCloud,
     #[error("a result with a different modification date is already there")]
     ResultDiffers,
+    #[error("it has several hard links, so converting it would free no space")]
+    SeveralHardLinks,
     #[error("its extension isn't a common one for images or videos")]
     UnfamiliarExtension,
     #[error("converto can't convert this kind of file")]
@@ -153,9 +159,13 @@ pub fn plan(
 /// Whether a file found in a folder is of a kind that the run converts.
 fn is_considered(file: &ScannedFile, choices: Choices) -> bool {
     match (file.contents, file.extension) {
-        (Contents::Damaged | Contents::Image(_), _) => choices.include(Kind::Image),
-        (Contents::Unsupported, Extension::Common(kind)) => choices.include(kind),
-        (Contents::Unsupported, _) => false,
+        (Contents::Damaged | Contents::Image(_) | Contents::UnsupportedImage, _) => {
+            choices.include(Kind::Image)
+        }
+        (Contents::Unread(_) | Contents::Unsupported, Extension::Common(kind)) => {
+            choices.include(kind)
+        }
+        (Contents::Unread(_) | Contents::Unsupported, _) => false,
     }
 }
 
@@ -213,7 +223,9 @@ fn ignoring_case(name: &OsStr) -> OsString {
 
 fn convertible_image(file: &ScannedFile, choices: Choices) -> Result<Image, SkipReason> {
     match file.contents {
-        Contents::Unsupported => Err(SkipReason::Unsupported),
+        Contents::Unread(Unread::OnlyInCloud) => Err(SkipReason::OnlyInCloud),
+        Contents::Unread(Unread::SeveralHardLinks) => Err(SkipReason::SeveralHardLinks),
+        Contents::Unsupported | Contents::UnsupportedImage => Err(SkipReason::Unsupported),
         _ if choices.images.is_none() => Err(SkipReason::ImagesLeftOut),
         _ if file.extension == Extension::Unfamiliar => Err(SkipReason::UnfamiliarExtension),
         Contents::Damaged => Err(SkipReason::Damaged),
@@ -237,6 +249,7 @@ mod tests {
         subfolders: Subfolders::Included,
         videos: None,
     };
+    const IN_CLOUD: Contents = Contents::Unread(Unread::OnlyInCloud);
     const PNG: Contents = Contents::Image(Image::Png {
         dimensions: Dimensions {
             height: 1,
@@ -334,6 +347,9 @@ mod tests {
                 Extension::Common(Kind::Video),
             ),
             file("e.txt", Contents::Unsupported, Extension::Unfamiliar),
+            file("f.jpg", IN_CLOUD, Extension::Common(Kind::Image)),
+            file("g.mp4", IN_CLOUD, Extension::Common(Kind::Video)),
+            file("h.txt", IN_CLOUD, Extension::Unfamiliar),
         ]);
 
         assert_eq!(
@@ -342,6 +358,7 @@ mod tests {
                 ("/Holiday/a.bak".into(), SkipReason::UnfamiliarExtension),
                 ("/Holiday/b".into(), SkipReason::MissingExtension),
                 ("/Holiday/c.gif".into(), SkipReason::Unsupported),
+                ("/Holiday/f.jpg".into(), SkipReason::OnlyInCloud),
             ]
         );
         assert_eq!(plan.conversions, []);

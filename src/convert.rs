@@ -52,6 +52,10 @@ fn encode_and_check(
         original,
         result: destination,
     } = conversion;
+    // It may have been moved there since the scan.
+    if scan::is_only_in_cloud(&original.path)? {
+        return Ok(Outcome::Skipped(SkipReason::OnlyInCloud));
+    }
     let encoded = encode_smallest(exec, &image, &original.path, work_folder)?;
     let result = encoded.file.path();
     let Some(candidate) = Candidate::new(result, encoded.size, original.stamp.size) else {

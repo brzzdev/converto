@@ -2,16 +2,23 @@ use std::ffi::OsStr;
 use std::fs::{self, File, Metadata};
 use std::io::{self, BufReader, ErrorKind, Read, Seek};
 use std::ops::RangeInclusive;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use thiserror::Error;
 
+mod closed;
 mod exif;
 mod jpeg;
 mod png;
+#[cfg_attr(target_os = "linux", path = "scan/linux.rs")]
+#[cfg_attr(target_os = "macos", path = "scan/macos.rs")]
+mod system;
+mod unsupported;
 mod walk;
 
+use closed::ClosedFolders;
 pub use walk::{RESULTS_SUFFIX, ScannedFolder, UnreadableFile, UnreadableFolder};
 
 const IMAGE_EXTENSIONS: [&str; 16] = [
@@ -25,6 +32,8 @@ const VIDEO_EXTENSIONS: [&str; 18] = [
 
 #[derive(Debug, Error)]
 pub enum ScanError {
+    #[error("{} can't be the target, because the files in {} belong to an app, a disc, or a camcorder", target.display(), closed.display())]
+    Closed { closed: PathBuf, target: PathBuf },
     #[error("{} holds the results of an earlier run, and its originals are still there", .0.display())]
     HoldsResults(PathBuf),
     #[error("{} doesn't exist", .0.display())]
@@ -59,7 +68,30 @@ pub struct ScannedFile {
 pub enum Contents {
     Damaged,
     Image(Image),
+    Unread(Unread),
     Unsupported,
+    /// A raw photo, TIFF, BMP, or AVIF.
+    UnsupportedImage,
+}
+
+/// Why a file was left unopened.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Unread {
+    /// Opening it would download it.
+    OnlyInCloud,
+    SeveralHardLinks,
+}
+
+impl Unread {
+    fn of(metadata: &Metadata) -> Option<Self> {
+        if metadata.nlink() > 1 {
+            Some(Self::SeveralHardLinks)
+        } else if system::is_only_in_cloud(metadata) {
+            Some(Self::OnlyInCloud)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -169,7 +201,12 @@ impl Stamp {
     }
 }
 
-pub fn scan(target: &Path, subfolders: Subfolders) -> Result<Scanned, ScanError> {
+/// Scans a target, given the user's home folder to tell which folders are closed.
+pub fn scan(
+    target: &Path,
+    subfolders: Subfolders,
+    home: Option<&Path>,
+) -> Result<Scanned, ScanError> {
     let unreadable = |source: io::Error| match source.kind() {
         ErrorKind::NotADirectory | ErrorKind::NotFound => ScanError::Missing(target.to_owned()),
         _ => ScanError::Unreadable {
@@ -180,11 +217,23 @@ pub fn scan(target: &Path, subfolders: Subfolders) -> Result<Scanned, ScanError>
 
     let path = fs::canonicalize(target).map_err(unreadable)?;
     let metadata = fs::metadata(&path).map_err(unreadable)?;
+    let closed_folders = ClosedFolders::new(home);
+    let folder = if metadata.is_dir() {
+        Some(path.as_path())
+    } else {
+        path.parent()
+    };
+    if let Some(closed) = folder.and_then(|folder| closed_folders.around(folder)) {
+        return Err(ScanError::Closed {
+            closed: closed.to_owned(),
+            target: target.to_owned(),
+        });
+    }
     if metadata.is_dir() {
         if walk::holds_results(&path).map_err(unreadable)? {
             return Err(ScanError::HoldsResults(target.to_owned()));
         }
-        return walk::walk(path, subfolders)
+        return walk::walk(path, subfolders, &closed_folders)
             .map(Scanned::Folder)
             .map_err(unreadable);
     }
@@ -196,13 +245,21 @@ pub fn scan(target: &Path, subfolders: Subfolders) -> Result<Scanned, ScanError>
         .map_err(unreadable)
 }
 
+/// Whether opening a file would download it.
+pub fn is_only_in_cloud(path: &Path) -> io::Result<bool> {
+    Ok(system::is_only_in_cloud(&fs::metadata(path)?))
+}
+
 pub fn jpeg_reaches_end_marker(path: &Path) -> io::Result<bool> {
     jpeg::reaches_end_marker(&mut BufReader::new(File::open(path)?))
 }
 
 fn read_file(path: PathBuf, metadata: &Metadata) -> io::Result<ScannedFile> {
     Ok(ScannedFile {
-        contents: identify(&path)?,
+        contents: match Unread::of(metadata) {
+            Some(unread) => Contents::Unread(unread),
+            None => identify(&path)?,
+        },
         extension: Extension::of(&path),
         stamp: Stamp::of(metadata)?,
         path,
@@ -211,17 +268,19 @@ fn read_file(path: PathBuf, metadata: &Metadata) -> io::Result<ScannedFile> {
 
 fn identify(path: &Path) -> io::Result<Contents> {
     let mut reader = BufReader::new(File::open(path)?);
-    let mut signature = Vec::new();
+    let mut header = Vec::new();
     reader
         .by_ref()
-        .take(png::SIGNATURE.len() as u64)
-        .read_to_end(&mut signature)?;
+        .take(unsupported::HEADER_LENGTH)
+        .read_to_end(&mut header)?;
     reader.rewind()?;
 
-    let image = if signature.starts_with(&jpeg::SIGNATURE) {
+    let image = if header.starts_with(&jpeg::SIGNATURE) {
         jpeg::read_header(&mut reader)?
-    } else if signature == png::SIGNATURE {
+    } else if header.starts_with(&png::SIGNATURE) {
         png::read_header(&mut reader)?
+    } else if unsupported::is_image(&header) {
+        return Ok(Contents::UnsupportedImage);
     } else {
         return Ok(Contents::Unsupported);
     };
