@@ -675,7 +675,7 @@ fn originals_are_deleted_only_where_there_is_no_trash() {
     }
     assert!(!holiday.join(".converto").exists());
     let summary = summary(events);
-    assert!(summary.contains("so that space is free now."), "{summary}");
+    assert!(summary.contains("so their space is free now."), "{summary}");
 }
 
 /// Damages each result once it has been read back, without changing its size.
@@ -1043,10 +1043,10 @@ fn if_neither_copy_will_go_back_both_stay_and_the_summary_says_where() {
             assert!(summary.contains(place.to_str().unwrap()), "{summary}");
         }
         assert!(!summary.contains("left as it was"), "{summary}");
-        assert!(!summary.contains("left as they were:"), "{summary}");
+        assert!(!summary.contains("left as they were"), "{summary}");
         assert!(!summary.contains("Empty the Trash"), "{summary}");
         let warns = summary.contains("take out any originals of the files that failed");
-        assert_eq!(warns, summary.contains("1 converted"), "{summary}");
+        assert_eq!(warns, summary.contains("1  converted"), "{summary}");
 
         fs::remove_dir_all(folder.path("Holiday")).unwrap();
         folder.png(DETAILED, "Holiday/photo.png");

@@ -1,6 +1,7 @@
 use crate::terminal::text::{Paint, Style, printable, width, wrap};
 
 const RAIL: &str = "│";
+pub const RAIL_END: &str = "└";
 const RAIL_COLUMNS: usize = 3;
 const WIDEST: usize = 96;
 /// In anything narrower, what goes on the right moves to a line of its own.
@@ -73,8 +74,7 @@ impl Page {
         self.lines.push(empty);
     }
 
-    /// Takes out the lines that were left.
-    pub fn close_up(&mut self) {
+    pub fn take_out_empty_lines(&mut self) {
         let empty = self.empty_line();
         self.lines.retain(|line| *line != empty);
     }
@@ -106,13 +106,17 @@ impl Page {
 
     pub fn end_rail(&mut self) {
         if let Look::Terminal { .. } = self.look {
-            self.lines.push(self.paint.paint(Style::Grey, "└"));
+            self.lines.push(self.paint.paint(Style::Grey, RAIL_END));
         }
     }
 
     /// Wraps plain text to lines that leave room for an indent.
     pub fn wrapped(&self, indent: usize, style: Option<Style>, text: &str) -> Vec<String> {
-        let lines = wrap(&printable(text), self.columns.saturating_sub(indent));
+        let text = printable(text);
+        let lines = match self.look {
+            Look::Plain => vec![text],
+            Look::Terminal { .. } => wrap(&text, self.columns.saturating_sub(indent)),
+        };
         let Some(style) = style else {
             return lines;
         };

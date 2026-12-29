@@ -41,13 +41,17 @@ impl FinishedRun {
             summary.write(&mut page, self.interruption, self.time_taken);
         } else if let Some((path, outcome)) = self.ended.first() {
             write_file(&mut page, path, outcome, self.interruption, self.time_taken);
+        } else {
+            return Vec::new();
         }
+        page.end_rail();
         page.lines
     }
 }
 
 struct FolderSummary<'a> {
-    converted: Converted,
+    /// Nothing if no file was.
+    converted: Option<Converted>,
     displaced: Vec<(PathBuf, Displaced)>,
     dropped: Vec<DroppedFile>,
     failed: Vec<(PathBuf, Failure)>,
@@ -58,10 +62,9 @@ struct FolderSummary<'a> {
     skipped: BTreeMap<SkipReason, usize>,
 }
 
-#[derive(Default)]
 struct Converted {
     files: usize,
-    original_place: Option<OriginalPlace>,
+    original_place: OriginalPlace,
     original_size: u64,
     result_size: u64,
 }
@@ -75,7 +78,7 @@ struct DroppedFile {
 impl<'a> FolderSummary<'a> {
     fn new(folder: &'a FoundFolder, ended: Vec<(PathBuf, Outcome)>) -> Self {
         let mut summary = Self {
-            converted: Converted::default(),
+            converted: None,
             displaced: Vec::new(),
             dropped: Vec::new(),
             failed: Vec::new(),
@@ -92,10 +95,15 @@ impl<'a> FolderSummary<'a> {
                     result_size,
                     ..
                 } => {
-                    summary.converted.files += 1;
-                    summary.converted.original_place = Some(original_place);
-                    summary.converted.original_size += original_size;
-                    summary.converted.result_size += result_size;
+                    let converted = summary.converted.get_or_insert(Converted {
+                        files: 0,
+                        original_place,
+                        original_size: 0,
+                        result_size: 0,
+                    });
+                    converted.files += 1;
+                    converted.original_size += original_size;
+                    converted.result_size += result_size;
                 }
                 Outcome::Dropped {
                     original_size,
@@ -118,22 +126,19 @@ impl<'a> FolderSummary<'a> {
                 }
             }
         }
-        let by_path = |one: &Path, other: &Path| one.cmp(other);
         summary
             .displaced
-            .sort_by(|(one, _), (other, _)| by_path(one, other));
+            .sort_by(|(one, _), (other, _)| one.cmp(other));
         summary.dropped.sort_by(|one, other| {
-            let by_size = one.original_size.cmp(&other.original_size);
-            by_size.then_with(|| by_path(&one.path, &other.path))
+            (one.original_size, &one.path).cmp(&(other.original_size, &other.path))
         });
         summary
             .failed
-            .sort_by(|(one, _), (other, _)| by_path(one, other));
+            .sort_by(|(one, _), (other, _)| one.cmp(other));
         summary.no_room.sort();
         summary
     }
 
-    /// Writes the lists first and the totals last.
     fn write(
         &self,
         page: &mut Page,
@@ -141,18 +146,18 @@ impl<'a> FolderSummary<'a> {
         time_taken: Option<Duration>,
     ) {
         self.write_lists(page);
-        let was_cut_short = self.not_reached > 0 || interruption == Some(Interruption::TargetLost);
-        if was_cut_short {
-            write_stopped(page, interruption, &self.folder.path);
+        let is_unfinished = self.not_reached + self.displaced.len() > 0;
+        let cut_short = cut_short(interruption, is_unfinished);
+        if let Some(cause) = cut_short {
+            write_stopped(page, cause, &self.folder.path);
         }
         self.write_saving(page, time_taken);
         self.write_counts(page);
-        if was_cut_short {
+        if let Some(cause) = cut_short {
             page.leave_a_line();
-            let again = running_again(interruption, "this folder again to do the rest");
+            let again = running_again(cause, "this folder again to do the rest");
             page.say_wrapped(0, Some(Style::Yellow), &again);
         }
-        page.end_rail();
     }
 
     fn write_lists(&self, page: &mut Page) {
@@ -198,51 +203,37 @@ impl<'a> FolderSummary<'a> {
     }
 
     fn write_saving(&self, page: &mut Page, time_taken: Option<Duration>) {
-        let Converted {
-            files,
-            original_place,
-            original_size,
-            result_size,
-        } = self.converted;
-        let Some(original_place) = original_place else {
-            if self.considered() == 0 {
-                let nothing = format!("No {} here", kinds(self.folder.choices));
-                page.say_at(NOTHING, Some(Style::Bold), &nothing);
-                return;
-            }
-            page.say_at(NOTHING, Some(Style::Bold), NOTHING_SAVED);
-            if self.tried() + self.no_room.len() == 0 {
-                page.say_wrapped(0, None, "There was nothing to convert.");
-            }
+        if let Some(converted) = &self.converted {
+            converted.write_saving(page, time_taken);
+            let sizes = converted.describe_sizes(&self.folder.results);
+            let space = converted.describe_space();
+            page.say_wrapped(0, None, &format!("{sizes} {space}"));
             return;
-        };
-
-        let is_one = files == 1;
-        let sizes = (original_size, result_size);
-        write_saved(page, original_place, sizes, is_one, time_taken);
-        let place = format!("in “{}”", file_name(&self.folder.results));
-        let sizes = match original_place {
-            OriginalPlace::Deleted | OriginalPlace::Trash => {
-                format!("{} is now {}.", bytes(original_size), bytes(result_size))
-            }
-            OriginalPlace::Kept if is_one => {
-                format!("It takes up {}, {place}.", bytes(result_size))
-            }
-            OriginalPlace::Kept => format!("They take up {}, {place}.", bytes(result_size)),
-        };
-        let space = describe_space(original_place, original_size, is_one);
-        page.say_wrapped(0, None, &format!("{sizes} {space}"));
+        }
+        if self.considered() == 0 {
+            // Any that are in a folder that wasn't opened are still here.
+            let place = if self.not_opened() == 0 {
+                "here"
+            } else {
+                "found"
+            };
+            let nothing = format!("No {} {place}", kinds(self.folder.choices));
+            page.say_at(NOTHING, Some(Style::Bold), &nothing);
+            return;
+        }
+        page.say_at(NOTHING, Some(Style::Bold), NOTHING_SAVED);
+        if self.tried() + self.no_room.len() == 0 {
+            page.say_wrapped(0, None, "There was nothing to convert.");
+        }
     }
 
     fn write_counts(&self, page: &mut Page) {
-        let not_opened = self.folder.closed_folders
-            + self.folder.repositories
-            + self.folder.unreadable_folders.len();
+        let not_opened = self.not_opened();
         if self.considered() + not_opened == 0 {
             return;
         }
         page.leave_a_line();
-        write_count(page, (Style::Green, "✓"), self.converted.files, "converted");
+        write_count(page, (Style::Green, "✓"), self.converted(), "converted");
         let left = match self.dropped.len() {
             1 => "left as it was, listed above",
             _ => "left as they were, listed above",
@@ -283,8 +274,19 @@ impl<'a> FolderSummary<'a> {
         self.tried() + self.skipped.values().sum::<usize>()
     }
 
+    fn converted(&self) -> usize {
+        self.converted
+            .as_ref()
+            .map_or(0, |converted| converted.files)
+    }
+
+    fn not_opened(&self) -> usize {
+        let folder = self.folder;
+        folder.closed_folders + folder.repositories + folder.unreadable_folders.len()
+    }
+
     fn tried(&self) -> usize {
-        self.converted.files
+        self.converted()
             + self.displaced.len()
             + self.dropped.len()
             + self.failed.len()
@@ -293,6 +295,56 @@ impl<'a> FolderSummary<'a> {
 
     fn name(&self, path: &Path) -> String {
         name_in(&self.folder.path, path).to_string()
+    }
+}
+
+impl Converted {
+    /// Writes how much smaller the results are.
+    fn write_saving(&self, page: &mut Page, time_taken: Option<Duration>) {
+        let saved = self.original_size - self.result_size;
+        let share = u128::from(saved) * 100 / u128::from(self.original_size);
+        let time = time_taken.map(|time| format!(" in {}", length_of_time(time)));
+        let details = format!("({share}%){}", time.unwrap_or_default());
+        let (before, after) = match (self.original_place, self.files) {
+            (OriginalPlace::Deleted | OriginalPlace::Trash, _) => ("Saved", ""),
+            (OriginalPlace::Kept, 1) => ("The result is", " smaller"),
+            (OriginalPlace::Kept, _) => ("The results are", " smaller"),
+        };
+        let pieces = [
+            (Style::Bold, before),
+            (Style::BoldGreen, &(bytes(saved) + after)),
+            (Style::Grey, &details),
+        ];
+        page.say_pieces_at(SAVED, &pieces);
+    }
+
+    fn describe_sizes(&self, results: &Path) -> String {
+        let result_size = bytes(self.result_size);
+        let subject = match (self.original_place, self.files) {
+            (OriginalPlace::Deleted | OriginalPlace::Trash, _) => {
+                return format!("{} is now {result_size}.", bytes(self.original_size));
+            }
+            (OriginalPlace::Kept, 1) => "It takes",
+            (OriginalPlace::Kept, _) => "They take",
+        };
+        format!("{subject} up {result_size}, in “{}”.", file_name(results))
+    }
+
+    /// Says what became of the space that the originals took up.
+    fn describe_space(&self) -> String {
+        let original_size = bytes(self.original_size);
+        let text = match (self.original_place, self.files) {
+            (OriginalPlace::Deleted, 1) => "The original was deleted, so its space is free now.",
+            (OriginalPlace::Deleted, _) => {
+                "The originals were deleted, so their space is free now."
+            }
+            (OriginalPlace::Kept, 1) => "The original is still there, so nothing is freed yet.",
+            (OriginalPlace::Kept, _) => "The originals are still there, so nothing is freed yet.",
+            (OriginalPlace::Trash, _) => {
+                return format!("Empty the Trash to free {original_size}.");
+            }
+        };
+        text.to_owned()
     }
 }
 
@@ -305,11 +357,17 @@ fn write_file(
     time_taken: Option<Duration>,
 ) {
     let name = file_name(path);
-    let is_lost = interruption == Some(Interruption::TargetLost);
-    if is_lost || matches!(outcome, Outcome::NotReached) {
-        write_stopped(page, interruption, path);
+    let is_unfinished = matches!(
+        outcome,
+        Outcome::NotReached | Outcome::Failed(Failure::NotReplaced(ReplaceError::Displaced(_)))
+    );
+    let cut_short = cut_short(interruption, is_unfinished);
+    if let Some(cause) = cut_short {
+        write_stopped(page, cause, path);
     }
-    let again = running_again(interruption, "this file again");
+    let again = cut_short.map_or_else(String::new, |cause| {
+        format!(" {}", running_again(cause, "this file again"))
+    });
     let reason = match outcome {
         Outcome::Converted {
             original_place,
@@ -317,20 +375,29 @@ fn write_file(
             result,
             result_size,
         } => {
-            let sizes = (*original_size, *result_size);
-            write_saved(page, *original_place, sizes, true, time_taken);
-            let result = file_name(result);
-            let space = describe_space(*original_place, *original_size, true);
-            let result_size = bytes(*result_size);
-            let became = format!("{name} became “{result}”, which takes up {result_size}. {space}");
+            let converted = Converted {
+                files: 1,
+                original_place: *original_place,
+                original_size: *original_size,
+                result_size: *result_size,
+            };
+            converted.write_saving(page, time_taken);
+            let place = match original_place {
+                OriginalPlace::Deleted | OriginalPlace::Trash => "",
+                OriginalPlace::Kept => " beside it",
+            };
+            let became = format!(
+                "{name} became “{}”{place}, which takes up {}. {}",
+                file_name(result),
+                bytes(*result_size),
+                converted.describe_space()
+            );
             page.say_wrapped(0, None, &became);
-            page.end_rail();
             return;
         }
         Outcome::NotReached => {
-            let left = format!("{NOTHING_SAVED}, and {name} was left as it was. {again}");
-            page.say_wrapped(0, None, &left);
-            page.end_rail();
+            let text = format!("{NOTHING_SAVED}, and {name} wasn't converted.{again}");
+            page.say_wrapped(0, None, &text);
             return;
         }
         Outcome::Dropped {
@@ -354,75 +421,29 @@ fn write_file(
         Outcome::Skipped(reason) => format!("{name} was skipped, because {reason}."),
     };
     page.say_at(NOTHING, Some(Style::Bold), NOTHING_SAVED);
-    page.say_wrapped(0, None, &reason);
-    if is_lost {
-        page.say_wrapped(0, Some(Style::Yellow), &again);
-    }
-    page.end_rail();
+    page.say_wrapped(0, None, &(reason + &again));
 }
 
-fn write_stopped(page: &mut Page, interruption: Option<Interruption>, target: &Path) {
-    let cause = match interruption {
-        Some(Interruption::AskedToQuit) => ", because converto was asked to quit".to_owned(),
-        Some(Interruption::CtrlC) | None => String::new(),
-        Some(Interruption::TargetLost) => format!(", because {} disappeared", target.display()),
-        Some(Interruption::TerminalClosed) => ", because the terminal was closed".to_owned(),
+/// Gives what ended a run early, unless every file had ended by then and the target is still there.
+fn cut_short(interruption: Option<Interruption>, is_unfinished: bool) -> Option<Interruption> {
+    interruption.filter(|&cause| is_unfinished || cause == Interruption::TargetLost)
+}
+
+fn write_stopped(page: &mut Page, cause: Interruption, target: &Path) {
+    let cause = match cause {
+        Interruption::AskedToQuit => ", because converto was asked to quit".to_owned(),
+        Interruption::CtrlC => String::new(),
+        Interruption::TargetLost => format!(", because {} disappeared", target.display()),
+        Interruption::TerminalClosed => ", because the terminal was closed".to_owned(),
     };
     page.say_at(STOPPED, Some(Style::Bold), &format!("Stopped early{cause}"));
 }
 
-fn running_again(interruption: Option<Interruption>, on: &str) -> String {
-    if interruption == Some(Interruption::TargetLost) {
+fn running_again(cause: Interruption, on: &str) -> String {
+    if cause == Interruption::TargetLost {
         return format!("If its disk was disconnected, connect it. Then run converto on {on}.");
     }
     format!("Run converto on {on}.")
-}
-
-/// Writes how much smaller the results are, given the sizes of the originals and then of theirs.
-fn write_saved(
-    page: &mut Page,
-    original_place: OriginalPlace,
-    (original_size, result_size): (u64, u64),
-    is_one: bool,
-    time_taken: Option<Duration>,
-) {
-    let saved = original_size - result_size;
-    let share = u128::from(saved) * 100 / u128::from(original_size);
-    let time = time_taken.map_or_else(String::new, |time| format!(" in {}", length_of_time(time)));
-    let details = format!("({share}%){time}");
-    let (before, after) = match original_place {
-        OriginalPlace::Deleted | OriginalPlace::Trash => ("Saved", ""),
-        OriginalPlace::Kept if is_one => ("The result is", " smaller"),
-        OriginalPlace::Kept => ("The results are", " smaller"),
-    };
-    let saved = bytes(saved) + after;
-    page.say_pieces_at(
-        SAVED,
-        &[
-            (Style::Bold, before),
-            (Style::BoldGreen, &saved),
-            (Style::Grey, &details),
-        ],
-    );
-}
-
-/// Says what became of the space that the converted originals took up.
-fn describe_space(original_place: OriginalPlace, original_size: u64, is_one: bool) -> String {
-    match (original_place, is_one) {
-        (OriginalPlace::Deleted, true) => {
-            "The original was deleted, so that space is free now.".to_owned()
-        }
-        (OriginalPlace::Deleted, false) => {
-            "The originals were deleted, so that space is free now.".to_owned()
-        }
-        (OriginalPlace::Kept, true) => {
-            "The original is still there, so nothing is freed yet.".to_owned()
-        }
-        (OriginalPlace::Kept, false) => {
-            "The originals are still there, so nothing is freed yet.".to_owned()
-        }
-        (OriginalPlace::Trash, _) => format!("Empty the Trash to free {}.", bytes(original_size)),
-    }
 }
 
 /// Compares a result that wasn't kept with its original.
@@ -430,17 +451,14 @@ fn compare(original_size: u64, result_size: Option<u64>) -> String {
     let Some(result_size) = result_size else {
         return "given up on early".to_owned();
     };
-    let share = |difference: u64| {
-        let share = u128::from(difference) * 100 / u128::from(original_size.max(1));
-        match share {
-            0 => "less than 1%".to_owned(),
-            _ => format!("{share}%"),
-        }
-    };
-    match result_size.cmp(&original_size) {
-        Ordering::Equal => "the same size".to_owned(),
-        Ordering::Greater => format!("{} larger", share(result_size - original_size)),
-        Ordering::Less => format!("only {} smaller", share(original_size - result_size)),
+    let difference = result_size.abs_diff(original_size);
+    let share = u128::from(difference) * 100 / u128::from(original_size.max(1));
+    match (result_size.cmp(&original_size), share) {
+        (Ordering::Equal, _) => "the same size".to_owned(),
+        (Ordering::Greater, 0) => "less than 1% larger".to_owned(),
+        (Ordering::Greater, _) => format!("{share}% larger"),
+        (Ordering::Less, 0) => "less than 1% smaller".to_owned(),
+        (Ordering::Less, _) => format!("only {share}% smaller"),
     }
 }
 
@@ -582,11 +600,14 @@ mod tests {
         }
     }
 
-    fn mixed_run() -> FinishedRun {
-        let displaced = Displaced::NotInTrash {
+    fn not_in_trash() -> Displaced {
+        Displaced::NotInTrash {
             result: "/Holiday/.converto/3.jxl".into(),
             result_error: ErrorKind::AlreadyExists.into(),
-        };
+        }
+    }
+
+    fn mixed_run() -> FinishedRun {
         let mut run = folder_run([
             (
                 "beach.png",
@@ -602,7 +623,9 @@ mod tests {
             ("June/a photo of the harbour.png", dropped(80, 80)),
             (
                 "lost.png",
-                Outcome::Failed(Failure::NotReplaced(ReplaceError::Displaced(displaced))),
+                Outcome::Failed(Failure::NotReplaced(
+                    ReplaceError::Displaced(not_in_trash()),
+                )),
             ),
             ("June/2.png", Outcome::Skipped(SkipReason::OnlyInCloud)),
             ("huge.png", Outcome::Skipped(SkipReason::NoRoom)),
@@ -764,7 +787,15 @@ Nothing saved
                 Some(Interruption::TerminalClosed),
                 "\
 Stopped early, because the terminal was closed
-  Nothing saved, and beach.png was left as it was. Run converto on this file again.",
+  Nothing saved, and beach.png wasn't converted. Run converto on this file again.",
+            ),
+            (
+                Outcome::Failed(Failure::NotReplaced(ReplaceError::Displaced(not_in_trash()))),
+                Some(Interruption::AskedToQuit),
+                "\
+Stopped early, because converto was asked to quit
+Nothing saved
+  beach.png failed: the result couldn't be put in place (entity already exists), and then the original wasn't in the Trash any more. The result is /Holiday/.converto/3.jxl. Run converto on this file again.",
             ),
         ] {
             let run = FinishedRun {

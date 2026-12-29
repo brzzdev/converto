@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use rustix::process::getpgrp;
 use rustix::termios::{QueueSelector, tcflush, tcgetpgrp};
 
-use super::page::{Look, NARROWEST_FOR_TWO_SIDES, Page};
+use super::page::{Look, NARROWEST_FOR_TWO_SIDES, Page, RAIL_END};
 use super::progress::{ActiveFile, BatchProgress, Progress, share};
 use super::{bytes, file_name, grouped, length_of_time};
 use crate::convert::Stage;
@@ -242,7 +242,7 @@ fn lines(progress: &Progress, now: Duration, size: Size, paint: Paint) -> Vec<St
     page.write_hint();
 
     if page.lines.len() >= size.rows {
-        page.close_up();
+        page.take_out_empty_lines();
     }
     page.lines
 }
@@ -387,8 +387,10 @@ impl Page {
             SHORT
         };
         self.leave_a_line();
-        self.lines
-            .push(self.paint.paint(Style::Grey, &format!("└  {hint}")));
+        self.lines.push(
+            self.paint
+                .paint(Style::Grey, &format!("{RAIL_END}  {hint}")),
+        );
     }
 }
 
@@ -423,12 +425,12 @@ fn clock_time(seconds: u64) -> String {
 fn time_left(time: Duration) -> String {
     const STEP: u64 = 5;
 
-    let rounded = Duration::from_secs((time.as_secs().div_ceil(STEP) * STEP).max(STEP));
-    let is_short = rounded < Duration::from_mins(1);
-    format!(
-        "about {} left",
-        length_of_time(if is_short { rounded } else { time })
-    )
+    let time = if time < Duration::from_mins(1) {
+        Duration::from_secs((time.as_secs().div_ceil(STEP) * STEP).max(STEP))
+    } else {
+        time
+    };
+    format!("about {} left", length_of_time(time))
 }
 
 #[cfg(test)]
