@@ -1,12 +1,14 @@
 #[cfg(target_os = "macos")]
 mod acl;
 
-use std::fs::{self, DirBuilder, File, FileTimes, Permissions, TryLockError};
+use std::fs::{self, DirBuilder, File, FileTimes, Metadata, Permissions, TryLockError};
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, fchown};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+use std::time::Duration;
 
 use rustix::fs::{Access, CWD, RenameFlags, access, renameat_with};
 use rustix::io::Errno;
@@ -22,12 +24,14 @@ mod repair;
 mod slot;
 mod trash;
 
-pub use repair::{Repair, has_work_folder, repair_left_in};
+pub use repair::{LeftBehind, Repair, find_left_in, has_work_folder, repair_left_in};
 pub use slot::checksum;
-use slot::{Contents, READS, Record, Slot, kept_changing};
-pub use trash::{SystemTrash, Trash};
+use slot::{Contents, READS, Record, Slot, is_there, kept_changing};
+pub use trash::{FindTrash, SystemTrash, Trash};
 
+const LOCK_ATTEMPTS: u32 = 100;
 const LOCK_NAME: &str = "lock";
+const LOCK_WAIT: Duration = Duration::from_millis(10);
 const PRIVATE_FILE: u32 = 0o600;
 const PRIVATE_FOLDER: u32 = 0o700;
 const WORK_FOLDER_NAME: &str = ".converto";
@@ -58,12 +62,20 @@ impl Claim {
         let Ok(claimed) = File::open(folder) else {
             return Ok(Self { folder: None });
         };
-        match claimed.try_lock() {
+        match lock_alone(&claimed, || thread::sleep(LOCK_WAIT)) {
             Ok(()) => Ok(Self {
                 folder: Some(claimed),
             }),
             Err(TryLockError::Error(_)) => Ok(Self { folder: None }),
             Err(TryLockError::WouldBlock) => Err(WorkFolderError::InUse(folder.to_owned())),
+        }
+    }
+
+    /// Refuses a folder that another run has claimed, without claiming it.
+    pub fn check(folder: &Path) -> Result<(), WorkFolderError> {
+        match File::open(folder) {
+            Ok(claimed) if is_locked(&claimed) => Err(WorkFolderError::InUse(folder.to_owned())),
+            _ => Ok(()),
         }
     }
 }
@@ -108,6 +120,35 @@ impl WorkFolder {
         })?;
         work_folder.parent_is_new = parent_is_new;
         Ok(work_folder)
+    }
+
+    /// Refuses a place that [`Self::open`] would, as far as that shows without creating anything.
+    pub fn check(parent: &Path) -> Result<(), WorkFolderError> {
+        check_results_can_go_in(parent)?;
+        if matches!(is_there(&parent.join(WORK_FOLDER_NAME)), Ok(false)) {
+            return Ok(());
+        }
+        Self::check_existing(parent)
+    }
+
+    fn check_existing(parent: &Path) -> Result<(), WorkFolderError> {
+        let path = parent.join(WORK_FOLDER_NAME);
+        let unusable = |source| WorkFolderError::Unusable {
+            path: path.clone(),
+            source,
+        };
+        check_writable(parent)
+            .and_then(|()| check_folder(&path))
+            .map_err(unusable)?;
+        let lock = match open_lock(&path) {
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            opened => opened.map_err(unusable)?,
+        };
+        check_is_lock(&lock).map_err(unusable)?;
+        if is_locked(&lock) {
+            return Err(WorkFolderError::InUse(path));
+        }
+        Ok(())
     }
 
     /// Opens the work folder in a folder that's already there.
@@ -1040,9 +1081,7 @@ fn lock(parent: &Path, work_folder: &Path) -> Result<File, WorkFolderError> {
         .map_err(unusable)?;
     let path = work_folder.join(LOCK_NAME);
     let lock = match File::create_new(&path) {
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-            File::options().write(true).open(&path)
-        }
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => open_lock(work_folder),
         created => created,
     };
     let lock = lock.map_err(|error| match error.kind() {
@@ -1050,12 +1089,8 @@ fn lock(parent: &Path, work_folder: &Path) -> Result<File, WorkFolderError> {
         ErrorKind::NotFound => in_use(),
         _ => unusable(error),
     })?;
-    let locked = lock.metadata().map_err(unusable)?;
-    if locked.len() > 0 {
-        let source = io::Error::other(format!("its file “{LOCK_NAME}” isn't converto's"));
-        return Err(unusable(source));
-    }
-    lock.try_lock().map_err(|error| match error {
+    let locked = check_is_lock(&lock).map_err(unusable)?;
+    lock_alone(&lock, || thread::sleep(LOCK_WAIT)).map_err(|error| match error {
         TryLockError::Error(error) => {
             // This disk has no locks, so no other run can be using the folder.
             let _ = fs::remove_file(&path);
@@ -1073,19 +1108,64 @@ fn lock(parent: &Path, work_folder: &Path) -> Result<File, WorkFolderError> {
     Ok(lock)
 }
 
+fn open_lock(work_folder: &Path) -> io::Result<File> {
+    let path = work_folder.join(LOCK_NAME);
+    // NFS shares a lock only through a file that's open for reading, and holds one alone only
+    // through one that's open for writing.
+    File::options().read(true).write(true).open(path)
+}
+
+fn check_is_lock(lock: &File) -> io::Result<Metadata> {
+    let metadata = lock.metadata()?;
+    if metadata.len() > 0 {
+        let message = format!("its file “{LOCK_NAME}” isn't converto's");
+        return Err(io::Error::other(message));
+    }
+    Ok(metadata)
+}
+
+/// Locks a file unless another run holds it. A preview shares the lock for an instant, so that alone
+/// is worth waiting for.
+fn lock_alone(lock: &File, mut wait: impl FnMut()) -> Result<(), TryLockError> {
+    for _ in 0..LOCK_ATTEMPTS {
+        match lock.try_lock() {
+            Err(TryLockError::WouldBlock) if !is_locked(lock) => wait(),
+            tried => return tried,
+        }
+    }
+    Err(TryLockError::WouldBlock)
+}
+
+/// Whether another run holds a lock, which this shares only for as long as it takes to find out.
+fn is_locked(lock: &File) -> bool {
+    match lock.try_lock_shared() {
+        Err(TryLockError::WouldBlock) => true,
+        Err(TryLockError::Error(_)) => false,
+        Ok(()) => {
+            // Closing it isn't enough if a command that's just starting shares it.
+            let _ = lock.unlock();
+            false
+        }
+    }
+}
+
 fn remove_if_empty(folder: &Path) {
     let _ = fs::remove_dir(folder);
 }
 
 fn create_folder(path: &Path) -> io::Result<()> {
     match DirBuilder::new().mode(PRIVATE_FOLDER).create(path) {
-        Err(error)
-            if error.kind() == ErrorKind::AlreadyExists && fs::symlink_metadata(path)?.is_dir() =>
-        {
-            check_writable(path)
-        }
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => check_folder(path),
         other => other,
     }
+}
+
+/// Refuses anything but a folder that can be written to.
+fn check_folder(path: &Path) -> io::Result<()> {
+    if !fs::symlink_metadata(path)?.is_dir() {
+        return Err(Errno::EXIST.into());
+    }
+    check_writable(path)
 }
 
 fn create_private_file(path: &Path) -> io::Result<File> {

@@ -7,8 +7,8 @@ use super::command::command;
 use super::page::Page;
 use super::{Choices, Flags};
 use crate::offer::{Choose, Offer};
-use crate::replace::Repair;
-use crate::report::{describe_found, describe_low_space, describe_repair};
+use crate::replace::{LeftBehind, Repair};
+use crate::report::{describe_found, describe_left_behind, describe_low_space, describe_repair};
 use crate::run::RunError;
 use crate::terminal::text::{Paint, Style};
 use crate::terminal::{Region, Size};
@@ -46,11 +46,11 @@ impl Choose for Conversation {
 
     fn show_repair(&mut self, repair: &Repair) {
         self.has_repairs = true;
-        let page = Page::new(Size::of(&self.screen), self.paint);
-        let mark = self.paint.paint(Style::Yellow, "◇");
-        self.repairs
-            .extend(page.node(&mark, &describe_repair(repair), None));
-        self.repairs.push(page.rail());
+        self.add_about_repairs(&describe_repair(repair));
+    }
+
+    fn show_left_behind(&mut self, left: &LeftBehind) {
+        self.add_about_repairs(&describe_left_behind(left));
     }
 
     fn choose(&mut self, offer: &Offer) -> Result<Option<Choices>, RunError> {
@@ -130,6 +130,13 @@ impl Conversation {
         let target = fs::canonicalize(&self.target);
         let target = target.as_ref().unwrap_or(&self.target);
         page.header(&in_home(target, self.home.as_deref()))
+    }
+
+    fn add_about_repairs(&mut self, text: &str) {
+        let page = Page::new(Size::of(&self.screen), self.paint);
+        let mark = self.paint.paint(Style::Yellow, "◇");
+        self.repairs.extend(page.node(&mark, text, None));
+        self.repairs.push(page.rail());
     }
 
     fn print_repairs(&mut self) {

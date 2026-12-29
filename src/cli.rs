@@ -8,7 +8,7 @@ use crate::scan::{Kind, Subfolders};
 mod asking;
 mod command;
 mod conversation;
-mod estimating;
+pub(crate) mod estimating;
 mod page;
 mod questions;
 
@@ -26,7 +26,7 @@ pub struct Cli {
 
     /// Show what a run would do, without changing anything
     #[arg(long)]
-    dry_run: bool,
+    pub dry_run: bool,
 
     /// The format images become
     #[arg(long, value_enum)]
@@ -248,7 +248,6 @@ impl Cli {
         [
             (self.cloud == Some(Cloud::Download), "--cloud download"),
             (self.cloud == Some(Cloud::Leave), "--cloud leave"),
-            (self.dry_run, "--dry-run"),
         ]
         .into_iter()
         .find_map(|(is_chosen, choice)| is_chosen.then_some(choice))
@@ -305,6 +304,8 @@ mod tests {
 
         let complete = "--images jxl --videos h265 --originals keep --mode fast";
         assert!(choices(complete).is_ok());
+        // Its mode makes no difference.
+        assert!(choices("--images jxl --videos h265 --originals keep --dry-run").is_ok());
 
         for (flags, refusal) in [
             (
@@ -326,10 +327,6 @@ mod tests {
             (&format!("{complete} --only images"), ArgumentConflict),
             (&format!("{complete} --only videos"), ArgumentConflict),
             (&format!("{complete} --cloud leave"), InvalidValue),
-            (
-                "--images jxl --videos h265 --originals keep --dry-run",
-                InvalidValue,
-            ),
         ] {
             assert_eq!(choices(flags), Err(refusal), "{flags}");
         }

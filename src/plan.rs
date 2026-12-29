@@ -24,6 +24,13 @@ pub struct Plan {
     pub video_conversions: Vec<VideoConversion>,
 }
 
+impl Plan {
+    #[must_use]
+    pub const fn has_conversions(&self) -> bool {
+        !(self.conversions.is_empty() && self.video_conversions.is_empty())
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Conversion {
     /// The format that was chosen, which isn't always the one it becomes.

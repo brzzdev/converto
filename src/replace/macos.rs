@@ -11,14 +11,19 @@ use objc2::rc::autoreleasepool;
 use objc2_foundation::{
     NSFileManager, NSFileWriteUnknownError, NSSearchPathDirectory, NSSearchPathDomainMask, NSURL,
 };
+use rustix::fs::statfs;
+use rustix::process::getuid;
 
-use super::{Opened, Trash};
+use super::{FindTrash, Opened, Trash};
 use crate::exec::{Exec, Installed};
+use crate::replace::check_writable;
 
 /// macOS sometimes can't find the Trash's folder while another file is being moved there.
 const TRIES: usize = 5;
 /// How long to wait for another run that's using the Trash.
 const PATIENCE: Duration = Duration::from_secs(10);
+/// What macOS names the folder at the top of a disk that has a Trash for each user.
+const TRASHES: &str = ".Trashes";
 
 pub struct SystemTrash {
     commands: Arc<Installed>,
@@ -37,22 +42,56 @@ impl SystemTrash {
     }
 }
 
+impl FindTrash for SystemTrash {
+    fn could_be_available(&self, folder: &Path) -> bool {
+        has_trash(folder, IfMissing::Leave) || trash_could_be_created(folder).unwrap_or(false)
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum IfMissing {
+    Create,
+    Leave,
+}
+
+fn has_trash(folder: &Path, if_missing: IfMissing) -> bool {
+    autoreleasepool(|_| {
+        NSURL::from_directory_path(folder).is_some_and(|folder| {
+            NSFileManager::defaultManager()
+                .URLForDirectory_inDomain_appropriateForURL_create_error(
+                    NSSearchPathDirectory::TrashDirectory,
+                    NSSearchPathDomainMask::UserDomainMask,
+                    Some(&folder),
+                    if_missing == IfMissing::Create,
+                )
+                .is_ok()
+        })
+    })
+}
+
+/// Whether macOS could create a Trash on the disk a folder is on, which it does only on disks that
+/// are connected to this Mac.
+fn trash_could_be_created(folder: &Path) -> io::Result<bool> {
+    let disk = statfs(folder)?;
+    let is_local = disk.f_flags & libc::MNT_LOCAL.cast_unsigned() != 0;
+    // SAFETY: the system ends it with a null.
+    let top = unsafe { CStr::from_ptr(disk.f_mntonname.as_ptr()) };
+    let trashes = Path::new(OsStr::from_bytes(top.to_bytes())).join(TRASHES);
+    let mut places = [
+        trashes.join(getuid().as_raw().to_string()),
+        trashes.clone(),
+        trashes.with_file_name(""),
+    ]
+    .into_iter();
+    let nearest = places.find(|place| place.symlink_metadata().is_ok());
+    let is_possible = nearest.is_some_and(|place| place.is_dir() && check_writable(&place).is_ok());
+    Ok(is_local && is_possible)
+}
+
 impl Trash for SystemTrash {
     fn is_available(&self, folder: &Path) -> bool {
         // Until a disk's Trash is created, macOS says that the disk has none.
-        let create = true;
-        autoreleasepool(|_| {
-            NSURL::from_directory_path(folder).is_some_and(|folder| {
-                NSFileManager::defaultManager()
-                    .URLForDirectory_inDomain_appropriateForURL_create_error(
-                        NSSearchPathDirectory::TrashDirectory,
-                        NSSearchPathDomainMask::UserDomainMask,
-                        Some(&folder),
-                        create,
-                    )
-                    .is_ok()
-            })
-        })
+        has_trash(folder, IfMissing::Create)
     }
 
     fn put(&self, original: &Opened) -> io::Result<PathBuf> {

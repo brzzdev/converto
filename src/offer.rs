@@ -3,7 +3,7 @@ use std::path::Path;
 use crate::cli::{Choices, Flags, ImageFormat, Originals, VideoFormat};
 use crate::estimate::Estimates;
 use crate::exec::{Exec, Stop};
-use crate::replace::{Repair, WorkFolderError};
+use crate::replace::{LeftBehind, Repair, WorkFolderError};
 use crate::run::RunError;
 use crate::scan::Kind;
 use crate::tools::ToolError;
@@ -21,6 +21,9 @@ pub trait Choose {
 
     /// Called as each repair is made.
     fn show_repair(&mut self, _: &Repair) {}
+
+    /// Called instead if it's only a preview, for each repair that a run would make.
+    fn show_left_behind(&mut self, _: &LeftBehind) {}
 
     /// Makes the rest of the choices. Called only if there's something to convert. Gives nothing if
     /// the run was interrupted.
@@ -54,6 +57,10 @@ impl<T: Choose + ?Sized> Choose for Box<T> {
         (**self).show_repair(repair);
     }
 
+    fn show_left_behind(&mut self, left: &LeftBehind) {
+        (**self).show_left_behind(left);
+    }
+
     fn choose(&mut self, offer: &Offer) -> Result<Option<Choices>, RunError> {
         (**self).choose(offer)
     }
@@ -77,6 +84,7 @@ pub struct Offer<'a> {
     pub is_for_one_file: bool,
     pub keeping: Result<(), RunError>,
     pub low_space: Option<LowSpace>,
+    pub purpose: Purpose,
     /// Reads the videos, and counts those that any of these formats would convert, whether or not
     /// `ffmpeg` can write them.
     pub read_videos: &'a dyn Fn(&[VideoFormat]) -> Result<Tally, ToolError>,
@@ -85,6 +93,14 @@ pub struct Offer<'a> {
     /// Where the results go if originals are kept.
     pub results: &'a Path,
     pub target: &'a Path,
+}
+
+/// What the choices are for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Purpose {
+    Convert,
+    /// Only shows what a run would do, which its mode doesn't change.
+    Preview,
 }
 
 /// The images that at least one choice would convert, and every video.

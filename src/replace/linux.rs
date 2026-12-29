@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rustix::fs::{AtFlags, CWD, StatxFlags, statx};
 use rustix::process::getuid;
 
-use super::Trash;
+use super::{FindTrash, Trash};
 use crate::exec::Installed;
 use crate::replace::{Opened, PRIVATE_FOLDER, check_writable, rename_without_overwriting};
 
@@ -76,9 +76,15 @@ impl SystemTrash {
     }
 }
 
+impl FindTrash for SystemTrash {
+    fn could_be_available(&self, folder: &Path) -> bool {
+        self.find(folder).is_ok()
+    }
+}
+
 impl Trash for SystemTrash {
     fn is_available(&self, folder: &Path) -> bool {
-        self.find(folder).is_ok()
+        self.could_be_available(folder)
     }
 
     fn put(&self, original: &Opened) -> io::Result<PathBuf> {

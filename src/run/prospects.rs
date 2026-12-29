@@ -44,13 +44,17 @@ pub struct Prospects<'a, E> {
     destinations: Vec<Destination>,
     flags: Flags,
     images: Vec<(ImageFormat, Vec<Conversion>)>,
-    planner: &'a Planner<'a, E>,
+    planner: &'a Planner<'a, 'a, E>,
     videos: RefCell<HashMap<VideoFormat, Convertible>>,
 }
 
 impl<'a, E: Exec> Prospects<'a, E> {
     /// Plans the images with every format that can still be chosen.
-    pub fn find(planner: &'a Planner<'a, E>, flags: Flags, destinations: Vec<Destination>) -> Self {
+    pub fn find(
+        planner: &'a Planner<'a, 'a, E>,
+        flags: Flags,
+        destinations: Vec<Destination>,
+    ) -> Self {
         let find = |format| {
             let choices = Flags {
                 images: Some(format),
@@ -79,27 +83,7 @@ impl<'a, E: Exec> Prospects<'a, E> {
 
     /// Every image that at least one format would convert.
     pub fn candidates(&self) -> Vec<Candidate> {
-        let mut candidates: BTreeMap<_, Candidate> = BTreeMap::new();
-        for (format, conversions) in &self.images {
-            for Conversion {
-                image, original, ..
-            } in conversions
-            {
-                let candidate = candidates
-                    .entry(&original.path)
-                    .or_insert_with(|| Candidate {
-                        formats: Vec::new(),
-                        image: *image,
-                        path: original.path.clone(),
-                        size: original.stamp.size,
-                    });
-                // It can be planned once for each place that its result could go.
-                if !candidate.formats.contains(format) {
-                    candidate.formats.push(*format);
-                }
-            }
-        }
-        candidates.into_values().collect()
+        candidates_among(self.images.iter().flat_map(|(_, conversions)| conversions))
     }
 
     /// Counts every video, because telling which of them would be converted takes tools.
@@ -162,6 +146,41 @@ impl<'a, E: Exec> Prospects<'a, E> {
             .map(|destination| self.planner.plan(choices.settle(), destination));
         let conversions: Vec<_> = plans.flat_map(|plan| plan.video_conversions).collect();
         sizes(conversions.iter().map(|conversion| &conversion.original))
+    }
+}
+
+/// Finds the images that some conversions start from, in the order of their paths.
+pub fn candidates_among<'a>(
+    conversions: impl IntoIterator<Item = &'a Conversion>,
+) -> Vec<Candidate> {
+    let mut candidates: BTreeMap<_, Candidate> = BTreeMap::new();
+    for Conversion {
+        format,
+        image,
+        original,
+        ..
+    } in conversions
+    {
+        let candidate = candidates
+            .entry(&original.path)
+            .or_insert_with(|| Candidate {
+                formats: Vec::new(),
+                image: *image,
+                path: original.path.clone(),
+                size: original.stamp.size,
+            });
+        // It can be planned once for each place that its result could go.
+        if !candidate.formats.contains(format) {
+            candidate.formats.push(*format);
+        }
+    }
+    candidates.into_values().collect()
+}
+
+pub fn count_candidates(candidates: &[Candidate]) -> Tally {
+    Tally {
+        bytes: candidates.iter().map(|candidate| candidate.size).sum(),
+        files: candidates.len(),
     }
 }
 

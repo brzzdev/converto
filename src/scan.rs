@@ -135,6 +135,11 @@ impl Unread {
     }
 }
 
+/// Whether reading a file would download it.
+pub fn is_only_in_cloud(path: &Path) -> io::Result<bool> {
+    Ok(system::is_only_in_cloud(&fs::metadata(path)?))
+}
+
 /// A video container, known from the start of its file. The tracks in it aren't known yet.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Container {

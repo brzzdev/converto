@@ -26,6 +26,8 @@ mod conversation;
 #[cfg(target_os = "macos")]
 #[path = "support/disk.rs"]
 mod disk;
+#[path = "folder/dry_run.rs"]
+mod dry_run;
 #[path = "folder/estimate.rs"]
 mod estimate;
 #[path = "support/files.rs"]
