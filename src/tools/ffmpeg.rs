@@ -277,7 +277,10 @@ pub fn encode_sample(
         let mut command = command();
         command.args(["-ss", &start.as_secs_f64().to_string()]);
         read_from(&mut command, container, original);
-        command.args(["-map", "0:V:0"]);
+        command
+            .args(["-map", "0:V:0"])
+            .args(["-t", &length.as_secs_f64().to_string()])
+            .args(["-f", "framecrc"]);
         command
     };
     let mut encode = read_sample();
@@ -289,28 +292,35 @@ pub fn encode_sample(
     let mut copy = read_sample();
     copy.args(["-c", "copy"]);
 
-    let encoded = list_packets(exec, encode, length)?;
-    let copied = list_packets(exec, copy, length)?;
+    let mut encoded = Vec::new();
+    read_packets(exec, encode, |packet| encoded.push(packet))?;
+    let Some(first) = encoded.iter().map(|packet| packet.time).min() else {
+        return Ok(None);
+    };
+    let mut copied = Vec::new();
+    read_packets(exec, copy, |packet| {
+        if packet.is_key || packet.time >= first {
+            copied.push(packet);
+        }
+    })?;
     Ok(sample_sizes(&encoded, &copied))
 }
 
 /// Ignores errors that don't stop `ffmpeg`: a sound video can give some when read from partway.
-fn list_packets(
+fn read_packets(
     exec: &impl Exec,
     mut command: Command,
-    length: Duration,
-) -> Result<Vec<Packet>, ToolFailure> {
-    command
-        .args(["-t", &length.as_secs_f64().to_string()])
-        .args(["-f", "framecrc", "pipe:1"]);
-    let mut report = Vec::new();
+    mut on_packet: impl FnMut(Packet),
+) -> Result<(), ToolFailure> {
+    command.arg("pipe:1");
+    let mut lines = Lines::default();
     run(exec, Tool::Ffmpeg, command, &mut |bytes| {
-        report.extend_from_slice(bytes);
-    })?;
-    Ok(String::from_utf8_lossy(&report)
-        .lines()
-        .filter_map(Packet::read)
-        .collect())
+        lines.read(bytes, |line| {
+            if let Some(packet) = Packet::read(&String::from_utf8_lossy(line)) {
+                on_packet(packet);
+            }
+        });
+    })
 }
 
 fn add_names<'a>(
