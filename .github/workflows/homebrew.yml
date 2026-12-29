@@ -1,7 +1,7 @@
 name: Homebrew
 
-# `released` never happens for a draft or a prerelease. Every run that it or `workflow_dispatch` starts uses
-# the latest release, so none can take the formula back to an older one.
+# `released` never happens for a draft or a prerelease. A run that it or `workflow_dispatch` starts uses
+# the release marked as latest, which may not be the one just published.
 on:
   release:
     types: [released]
@@ -108,6 +108,13 @@ jobs:
     env:
       TAG: ${{ needs.formula.outputs.tag }}
     steps:
+      # Re-running this job alone would push the formula from its first attempt.
+      - name: Stop if a newer release is out
+        if: ${{ !inputs.unpublished-tag }}
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: '[ "$(gh release view --json tagName --jq .tagName)" = "$TAG" ]'
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: brzzdev/homebrew-tap

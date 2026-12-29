@@ -18,10 +18,10 @@ jobs:
         include:
           - os: macos-26
             target: aarch64-apple-darwin
-          - os: ubuntu-26.04
-            target: x86_64-unknown-linux-musl
           - os: ubuntu-26.04-arm
             target: aarch64-unknown-linux-musl
+          - os: ubuntu-26.04
+            target: x86_64-unknown-linux-musl
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     env:
@@ -84,13 +84,13 @@ jobs:
           - os: macos-15
             target: aarch64-apple-darwin
             tools: brew install ffmpeg jpeg-xl libheif webp
-          - os: ubuntu-26.04
-            target: x86_64-unknown-linux-musl
+          - os: ubuntu-26.04-arm
+            target: aarch64-unknown-linux-musl
             tools: &apt >-
               sudo apt-get update &&
               sudo apt-get install --yes ffmpeg libjxl-tools webp libheif-examples libheif-plugin-libde265
-          - os: ubuntu-26.04-arm
-            target: aarch64-unknown-linux-musl
+          - os: ubuntu-26.04
+            target: x86_64-unknown-linux-musl
             tools: *apt
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30

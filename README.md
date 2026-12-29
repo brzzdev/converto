@@ -129,7 +129,7 @@ This is the easiest way, on both macOS and Linux. If you don't have Homebrew, [i
 brew install brzzdev/tap/converto
 ```
 
-This also installs the tools that converto needs, so on a Mac there's nothing else to do. On Linux, Homebrew also needs a C compiler. If it says that you don't have one, run `sudo apt install build-essential` on Debian or Ubuntu, or install your system's `gcc` package, and then try again.
+This also installs the tools that converto needs, so on a Mac there's nothing else to do. On Linux, Homebrew also needs a C compiler. If it says "No developer tools installed", run `sudo apt install build-essential` on Debian or Ubuntu, or install your system's `gcc` package, and then try again.
 
 ### Download
 
