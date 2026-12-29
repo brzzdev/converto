@@ -83,6 +83,9 @@ pub fn read_animation(reader: &mut (impl Read + Seek)) -> io::Result<Option<Anim
         frames.push(u32::from_le_bytes([d1, d2, d3, 0]));
         frame_sizes.push(size_in_animation([w1, w2, w3], [h1, h2, h3]));
     }
+    if frames.is_empty() {
+        return Ok(None);
+    }
     Ok(Some(AnimatedWebp {
         animation: Animation {
             frames,
