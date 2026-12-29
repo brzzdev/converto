@@ -877,7 +877,7 @@ fn an_outdated_tool_stops_the_run() {
 
     for (format, reported, found, needed) in [
         ("jxl", "cjxl v0.7.0 [AVX2,SSE4,SSSE3,SSE2]\n", "0.7", "0.11"),
-        ("webp", "1.2.4\nlibsharpyuv: 0.2.0\n", "1.2", "1.5"),
+        ("webp", "1.3.0\nlibsharpyuv: 0.2.0\n", "1.3", "1.5"),
     ] {
         let error = run_to(format, &Reports(reported), &original).unwrap_err();
         assert!(matches!(error, RunError::Tool(_)), "{error}");
