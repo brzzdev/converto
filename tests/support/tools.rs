@@ -1,4 +1,3 @@
-use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -8,6 +7,10 @@ use crate::files::text;
 const HARMLESS: &[&str] = &[
     // Before JPEG XL 0.12, for a test that wants only the pixels.
     "./lib/extras/enc/pnm.cc:33: PNM encoder ignoring metadata - use a different codec",
+    // A result says by itself how long each track lasts.
+    "Discarding stream metadata 'DURATION' because the stream is being re-encoded. Use '-keep_metadata DURATION' to keep it.",
+    // It only names what encoded the original.
+    "Discarding stream metadata 'vendor_id' because the stream is being re-encoded. Use '-keep_metadata vendor_id' to keep it.",
     // Version 8.0 gives this at the end of every Opus track.
     "Error parsing Opus packet header.",
     // The last fragment of a test file ends when its video does, as `ffmpeg` guesses.
@@ -55,8 +58,9 @@ pub fn tool_command(name: &str) -> Command {
     command
 }
 
+/// Runs a tool that has nothing to say.
 pub fn tool(name: &str, args: &[&str], last: &Path) {
-    report(name, args, last);
+    assert_eq!(report(name, args, last), "", "{name} {args:?}");
 }
 
 /// Whatever a tool writes to standard output.
@@ -80,33 +84,34 @@ pub fn output_of(command: &mut Command) -> Output {
     let output = command
         .output()
         .unwrap_or_else(|error| panic!("{command:?} did not start: {error}"));
-    if output.status.success() {
-        let result = command.get_args().last().map(Path::new);
-        let folder = command.get_current_dir().unwrap_or(Path::new(""));
-        let result = result.map(|result| folder.join(result));
-        let warnings = warnings(result.as_deref(), text(&output.stderr));
-        assert!(warnings.is_empty(), "{command:?} warned: {warnings:#?}");
-    }
+    assert_no_warnings(command, &output);
     output
 }
 
+pub fn assert_no_warnings(command: &Command, output: &Output) {
+    if output.status.success() {
+        let warnings = warnings(command, text(&output.stderr));
+        assert!(warnings.is_empty(), "{command:?} warned: {warnings:#?}");
+    }
+}
+
 /// The lines that a tool printed and that aren't known to be harmless.
-pub fn warnings(result: Option<&Path>, printed: &str) -> Vec<String> {
+pub fn warnings(command: &Command, printed: &str) -> Vec<String> {
     printed
         .lines()
         .map(without_source)
         .filter(|line| !line.is_empty() && !HARMLESS.contains(line))
-        .filter(|line| !result.is_some_and(|result| says_saved(line, result)))
+        .filter(|line| !says_saved(command, line))
         .map(str::to_owned)
         .collect()
 }
 
 /// `webpmux` can't be told not to say so.
-fn says_saved(line: &str, result: &Path) -> bool {
-    let name = result.file_name().unwrap_or_default().to_string_lossy();
-    fs::metadata(result).is_ok_and(|file| {
-        line.starts_with("Saved file ") && line.ends_with(&format!("{name} ({} bytes)", file.len()))
-    })
+fn says_saved(command: &Command, line: &str) -> bool {
+    let result = command.get_args().last().unwrap_or_default();
+    line.strip_prefix(&format!("Saved file {} (", result.display()))
+        .and_then(|rest| rest.strip_suffix(" bytes)"))
+        .is_some_and(|size| size.parse::<u64>().is_ok())
 }
 
 /// Leaves out names such as `[mp4 @ 0x7f8a5c004080]`, whose number is never the same.

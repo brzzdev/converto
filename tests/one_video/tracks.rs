@@ -461,7 +461,7 @@ fn a_result_whose_last_subtitle_is_lost_or_cut_short_fails() {
              case \"$*\" in *0:s*) ;; *) exec $real \"$@\";; esac\n\
              $real \"$@\" || exit\n\
              for result; do :; done\n\
-             $real -v error -i \"$result\" -i {} -map 0:v -map 1 -c copy -f matroska \
+             $real -v repeat+warning -i \"$result\" -i {} -map 0:v -map 1 -c copy -f matroska \
              \"$result.new\" && /bin/mv \"$result.new\" \"$result\"",
             installed("ffmpeg").display(),
             damaged.display()

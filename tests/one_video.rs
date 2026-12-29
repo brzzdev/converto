@@ -23,7 +23,7 @@ use crate::videos::{CLIP, H264};
 mod tracks;
 
 const X265: &str = "-c:v libx265 -tag:v hvc1 -x265-params log-level=warning";
-const HLG: &str = "arib-std-b67";
+pub const HLG: &str = "arib-std-b67";
 const PQ: &str = "smpte2084";
 /// The screen a video was made on, and its light levels, as x265 takes them.
 const HDR10_DETAILS: &str = ":master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,50)\
@@ -110,7 +110,7 @@ impl Folder {
         path
     }
 
-    fn dolby_vision_clip(
+    pub fn dolby_vision_clip(
         &self,
         transfer: &str,
         details: &str,
@@ -737,7 +737,7 @@ fn a_result_with_dolby_vision_data_missing_fails() {
          case \"$*\" in *-dolbyvision*) ;; *) exec $real \"$@\";; esac\n\
          $real \"$@\" || exit\n\
          for result; do :; done\n\
-         $real -v error -i \"$result\" -c copy -bsf:v filter_units=remove_types=62 -tag:v hvc1 \
+         $real -v repeat+warning -i \"$result\" -c copy -bsf:v filter_units=remove_types=62 -tag:v hvc1 \
          -strict unofficial -f mp4 \"$result.new\" && /bin/mv \"$result.new\" \"$result\"",
         real.display()
     );

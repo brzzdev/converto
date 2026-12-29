@@ -40,7 +40,7 @@ impl Choose for &mut Estimating<'_> {
     }
 
     fn choose(&mut self, offer: &Offer) -> Result<Option<Choices>, RunError> {
-        self.estimates = (offer.estimate_images)(&[ImageFormat::Jxl], SEED, self.stop);
+        self.estimates = (offer.estimate_images)(&ImageFormat::OFFERED, SEED, self.stop);
         let is_interrupted = offer.exec.interruption().is_some();
         Ok((!is_interrupted).then_some(self.choices))
     }
@@ -92,7 +92,7 @@ impl Exec for NeverMeasured {
     }
 }
 
-fn run_after_estimating(exec: &impl Exec, target: &Path, stop: &Stop) -> Option<Estimates> {
+pub fn run_after_estimating(exec: &impl Exec, target: &Path, stop: &Stop) -> Option<Estimates> {
     let target = target.to_str().unwrap();
     let flags = "--only images --images jxl --originals keep --mode fast";
     let cli = Cli::try_parse_from(["converto", target].into_iter().chain(flags.split(' ')));

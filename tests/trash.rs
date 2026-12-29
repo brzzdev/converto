@@ -27,9 +27,7 @@ use converto::scan::Dimensions;
 use crate::disk::Disk;
 use crate::files::{DETAILED, FLAT, Folder, cut_short, text};
 use crate::live_photos::{IDENTIFIER, live_photo_video};
-#[cfg(target_os = "macos")]
-use crate::tools::read;
-use crate::tools::{output_of, tool};
+use crate::tools::{output_of, read, tool};
 use crate::videos::{CLIP, H264};
 
 const DELETE: &str = "--images jxl --videos h265 --originals delete --mode fast";
@@ -1843,7 +1841,7 @@ fn an_original_lands_in_the_trash_that_linux_desktops_share() {
     let lines: Vec<_> = info.lines().collect();
     assert_eq!(lines[..2], ["[Trash Info]", &path]);
     let date = lines[2].strip_prefix("DeletionDate=").unwrap();
-    tool("date", &["--date"], Path::new(date));
+    read(Command::new("date").args(["--date", date]));
     assert_eq!(names(&trash).len(), 3);
 }
 

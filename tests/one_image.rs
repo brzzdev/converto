@@ -25,7 +25,7 @@ use crate::lettering::LETTERING;
 use crate::missing::Without;
 #[cfg(target_os = "macos")]
 use crate::tools::output_of;
-use crate::tools::{read, tool};
+use crate::tools::{read, report, tool};
 
 #[path = "one_image/iptc.rs"]
 mod iptc;
@@ -68,7 +68,9 @@ impl Folder {
             .chain(pictures)
             .chain(["-o"])
             .collect();
-        tool("heif-enc", &args, &path);
+        let progress = report("heif-enc", &args, &path);
+        let mut lines = progress.split(['\n', '\r']);
+        assert!(lines.all(|line| line.is_empty() || line.starts_with("encoding tile")));
         path
     }
 

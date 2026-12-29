@@ -2,10 +2,11 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 use std::sync::{Mutex, PoisonError};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::files::text;
-use crate::tools::{output_of, read};
+use crate::tools::{assert_no_warnings, output_of};
 
 /// One program on CI machines looks at every disk, and took 11 seconds over a test's.
 const LONGEST_WAIT: Duration = Duration::from_secs(60);
@@ -25,11 +26,15 @@ impl Disk {
         create(format, image);
         let mut attach = Command::new("diskutil");
         attach.args(["image", "attach", "--nobrowse", "--mountPoint"]);
-        let attached = read(attach.args([at, image]));
-        let device = attached.split_whitespace().next().unwrap();
-        Self {
+        let output = attach.args([at, image]).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let device = text(&output.stdout).split_whitespace().next().unwrap();
+        // Ejects it even if there's a warning.
+        let disk = Self {
             device: device.to_owned(),
-        }
+        };
+        assert_no_warnings(&attach, &output);
+        disk
     }
 }
 
@@ -72,8 +77,14 @@ impl Drop for Disk {
     fn drop(&mut self) {
         let start = Instant::now();
         loop {
-            let output = output_of(Command::new("diskutil").args(["eject", "force", &self.device]));
+            let mut eject = Command::new("diskutil");
+            let output = eject.args(["eject", "force", &self.device]).output();
+            let output = output.unwrap();
             if output.status.success() {
+                // A second panic would end every other test too.
+                if !thread::panicking() {
+                    assert_no_warnings(&eject, &output);
+                }
                 return;
             }
             assert!(start.elapsed() < LONGEST_WAIT, "{output:?}");

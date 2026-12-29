@@ -28,7 +28,7 @@ mod conversation;
 #[path = "folder/dry_run.rs"]
 mod dry_run;
 #[path = "folder/estimate.rs"]
-mod estimate;
+pub mod estimate;
 #[path = "folder/interruption.rs"]
 mod interruption;
 #[path = "folder/progress.rs"]
@@ -37,7 +37,7 @@ mod progress;
 mod space;
 
 const CHOICES: &str = "--images jxl --videos h265 --originals keep --mode fast";
-const PLENTY: Memory = Memory { installed: 1 << 40 };
+pub const PLENTY: Memory = Memory { installed: 1 << 40 };
 const WEBP: &str = "--images webp --videos h265 --originals keep --mode fast";
 
 fn converto(target: &Path) -> Output {
@@ -58,7 +58,7 @@ fn run_with(exec: &impl Exec, target: &Path, choices: &str) -> Result<(), RunErr
     run_with_memory(exec, target, choices, PLENTY).map(drop)
 }
 
-fn run_with_memory(
+pub fn run_with_memory(
     exec: &impl Exec,
     target: &Path,
     choices: &str,

@@ -1,10 +1,10 @@
 use std::path::Path;
 
-use crate::tools::{read, tool_command};
+use crate::tools::{read, report, tool_command};
 
-fn run(folder: &Path, tool: &str, args: &[&str]) -> String {
+fn run(folder: &Path, tool: &str, args: &[&str]) {
     let output = read(tool_command(tool).args(args).current_dir(folder));
-    output.trim().to_owned()
+    assert_eq!(output, "", "{tool} {args:?}");
 }
 
 #[test]
@@ -22,17 +22,10 @@ fn every_installed_tool_encodes_or_decodes_a_tiny_file() {
     };
     let decoded = |file: &str| {
         let fields = "stream=codec_name,width,height,nb_read_frames";
-        run(
-            "ffprobe",
-            &[
-                "-count_frames",
-                "-show_entries",
-                fields,
-                "-of",
-                "csv=p=0",
-                file,
-            ],
-        )
+        let args = ["-count_frames", "-show_entries", fields, "-of", "csv=p=0"];
+        report("ffprobe", &args, &folder.path().join(file))
+            .trim()
+            .to_owned()
     };
 
     let x265 = ["-c:v", "libx265", "-x265-params", "log-level=warning"];
@@ -53,7 +46,7 @@ fn every_installed_tool_encodes_or_decodes_a_tiny_file() {
     assert_eq!(decoded("from-webp.png"), "png,128,96,1");
 
     run("heif-enc", &["still.png", "-o", "still.heic"]);
-    run("heif-dec", &["still.heic", "from-heic.png"]);
+    run("heif-dec", &["--quiet", "still.heic", "from-heic.png"]);
     assert_eq!(decoded("from-heic.png"), "png,128,96,1");
 
     generate(&[], "animated.gif");

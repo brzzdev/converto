@@ -281,8 +281,8 @@ fn read_output(exec: &impl Exec, tool: Tool, flag: &str) -> Result<String, ToolE
     }
 }
 
-/// Passes over what a tool prints if it succeeds. For a picture, that's about metadata too damaged for
-/// other programs to read either, or about damage that converto finds by itself.
+/// Passes over what a tool prints if it succeeds. That's about metadata that other programs can't read
+/// or don't need either, or about damage that's found when a video's frames or a result are checked.
 fn run(
     exec: &impl Exec,
     tool: Tool,
