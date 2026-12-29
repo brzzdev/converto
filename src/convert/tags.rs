@@ -1,0 +1,281 @@
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{self, BufReader, ErrorKind, Seek, SeekFrom, Write};
+use std::path::Path;
+
+use crate::scan::Container;
+use crate::scan::mp4::{self, Mp4Box};
+
+/// Boxes of a movie's user data that hold nothing, or whose tags get to the result in other ways.
+const LEFT_BEHIND_BY_MOVIES: [&[u8; 4]; 15] = [
+    b"XMP_", b"chpl", b"free", b"meta", b"skip", b"\xA9ART", b"\xA9alb", b"\xA9day", b"\xA9enc",
+    b"\xA9gen", b"\xA9grp", b"\xA9lyr", b"\xA9nam", b"\xA9too", b"\xA9wrt",
+];
+const LEFT_BEHIND_BY_TRACKS: [&[u8; 4]; 3] = [b"free", b"name", b"skip"];
+
+/// The tags that `ffmpeg` writes to an MP4 itself, where players look for them.
+const WRITTEN_BY_FFMPEG: [&str; 30] = [
+    "album",
+    "album_artist",
+    "artist",
+    "comment",
+    "compatible_brands",
+    "compilation",
+    "composer",
+    "copyright",
+    "creation_time",
+    "date",
+    "description",
+    "disc",
+    "encoder",
+    "episode_id",
+    "episode_sort",
+    "gapless_playback",
+    "genre",
+    "grouping",
+    "hd_video",
+    "keywords",
+    "lyrics",
+    "major_brand",
+    "media_type",
+    "minor_version",
+    "network",
+    "season_number",
+    "show",
+    "synopsis",
+    "title",
+    "track",
+];
+const UTF_8: u32 = 1;
+/// A description of the file as XML, which Adobe's software writes.
+const XMP: &str = "xmp";
+/// Marks the box that holds XMP in an MP4.
+const XMP_ID: [u8; 16] = [
+    0xBE, 0x7A, 0xCF, 0xCB, 0x97, 0xA9, 0x42, 0xE8, 0x9C, 0x71, 0x99, 0x94, 0x91, 0xE3, 0xAF, 0xAC,
+];
+
+/// A tag's name, and its value as Apple's software stores it.
+type AppleTag = (Vec<u8>, Vec<u8>);
+
+/// Adds what `ffmpeg` can't write to an MP4 it made, such as where a phone was and the boxes that
+/// cameras describe themselves in.
+pub fn add_details(
+    original: &Path,
+    container: Container,
+    result: &Path,
+    tags: &BTreeMap<String, String>,
+) -> io::Result<()> {
+    let mut original = match container {
+        Container::Mp4 => BufReader::new(File::open(original)?),
+    };
+    let mut result = File::options().read(true).write(true).open(result)?;
+    let length = result.seek(SeekFrom::End(0))?;
+    let unexpected = |file| {
+        let problem = format!("the {file} has an unusual layout");
+        io::Error::new(ErrorKind::InvalidData, problem)
+    };
+    // Nothing else moves if the box that's growing is the last one.
+    let movie = mp4::last_box(&mut result)?
+        .filter(|last| last.kind == *b"moov" && last.end == length)
+        .ok_or_else(|| unexpected("result"))?;
+    let original_movie = mp4::all_of(b"moov", mp4::boxes(&mut original)?)
+        .next()
+        .ok_or_else(|| unexpected("original"))?;
+
+    let mut grown = with_details(&mut result, movie, &mut original, original_movie)?;
+    let apple_tags = apple_tags(&mut original, original_movie, tags)?;
+    if !apple_tags.is_empty() {
+        grown.extend(meta_box(&apple_tags)?);
+    }
+    result.seek(SeekFrom::Start(movie.start))?;
+    result.write_all(&mp4_box(*b"moov", &[&grown])?)?;
+    if let Some(xmp) = tags.get(XMP) {
+        result.write_all(&mp4_box(*b"uuid", &[&XMP_ID, xmp.as_bytes()])?)?;
+    }
+    Ok(())
+}
+
+/// Reads what's in the box of a movie or track, with whatever only the original's has.
+fn with_details(
+    result: &mut File,
+    parent: Mp4Box,
+    original: &mut BufReader<File>,
+    original_parent: Mp4Box,
+) -> io::Result<Vec<u8>> {
+    let is_track = original_parent.kind == *b"trak";
+    let left_behind = if is_track {
+        &LEFT_BEHIND_BY_TRACKS[..]
+    } else {
+        &LEFT_BEHIND_BY_MOVIES
+    };
+    let originals = mp4::boxes_in(original, original_parent)?;
+    let mut original_tracks: Vec<_> = mp4::all_of(b"trak", originals.clone()).collect();
+    let mut contents = Vec::new();
+    let mut user_data = Vec::new();
+    for child in mp4::boxes_in(result, parent)? {
+        if child.kind == *b"udta" {
+            user_data.extend(mp4::read_contents(result, child)?);
+            continue;
+        }
+        let same_track = if child.kind == *b"trak" {
+            take_same_kind(result, child, original, &mut original_tracks)?
+        } else {
+            None
+        };
+        let child_contents = match same_track {
+            Some(track) => with_details(result, child, original, track)?,
+            None => mp4::read_contents(result, child)?,
+        };
+        contents.extend(mp4_box(child.kind, &[&child_contents])?);
+    }
+
+    for child in originals {
+        match &child.kind {
+            b"udta" => {
+                for detail in mp4::boxes_in(original, child)? {
+                    if !left_behind.contains(&&detail.kind) {
+                        user_data.extend(copy(original, detail)?);
+                    }
+                }
+            }
+            b"meta" if is_track => contents.extend(copy(original, child)?),
+            b"uuid" => contents.extend(copy(original, child)?),
+            _ => {}
+        }
+    }
+    if !user_data.is_empty() {
+        contents.extend(mp4_box(*b"udta", &[&user_data])?);
+    }
+    Ok(contents)
+}
+
+fn copy(file: &mut BufReader<File>, found: Mp4Box) -> io::Result<Vec<u8>> {
+    mp4_box(found.kind, &[&mp4::read_contents(file, found)?])
+}
+
+/// Takes the first of the original's tracks that holds the same as one of the result's, which are in
+/// the same order.
+fn take_same_kind(
+    result: &mut File,
+    track: Mp4Box,
+    original: &mut BufReader<File>,
+    original_tracks: &mut Vec<Mp4Box>,
+) -> io::Result<Option<Mp4Box>> {
+    let handler = mp4::handler(result, track)?;
+    for (number, &original_track) in original_tracks.iter().enumerate() {
+        if mp4::handler(original, original_track)? == handler {
+            return Ok(Some(original_tracks.remove(number)));
+        }
+    }
+    Ok(None)
+}
+
+/// Gives every tag that Apple's software can read, or that `ffmpeg` doesn't write. They go in one box
+/// laid out as Apple does it, because its software doesn't read the one `ffmpeg` makes.
+fn apple_tags(
+    original: &mut BufReader<File>,
+    movie: Mp4Box,
+    tags: &BTreeMap<String, String>,
+) -> io::Result<Vec<AppleTag>> {
+    let is_written_by_ffmpeg = |name: &str| WRITTEN_BY_FFMPEG.contains(&name) || name == XMP;
+    let mut found = read_apple_tags(original, movie)?;
+    found.retain(|(name, _)| !str::from_utf8(name).is_ok_and(is_written_by_ffmpeg));
+    let has = |name: &str| found.iter().any(|(found, _)| found == name.as_bytes());
+    let mut others = Vec::new();
+    for (name, value) in tags {
+        let apple_name = apple_name(name);
+        let has_apple_name =
+            has(apple_name) || (apple_name != name && tags.contains_key(apple_name));
+        if !is_written_by_ffmpeg(name) && !has_apple_name && !repeats_in_a_language(name, tags) {
+            let data = mp4_box(*b"data", &[&UTF_8.to_be_bytes(), &[0; 4], value.as_bytes()])?;
+            others.push((apple_name.as_bytes().to_owned(), data));
+        }
+    }
+    found.extend(others);
+    Ok(found)
+}
+
+/// Reads the tags already laid out as Apple does it, whose values can be numbers.
+fn read_apple_tags(file: &mut BufReader<File>, movie: Mp4Box) -> io::Result<Vec<AppleTag>> {
+    /// A version, and how many names there are.
+    const BEFORE_NAMES: u64 = 8;
+
+    let mut metas = mp4::at_path(file, movie, &[b"meta"])?;
+    metas.extend(mp4::at_path(file, movie, &[b"udta", b"meta"])?);
+    let mut tags: Vec<AppleTag> = Vec::new();
+    for meta in metas {
+        let earlier = tags.len();
+        let mut children = mp4::boxes_in(file, meta)?;
+        if children.iter().all(|child| child.kind != *b"hdlr") {
+            children = mp4::boxes_in(file, after(meta, 4))?;
+        }
+        let mut names = Vec::new();
+        for keys in mp4::all_of(b"keys", children.clone()) {
+            for key in mp4::boxes_in(file, after(keys, BEFORE_NAMES))? {
+                names.push(mp4::read_contents(file, key)?);
+            }
+        }
+        for list in mp4::all_of(b"ilst", children) {
+            for value in mp4::boxes_in(file, list)? {
+                let number = u32::from_be_bytes(value.kind) as usize;
+                let Some(name) = number.checked_sub(1).and_then(|index| names.get(index)) else {
+                    continue;
+                };
+                // One box can give a tag in several languages, but two boxes only repeat it.
+                if tags[..earlier].iter().all(|(found, _)| found != name) {
+                    tags.push((name.clone(), mp4::read_contents(file, value)?));
+                }
+            }
+        }
+    }
+    Ok(tags)
+}
+
+/// The same box without the first of its contents.
+const fn after(parent: Mp4Box, length: u64) -> Mp4Box {
+    Mp4Box {
+        contents: parent.contents + length,
+        ..parent
+    }
+}
+
+/// Whether a tag such as `make-eng` says the same as `make`.
+fn repeats_in_a_language(name: &str, tags: &BTreeMap<String, String>) -> bool {
+    name.rsplit_once('-')
+        .is_some_and(|(plain, _)| tags.get(plain).is_some_and(|value| *value == tags[name]))
+}
+
+/// The name Apple's software knows a tag by, for those that older cameras and Android phones write
+/// under others.
+fn apple_name(name: &str) -> &str {
+    match name {
+        "location" => "com.apple.quicktime.location.ISO6709",
+        "make" => "com.apple.quicktime.make",
+        "model" => "com.apple.quicktime.model",
+        _ => name,
+    }
+}
+
+fn meta_box(tags: &[AppleTag]) -> io::Result<Vec<u8>> {
+    let mut names = Vec::new();
+    let mut values = Vec::new();
+    for (number, (name, value)) in (1_u32..).zip(tags) {
+        names.extend(mp4_box(*b"mdta", &[name])?);
+        values.extend(mp4_box(number.to_be_bytes(), &[value])?);
+    }
+    let count = u32::try_from(tags.len()).map_err(io::Error::other)?;
+    mp4_box(
+        *b"meta",
+        &[
+            &mp4_box(*b"hdlr", &[&[0; 8], b"mdta", &[0; 13]])?,
+            &mp4_box(*b"keys", &[&[0; 4], &count.to_be_bytes(), &names])?,
+            &mp4_box(*b"ilst", &[&values])?,
+        ],
+    )
+}
+
+fn mp4_box(kind: [u8; 4], contents: &[&[u8]]) -> io::Result<Vec<u8>> {
+    let contents = contents.concat();
+    let size = u32::try_from(contents.len() + 8).map_err(io::Error::other)?;
+    Ok([&size.to_be_bytes(), &kind, &contents[..]].concat())
+}

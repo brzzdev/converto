@@ -13,17 +13,22 @@ mod exif;
 mod extra;
 mod jpeg;
 mod jxl;
+pub(crate) mod mp4;
 mod mpf;
 mod png;
 #[cfg_attr(target_os = "linux", path = "scan/linux.rs")]
 #[cfg_attr(target_os = "macos", path = "scan/macos.rs")]
 mod system;
 mod unsupported;
+mod video;
 mod walk;
 mod webp;
 
 use closed::ClosedFolders;
 pub use exif::reset_orientation;
+pub use video::{
+    AudioTrack, Edits, FrameKind, FrameTimes, Frames, Rotation, Storage, Video, VideoTrack,
+};
 pub use walk::{RESULTS_SUFFIX, ScannedFolder, UnreadableFile, UnreadableFolder};
 
 const IMAGE_EXTENSIONS: [&str; 16] = [
@@ -79,6 +84,7 @@ pub enum Contents {
     Unsupported,
     /// A raw photo, TIFF, BMP, or AVIF.
     UnsupportedImage,
+    Video(Container),
 }
 
 /// Why a file was left unopened.
@@ -103,6 +109,13 @@ impl Unread {
             None
         }
     }
+}
+
+/// A video container, known from the start of its file. The tracks in it aren't known yet.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Container {
+    /// MOV too, which has the same structure.
+    Mp4,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -222,7 +235,7 @@ pub enum Motion {
     Still,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Kind {
     Image,
     Video,
@@ -236,7 +249,8 @@ pub enum Extension {
 }
 
 impl Extension {
-    fn of(path: &Path) -> Self {
+    #[must_use]
+    pub fn of(path: &Path) -> Self {
         let Some(extension) = path.extension() else {
             return Self::Missing;
         };
@@ -255,7 +269,7 @@ impl Extension {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Dimensions {
     pub height: u32,
     pub width: u32,
@@ -423,6 +437,18 @@ pub fn webp_metadata(path: &Path) -> io::Result<Vec<(MetadataKind, Vec<u8>)>> {
     webp::read_metadata(&mut BufReader::new(File::open(path)?))
 }
 
+pub fn read_video_edits(path: &Path, container: Container) -> io::Result<Edits> {
+    match container {
+        Container::Mp4 => mp4::read_edits(&mut BufReader::new(File::open(path)?)),
+    }
+}
+
+pub fn video_is_cut_short(path: &Path, container: Container) -> io::Result<bool> {
+    match container {
+        Container::Mp4 => mp4::is_cut_short(&mut BufReader::new(File::open(path)?)),
+    }
+}
+
 fn read_file(path: PathBuf, metadata: &Metadata) -> io::Result<ScannedFile> {
     Ok(ScannedFile {
         contents: match Unread::of(metadata) {
@@ -454,6 +480,8 @@ fn identify(path: &Path) -> io::Result<Contents> {
         webp::read_header(&mut reader)?
     } else if unsupported::is_image(&header) {
         return Ok(Contents::UnsupportedImage);
+    } else if mp4::is_video(&header) {
+        return Ok(Contents::Video(Container::Mp4));
     } else {
         return Ok(Contents::Unsupported);
     };

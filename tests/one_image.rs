@@ -14,10 +14,13 @@ use converto::exec::{Ending, Exec, Installed};
 use converto::plan::SkipReason;
 use converto::run::{Event, RunError};
 
-use files::{DETAILED, FLAT, Folder, Without, cut_short, text, tool};
+use files::{DETAILED, FLAT, Folder, cut_short, text, tool};
+use missing::Without;
 
 #[path = "support/files.rs"]
 mod files;
+#[path = "support/missing.rs"]
+mod missing;
 
 const CHOICES: [&str; 6] = ["--only", "images", "--originals", "keep", "--mode", "fast"];
 
@@ -1102,7 +1105,9 @@ impl Exec for Reports {
             .any(|arg| arg == "--version" || arg == "-version")
         {
             on_output(self.0.as_bytes());
-            return Ok(Ending::Finished);
+            return Ok(Ending::Finished {
+                errors: String::new(),
+            });
         }
         Installed.run(command, on_output)
     }

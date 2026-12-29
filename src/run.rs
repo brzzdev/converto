@@ -7,12 +7,14 @@ use std::thread;
 use thiserror::Error;
 
 use crate::cli::Choices;
-use crate::convert::{Failure, Outcome, convert};
+use crate::convert::{Failure, Outcome, convert, convert_video};
 use crate::exec::Exec;
-use crate::plan::{Conversion, Destination, EarlierFile, plan};
+use crate::plan::{Conversion, Destination, EarlierFile, plan, would_read_video};
 use crate::replace::{WorkFolder, WorkFolderError};
-use crate::scan::{ScanError, Scanned, UnreadableFolder, check_results, scan};
-use crate::tools::{ToolError, check_installed, needed};
+use crate::scan::{
+    ScanError, Scanned, UnreadableFolder, Video, check_results, read_video_edits, scan,
+};
+use crate::tools::{ToolError, check_installed, ffmpeg, ffprobe, needed};
 
 const THREADS_PER_IMAGE: usize = 2;
 
@@ -91,7 +93,17 @@ pub fn run(
     let folders = results.chain([destination.folder().to_owned()]).collect();
     check_results(&folders, home)?;
 
-    let plan = plan(files, choices, &destination, files_in);
+    let mut readable = files.iter();
+    let has_videos = readable.any(|file| would_read_video(file, choices, &destination));
+    if let Some(format) = choices.videos.filter(|_| has_videos) {
+        check_installed(exec, &ffmpeg::TOOLS)?;
+        ffmpeg::check_encoder(exec, format)?;
+    }
+    let plan = plan(files, choices, &destination, files_in, |path, container| {
+        let video = ffprobe::read(exec, container, path).ok()?;
+        let edits = read_video_edits(path, container).ok()?;
+        Some(Video { edits, ..video })
+    });
     found.extend(plan.skipped.into_iter().map(|(path, reason)| Event::Ended {
         outcome: Outcome::Skipped(reason),
         path,
@@ -100,7 +112,7 @@ pub fn run(
     let send = |event| {
         let _ = events.send(event);
     };
-    if plan.conversions.is_empty() {
+    if plan.conversions.is_empty() && plan.video_conversions.is_empty() {
         found.into_iter().for_each(send);
         return Ok(());
     }
@@ -109,10 +121,19 @@ pub fn run(
     let work_folder = WorkFolder::open(destination.folder(), destination.originals())?;
     found.into_iter().for_each(send);
     let cores = thread::available_parallelism().map_or(1, usize::from);
-    convert_together(plan.conversions, images_at_once(cores), |conversion| {
-        let path = conversion.original.path.clone();
-        let outcome = convert(exec, conversion, &work_folder);
-        send(Event::Ended { outcome, path });
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            for conversion in plan.video_conversions {
+                let path = conversion.original.path.clone();
+                let outcome = convert_video(exec, conversion, &work_folder);
+                send(Event::Ended { outcome, path });
+            }
+        });
+        convert_together(plan.conversions, images_at_once(cores), |conversion| {
+            let path = conversion.original.path.clone();
+            let outcome = convert(exec, conversion, &work_folder);
+            send(Event::Ended { outcome, path });
+        });
     });
     Ok(())
 }

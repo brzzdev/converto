@@ -12,14 +12,21 @@ use converto::cli::Cli;
 use converto::exec::{Ending, Exec, Installed};
 use converto::replace::WorkFolder;
 use converto::run::RunError;
+use converto::scan::Kind;
 
-use files::{DETAILED, FLAT, Folder, Without, cut_short, text, tool};
+use files::{DETAILED, FLAT, Folder, cut_short, text, tool};
+use missing::Without;
+use videos::{CLIP, H264};
 
 #[cfg(target_os = "macos")]
 #[path = "support/disk.rs"]
 mod disk;
 #[path = "support/files.rs"]
 mod files;
+#[path = "support/missing.rs"]
+mod missing;
+#[path = "support/videos.rs"]
+mod videos;
 
 const CHOICES: &str = "--images jxl --videos h265 --originals keep --mode fast";
 const WEBP: &str = "--images webp --videos h265 --originals keep --mode fast";
@@ -473,31 +480,57 @@ fn a_tool_that_only_one_original_needs_is_missed_before_anything_converts() {
     );
 }
 
-/// Runs the real tools, but holds each `cjxl` back until a number of them are running.
+/// Runs the real tools, but holds each encoder back until a number of images and a video are being
+/// encoded.
 struct Gathering {
     changed: Condvar,
-    expected: usize,
+    images_expected: usize,
     state: Mutex<Gathered>,
 }
 
 #[derive(Default)]
 struct Gathered {
+    images: Running,
     is_over: bool,
+    videos: Running,
+}
+
+#[derive(Default)]
+struct Running {
     most: usize,
-    running: usize,
+    now: usize,
+}
+
+impl Gathered {
+    fn running(&mut self, encoder: Kind) -> &mut Running {
+        match encoder {
+            Kind::Image => &mut self.images,
+            Kind::Video => &mut self.videos,
+        }
+    }
+}
+
+fn kind_encoded_by(command: &Command) -> Option<Kind> {
+    let has = |wanted: &str| command.get_args().any(|arg| arg == wanted);
+    match command.get_program().to_str()? {
+        "cjxl" if !has("--version") => Some(Kind::Image),
+        "ffmpeg" if has("-i") => Some(Kind::Video),
+        _ => None,
+    }
 }
 
 impl Exec for Gathering {
     fn run(&self, command: Command, on_output: &mut dyn FnMut(&[u8])) -> io::Result<Ending> {
         const LONG_ENOUGH: Duration = Duration::from_secs(20);
 
-        if command.get_program() != "cjxl" || command.get_args().any(|arg| arg == "--version") {
+        let Some(kind) = kind_encoded_by(&command) else {
             return Installed.run(command, on_output);
-        }
+        };
         let mut state = self.state.lock().unwrap();
-        state.running += 1;
-        state.most = state.most.max(state.running);
-        state.is_over |= state.most >= self.expected;
+        let running = state.running(kind);
+        running.now += 1;
+        running.most = running.most.max(running.now);
+        state.is_over |= state.images.most >= self.images_expected && state.videos.most >= 1;
         self.changed.notify_all();
         let (mut state, _) = self
             .changed
@@ -507,33 +540,76 @@ impl Exec for Gathering {
         drop(state);
 
         let ending = Installed.run(command, on_output);
-        self.state.lock().unwrap().running -= 1;
+        self.state.lock().unwrap().running(kind).now -= 1;
         ending
     }
 }
 
 #[test]
-fn half_as_many_images_run_at_once_as_there_are_cores() {
+fn one_video_is_encoded_at_a_time_beside_half_as_many_images_as_there_are_cores() {
     let expected = (thread::available_parallelism().unwrap().get() / 2).max(1);
     let folder = Folder::new();
     let first = folder.png(DETAILED, "Holiday/0.png");
     for number in 1..expected * 2 {
         fs::copy(&first, folder.path(&format!("Holiday/{number}.png"))).unwrap();
     }
+    let h264: Vec<_> = H264.split(' ').collect();
+    for name in ["Holiday/a.mp4", "Holiday/b.mp4"] {
+        folder.generate(CLIP, &h264, name);
+    }
     let gathering = Gathering {
         changed: Condvar::new(),
-        expected,
+        images_expected: expected,
         state: Mutex::default(),
     };
     let holiday = folder.path("Holiday");
 
     run_with(&gathering, &holiday, CHOICES).unwrap();
 
-    assert_eq!(gathering.state.into_inner().unwrap().most, expected);
+    let state = gathering.state.into_inner().unwrap();
+    assert_eq!((state.images.most, state.videos.most), (expected, 1));
     assert_eq!(
         tree(&folder.path("Holiday (converted)")).len(),
-        expected * 2
+        expected * 2 + 2
     );
+}
+
+#[test]
+fn a_mixed_folder_converts_from_start_to_finish_or_one_kind_at_a_time() {
+    let folder = Folder::new();
+    folder.png(DETAILED, "Holiday/IMG_1.png");
+    let h264: Vec<_> = H264.split(' ').collect();
+    folder.generate(CLIP, &h264, "Holiday/IMG_1.mov");
+    folder.jpeg("2", "Holiday/June/photo.jpg");
+    folder.generate(CLIP, &h264, "Holiday/June/party.MP4");
+    fs::write(folder.path("Holiday/notes.txt"), "not a picture").unwrap();
+    let holiday = folder.path("Holiday");
+    let results = folder.path("Holiday (converted)");
+    let everything = ["IMG_1.jxl", "IMG_1.mp4", "June/party.mp4", "June/photo.jxl"];
+
+    let both = converto(&holiday);
+
+    assert_eq!(both.status.code(), Some(0), "{both:?}");
+    assert_eq!(text(&both.stderr), "");
+    let summary = text(&both.stdout);
+    assert!(summary.contains("4 converted, 0 left as they were, 0 failed, 0 skipped"));
+    assert_eq!(tree(&results), everything);
+
+    fs::remove_dir_all(&results).unwrap();
+    for only in ["--only images --images jxl", "--only videos --videos h265"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_converto"))
+            .arg(&holiday)
+            .args(only.split(' '))
+            .args(["--originals", "keep", "--mode", "fast"])
+            .output()
+            .unwrap();
+        let summary = text(&output.stdout);
+        assert!(
+            summary.contains("2 converted, 0 left as they were, 0 failed, 0 skipped"),
+            "{summary}"
+        );
+    }
+    assert_eq!(tree(&results), everything);
 }
 
 #[cfg(target_os = "macos")]

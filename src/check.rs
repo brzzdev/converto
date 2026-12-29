@@ -4,7 +4,25 @@ use thiserror::Error;
 
 use crate::scan::Dimensions;
 
-const LARGEST_PERCENTAGE_OF_ORIGINAL: u128 = 90;
+mod video;
+
+pub use video::VideoFacts;
+
+/// How well an original's format compresses, which sets its required saving.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Efficiency {
+    Efficient,
+    Ordinary,
+}
+
+impl Efficiency {
+    const fn largest_percentage_of_original(self) -> u128 {
+        match self {
+            Self::Efficient => 50,
+            Self::Ordinary => 90,
+        }
+    }
+}
 
 /// A result that reaches the required saving, but hasn't passed the other checks.
 #[derive(Debug)]
@@ -15,9 +33,14 @@ pub struct Candidate {
 impl Candidate {
     /// Gives nothing if the result falls short of the required saving.
     #[must_use]
-    pub fn new(result: &Path, result_size: u64, original_size: u64) -> Option<Self> {
+    pub fn new(
+        result: &Path,
+        result_size: u64,
+        original_size: u64,
+        original: Efficiency,
+    ) -> Option<Self> {
         let is_small_enough = u128::from(result_size) * 100
-            <= u128::from(original_size) * LARGEST_PERCENTAGE_OF_ORIGINAL;
+            <= u128::from(original_size) * original.largest_percentage_of_original();
         is_small_enough.then(|| Self {
             result: result.to_owned(),
         })
@@ -80,6 +103,8 @@ impl Checked {
 pub enum FailedCheck {
     #[error("its dates, permissions, or tags couldn't be copied: {0}")]
     AttributesNotCopied(String),
+    #[error("the result's audio tracks aren't the same")]
+    Audio,
     #[error(
         "the result is {} × {} pixels instead of {} × {}",
         result.width, result.height, original.width, original.height
@@ -88,6 +113,8 @@ pub enum FailedCheck {
         original: Dimensions,
         result: Dimensions,
     },
+    #[error("the result doesn't last as long")]
+    Duration,
     #[error("{0}")]
     Encoding(String),
     #[error("the result has pixels missing")]
@@ -96,6 +123,10 @@ pub enum FailedCheck {
     OriginalChanged,
     #[error("it's damaged: the end of the picture is missing")]
     OriginalCutShort,
+    #[error("the result has the wrong tracks")]
+    Tracks,
+    #[error("the result is turned or stretched differently")]
+    Turned,
     #[error("the result couldn't be read back: {0}")]
     Unreadable(String),
 }
@@ -105,11 +136,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_result_may_be_at_most_90_percent_of_its_original() {
-        let result = Path::new("photo.jxl");
+    fn a_result_may_be_at_most_90_percent_of_its_original_or_half_of_an_efficient_one() {
+        let is_enough = |result_size, original| {
+            Candidate::new(Path::new("photo.jxl"), result_size, 1000, original).is_some()
+        };
 
-        assert!(Candidate::new(result, 900, 1000).is_some());
-        assert!(Candidate::new(result, 901, 1000).is_none());
+        assert!(is_enough(900, Efficiency::Ordinary));
+        assert!(!is_enough(901, Efficiency::Ordinary));
+        assert!(is_enough(500, Efficiency::Efficient));
+        assert!(!is_enough(501, Efficiency::Efficient));
     }
 
     #[test]
@@ -127,7 +162,8 @@ mod tests {
             result_dimensions: Ok(Some(size)),
         };
         let check = |facts| {
-            let candidate = Candidate::new(Path::new("photo.jxl"), 1, 10).unwrap();
+            let result = Path::new("photo.jxl");
+            let candidate = Candidate::new(result, 1, 10, Efficiency::Ordinary).unwrap();
             candidate.check(facts).is_ok()
         };
         assert!(check(sound.clone()));
