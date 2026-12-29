@@ -170,7 +170,8 @@ pub fn run(
     };
     let flags = choose.flags();
     exec.set_mode(flags.settle().mode);
-    let (target_folder, results) = find_work_folder_places(target, home)?;
+    let (target_folder, results) =
+        find_work_folder_places(target, home, |folder| trash.around(folder))?;
     let known_folder = KnownFolder::new(&target_folder);
     let _claim = Claim::take(&target_folder)?;
     let has_trash = |folder: &Path| trash.is_available(folder);
@@ -572,11 +573,24 @@ fn plan_with_tools<E: Exec>(
 }
 
 /// Finds the target's folder and the one for its results. A missing file has them too if there's a
-/// work folder where it would be, because a crash may have left it in there.
+/// work folder where it would be, because a crash may have left it in there. Refuses a target in the
+/// Trash, where its results would go too.
 fn find_work_folder_places(
     target: &Path,
     home: Option<&Path>,
+    trash_around: impl Fn(&Path) -> Option<&Path>,
 ) -> Result<(PathBuf, PathBuf), ScanError> {
+    let (folder, results) = find_folders(target, home)?;
+    match trash_around(&folder) {
+        Some(trash) => Err(ScanError::InTrash {
+            target: target.to_owned(),
+            trash: trash.to_owned(),
+        }),
+        None => Ok((folder, results)),
+    }
+}
+
+fn find_folders(target: &Path, home: Option<&Path>) -> Result<(PathBuf, PathBuf), ScanError> {
     let missing = match Target::find(target, home) {
         Err(ScanError::Missing(missing)) => missing,
         found => {

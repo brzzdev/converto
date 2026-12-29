@@ -14,7 +14,7 @@ use objc2_foundation::{
 use rustix::fs::statfs;
 use rustix::process::getuid;
 
-use super::{FindTrash, Opened, Trash};
+use super::{FindTrash, Opened, TRASHES, Trash, find_around};
 use crate::exec::{Exec, Installed};
 use crate::replace::check_writable;
 
@@ -22,8 +22,6 @@ use crate::replace::check_writable;
 const TRIES: usize = 5;
 /// How long to wait for another run that's using the Trash.
 const PATIENCE: Duration = Duration::from_secs(10);
-/// What macOS names the folder at the top of a disk that has a Trash for each user.
-const TRASHES: &str = ".Trashes";
 
 pub struct SystemTrash {
     commands: Arc<Installed>,
@@ -43,8 +41,13 @@ impl SystemTrash {
 }
 
 impl FindTrash for SystemTrash {
+    fn around<'a>(&self, folder: &'a Path) -> Option<&'a Path> {
+        find_around(folder, find_trash(folder, IfMissing::Leave).as_deref())
+    }
+
     fn could_be_available(&self, folder: &Path) -> bool {
-        has_trash(folder, IfMissing::Leave) || trash_could_be_created(folder).unwrap_or(false)
+        find_trash(folder, IfMissing::Leave).is_some()
+            || trash_could_be_created(folder).unwrap_or(false)
     }
 }
 
@@ -54,18 +57,18 @@ enum IfMissing {
     Leave,
 }
 
-fn has_trash(folder: &Path, if_missing: IfMissing) -> bool {
+/// Finds the Trash for whatever is in a folder.
+fn find_trash(folder: &Path, if_missing: IfMissing) -> Option<PathBuf> {
     autoreleasepool(|_| {
-        NSURL::from_directory_path(folder).is_some_and(|folder| {
-            NSFileManager::defaultManager()
-                .URLForDirectory_inDomain_appropriateForURL_create_error(
-                    NSSearchPathDirectory::TrashDirectory,
-                    NSSearchPathDomainMask::UserDomainMask,
-                    Some(&folder),
-                    if_missing == IfMissing::Create,
-                )
-                .is_ok()
-        })
+        NSFileManager::defaultManager()
+            .URLForDirectory_inDomain_appropriateForURL_create_error(
+                NSSearchPathDirectory::TrashDirectory,
+                NSSearchPathDomainMask::UserDomainMask,
+                Some(&*NSURL::from_directory_path(folder)?),
+                if_missing == IfMissing::Create,
+            )
+            .ok()?
+            .to_file_path()
     })
 }
 
@@ -89,9 +92,13 @@ fn trash_could_be_created(folder: &Path) -> io::Result<bool> {
 }
 
 impl Trash for SystemTrash {
+    fn around<'a>(&self, folder: &'a Path) -> Option<&'a Path> {
+        FindTrash::around(self, folder)
+    }
+
     fn is_available(&self, folder: &Path) -> bool {
         // Until a disk's Trash is created, macOS says that the disk has none.
-        has_trash(folder, IfMissing::Create)
+        find_trash(folder, IfMissing::Create).is_some()
     }
 
     fn put(&self, original: &Opened) -> io::Result<PathBuf> {

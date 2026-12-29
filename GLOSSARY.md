@@ -5,7 +5,7 @@ A command-line tool that shrinks the images and videos in a folder by re-encodin
 ## Language
 
 **Target**:
-The one folder or file that a **Run** is pointed at. A folder includes its subfolders.
+The one folder or file that a **Run** is pointed at. A folder includes its subfolders. A **Run** refuses one in the Trash.
 _Avoid_: Path, directory
 
 **Closed folder**:

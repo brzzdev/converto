@@ -83,7 +83,8 @@ pub fn preview<'a, E: Exec>(
 ) -> Result<Option<Preview<'a, E>>, RunError> {
     let flags = choose.flags();
     exec.set_mode(flags.settle().mode);
-    let (target_folder, results) = find_work_folder_places(target, home)?;
+    let (target_folder, results) =
+        find_work_folder_places(target, home, |folder| trash.around(folder))?;
     let known_folder = KnownFolder::new(&target_folder);
     Claim::check(&target_folder)?;
     let has_trash = |folder: &Path| trash.could_be_available(folder);

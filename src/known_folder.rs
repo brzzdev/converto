@@ -26,6 +26,11 @@ impl Identity {
     }
 }
 
+#[must_use]
+pub fn is_same(known: Option<Identity>, folder: &Path) -> bool {
+    known.is_some_and(|known| Identity::of(folder).is_ok_and(|found| found == known))
+}
+
 impl From<&Metadata> for Identity {
     fn from(metadata: &Metadata) -> Self {
         Self {

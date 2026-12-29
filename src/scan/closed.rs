@@ -2,7 +2,7 @@ use std::ffi::OsStr;
 use std::path::Path;
 
 use super::{ScanError, system, unreadable};
-use crate::known_folder::Identity;
+use crate::known_folder::{Identity, is_same};
 
 /// Listed because macOS recognises only some of these folders, and Linux none.
 const EXTENSIONS: [&str; 28] = [
@@ -99,10 +99,6 @@ impl ClosedFolders {
             .parent()
             .is_some_and(|parent| is_same(self.cloud_storage, parent))
     }
-}
-
-fn is_same(known: Option<Identity>, folder: &Path) -> bool {
-    known.is_some_and(|known| Identity::of(folder).is_ok_and(|found| found == known))
 }
 
 fn has_closed_name(folder: &Path) -> bool {

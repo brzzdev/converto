@@ -2,9 +2,7 @@ use std::env;
 use std::fs::{self, Permissions};
 use std::io::{self, ErrorKind};
 use std::ops::ControlFlow;
-#[cfg(target_os = "linux")]
-use std::os::unix::fs::symlink;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
 use std::process::Stdio;
@@ -175,6 +173,49 @@ fn summary(events: Vec<Event>) -> String {
     })
     .unwrap();
     text(&summary).to_owned()
+}
+
+#[test]
+fn a_target_in_any_trash_is_refused_before_anything_changes() {
+    let folder = Folder::new();
+    let data_home = folder.path("data");
+    let in_trash = [
+        "Home/.Trash/Holiday",
+        "Stick/.Trash/1000/files/Holiday",
+        "Stick/.Trash-1000/files/Holiday",
+        "Stick/.Trashes/501/Holiday",
+        // Only Linux has one here.
+        #[cfg(target_os = "linux")]
+        "data/Trash/files/Holiday",
+    ];
+    let photos = in_trash.map(|holiday| folder.png(DETAILED, &format!("{holiday}/beach.png")));
+    let link = folder.path("link");
+    symlink(folder.path(in_trash[0]), &link).unwrap();
+    let mut refused = vec![link.join("beach.png"), link, folder.path("Home/.Trash")];
+    refused.extend(photos);
+    refused.extend(in_trash.map(|holiday| folder.path(holiday)));
+    folder.png(DETAILED, "Trash/Holiday/beach.png");
+    let before = contents(folder.0.path());
+    let run = |target: &Path, choices: &str| {
+        let mut command = converto(target, choices);
+        command.env("XDG_DATA_HOME", &data_home);
+        output(command)
+    };
+
+    for target in refused {
+        for choices in [&format!("{KEEP} --dry-run"), KEEP] {
+            let ended = run(&target, choices);
+
+            assert_eq!(ended.status.code(), Some(2), "{ended:?}");
+            assert!(text(&ended.stderr).contains("emptying the Trash"));
+        }
+    }
+    assert_eq!(contents(folder.0.path()), before);
+
+    let ended = run(&folder.path("Trash/Holiday"), KEEP);
+
+    assert_eq!(ended.status.code(), Some(0), "{ended:?}");
+    assert!(folder.path("Trash/Holiday (converted)/beach.jxl").exists());
 }
 
 #[test]
