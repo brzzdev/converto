@@ -5,6 +5,7 @@ use std::sync::mpsc::Receiver;
 
 use crate::convert::{Failure, OriginalPlace, Outcome, SideEffects};
 use crate::exec::Interruption;
+use crate::offer::{Found, LowSpace};
 use crate::plan::SkipReason;
 use crate::replace::{Displaced, Repair, ReplaceError};
 use crate::run::{Event, FoundFolder};
@@ -55,12 +56,8 @@ pub fn summarise(
                 }
                 notice(&describe_repair(&repair));
             }
-            Event::SpaceIsLow { free, originals } => notice(&format!(
-                "Space is low: the originals take up {}, but only {} is free. Any that don't fit \
-                 will be skipped.",
-                bytes(originals),
-                bytes(free),
-            )),
+            Event::Found(found) => notice(&format!("{}.", describe_found(&found))),
+            Event::SpaceIsLow(low) => notice(&describe_low_space(&low)),
         }
     }
 
@@ -435,7 +432,7 @@ const fn looking_in_trash(may_be_in_trash: bool) -> &'static str {
     }
 }
 
-fn describe_repair(repair: &Repair) -> String {
+pub fn describe_repair(repair: &Repair) -> String {
     match repair {
         Repair::Cleared { work_folder } => format!(
             "Cleared unfinished results that an earlier run left in {}.",
@@ -514,8 +511,47 @@ fn file_name(path: &Path) -> String {
         .into_owned()
 }
 
+/// Says what was found, by the kinds that there are any of.
+#[must_use]
+pub fn describe_found(found: &Found) -> String {
+    let kinds = [(found.images, "image"), (found.videos, "video")];
+    let described: Vec<_> = kinds
+        .into_iter()
+        .filter(|(batch, _)| batch.files > 0)
+        .map(|(batch, name)| format!("{} ({})", files(batch.files, name), bytes(batch.bytes)))
+        .collect();
+    format!("Found {}", described.join(" and "))
+}
+
+#[must_use]
+pub fn describe_low_space(low: &LowSpace) -> String {
+    format!(
+        "Space is low: the originals take up {}, but only {} is free. Any that don't fit will be \
+         skipped.",
+        bytes(low.originals),
+        bytes(low.free),
+    )
+}
+
+/// Counts some files, such as `12,480 images`.
+#[must_use]
+pub fn files(count: usize, name: &str) -> String {
+    let digits = count.to_string();
+    let first = digits.len() % 3;
+    let mut grouped = digits[..first].to_owned();
+    for start in (first..digits.len()).step_by(3) {
+        if start > 0 {
+            grouped += ",";
+        }
+        grouped += &digits[start..start + 3];
+    }
+    let plural = if count == 1 { "" } else { "s" };
+    format!("{grouped} {name}{plural}")
+}
+
 /// Writes a size in decimal units, as Finder does.
-fn bytes(size: u64) -> String {
+#[must_use]
+pub fn bytes(size: u64) -> String {
     const UNITS: [(u64, &str); 4] = [
         (1_000_000_000_000, "TB"),
         (1_000_000_000, "GB"),

@@ -356,7 +356,9 @@ fn a_video_keeps_its_audio_and_details_in_either_format() {
         let output = converto(&original, format);
 
         assert_eq!(output.status.code(), Some(0), "{output:?}");
-        assert_eq!(text(&output.stderr), "");
+        let notices = text(&output.stderr);
+        assert!(notices.starts_with("Found 1 video ("), "{notices}");
+        assert_eq!(notices.lines().count(), 1, "{notices}");
         let result = folder.path("clip (converted).mp4");
         assert!(
             probe("stream=codec_name,codec_tag_string,pix_fmt", &result).starts_with(stored_as)
@@ -954,9 +956,12 @@ fn a_video_that_would_not_shrink_enough_is_given_up_on_early() {
         )
         .unwrap();
 
-        let Event::Ended { outcome, .. } = received.recv().unwrap() else {
-            panic!("the target is a file");
-        };
+        drop(events);
+        let ended = received.into_iter().find_map(|event| match event {
+            Event::Ended { outcome, .. } => Some(outcome),
+            _ => None,
+        });
+        let outcome = ended.unwrap();
         let is_as_expected = match outcome {
             Outcome::Converted { .. } => converts,
             Outcome::Dropped { .. } => !converts,

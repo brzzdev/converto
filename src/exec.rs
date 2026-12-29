@@ -26,13 +26,20 @@ pub trait Exec: Sync {
         on_output: &mut dyn FnMut(&[u8]) -> ControlFlow<()>,
     ) -> io::Result<Ending>;
 
-    /// Called before a run first changes a file. From then on, an interruption waits for the run
-    /// to tidy up, rather than end the process at once.
+    /// Chooses how the commands that start from then on share the computer with other work.
+    fn set_mode(&self, _: Mode) {}
+
+    /// Called before a run first changes a file, once it won't wait for the user any more. From then
+    /// on, an interruption waits for the run to tidy up, rather than end the process at once.
     fn begin_changes(&self) {}
 
     /// Called if a run will read for a while before it changes files again. Until then, an
-    /// interruption ends the process at once.
+    /// interruption ends the process at once, unless it's left to the run anyway.
     fn end_changes(&self) {}
+
+    /// Called before a run waits for the user. From then on, an interruption waits for the run,
+    /// rather than end the process at once.
+    fn leave_interruptions_to_run(&self) {}
 
     /// Kills every running command, and starts no more.
     fn interrupt(&self, _: Interruption) {}
@@ -69,7 +76,6 @@ pub enum Interruption {
 /// Runs the tools installed on this computer.
 #[derive(Default)]
 pub struct Installed {
-    mode: Mode,
     /// Locked while a command starts, so that an interruption or a pause can't miss one.
     state: Mutex<State>,
 }
@@ -78,8 +84,11 @@ pub struct Installed {
 struct State {
     /// Started with the first command.
     group: Option<Group>,
+    has_changed_files: bool,
     interruption: Option<Interruption>,
     is_changing_files: bool,
+    leaves_interruptions_to_run: bool,
+    mode: Mode,
 }
 
 impl State {
@@ -98,14 +107,6 @@ impl State {
 }
 
 impl Installed {
-    #[must_use]
-    pub fn new(mode: Mode) -> Self {
-        Self {
-            mode,
-            ..Self::default()
-        }
-    }
-
     /// Pauses every running command until `pause` returns.
     fn pause_around(&self, pause: impl FnOnce()) {
         let state = self.state();
@@ -118,8 +119,17 @@ impl Installed {
         }
     }
 
+    fn has_changed_files(&self) -> bool {
+        self.state().has_changed_files
+    }
+
     fn is_changing_files(&self) -> bool {
         self.state().is_changing_files
+    }
+
+    fn leaves_interruptions_to_run(&self) -> bool {
+        let state = self.state();
+        state.is_changing_files || state.leaves_interruptions_to_run
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -133,7 +143,8 @@ impl Exec for Installed {
         mut command: Command,
         on_output: &mut dyn FnMut(&[u8]) -> ControlFlow<()>,
     ) -> io::Result<Ending> {
-        if self.mode == Mode::Gentle {
+        let mode = self.state().mode;
+        if mode == Mode::Gentle {
             gentle::give_way(&mut command);
         }
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -179,11 +190,16 @@ impl Exec for Installed {
         })
     }
 
+    fn set_mode(&self, mode: Mode) {
+        self.state().mode = mode;
+    }
+
     fn begin_changes(&self) {
         let mut state = self.state();
         if state.is_changing_files {
             return;
         }
+        state.has_changed_files = true;
         state.is_changing_files = true;
         #[cfg(target_os = "macos")]
         if state.interruption.is_none()
@@ -195,6 +211,10 @@ impl Exec for Installed {
 
     fn end_changes(&self) {
         self.state().is_changing_files = false;
+    }
+
+    fn leave_interruptions_to_run(&self) {
+        self.state().leaves_interruptions_to_run = true;
     }
 
     fn interrupt(&self, interruption: Interruption) {

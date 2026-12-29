@@ -1,0 +1,136 @@
+use std::os::unix::process::ExitStatusExt;
+use std::path::Path;
+use std::process::Command;
+use std::{env, fs, mem, thread};
+
+use converto::terminal::{Key, Keyboard, Press, release_on_panic};
+
+use crate::files::{DETAILED, Folder};
+use crate::screen::{CTRL_C, DOWN, ENTER, LEFT, Screen};
+use crate::videos::{CLIP, H264};
+
+const WIDE: u16 = 200;
+
+fn converto(target: &Path, flags: &str) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_converto"));
+    command.arg(target).args(flags.split_whitespace());
+    command
+}
+
+fn last_line_starting<'a>(text: &'a str, start: &str) -> &'a str {
+    let mut lines = text.lines().rev();
+    lines
+        .find(|line| line.starts_with(start))
+        .unwrap_or_else(|| panic!("no line starts with {start:?}:\n{text}"))
+}
+
+#[test]
+fn the_answers_start_a_run_that_can_be_pasted_to_repeat_it_without_questions() {
+    let folder = Folder::new();
+    folder.png(DETAILED, "Tom's holiday/beach.png");
+    let mut screen = Screen::start(converto(&folder.path("Tom's holiday"), ""), WIDE);
+
+    screen.wait_for("● JPEG XL");
+    screen.press(ENTER);
+    screen.wait_for("● Move to the Trash");
+    screen.press(LEFT);
+    screen.wait_for("● JPEG XL");
+    screen.press(DOWN);
+    screen.wait_for("● WebP");
+    screen.press(ENTER);
+    // Files must never reach the real Trash, so nothing else may be highlighted on Enter.
+    screen.wait_for("● Move to the Trash");
+    screen.press(DOWN);
+    screen.wait_for("● Keep the originals");
+    screen.press(ENTER);
+
+    assert!(screen.end().success(), "{}", screen.text());
+    let text = screen.text();
+    assert!(text.contains("◇  Found 1 image ("), "{text}");
+    assert!(text.contains("◇  Image             WebP\n"), "{text}");
+    assert!(text.contains("◇  Originals         Keep\n"), "{text}");
+    assert!(text.contains("1 converted"), "{text}");
+    assert!(folder.path("Tom's holiday/beach.png").exists());
+    assert!(folder.path("Tom's holiday (converted)/beach.webp").exists());
+
+    let mut pasted = Command::new("sh");
+    pasted.args(["-c", last_line_starting(&text, "converto ")]);
+    let program = Path::new(env!("CARGO_BIN_EXE_converto")).parent().unwrap();
+    let path = env::var("PATH").unwrap();
+    pasted.env("PATH", format!("{}:{path}", program.display()));
+    fs::remove_dir_all(folder.path("Tom's holiday (converted)")).unwrap();
+    let mut screen = Screen::start(pasted, WIDE);
+
+    assert!(screen.end().success(), "{}", screen.text());
+    let text = screen.text();
+    assert!(text.contains("◇  Originals         Keep\n"), "{text}");
+    assert!(!text.contains("--originals"), "{text}");
+    assert!(folder.path("Tom's holiday (converted)/beach.webp").exists());
+}
+
+#[test]
+fn an_interruption_during_the_questions_changes_nothing_and_puts_the_terminal_back() {
+    let folder = Folder::new();
+    folder.png(DETAILED, "Holiday/beach.png");
+    let mut screen = Screen::start(
+        converto(&folder.path("Holiday"), "--images jxl --mode fast"),
+        WIDE,
+    );
+    screen.wait_for("● Move to the Trash");
+    assert!(!screen.has_its_own_modes());
+
+    screen.press(CTRL_C);
+
+    assert_eq!(screen.end().signal(), Some(libc::SIGINT));
+    assert!(screen.has_its_own_modes());
+    let text = screen.text();
+    assert!(text.ends_with("└  Nothing was changed"), "{text}");
+    assert!(!text.contains("choose"), "{text}");
+    assert_eq!(fs::read_dir(folder.0.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn a_long_paste_answers_only_the_question_on_the_screen() {
+    let folder = Folder::new();
+    folder.png(DETAILED, "Holiday/beach.png");
+    let h264: Vec<_> = H264.split(' ').collect();
+    folder.generate(CLIP, &h264, "Holiday/party.mp4");
+    let flags = "--originals keep --mode fast";
+    let mut screen = Screen::start(converto(&folder.path("Holiday"), flags), WIDE);
+    screen.wait_for("● Images and videos");
+
+    screen.press(&format!("{ENTER}{}{ENTER}", "x".repeat(100)));
+
+    screen.wait_for("● JPEG XL");
+    screen.press(DOWN);
+    screen.wait_for("● WebP");
+}
+
+#[test]
+fn a_panic_puts_the_terminal_back_even_if_nothing_is_dropped() {
+    const PANICS: &str = "CONVERTO_TEST_PANICS";
+    const THIS_TEST: &str =
+        "conversation::a_panic_puts_the_terminal_back_even_if_nothing_is_dropped";
+    if env::var_os(PANICS).is_some() {
+        release_on_panic();
+        let mut keyboard = Keyboard::hold().unwrap();
+        keyboard.read().unwrap();
+        println!("held");
+        while keyboard.read().unwrap() != Press::Key(Key::Enter) {}
+        mem::forget(keyboard);
+        let _ = thread::spawn(|| panic!("on another thread")).join();
+        std::process::abort();
+    }
+    let mut command = Command::new(env::current_exe().unwrap());
+    command.args(["--exact", THIS_TEST, "--nocapture"]);
+    command.env(PANICS, "yes");
+    let mut screen = Screen::start(command, WIDE);
+    screen.wait_for("held");
+    assert!(!screen.has_its_own_modes());
+
+    screen.press(ENTER);
+
+    assert!(!screen.end().success());
+    assert!(screen.has_its_own_modes());
+    assert!(screen.text().contains("on another thread"));
+}

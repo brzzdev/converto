@@ -1,0 +1,144 @@
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+
+use super::planner::Planner;
+use crate::cli::{Flags, ImageFormat, Only, Originals, VideoFormat};
+use crate::exec::Exec;
+use crate::offer::{Batch, Found};
+use crate::plan::{Conversion, Destination};
+use crate::scan::{Kind, ScannedFile};
+use crate::tools::ToolError;
+
+/// Where a run can put its results.
+pub struct Places {
+    /// The target, or the folder it's in if it's a single file.
+    pub folder: PathBuf,
+    pub is_for_one_file: bool,
+    /// Where the results go if originals are kept.
+    pub results: PathBuf,
+}
+
+impl Places {
+    pub fn destination(&self, originals: Originals) -> Destination {
+        match originals {
+            Originals::Delete | Originals::Trash => Destination::InPlace {
+                folder: self.folder.clone(),
+                is_for_one_file: self.is_for_one_file,
+            },
+            Originals::Keep if self.is_for_one_file => Destination::Beside(self.folder.clone()),
+            Originals::Keep => Destination::Separate {
+                originals: self.folder.clone(),
+                results: self.results.clone(),
+            },
+        }
+    }
+}
+
+/// The originals that something would convert, with how large each is.
+type Convertible = BTreeMap<PathBuf, u64>;
+
+/// What each choice of format would convert, whatever is chosen after it.
+pub struct Prospects<'a, E> {
+    destinations: Vec<Destination>,
+    flags: Flags,
+    images: Vec<(ImageFormat, Vec<Conversion>)>,
+    planner: &'a Planner<'a, E>,
+    videos: RefCell<HashMap<VideoFormat, Convertible>>,
+}
+
+impl<'a, E: Exec> Prospects<'a, E> {
+    /// Plans the images with every format that can still be chosen.
+    pub fn find(planner: &'a Planner<'a, E>, flags: Flags, destinations: Vec<Destination>) -> Self {
+        let find = |format| {
+            let choices = Flags {
+                images: Some(format),
+                only: Some(Only::Images),
+                ..flags
+            };
+            let plans = destinations
+                .iter()
+                .map(|destination| planner.plan(choices.settle(), destination));
+            plans.flat_map(|plan| plan.conversions).collect()
+        };
+        let formats = ImageFormat::OFFERED.into_iter();
+        let images = formats
+            .filter(|_| flags.include(Kind::Image))
+            .filter(|&format| flags.images.is_none_or(|chosen| chosen == format))
+            .map(|format| (format, find(format)))
+            .collect();
+        Self {
+            destinations,
+            flags,
+            images,
+            planner,
+            videos: RefCell::default(),
+        }
+    }
+
+    /// Counts every video, because telling which of them would be converted takes tools.
+    pub fn found(&self) -> Found {
+        let images = self.images.iter().flat_map(|(_, conversions)| conversions);
+        let images = images.map(|conversion| &conversion.original);
+        let choices = self.flags.settle();
+        let videos = self
+            .destinations
+            .iter()
+            .flat_map(|destination| self.planner.videos(choices, destination));
+        Found {
+            images: count(&sizes(images)),
+            videos: count(&sizes(videos)),
+        }
+    }
+
+    pub fn check_image_tools(&self, format: ImageFormat) -> Result<(), ToolError> {
+        let mut images = self.images.iter();
+        match images.find(|(planned, _)| *planned == format) {
+            Some((_, conversions)) => self.planner.check_image_tools(conversions),
+            None => Ok(()),
+        }
+    }
+
+    /// Finds the videos that any of these formats would convert. Its tools have to be checked first.
+    pub fn read_videos(&self, formats: &[VideoFormat]) -> Batch {
+        let mut found = Convertible::new();
+        for &format in formats {
+            let mut videos = self.videos.borrow_mut();
+            found.extend(
+                videos
+                    .entry(format)
+                    .or_insert_with(|| self.convertible_videos(format))
+                    .clone(),
+            );
+        }
+        count(&found)
+    }
+
+    fn convertible_videos(&self, format: VideoFormat) -> Convertible {
+        let choices = Flags {
+            only: Some(Only::Videos),
+            videos: Some(format),
+            ..self.flags
+        };
+        let plans = self
+            .destinations
+            .iter()
+            .map(|destination| self.planner.plan(choices.settle(), destination));
+        let conversions: Vec<_> = plans.flat_map(|plan| plan.video_conversions).collect();
+        sizes(conversions.iter().map(|conversion| &conversion.original))
+    }
+}
+
+fn sizes<'a>(files: impl IntoIterator<Item = &'a ScannedFile>) -> Convertible {
+    files
+        .into_iter()
+        .map(|file| (file.path.clone(), file.stamp.size))
+        .collect()
+}
+
+fn count(files: &Convertible) -> Batch {
+    Batch {
+        bytes: files.values().sum(),
+        files: files.len(),
+    }
+}

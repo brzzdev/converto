@@ -951,6 +951,27 @@ pub fn check_replaceable(folder: &Path) -> Result<(), WorkFolderError> {
     })
 }
 
+/// Refuses a place for results that couldn't be created or written to. Creates nothing.
+pub fn check_results_can_go_in(results: &Path) -> Result<(), WorkFolderError> {
+    if results.is_dir() {
+        return check_writable(results).map_err(|source| WorkFolderError::Unusable {
+            path: results.join(WORK_FOLDER_NAME),
+            source,
+        });
+    }
+    let parent = results.parent().unwrap_or(results);
+    let is_taken = fs::symlink_metadata(results).is_ok();
+    let checked = if is_taken {
+        Err(ErrorKind::AlreadyExists.into())
+    } else {
+        check_writable(parent)
+    };
+    checked.map_err(|source| WorkFolderError::ParentNotCreated {
+        path: results.to_owned(),
+        source,
+    })
+}
+
 fn check_writable(folder: &Path) -> io::Result<()> {
     Ok(access(folder, Access::WRITE_OK | Access::EXEC_OK)?)
 }

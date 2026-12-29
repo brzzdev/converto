@@ -21,6 +21,8 @@ use live_photos::{IDENTIFIER, live_photo_video};
 use missing::Without;
 use videos::{CLIP, H264};
 
+#[path = "folder/conversation.rs"]
+mod conversation;
 #[cfg(target_os = "macos")]
 #[path = "support/disk.rs"]
 mod disk;
@@ -32,6 +34,8 @@ mod interruption;
 mod live_photos;
 #[path = "support/missing.rs"]
 mod missing;
+#[path = "support/screen.rs"]
+mod screen;
 #[path = "folder/space.rs"]
 mod space;
 #[path = "support/videos.rs"]
@@ -133,7 +137,9 @@ fn a_folder_that_cannot_be_written_to_converts_into_one_beside_it_with_the_same_
 
     set_mode(&holiday, 0o755);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
-    assert_eq!(text(&output.stderr), "");
+    let notices = text(&output.stderr);
+    assert!(notices.starts_with("Found 2 images ("), "{notices}");
+    assert_eq!(notices.lines().count(), 1, "{notices}");
     let summary = text(&output.stdout);
     assert!(summary.contains("“Holiday (converted)”"), "{summary}");
     assert!(summary.contains("2 converted, 0 left as they were, 0 failed, 0 skipped"));
@@ -750,7 +756,10 @@ fn a_mixed_folder_converts_from_start_to_finish_or_one_kind_at_a_time() {
     let both = converto(&holiday);
 
     assert_eq!(both.status.code(), Some(0), "{both:?}");
-    assert_eq!(text(&both.stderr), "");
+    let notices = text(&both.stderr);
+    assert!(notices.starts_with("Found 2 images ("), "{notices}");
+    assert!(notices.contains(" and 2 videos ("), "{notices}");
+    assert_eq!(notices.lines().count(), 1, "{notices}");
     let summary = text(&both.stdout);
     assert!(summary.contains("4 converted, 0 left as they were, 0 failed, 0 skipped"));
     assert_eq!(tree(&results), everything);

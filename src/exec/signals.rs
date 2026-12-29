@@ -1,10 +1,15 @@
 use std::mem::MaybeUninit;
 use std::process;
 use std::ptr;
+use std::thread;
 
-use libc::{SIG_BLOCK, SIG_IGN, SIG_UNBLOCK, SIGHUP, SIGINT, SIGTERM, SIGTSTP, c_int, sigset_t};
+use libc::{
+    SIG_BLOCK, SIG_IGN, SIG_UNBLOCK, SIGHUP, SIGINT, SIGTERM, SIGTSTP, SIGTTIN, SIGTTOU, c_int,
+    sigset_t,
+};
 
 use super::{Exec, Installed, Interruption};
+use crate::terminal;
 
 /// What shells add to a signal's number to report that it ended a command.
 const ENDED_BY_SIGNAL: c_int = 128;
@@ -20,11 +25,13 @@ impl Signals {
         let signals = [SIGHUP, SIGINT, SIGTERM, SIGTSTP];
         let signals = set(signals.into_iter().filter(|&signal| !is_ignored(signal)));
         change_held_back(SIG_BLOCK, &signals);
+        // Using the terminal after `bg` would otherwise stop converto, even as it ends.
+        change_held_back(SIG_BLOCK, &set([SIGTTIN, SIGTTOU]));
         Self(signals)
     }
 
-    /// Interrupts or pauses a run as each signal arrives. Ends the process if the run hasn't begun
-    /// to change files, and otherwise leaves that to the run.
+    /// Interrupts or pauses a run as each signal arrives. Ends the process too, unless that's left to
+    /// the run.
     pub fn pass_to(&self, commands: &Installed) {
         while let Some(signal) = self.wait() {
             let interruption = match signal {
@@ -32,14 +39,30 @@ impl Signals {
                 SIGINT => Interruption::CtrlC,
                 SIGTERM => Interruption::AskedToQuit,
                 SIGTSTP => {
-                    commands.pause_around(|| let_through(SIGTSTP));
+                    commands.pause_around(|| {
+                        terminal::release_around(|| let_through(SIGTSTP));
+                    });
                     continue;
                 }
                 // macOS may not say which it was if another comes just after, but then gives that.
                 _ => continue,
             };
             commands.interrupt(interruption);
-            if !commands.is_changing_files() {
+            if commands.leaves_interruptions_to_run() {
+                // The run ends by itself, unless it's stuck writing to the terminal.
+                thread::sleep(terminal::LONGEST_WAIT);
+                if !commands.is_changing_files() {
+                    interruption.end_process();
+                }
+            } else {
+                if signal == SIGINT {
+                    let what = if commands.has_changed_files() {
+                        "Nothing else"
+                    } else {
+                        "Nothing"
+                    };
+                    terminal::say(&format!("\n{what} was changed"));
+                }
                 interruption.end_process();
             }
         }
@@ -69,6 +92,7 @@ impl Interruption {
             Self::TargetLost => return,
             Self::TerminalClosed => SIGHUP,
         };
+        terminal::release();
         let_through(signal);
         process::exit(ENDED_BY_SIGNAL + signal);
     }

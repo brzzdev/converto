@@ -333,7 +333,8 @@ impl Crashed {
 
     fn assert_only_survivor(&self, survivor: usize, case: &str) {
         let place = &self.places[survivor];
-        assert_eq!(fs::read(place).unwrap(), self.contents[survivor], "{case}");
+        let now = fs::read(place).unwrap_or_else(|error| panic!("{error}: {case}"));
+        assert_eq!(now, self.contents[survivor], "{case}");
         let mut left = ["notes.txt", place.file_name().unwrap().to_str().unwrap()];
         left.sort_unstable();
         let holiday = self.folder.path("Holiday");
@@ -587,7 +588,7 @@ fn an_interrupted_run_keeps_what_it_has_yet_to_repair() {
         let target = crashed.folder.path("Holiday/notes.txt");
         let events = run_choosing(KEEP, &commands, &Absent, &target);
 
-        assert!(matches!(events.as_deref(), Ok([])), "{events:?}");
+        assert!(matches!(events, Err(RunError::Stopped)), "{events:?}");
         assert_eq!(
             crashed.waiting.each_ref().map(|path| path.exists()),
             waiting
@@ -778,10 +779,13 @@ fn an_original_that_cannot_be_trashed_stays_put_and_fails() {
     assert!(
         matches!(
             events[..],
-            [Event::Ended {
-                outcome: Outcome::Failed(Failure::NotReplaced(ReplaceError::NotTrashed(_))),
-                ..
-            }]
+            [
+                Event::Found(_),
+                Event::Ended {
+                    outcome: Outcome::Failed(Failure::NotReplaced(ReplaceError::NotTrashed(_))),
+                    ..
+                }
+            ]
         ),
         "{events:?}"
     );
@@ -911,10 +915,13 @@ fn an_original_is_put_back_if_its_result_will_not_go_in() {
     assert!(
         matches!(
             events[..],
-            [Event::Ended {
-                outcome: Outcome::Failed(Failure::NotReplaced(ReplaceError::ResultNotMoved(_))),
-                ..
-            }]
+            [
+                Event::Found(_),
+                Event::Ended {
+                    outcome: Outcome::Failed(Failure::NotReplaced(ReplaceError::ResultNotMoved(_))),
+                    ..
+                }
+            ]
         ),
         "{events:?}"
     );

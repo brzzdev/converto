@@ -30,7 +30,7 @@ const HARMLESS_ERRORS: [&str; 2] = [
     "Referenced QT chapter track not found",
 ];
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Tool {
     Cjxl,
     Cwebp,
