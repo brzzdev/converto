@@ -2,7 +2,8 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::ops;
 
 use super::{
-    Compression, Dimensions, Extra, Features, Image, Motion, Orientation, Range, read_array,
+    Compression, Coordinates, Dimensions, Extra, Features, Image, MetadataKind, Motion,
+    NAMED_PRIMARIES, NAMED_WHITES, Orientation, Range, read_array,
 };
 
 const CODESTREAM_SIGNATURE: [u8; 2] = [0xFF, 0x0A];
@@ -39,15 +40,41 @@ pub fn is_signature(start: &[u8]) -> bool {
 
 pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>> {
     let boxes = read_boxes(reader)?;
-    Ok(boxes
-        .codestream
-        .strip_prefix(&CODESTREAM_SIGNATURE)
-        .and_then(|header| Bits::new(header).image(&boxes)))
+    Ok(boxes.image().map(|(image, _)| image))
+}
+
+/// Gives nothing for grey, or for another curve.
+pub fn read_coordinates_on_srgb_curve(
+    reader: &mut (impl Read + Seek),
+) -> io::Result<Option<Coordinates>> {
+    let boxes = read_boxes(reader)?;
+    Ok(boxes.image().and_then(|(_, coordinates)| coordinates))
 }
 
 /// Adds up the boxes that hold metadata every result keeps.
 pub fn metadata_size(reader: &mut (impl Read + Seek)) -> io::Result<u64> {
-    Ok(read_boxes(reader)?.metadata_size)
+    let metadata = read_boxes(reader)?.metadata;
+    Ok(metadata
+        .iter()
+        .map(|(_, place)| place.end - place.start)
+        .sum())
+}
+
+/// Reads the metadata of a file that was encoded without compressing it.
+pub fn read_metadata(reader: &mut (impl Read + Seek)) -> io::Result<Vec<(MetadataKind, Vec<u8>)>> {
+    let mut metadata = Vec::new();
+    for (kind, place) in read_boxes(reader)?.metadata {
+        reader.seek(SeekFrom::Start(place.start))?;
+        if kind == MetadataKind::Exif {
+            let offset = read_array(reader)?.map_or(0, u32::from_be_bytes);
+            reader.seek_relative(offset.into())?;
+        }
+        let left = place.end.saturating_sub(reader.stream_position()?);
+        let mut contents = Vec::new();
+        reader.by_ref().take(left).read_to_end(&mut contents)?;
+        metadata.push((kind, contents));
+    }
+    Ok(metadata)
 }
 
 /// Reads the first two packets of XMP. There should be only one. Each comes without its contents if
@@ -99,9 +126,17 @@ struct Boxes {
     codestream: Vec<u8>,
     has_gain_map: bool,
     has_restorable_jpeg: bool,
-    metadata_size: u64,
+    /// Where the contents of each box of metadata are.
+    metadata: Vec<(MetadataKind, ops::Range<u64>)>,
     /// Where the first two packets of XMP are, or nothing for one that's compressed.
     xmp: Vec<Option<ops::Range<u64>>>,
+}
+
+impl Boxes {
+    fn image(&self) -> Option<(Image, Option<Coordinates>)> {
+        let header = self.codestream.strip_prefix(&CODESTREAM_SIGNATURE)?;
+        Bits::new(header).image(self)
+    }
 }
 
 fn read_boxes(reader: &mut (impl Read + Seek)) -> io::Result<Boxes> {
@@ -150,9 +185,10 @@ fn read_boxes(reader: &mut (impl Read + Seek)) -> io::Result<Boxes> {
             boxes.xmp.push((!is_compressed).then_some(contents..end));
         }
         match &kind {
-            b"Exif" | b"xml " => boxes.metadata_size += end - contents,
+            b"Exif" => boxes.metadata.push((MetadataKind::Exif, contents..end)),
             b"jbrd" => boxes.has_restorable_jpeg = true,
             b"jhgm" => boxes.has_gain_map = true,
+            b"xml " => boxes.metadata.push((MetadataKind::Xmp, contents..end)),
             b"jxlc" | b"jxlp" => {
                 reader.seek(SeekFrom::Start(contents))?;
                 let missing = LONGEST_HEADER - boxes.codestream.len() as u64;
@@ -176,7 +212,18 @@ struct Bits<'a> {
 
 struct Colours {
     compression: Compression,
+    /// Only on sRGB's curve.
+    coordinates: Option<Coordinates>,
     features: Features,
+}
+
+/// What a file says about its colours.
+struct Description {
+    /// Only on sRGB's curve.
+    coordinates: Option<Coordinates>,
+    loses_colours_as_webp: bool,
+    /// How bright they can be.
+    range: Range,
 }
 
 struct ExtraChannel {
@@ -219,10 +266,11 @@ impl<'a> Bits<'a> {
         self.number(bits).map(|number| offset + number)
     }
 
-    fn image(&mut self, boxes: &Boxes) -> Option<Image> {
+    fn image(&mut self, boxes: &Boxes) -> Option<(Image, Option<Coordinates>)> {
         let stored = self.size()?;
         let mut colours = Colours {
             compression: Compression::Lossy,
+            coordinates: Some(Coordinates::SRGB),
             features: Features::PLAIN,
         };
         let mut orientation = Orientation::UPRIGHT;
@@ -256,12 +304,13 @@ impl<'a> Bits<'a> {
             colours.features.extra = Some(Extra::Picture);
         }
 
-        Some(Image::JpegXl {
+        let image = Image::JpegXl {
             compression: colours.compression,
             dimensions: stored.displayed(orientation),
             features: colours.features,
             motion,
-        })
+        };
+        Some((image, colours.coordinates))
     }
 
     fn size(&mut self) -> Option<Dimensions> {
@@ -322,13 +371,18 @@ impl<'a> Bits<'a> {
         }
         // Only lossy encoding turns the colours into XYB.
         let is_xyb = self.flag()?;
-        let (range, loses_colours_as_webp) = self.range_and_loss_as_webp()?;
+        let Description {
+            coordinates,
+            loses_colours_as_webp,
+            range,
+        } = self.description()?;
         Some(Colours {
             compression: if is_xyb {
                 Compression::Lossy
             } else {
                 Compression::PossiblyLossless
             },
+            coordinates,
             features: Features {
                 bits_per_channel,
                 extra,
@@ -348,42 +402,70 @@ impl<'a> Bits<'a> {
         Some(FLOATING_POINT)
     }
 
-    /// Reads how bright the colours can be, and whether they'd change in a WebP. `djxl` writes a profile
-    /// for any unusual curve, often with a gamma, which `cwebp` applies as well. macOS shows the other
-    /// curves differently by name and by profile.
-    fn range_and_loss_as_webp(&mut self) -> Option<(Range, bool)> {
+    /// `djxl` writes a profile for any unusual curve, often with a gamma, which `cwebp` applies as well.
+    /// macOS shows the other curves differently by name and by profile.
+    fn description(&mut self) -> Option<Description> {
         let all_default = self.flag()?;
         if all_default {
-            return Some((Range::Standard, false));
+            return Some(Description {
+                coordinates: Some(Coordinates::SRGB),
+                loses_colours_as_webp: false,
+                range: Range::Standard,
+            });
         }
         let has_profile = self.flag()?;
         let space = self.one_of(NAMED)?;
         if has_profile || space == XYB {
-            return Some((Range::Standard, has_profile && space == GREY));
+            return Some(Description {
+                coordinates: None,
+                loses_colours_as_webp: has_profile && space == GREY,
+                range: Range::Standard,
+            });
         }
-        let has_custom_white = self.one_of(NAMED)? == CUSTOM;
-        if has_custom_white {
-            self.skip_points(1)?;
-        }
-        let has_custom_primaries = space != GREY && self.one_of(NAMED)? == CUSTOM;
-        if has_custom_primaries {
-            self.skip_points(3)?;
-        }
+        let white = self.points(NAMED_WHITES)?;
+        let primaries = if space == GREY {
+            None
+        } else {
+            Some(self.points(NAMED_PRIMARIES)?)
+        };
         let is_gamma = self.flag()?;
         if is_gamma {
             let gamma = self.number(24)?;
-            let is_unusual = gamma.abs_diff(SRGB_GAMMA) > SRGB_GAMMA / 20;
-            return Some((Range::Standard, is_unusual));
+            return Some(Description {
+                coordinates: None,
+                loses_colours_as_webp: gamma.abs_diff(SRGB_GAMMA) > SRGB_GAMMA / 20,
+                range: Range::Standard,
+            });
         }
         let curve = self.one_of(NAMED)?;
-        Some((Range::of_curve(curve), curve != SRGB_CURVE))
+        Some(Description {
+            coordinates: primaries
+                .filter(|_| curve == SRGB_CURVE)
+                .map(|primaries| Coordinates { primaries, white }),
+            loses_colours_as_webp: curve != SRGB_CURVE,
+            range: Range::of_curve(curve),
+        })
     }
 
-    fn skip_points(&mut self, points: u32) -> Option<()> {
-        for _ in 0..points * 2 {
-            self.one_of(COORDINATE)?;
+    /// Reads a white point or primary colours. An unknown name gives zeros, which match nothing real.
+    fn points<const N: usize>(&mut self, named: [(u32, [u32; N]); 3]) -> Option<[u32; N]> {
+        let name = self.one_of(NAMED)?;
+        if name != CUSTOM {
+            let points = named.into_iter().find(|(number, _)| *number == name);
+            return Some(points.map_or([0; N], |(_, points)| points));
         }
-        Some(())
+        let mut points = [0; N];
+        for point in &mut points {
+            // In millionths, with the lowest bit for the sign.
+            let stored = self.one_of(COORDINATE)?;
+            let is_negative = stored % 2 == 1;
+            *point = if is_negative {
+                0
+            } else {
+                (stored / 2 + 5) / 10
+            };
+        }
+        Some(points)
     }
 
     fn extra_channel(&mut self) -> Option<ExtraChannel> {

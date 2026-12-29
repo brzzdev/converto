@@ -13,7 +13,8 @@ use crate::exec::{Exec, Stop};
 use crate::offer::Tally;
 use crate::plan::SkipReason;
 use crate::random::Random;
-use crate::scan::{self, Image, Unread};
+use crate::scan::{self, Gamma, Image, Unread};
+use crate::tools::pam::Converter;
 use crate::tools::sample::{Encoding, PngStdout, Reader, Sample, Sampler, Tiles};
 use crate::tools::{Tool, ToolFailure};
 
@@ -298,9 +299,22 @@ impl<E: Exec> Subject<'_, E> {
         else {
             return Ok(None);
         };
+        let gamma = match self.candidate.image {
+            Image::Png {
+                gamma: Gamma::Misread { gamma, .. },
+                ..
+            } if !is_webp => Some(gamma),
+            _ => None,
+        };
         let mut size = 0;
         for pam in &tiles.pams {
-            let tile = Sample::InMemory(pam);
+            let converted = gamma.map(|gamma| {
+                let mut converter = Converter::new(gamma, Vec::new());
+                let written = converter.add(pam).and_then(|()| converter.finish());
+                let whole = written.expect("writing to memory doesn't fail");
+                whole.expect("a tile has every pixel")
+            });
+            let tile = Sample::InMemory(converted.as_ref().unwrap_or(pam));
             let tile = self.measurer.sampler.encoded_size(encoding, tile);
             let Some(tile) = unless_refused(tile)? else {
                 return Ok(None);

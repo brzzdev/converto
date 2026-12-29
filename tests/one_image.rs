@@ -44,6 +44,9 @@ const PQ: &[u8] = &[9, 16, 0, 1];
 /// The options that make `heif-enc` say the same.
 const HEIC_PQ: [&str; 2] = ["--colour_primaries=9", "--transfer_characteristic=16"];
 
+/// The coordinates of white, red, green, and blue in hundred-thousandths, as a PNG gives them.
+const DISPLAY_P3: [u32; 8] = [31270, 32900, 68000, 32000, 26500, 69000, 15000, 6000];
+
 impl Folder {
     /// Generates a picture with 16 bits a channel.
     fn deep_png(&self, picture: &str, name: &str) -> PathBuf {
@@ -211,6 +214,10 @@ fn insert_png_chunk(png: &Path, kind: &[u8], contents: &[u8]) {
     let mut bytes = fs::read(png).unwrap();
     bytes.splice(END_OF_HEADER..END_OF_HEADER, chunk);
     fs::write(png, bytes).unwrap();
+}
+
+fn points(points: [u32; 8]) -> Vec<u8> {
+    points.map(u32::to_be_bytes).concat()
 }
 
 fn xmp_segment(properties: &str) -> Vec<u8> {
@@ -810,10 +817,8 @@ fn files_that_suit_only_some_formats_are_skipped_for_the_others() {
 
 #[test]
 fn photos_whose_colours_a_webp_would_lose_are_skipped() {
-    const DISPLAY_P3: [u32; 8] = [31270, 32900, 68000, 32000, 26500, 69000, 15000, 6000];
     const SRGB: [u32; 8] = [31270, 32900, 64000, 33000, 30000, 60000, 15000, 6000];
     const SMPTE_C: [u32; 8] = [31270, 32900, 63000, 34000, 31000, 59500, 15500, 7000];
-    let points = |points: [u32; 8]| points.map(u32::to_be_bytes).concat();
     let gamma = |gamma: u32| gamma.to_be_bytes().to_vec();
     let folder = Folder::new();
     let grey_png = |name: &str| {
@@ -944,6 +949,264 @@ fn a_png_with_only_the_gamma_of_srgb_becomes_a_jpeg_xl_that_names_srgb() {
     let described = text(&described.stdout);
     // Once for the primary colours, and once for the curve.
     assert_eq!(described.matches("sRGB").count(), 2, "{described}");
+}
+
+/// Four patches of colour from left to right, each with its own opacity, as a decoder writes them.
+struct Patches {
+    channels: usize,
+    largest: u16,
+    name: &'static str,
+}
+
+impl Patches {
+    const ALPHAS: [u8; 4] = [255, 128, 255, 64];
+    const COLOURS: [[u8; 3]; 4] = [[200, 64, 20], [8, 128, 200], [32, 20, 128], [64, 200, 8]];
+    const SIDE: usize = 64;
+
+    fn png(&self, folder: &Folder, chunks: &[(&[u8], &[u8])]) -> PathBuf {
+        let Self {
+            channels, largest, ..
+        } = *self;
+        let mut row = Vec::new();
+        for (patch, alpha) in Self::COLOURS.iter().zip(Self::ALPHAS) {
+            let colours = if channels < 3 { &patch[..1] } else { patch };
+            let levels = colours.iter().chain([&alpha]).take(channels);
+            let bytes_per_level = if largest > 255 { 2 } else { 1 };
+            let pixel: Vec<_> = levels
+                .flat_map(|level| vec![*level; bytes_per_level])
+                .collect();
+            row.extend(pixel.repeat(Self::SIDE));
+        }
+        let kind = ["GRAYSCALE", "GRAYSCALE_ALPHA", "RGB", "RGB_ALPHA"][channels - 1];
+        let header = format!(
+            "P7\nWIDTH {}\nHEIGHT {}\nDEPTH {channels}\nMAXVAL {largest}\nTUPLTYPE {kind}\nENDHDR\n",
+            Self::COLOURS.len() * Self::SIDE,
+            Self::SIDE
+        );
+        let pam = folder.path("patches.pam");
+        fs::write(&pam, [header.as_bytes(), &row.repeat(Self::SIDE)].concat()).unwrap();
+        let png = folder.path(&format!("{}.png", self.name));
+        // Not compressed, so that any result is smaller.
+        let args = [
+            "-v",
+            "error",
+            "-i",
+            pam.to_str().unwrap(),
+            "-compression_level",
+            "0",
+        ];
+        tool("ffmpeg", &args, &png);
+        for (kind, contents) in chunks {
+            insert_png_chunk(&png, kind, contents);
+        }
+        png
+    }
+
+    /// Reads the middle of each patch from a result, which a quarter turn put from top to bottom. The
+    /// levels go up to 255.
+    fn from_result(result: &Path) -> [Vec<f64>; 4] {
+        const END_OF_HEADER: &[u8] = b"ENDHDR\n";
+        let pam = result.with_extension("pam");
+        tool("djxl", &["--quiet", result.to_str().unwrap()], &pam);
+        let bytes = fs::read(pam).unwrap();
+        let mut places = bytes.windows(END_OF_HEADER.len());
+        let end = places.position(|bytes| bytes == END_OF_HEADER).unwrap();
+        let (header, pixels) = bytes.split_at(end + END_OF_HEADER.len());
+        let header = text(header);
+        assert!(header.contains("WIDTH 64\nHEIGHT 256\n"), "{header}");
+        assert!(header.contains("MAXVAL 65535\n"), "{header}");
+
+        let bytes_per_pixel = pixels.len() / (4 * Self::SIDE * Self::SIDE);
+        std::array::from_fn(|patch| {
+            let row = patch * Self::SIDE + Self::SIDE / 2;
+            let pixel = row * Self::SIDE + Self::SIDE / 2;
+            let (levels, _) = pixels[pixel * bytes_per_pixel..][..bytes_per_pixel].as_chunks();
+            let levels = levels.iter().map(|level| u16::from_be_bytes(*level));
+            levels.map(|level| f64::from(level) / 257.0).collect()
+        })
+    }
+}
+
+#[test]
+fn a_png_with_a_gamma_that_macos_misreads_looks_the_same_as_a_jpeg_xl() {
+    const GAMMA: u32 = 50_000;
+    const QUARTER_TURN: u8 = 6;
+    /// What macOS 27.3.1 draws for the levels of a PNG with that gamma.
+    const SHOWN: [(u8, f64); 6] = [
+        (8, 3.2),
+        (20, 18.1),
+        (32, 33.9),
+        (64, 71.0),
+        (128, 137.5),
+        (200, 205.7),
+    ];
+
+    let folder = Folder::new();
+    let gamma = GAMMA.to_be_bytes();
+    let exif_data = exif(QUARTER_TURN);
+    let itxt = [b"XML:com.adobe.xmp\0\0\0\0\0", XMP].concat();
+    let display_p3 = points(DISPLAY_P3);
+    let clear_grey = &[0, 200][..];
+    let clear_colour = &[0, 200, 0, 64, 0, 20][..];
+    for (name, channels, largest, more) in [
+        ("deep", 3, u16::MAX, None),
+        ("grey", 1, 255, None),
+        ("grey and see-through", 2, 255, None),
+        (
+            "grey with a clear level",
+            1,
+            255,
+            Some((&b"tRNS"[..], clear_grey)),
+        ),
+        ("plain", 3, 255, None),
+        ("see-through", 4, 255, None),
+        ("wide", 3, 255, Some((b"cHRM", &display_p3))),
+        ("with a clear colour", 3, 255, Some((b"tRNS", clear_colour))),
+    ] {
+        let patches = Patches {
+            channels,
+            largest,
+            name,
+        };
+        let mut chunks = vec![
+            (&b"eXIf"[..], &exif_data[..]),
+            (b"gAMA", &gamma),
+            (b"iTXt", &itxt),
+        ];
+        chunks.extend(more);
+        let png = patches.png(&folder, &chunks);
+
+        let output = converto(&png);
+        assert_eq!(output.status.code(), Some(0), "{name}: {output:?}");
+
+        let result = folder.path(&format!("{name} (converted).jxl"));
+        let described = Command::new("jxlinfo").arg(&result).output().unwrap();
+        let described = text(&described.stdout);
+        assert!(!described.to_lowercase().contains("gamma"), "{described}");
+        assert_eq!(described.contains("P3"), name == "wide", "{described}");
+        assert_eq!(metadata(&result, "exif"), exif(1), "{name}");
+        assert_eq!(metadata(&result, "xmp"), XMP, "{name}");
+
+        let has_clear_patch = more.is_some_and(|(kind, _)| kind == b"tRNS");
+        // macOS shows nothing of a grey JPEG XL with transparency.
+        let expected_channels = if has_clear_patch || channels % 2 == 0 {
+            4
+        } else {
+            3
+        };
+        for (number, levels) in Patches::from_result(&result).into_iter().enumerate() {
+            assert_eq!(levels.len(), expected_channels, "{name}");
+            let is_clear = has_clear_patch && number == 0;
+            if let Some(alpha) = levels.get(3) {
+                let expected = match channels {
+                    2 | 4 => Patches::ALPHAS[number],
+                    _ if is_clear => 0,
+                    _ => 255,
+                };
+                assert!(
+                    (alpha - f64::from(expected)).abs() < 0.5,
+                    "{name}: {levels:?}"
+                );
+            }
+            if is_clear {
+                continue;
+            }
+            for (channel, level) in levels.iter().take(3).enumerate() {
+                let original = Patches::COLOURS[number][if channels < 3 { 0 } else { channel }];
+                let (_, shown) = SHOWN.iter().find(|(level, _)| *level == original).unwrap();
+                assert!((level - shown).abs() <= 1.0, "{name}: {number} {levels:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_png_with_a_gamma_is_skipped_only_if_macos_would_misread_it_even_so() {
+    const LOWEST_READ_AS_SRGB: u32 = 45_445;
+    const SRGB: [u32; 8] = [31270, 32900, 64000, 33000, 30000, 60000, 15000, 6000];
+    let with = |index: usize, coordinate: u32| {
+        let mut coordinates = DISPLAY_P3;
+        coordinates[index] = coordinate;
+        coordinates
+    };
+    let folder = Folder::new();
+    for (name, gamma, coordinates) in [
+        ("almost wide.png", 45_455, with(5, 68_900)),
+        ("old mac.png", 55_556, DISPLAY_P3),
+        ("impossible.png", 45_455, [0; 8]),
+        ("print.png", 45_455, with(0, 34_570)),
+        ("print from an old mac.png", 55_556, with(0, 34_570)),
+        ("rounded.png", 45_455, with(2, 67_999)),
+        ("srgb.png", LOWEST_READ_AS_SRGB, SRGB),
+    ] {
+        let png = folder.png(DETAILED, name);
+        insert_png_chunk(&png, b"gAMA", &u32::to_be_bytes(gamma));
+        insert_png_chunk(&png, b"cHRM", &points(coordinates));
+    }
+
+    let coordinates = "unusual primary colours or white";
+    assert_skipped(&folder, "almost wide.png", "jxl", coordinates);
+    assert_skipped(&folder, "impossible.png", "jxl", coordinates);
+    assert_skipped(&folder, "print.png", "jxl", coordinates);
+    assert_skipped(&folder, "print from an old mac.png", "jxl", coordinates);
+    assert_skipped(&folder, "print.png", "jxl-lossless", coordinates);
+    assert_skipped(&folder, "rounded.png", "jxl-lossless", "has a gamma");
+    for (name, format) in [
+        ("old mac.png", "jxl-lossless"),
+        ("rounded.png", "jxl"),
+        ("srgb.png", "jxl-lossless"),
+    ] {
+        let output = converto_to(format, &folder.path(name));
+        assert!(text(&output.stdout).contains("became"), "{output:?}");
+    }
+}
+
+#[test]
+fn a_result_whose_gamma_was_not_converted_properly_fails() {
+    let folder = Folder::new();
+    let unmarked = folder.png(FLAT, "unmarked.png");
+    let original = folder.path("photo.png");
+    fs::copy(&unmarked, &original).unwrap();
+    insert_png_chunk(&original, b"cHRM", &points(DISPLAY_P3));
+    insert_png_chunk(&original, b"gAMA", &41_667_u32.to_be_bytes());
+    let encode_again = |source: &Path, colours: &str, result: &Path| {
+        let colours = format!("color_space={colours}");
+        let source = source.to_str().unwrap();
+        tool(
+            "cjxl",
+            &["--quiet", "-d", "0", "-x", &colours, source],
+            result,
+        );
+    };
+    let keep_the_gamma = |result: &Path| {
+        encode_again(&unmarked, "RGB_D65_DCI_Rel_g0.41667", result);
+    };
+    let leave_the_pixels = |result: &Path| {
+        encode_again(&unmarked, "DisplayP3", result);
+    };
+    let lose_the_primaries = |result: &Path| {
+        let pixels = result.with_extension("ppm");
+        tool("djxl", &["--quiet", result.to_str().unwrap()], &pixels);
+        encode_again(&pixels, "sRGB", result);
+        fs::remove_file(pixels).unwrap();
+    };
+
+    for (mistake, damage) in [
+        ("keep the gamma", &keep_the_gamma as &(dyn Fn(&Path) + Sync)),
+        ("leave the pixels", &leave_the_pixels),
+        ("lose the primaries", &lose_the_primaries),
+    ] {
+        let outcome = run_with(&DamagedAfterEncoding(damage), &original).unwrap();
+
+        assert!(
+            matches!(
+                outcome,
+                Outcome::Failed(Failure::Check(FailedCheck::Colours))
+            ),
+            "{mistake}: {outcome:?}"
+        );
+        assert_eq!(folder.names(), ["photo.png", "unmarked.png"]);
+    }
 }
 
 #[test]

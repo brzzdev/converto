@@ -18,7 +18,7 @@ pub mod gif;
 pub mod heif;
 pub mod jxl;
 pub mod live_photo;
-mod pam;
+pub(crate) mod pam;
 pub mod sample;
 pub mod webp;
 

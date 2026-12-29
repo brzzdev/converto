@@ -269,7 +269,9 @@ mod tests {
     use crate::cli::{Mode, Originals};
     use crate::exec::Installed;
     use crate::replace::{InTrash, WaitsFor};
-    use crate::scan::{Dimensions, Extension, Features, Motion, Orientation, Stamp, Subfolders};
+    use crate::scan::{
+        Dimensions, Extension, Features, Gamma, Motion, Orientation, Stamp, Subfolders,
+    };
 
     #[test]
     fn a_waiting_repair_keeps_every_file_and_name_that_it_may_need() {
@@ -279,7 +281,7 @@ mod tests {
                 width: 1,
             },
             features: Features::PLAIN,
-            is_srgb_by_gamma: false,
+            gamma: Gamma::ReadProperly,
             motion: Motion::Still,
             orientation: Orientation::UPRIGHT,
         });

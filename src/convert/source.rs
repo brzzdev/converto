@@ -1,21 +1,27 @@
 use std::fs::{self, File};
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-use super::Failure;
+use super::{Decoded, Failure};
+use crate::check::Colours;
 use crate::cli::ImageFormat;
 use crate::exec::Exec;
 use crate::plan::Conversion;
 use crate::replace::{Unfinished, WorkFolder};
-use crate::scan::{self, Image, ImageColours, JpegXmp, MetadataKind, Orientation};
+use crate::scan::{
+    self, Coordinates, Gamma, Image, ImageColours, JpegXmp, MetadataKind, Orientation,
+};
+use crate::tools::pam::{Comparison, Converter};
 use crate::tools::{Tool, ToolFailure, heif, jxl, webp};
 
 /// What an encoder reads: the original, or a copy in a form that the encoder understands.
 pub struct Source {
     /// XMP with fields added that a JPEG has only as IPTC.
     added_xmp: Option<AddedXmp>,
-    /// The original's colours, if the copy may not describe them.
-    colours: Option<ImageColours>,
+    /// The name of its colours, if the copy may not describe them.
+    colour_space: Option<String>,
+    /// Where its colours are, if its pixels were converted to sRGB's curve.
+    converted_coordinates: Option<Coordinates>,
     copy: Option<Unfinished>,
     /// Metadata that the encoder wouldn't find by itself, each in a file of its own.
     metadata: Vec<(MetadataKind, Unfinished)>,
@@ -26,6 +32,11 @@ pub struct AddedXmp {
     pub contents: Vec<u8>,
     /// Whether it replaces some that the original has.
     pub replaces_original: bool,
+}
+
+pub struct Compared {
+    pub colours: Colours,
+    pub dimensions: Decoded,
 }
 
 impl Source {
@@ -42,7 +53,8 @@ impl Source {
             contents,
             replaces_original: original_xmp.is_some(),
         });
-        let mut colours = None;
+        let mut colour_space = None;
+        let mut converted_coordinates = None;
         let (copy, mut metadata) = match (conversion.format, conversion.image) {
             // `gif2webp` finds the metadata by itself.
             _ if conversion.is_gif_to_webp() => (None, Vec::new()),
@@ -59,7 +71,9 @@ impl Source {
                     ..
                 },
             ) => {
-                colours = Some(described);
+                if let ImageColours::Numbered { curve, primaries } = described {
+                    colour_space = jxl::colour_space(primaries, curve);
+                }
                 let png = work_folder.create_unfinished_png()?;
                 heif::decode_to_png(exec, original, png.path())?;
                 let chunks = scan::png_chunks(png.path())?;
@@ -116,14 +130,10 @@ impl Source {
                 let metadata = scan::webp_metadata(original)?;
                 (Some(png), without_grey_profile(metadata))
             }
-            (
-                ImageFormat::Jxl | ImageFormat::JxlLossless,
-                Image::Png {
-                    is_srgb_by_gamma, ..
-                },
-            ) => {
-                let copy = is_srgb_by_gamma.then(|| copy_marked_as_srgb(original, work_folder));
-                (copy.transpose()?, Vec::new())
+            (ImageFormat::Jxl | ImageFormat::JxlLossless, Image::Png { gamma, .. }) => {
+                converted_coordinates = gamma.coordinates_to_keep();
+                colour_space = colour_space_of_png(gamma);
+                prepare_png(exec, original, gamma, work_folder)?
             }
             // An exact repack keeps a JPEG's metadata by itself.
             (ImageFormat::JxlLossless, Image::Jpeg { .. }) => (None, Vec::new()),
@@ -136,7 +146,8 @@ impl Source {
 
         Ok(Self {
             added_xmp,
-            colours,
+            colour_space,
+            converted_coordinates,
             copy,
             metadata: write_each(metadata, work_folder)?,
             original: original.clone(),
@@ -155,14 +166,41 @@ impl Source {
         self.added_xmp.map(|xmp| xmp.contents)
     }
 
-    pub const fn colours(&self) -> Option<ImageColours> {
-        self.colours
+    pub fn colour_space(&self) -> Option<&str> {
+        self.colour_space.as_deref()
     }
 
     pub fn metadata(&self) -> impl Iterator<Item = (MetadataKind, &Path)> {
         self.metadata
             .iter()
             .map(|(kind, file)| (*kind, file.path()))
+    }
+
+    /// Decodes a whole result and compares it with the pixels it was made from, if they had to be
+    /// converted first.
+    pub fn compare(&self, exec: &impl Exec, result: &Path) -> Result<Option<Compared>, Failure> {
+        let Some(coordinates) = &self.converted_coordinates else {
+            return Ok(None);
+        };
+        let mut comparison = Comparison::new(BufReader::new(File::open(self.path())?))?;
+        let mut read = Ok(());
+        let decoded = jxl::decode_to_pam(exec, result, &mut |bytes| {
+            if read.is_ok() {
+                read = comparison.add(bytes);
+            }
+        });
+        read?;
+        let described = scan::jxl_coordinates_on_srgb_curve(result)?;
+        let is_same = comparison.matches()
+            && described.is_some_and(|described| described.look_the_same_as(coordinates));
+        Ok(Some(Compared {
+            colours: if is_same {
+                Colours::Same
+            } else {
+                Colours::Different
+            },
+            dimensions: decoded.map(|()| comparison.dimensions()),
+        }))
     }
 }
 
@@ -182,13 +220,92 @@ fn write_each(
 
 /// A GIF or WebP can carry a profile for grey pictures, which `cjxl` refuses beside its RGB pixels
 /// and image viewers ignore.
-fn without_grey_profile(
-    mut metadata: Vec<(MetadataKind, Vec<u8>)>,
-) -> Vec<(MetadataKind, Vec<u8>)> {
+fn without_grey_profile(mut metadata: Metadata) -> Metadata {
     metadata.retain(|(kind, contents)| {
         *kind != MetadataKind::ColourProfile || scan::describes_rgb(contents)
     });
     metadata
+}
+
+type Metadata = Vec<(MetadataKind, Vec<u8>)>;
+
+/// A copy for the encoder, if it needs one, and the metadata to go with it.
+type Prepared = (Option<Unfinished>, Metadata);
+
+/// Names a PNG's colours, if its pixels go into a copy that doesn't describe them.
+fn colour_space_of_png(gamma: Gamma) -> Option<String> {
+    let coordinates = gamma.coordinates_to_keep()?;
+    Some(jxl::colour_space_with_srgb_curve(&coordinates))
+}
+
+fn prepare_png(
+    exec: &impl Exec,
+    original: &Path,
+    gamma: Gamma,
+    work_folder: &WorkFolder,
+) -> Result<Prepared, Failure> {
+    match gamma {
+        Gamma::Misread { gamma, .. } => {
+            let (pam, metadata) = convert_gamma(exec, original, gamma, work_folder)?;
+            Ok((Some(pam), metadata))
+        }
+        Gamma::MisreadWithCoordinates | Gamma::ReadProperly => Ok((None, Vec::new())),
+        Gamma::OfSrgb => {
+            let copy = copy_marked_as_srgb(original, work_folder)?;
+            Ok((Some(copy), Vec::new()))
+        }
+    }
+}
+
+/// Copies a PNG's pixels from its gamma to sRGB's curve, the right way up, and finds the metadata to go
+/// with them.
+fn convert_gamma(
+    exec: &impl Exec,
+    original: &Path,
+    gamma: u32,
+    work_folder: &WorkFolder,
+) -> Result<(Unfinished, Metadata), Failure> {
+    // Only `cjxl` reads every kind of PNG without applying the gamma or losing depth.
+    let unconverted = work_folder.create_unfinished()?;
+    jxl::encode(
+        exec,
+        jxl::Encoding::Intermediate,
+        original,
+        None,
+        [],
+        jxl::MetadataStorage::Plain,
+        unconverted.path(),
+    )?;
+
+    let pam = work_folder.create_unfinished()?;
+    let output = BufWriter::new(File::create(pam.path())?);
+    let mut converter = Converter::new(gamma, output);
+    let mut written = Ok(());
+    jxl::decode_to_pam(exec, unconverted.path(), &mut |bytes| {
+        if written.is_ok() {
+            written = converter.add(bytes);
+        }
+    })?;
+    written?;
+    if converter.finish()?.is_none() {
+        return Err(ToolFailure::Failed {
+            errors: "it left out some pixels".to_owned(),
+            tool: Tool::Djxl,
+        }
+        .into());
+    }
+
+    let mut metadata = scan::jxl_metadata(unconverted.path())?;
+    reset_orientation(&mut metadata);
+    Ok((pam, metadata))
+}
+
+fn reset_orientation(metadata: &mut Metadata) {
+    for (kind, contents) in metadata {
+        if *kind == MetadataKind::Exif {
+            scan::reset_orientation(contents);
+        }
+    }
 }
 
 /// macOS shows a JPEG XL too bright if it holds sRGB's gamma instead of its name.
@@ -198,8 +315,6 @@ fn copy_marked_as_srgb(original: &Path, work_folder: &WorkFolder) -> io::Result<
     Ok(copy)
 }
 
-type Upright = (Option<Unfinished>, Vec<(MetadataKind, Vec<u8>)>);
-
 /// Copies the pixels the right way up, and resets the rotation tag, because some browsers ignore
 /// that tag in a WebP. An original that's already upright needs no copy.
 fn turn_upright(
@@ -207,7 +322,7 @@ fn turn_upright(
     original: &Path,
     orientation: Orientation,
     work_folder: &WorkFolder,
-) -> Result<Upright, Failure> {
+) -> Result<Prepared, Failure> {
     if orientation == Orientation::UPRIGHT {
         return Ok((None, Vec::new()));
     }
@@ -227,10 +342,6 @@ fn turn_upright(
     output.flush()?;
 
     let mut metadata = scan::webp_metadata(unturned.path())?;
-    for (kind, contents) in &mut metadata {
-        if *kind == MetadataKind::Exif {
-            scan::reset_orientation(contents);
-        }
-    }
+    reset_orientation(&mut metadata);
     Ok((Some(upright), metadata))
 }

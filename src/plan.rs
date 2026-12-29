@@ -8,8 +8,8 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::cli::{Choices, Cloud, ImageFormat, VideoFormat};
 use crate::scan::{
-    Compression, Container, Contents, Dimensions, Extension, Extra, Image, ImageColours, Ink, Kind,
-    Motion, Orientation, RESULTS_SUFFIX, Range, ScannedFile, Unread, Video,
+    Compression, Container, Contents, Dimensions, Extension, Extra, Gamma, Image, ImageColours,
+    Ink, Kind, Motion, Orientation, RESULTS_SUFFIX, Range, ScannedFile, Unread, Video,
 };
 use crate::tools::{jxl, webp};
 
@@ -125,6 +125,21 @@ impl Conversion {
                 | Image::Png { orientation, .. }
                 | Image::WebP { orientation, .. },
             ) if orientation != Orientation::UPRIGHT => 2,
+            // One as it's stored, and one with 16 bits a channel.
+            (
+                ImageFormat::Jxl,
+                Image::Png {
+                    features,
+                    gamma: Gamma::Misread { .. },
+                    ..
+                },
+            ) => {
+                if features.bits_per_channel > 8 {
+                    2
+                } else {
+                    3
+                }
+            }
             _ => 1,
         }
     }
@@ -284,6 +299,12 @@ pub enum SkipReason {
         "it holds more than its main picture, such as an HDR gain map or a depth map, which would be lost"
     )]
     ExtraPicture,
+    #[error(
+        "it has a gamma and unusual primary colours or white, which macOS would misread in a JPEG XL"
+    )]
+    GammaAndCoordinates,
+    #[error("it has a gamma that macOS would misread in a lossless JPEG XL")]
+    GammaForLosslessJxl,
     #[error("it's HDR, which a WebP can't store")]
     HdrForWebP,
     #[error("an edit cuts into its sound, subtitles, or chapters in a way that a copy can't keep")]
@@ -847,10 +868,10 @@ fn reason_to_skip(image: &Image, format: ImageFormat) -> Option<SkipReason> {
     if becomes_webp(image, format) {
         return reason_against_webp(image);
     }
-    reason_against_jxl(image)
+    reason_against_jxl(image, format)
 }
 
-fn reason_against_jxl(image: &Image) -> Option<SkipReason> {
+fn reason_against_jxl(image: &Image, format: ImageFormat) -> Option<SkipReason> {
     if image.features().bits_per_channel > jxl::MOST_BITS_PER_CHANNEL {
         return Some(SkipReason::TooPrecise);
     }
@@ -861,6 +882,15 @@ fn reason_against_jxl(image: &Image) -> Option<SkipReason> {
         } if jxl::colour_space(*primaries, *curve).is_none() => {
             Some(SkipReason::ColoursUnsupported)
         }
+        Image::Png {
+            gamma: Gamma::MisreadWithCoordinates,
+            ..
+        } => Some(SkipReason::GammaAndCoordinates),
+        // Only changing its pixels would help.
+        Image::Png {
+            gamma: Gamma::Misread { .. },
+            ..
+        } if format == ImageFormat::JxlLossless => Some(SkipReason::GammaForLosslessJxl),
         _ => None,
     }
 }
@@ -943,7 +973,7 @@ mod tests {
             width: 1,
         },
         features: Features::PLAIN,
-        is_srgb_by_gamma: false,
+        gamma: Gamma::ReadProperly,
         motion: Motion::Still,
         orientation: Orientation::UPRIGHT,
     });
@@ -987,7 +1017,7 @@ mod tests {
         let png = |orientation| Image::Png {
             dimensions,
             features: Features::PLAIN,
-            is_srgb_by_gamma: false,
+            gamma: Gamma::ReadProperly,
             motion: Motion::Still,
             orientation,
         };
