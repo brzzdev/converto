@@ -8,7 +8,7 @@ use thiserror::Error;
 use crate::cli::{Choices, ImageFormat, VideoFormat};
 use crate::scan::{
     Compression, Container, Contents, Dimensions, Extension, Extra, Image, ImageColours, Ink, Kind,
-    Motion, RESULTS_SUFFIX, Range, ScannedFile, Unread, Video,
+    Motion, Orientation, RESULTS_SUFFIX, Range, ScannedFile, Unread, Video,
 };
 use crate::tools::{jxl, webp};
 
@@ -43,6 +43,30 @@ impl Conversion {
     pub const fn is_gif_to_webp(&self) -> bool {
         matches!(self.image, Image::Gif { .. }) && self.becomes_webp()
     }
+
+    /// How much space to have free before starting. A result can be larger than its original, but
+    /// hardly ever larger than a decoded copy.
+    #[must_use]
+    pub fn space_needed(&self) -> u64 {
+        self.image
+            .largest_decoded_size()
+            .saturating_mul(self.decoded_copies())
+            .saturating_add(self.original.stamp.size)
+    }
+
+    /// How many decoded copies to have room for, whether or not any are made.
+    fn decoded_copies(&self) -> u64 {
+        match (self.format, self.image) {
+            // One as it's stored, and one the right way up.
+            (
+                ImageFormat::Webp,
+                Image::Jpeg { orientation, .. }
+                | Image::Png { orientation, .. }
+                | Image::WebP { orientation, .. },
+            ) if orientation != Orientation::UPRIGHT => 2,
+            _ => 1,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -53,6 +77,15 @@ pub struct VideoConversion {
     pub result: PathBuf,
     pub result_container: ResultContainer,
     pub video: Video,
+}
+
+impl VideoConversion {
+    /// How much space to have free before starting. Encoding stops before a result gets as large as
+    /// this, and samples are never written to the disk.
+    #[must_use]
+    pub const fn space_needed(&self) -> u64 {
+        self.original.stamp.size
+    }
 }
 
 /// Where results go.
@@ -200,6 +233,8 @@ pub enum SkipReason {
     NamesTaken,
     #[error("the installed `heif-dec` can't decode HEIC")]
     NoHeicDecoder,
+    #[error("there isn't enough free space to convert it")]
+    NoRoom,
     #[error("it has no video track")]
     NoVideoTrack,
     #[error("its width or height is odd, which H.265 can't store but AV1 can")]
@@ -656,6 +691,56 @@ mod tests {
             |_| Vec::new(),
             |_, _| None,
         )
+    }
+
+    #[test]
+    fn an_image_needs_room_for_decoded_copies_as_well_as_its_own_size() {
+        const ORIGINAL: u64 = 1_000;
+        const PIXELS: u64 = 40 * 30;
+        let dimensions = Dimensions {
+            height: 30,
+            width: 40,
+        };
+        let png = |orientation| Image::Png {
+            dimensions,
+            features: Features::PLAIN,
+            is_srgb_by_gamma: false,
+            motion: Motion::Still,
+            orientation,
+        };
+        let heic = |bits_per_channel| Image::Heic {
+            colours: ImageColours::Profile,
+            dimensions,
+            features: Features {
+                bits_per_channel,
+                ..Features::PLAIN
+            },
+            has_exif: false,
+            has_xmp: false,
+        };
+        let sideways = Orientation::QUARTER_TURN;
+
+        for (image, format, copies) in [
+            (png(Orientation::UPRIGHT), ImageFormat::Webp, PIXELS * 4),
+            (png(sideways), ImageFormat::Jxl, PIXELS * 4),
+            (png(sideways), ImageFormat::Webp, 2 * PIXELS * 4),
+            (heic(8), ImageFormat::Jxl, PIXELS * 4),
+            (heic(10), ImageFormat::Jxl, PIXELS * 4 * 2),
+        ] {
+            let mut original = file("photo", Contents::Image(image), Extension::Missing);
+            original.stamp.size = ORIGINAL;
+            let conversion = Conversion {
+                format,
+                image,
+                original,
+                result: PathBuf::new(),
+            };
+            assert_eq!(
+                conversion.space_needed(),
+                ORIGINAL + copies,
+                "{conversion:?}"
+            );
+        }
     }
 
     #[test]

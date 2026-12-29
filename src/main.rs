@@ -51,11 +51,13 @@ fn main() -> ExitCode {
 
     if let Some(interruption) = commands.interruption() {
         interruption.end_process();
+        return ExitCode::from(NEEDS_FIXING);
     }
     if let Err(error) = ended {
         eprintln!("error: {error}");
         return ExitCode::from(match error {
             RunError::Scan(ScanError::Unreadable { .. })
+            | RunError::TargetLost(_)
             | RunError::Tool(
                 ToolError::Missing { .. } | ToolError::TooOld { .. } | ToolError::Unusable { .. },
             )

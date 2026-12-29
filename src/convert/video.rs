@@ -123,7 +123,7 @@ fn encode_and_check(
     let side_effects = side_effects(container, result_container, &video, read_back_video);
     let keeps_dolby_vision = !picture.is_dolby_vision
         || ffmpeg::has_dolby_vision_throughout(exec, result_container.into(), result)?;
-    let attributes_copied = finish_writing(removal, &original.path, result)?;
+    let attributes_copied = finish_writing(&original.path, result)?;
     let checked = candidate.check_video(VideoFacts {
         attributes_copied,
         codec: format.codec(),

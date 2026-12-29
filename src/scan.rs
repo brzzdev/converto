@@ -8,6 +8,8 @@ use std::time::SystemTime;
 
 use thiserror::Error;
 
+use crate::known_folder::KnownFolder;
+
 mod closed;
 mod container;
 mod exif;
@@ -201,6 +203,17 @@ impl Image {
             | Self::Png { dimensions, .. }
             | Self::WebP { dimensions, .. } => *dimensions,
         }
+    }
+
+    /// The size of a file with every pixel uncompressed, which no decoded copy exceeds by much.
+    #[must_use]
+    pub fn largest_decoded_size(&self) -> u64 {
+        const CHANNELS: u64 = 4;
+        let Dimensions { height, width } = self.dimensions();
+        let bytes_per_channel = u64::from(self.features().bits_per_channel.div_ceil(8));
+        u64::from(height)
+            .saturating_mul(width.into())
+            .saturating_mul(CHANNELS * bytes_per_channel)
     }
 
     #[must_use]
@@ -404,7 +417,7 @@ impl Dimensions {
 pub struct Orientation(u8);
 
 impl Orientation {
-    const QUARTER_TURN: Self = Self(6);
+    pub(crate) const QUARTER_TURN: Self = Self(6);
     pub const UPRIGHT: Self = Self(1);
 
     fn from_tag(tag: u32) -> Option<Self> {
@@ -473,7 +486,7 @@ impl Target {
         let path = fs::canonicalize(target).map_err(unreadable)?;
         let metadata = fs::metadata(&path).map_err(unreadable)?;
         let found = Self {
-            closed_folders: ClosedFolders::new(home),
+            closed_folders: ClosedFolders::new(home)?,
             metadata,
             path,
         };
@@ -511,6 +524,14 @@ impl Target {
         Ok(self.folder().to_owned())
     }
 
+    #[must_use]
+    pub fn location(&self, folder: KnownFolder) -> Location {
+        Location {
+            folder,
+            path: self.path.clone(),
+        }
+    }
+
     pub fn scan(self, subfolders: Subfolders) -> Result<Scanned, ScanError> {
         let scanned = if self.metadata.is_dir() {
             walk::walk(self.path.clone(), subfolders, &self.closed_folders).map(Scanned::Folder)
@@ -518,6 +539,19 @@ impl Target {
             read_file(self.path.clone(), &self.metadata).map(Scanned::File)
         };
         scanned.map_err(|source| unreadable(&self.path, source))
+    }
+}
+
+pub struct Location {
+    /// The target itself, or the folder it's in if it's a single file.
+    pub folder: KnownFolder,
+    pub path: PathBuf,
+}
+
+impl Location {
+    #[must_use]
+    pub fn is_lost(&self) -> bool {
+        !self.folder.is_there() || !self.path.exists()
     }
 }
 
@@ -538,7 +572,7 @@ pub fn animated_webp(path: &Path) -> io::Result<Option<AnimatedWebp>> {
 
 /// Fails if a result written to any of these folders would end up in a closed folder.
 pub fn check_results(folders: &BTreeSet<PathBuf>, home: Option<&Path>) -> Result<(), ScanError> {
-    let closed_folders = ClosedFolders::new(home);
+    let closed_folders = ClosedFolders::new(home)?;
     for folder in folders {
         // A folder that doesn't exist yet is created inside the nearest one that does.
         let mut above = folder.ancestors();

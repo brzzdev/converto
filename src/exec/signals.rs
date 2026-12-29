@@ -4,7 +4,7 @@ use std::ptr;
 
 use libc::{SIG_BLOCK, SIG_IGN, SIG_UNBLOCK, SIGHUP, SIGINT, SIGTERM, SIGTSTP, c_int, sigset_t};
 
-use super::{Installed, Interruption};
+use super::{Exec, Installed, Interruption};
 
 /// What shells add to a signal's number to report that it ended a command.
 const ENDED_BY_SIGNAL: c_int = 128;
@@ -60,11 +60,13 @@ impl Signals {
 }
 
 impl Interruption {
-    /// Ends converto through the signal that interrupted it, so that a shell sees why.
-    pub fn end_process(self) -> ! {
+    /// Ends converto through the signal that interrupted it, so that a shell sees why. Returns only
+    /// if no signal did.
+    pub fn end_process(self) {
         let signal = match self {
             Self::AskedToQuit => SIGTERM,
             Self::CtrlC => SIGINT,
+            Self::TargetLost => return,
             Self::TerminalClosed => SIGHUP,
         };
         let_through(signal);

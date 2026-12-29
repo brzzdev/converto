@@ -34,6 +34,9 @@ pub trait Exec: Sync {
     /// interruption ends the process at once.
     fn end_changes(&self) {}
 
+    /// Kills every running command, and starts no more.
+    fn interrupt(&self, _: Interruption) {}
+
     /// Why the whole run has to stop, if it does. No command starts from then on.
     fn interruption(&self) -> Option<Interruption> {
         None
@@ -59,6 +62,7 @@ pub enum Ending {
 pub enum Interruption {
     AskedToQuit,
     CtrlC,
+    TargetLost,
     TerminalClosed,
 }
 
@@ -99,15 +103,6 @@ impl Installed {
         Self {
             mode,
             ..Self::default()
-        }
-    }
-
-    /// Kills every running command, and starts no more.
-    pub fn interrupt(&self, interruption: Interruption) {
-        let mut state = self.state();
-        state.interruption.get_or_insert(interruption);
-        if let Some(group) = &state.group {
-            group.kill();
         }
     }
 
@@ -200,6 +195,14 @@ impl Exec for Installed {
 
     fn end_changes(&self) {
         self.state().is_changing_files = false;
+    }
+
+    fn interrupt(&self, interruption: Interruption) {
+        let mut state = self.state();
+        state.interruption.get_or_insert(interruption);
+        if let Some(group) = &state.group {
+            group.kill();
+        }
     }
 
     fn interruption(&self) -> Option<Interruption> {

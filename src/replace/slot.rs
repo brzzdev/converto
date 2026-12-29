@@ -14,6 +14,7 @@ use super::{
     Opened, PRIVATE_FOLDER, create_private_file, is_unsupported, remove_placeholder,
     write_folder_to_disk, write_to_disk,
 };
+use crate::known_folder::KnownFolder;
 use crate::scan::Stamp;
 
 const ASIDE_NAME: &str = "result.aside";
@@ -40,6 +41,7 @@ const READ_SIZE: usize = 64 * 1024;
 /// A folder in the work folder for one result, and for its original while the two change places.
 #[derive(Debug)]
 pub struct Slot {
+    folder: KnownFolder,
     path: PathBuf,
     result: PathBuf,
     /// The folder that the work folder is in, which records give paths from.
@@ -52,8 +54,7 @@ impl Slot {
         DirBuilder::new().mode(PRIVATE_FOLDER).create(&path)?;
         let slot = Self {
             result: path.join(result_name),
-            path,
-            root: root.to_owned(),
+            ..Self::at(root, path)
         };
         slot.create_result().inspect_err(|_| slot.clear())?;
         Ok(slot)
@@ -69,10 +70,16 @@ impl Slot {
 
     pub fn at(root: &Path, path: PathBuf) -> Self {
         Self {
+            folder: KnownFolder::new(&path),
             result: path.join(RESULT_NAME),
             path,
             root: root.to_owned(),
         }
+    }
+
+    /// Fails if the slot can't be reached any more, though what's in it may still be on its disk.
+    pub fn check_reachable(&self) -> io::Result<()> {
+        self.folder.check()
     }
 
     pub fn path(&self) -> &Path {
@@ -84,9 +91,25 @@ impl Slot {
         self.path.join(ORIGINAL_NAME)
     }
 
-    /// Gives nothing if no original has moved there.
+    /// Gives nothing only if it's certain that no original is there.
     pub fn moved_original(&self) -> Option<PathBuf> {
-        Some(self.original()).filter(|original| !matches!(is_there(original), Ok(false)))
+        (!matches!(self.has_original(), Ok(false))).then(|| self.original())
+    }
+
+    /// Whether an original is there, even if the slot's path leads elsewhere by now.
+    pub fn has_original(&self) -> io::Result<bool> {
+        self.folder.has(ORIGINAL_NAME)
+    }
+
+    /// Whether a finished result is there, even if the slot's path leads elsewhere by now.
+    pub fn has_result(&self) -> io::Result<bool> {
+        self.folder.has(RESULT_NAME)
+    }
+
+    /// Whether a result that was being moved back is there, even if the slot's path leads elsewhere
+    /// by now.
+    pub fn has_aside(&self) -> io::Result<bool> {
+        self.folder.has(ASIDE_NAME)
     }
 
     pub fn result(&self) -> &Path {
@@ -137,7 +160,12 @@ impl Slot {
     /// Gives nothing if neither the original nor the result had moved yet.
     pub fn read_record(&self) -> io::Result<Option<Record>> {
         let bytes = match fs::read(self.path.join(RECORD_NAME)) {
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                if self.folder.has(RECORD_NAME)? {
+                    return Err(error);
+                }
+                return Ok(None);
+            }
             other => other?,
         };
         Record::decode(&bytes, &self.root)
@@ -148,6 +176,9 @@ impl Slot {
     /// Deletes the slot and what converto put in it, other than an original. Anything else that's
     /// in the slot keeps it there.
     pub fn clear(&self) {
+        if !self.folder.is_there() {
+            return;
+        }
         for name in [
             PNG_NAME,
             RESULT_NAME,
@@ -161,7 +192,7 @@ impl Slot {
             let _ = remove_placeholder(&path);
         }
         // Without its record, an original would never be put back.
-        if matches!(is_there(&self.original()), Ok(false)) {
+        if matches!(self.has_original(), Ok(false)) {
             let _ = fs::remove_file(self.path.join(RECORD_NAME));
         }
         let _ = fs::remove_dir(&self.path);
@@ -413,6 +444,23 @@ mod tests {
             file.as_file().set_modified(date).unwrap();
             assert_eq!(is_at(stamp, file.path()).unwrap(), is_same, "{date:?}");
         }
+    }
+
+    #[test]
+    fn whatever_is_out_of_reach_in_a_slot_is_not_missing() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("1-0");
+        let slot = Slot::create(folder.path(), path.clone(), RESULT_NAME).unwrap();
+        assert!(slot.read_record().unwrap().is_none());
+        for name in [ORIGINAL_NAME, RECORD_NAME] {
+            fs::write(path.join(name), "whole").unwrap();
+        }
+
+        fs::rename(&path, folder.path().join("elsewhere")).unwrap();
+
+        assert!(slot.read_record().is_err());
+        assert!(slot.has_original().unwrap());
+        assert!(slot.has_result().unwrap());
     }
 
     #[test]

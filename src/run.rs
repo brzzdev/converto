@@ -9,15 +9,17 @@ use thiserror::Error;
 use crate::cli::{Choices, Originals};
 use crate::convert::{Failure, Outcome, convert, convert_video};
 use crate::exec::{Exec, Interruption};
+use crate::known_folder::KnownFolder;
 use crate::plan::{Destination, EarlierFile, Plan, SkipReason, plan, would_read_video};
 use crate::replace::{
     Claim, Removal, Repair, ReplaceError, Trash, WorkFolder, WorkFolderError, check_replaceable,
     has_work_folder, repair_left_in,
 };
 use crate::scan::{
-    Image, ScanError, Scanned, ScannedFile, Target, UnreadableFolder, Video, check_results,
-    read_video_edits,
+    Image, Location, ScanError, Scanned, ScannedFile, Target, UnreadableFolder, Video,
+    check_results, read_video_edits,
 };
+use crate::space::{Disk, Space};
 use crate::tools::{Tool, ToolError, check_installed, ffmpeg, ffprobe, heif, needed};
 
 mod live_photos;
@@ -33,9 +35,18 @@ pub enum Event {
     /// Sent before any file ends, and only if the target is a folder.
     FolderScanned(FoundFolder),
     /// Sent last.
-    Interrupted(Interruption),
+    Interrupted {
+        cause: Interruption,
+        /// The target can disappear after another cause has already stopped the run.
+        is_target_lost: bool,
+    },
     /// Sent before anything else, as each repair is made.
     Repaired(Repair),
+    /// Sent before any file ends, if the originals take up more space than is free.
+    SpaceIsLow {
+        free: u64,
+        originals: u64,
+    },
 }
 
 #[derive(Debug)]
@@ -64,6 +75,8 @@ pub enum RunError {
     NoTrash(PathBuf),
     #[error(transparent)]
     Scan(#[from] ScanError),
+    #[error("{} disappeared before anything was converted", .0.display())]
+    TargetLost(PathBuf),
     #[error(transparent)]
     Tool(#[from] ToolError),
     #[error(transparent)]
@@ -71,7 +84,8 @@ pub enum RunError {
 }
 
 /// Repairs what a crash left, then converts the target, given the user's home folder. Sends an event
-/// as each repair is made and each file ends, or only the repairs if it stops before converting.
+/// as each repair is made and each file ends, or only the repairs and a warning if it stops before
+/// converting.
 pub fn run(
     exec: &impl Exec,
     trash: &impl Trash,
@@ -85,35 +99,30 @@ pub fn run(
         let _ = events.send(event);
     };
     let (target_folder, results) = find_work_folder_places(target, home)?;
+    let known_folder = KnownFolder::new(&target_folder);
     let _claim = Claim::take(&target_folder)?;
     let removal = choose_removal(choices.originals, trash, &target_folder)?;
-    let is_target_reported = repair(exec, target, &target_folder, &results, send)?;
-    if exec.interruption().is_some() {
+    let Some(target) = repair_and_find(exec, target, home, &known_folder, &results, send)? else {
         return Ok(());
-    }
-    let target = match Target::find(target, home) {
-        Err(ScanError::Missing(_)) if is_target_reported => return Ok(()),
-        found => found?,
     };
-
-    let in_place = |is_for_one_file| {
-        removal.as_ref().map(|_| Destination::InPlace {
-            folder: target_folder.clone(),
-            is_for_one_file,
-        })
-    };
+    let location = target.location(known_folder);
     let mut found = Vec::new();
-    let (files, destination) = match target.scan(choices.subfolders)? {
-        Scanned::File(file) => {
-            let destination =
-                in_place(true).unwrap_or_else(|| Destination::Beside(target_folder.clone()));
-            (vec![file], destination)
-        }
+    let scanned = unless_lost(&location, target.scan(choices.subfolders))?;
+    let is_for_one_file = matches!(scanned, Scanned::File(_));
+    let destination = match (&removal, is_for_one_file) {
+        (Some(_), _) => Destination::InPlace {
+            folder: target_folder,
+            is_for_one_file,
+        },
+        (None, true) => Destination::Beside(target_folder),
+        (None, false) => Destination::Separate {
+            originals: target_folder,
+            results: results.clone(),
+        },
+    };
+    let files = match scanned {
+        Scanned::File(file) => vec![file],
         Scanned::Folder(folder) => {
-            let destination = in_place(false).unwrap_or_else(|| Destination::Separate {
-                originals: target_folder.clone(),
-                results: results.clone(),
-            });
             found.push(Event::FolderScanned(FoundFolder {
                 choices,
                 closed_folders: folder.closed_folders,
@@ -131,7 +140,7 @@ pub fn run(
                         path: file.path,
                     }),
             );
-            (folder.files, destination)
+            folder.files
         }
     };
 
@@ -140,7 +149,9 @@ pub fn run(
     check_results(&folders, home)?;
 
     let cores = thread::available_parallelism().map_or(1, usize::from);
-    let plan = plan_around_tools(exec, &files, choices, &destination, cores)?;
+    let plan = plan_around_tools(exec, &files, choices, &destination, cores);
+    let plan = unless_lost(&location, plan)?;
+    let low_space = low_space(&plan, &destination);
     found.extend(plan.skipped.into_iter().map(|(path, reason)| Event::Ended {
         outcome: Outcome::Skipped(reason),
         path,
@@ -155,31 +166,43 @@ pub fn run(
     if exec.interruption().is_some() {
         return Ok(());
     }
-    let work_folder = WorkFolder::open(destination.folder(), destination.originals())?;
+    low_space.map(send);
+    let work_folder = WorkFolder::open(destination.folder(), destination.originals());
+    let work_folder = unless_lost(&location, work_folder)?;
     found.into_iter().for_each(send);
     let removal = removal.as_ref();
     let reason_since = |original: &ScannedFile| live_photos::find_beside(exec, original);
+    let space = Space::new(destination.folder());
     thread::scope(|scope| {
         scope.spawn(|| {
             for conversion in plan.video_conversions {
                 let path = conversion.original.path.clone();
+                let needed = conversion.space_needed();
                 let convert =
                     || convert_video(exec, conversion, &work_folder, removal, reason_since);
-                let outcome = unless_interrupted(exec, convert);
+                let outcome = convert_if_possible(exec, &location, &space, needed, convert);
                 send(Event::Ended { outcome, path });
             }
         });
         work_together(plan.conversions, images_at_once(cores), |conversion| {
             let path = conversion.original.path.clone();
+            let needed = conversion.space_needed();
             let convert = || convert(exec, conversion, &work_folder, removal, reason_since);
-            let outcome = unless_interrupted(exec, convert);
+            let outcome = convert_if_possible(exec, &location, &space, needed, convert);
             send(Event::Ended { outcome, path });
         });
     });
-    if let Some(interruption) = exec.interruption() {
-        send(Event::Interrupted(interruption));
-    }
+    exec.interruption()
+        .map(|cause| interrupted(cause, &location))
+        .map(send);
     Ok(())
+}
+
+fn interrupted(cause: Interruption, location: &Location) -> Event {
+    Event::Interrupted {
+        cause,
+        is_target_lost: cause == Interruption::TargetLost || !location.folder.is_there(),
+    }
 }
 
 /// Finds the target's folder and the one for its results. A missing file has them too if there's a
@@ -207,14 +230,17 @@ fn find_work_folder_places(
     }
 }
 
-/// Repairs what a crash left, and gives whether that included the target itself.
-fn repair(
+/// Repairs what a crash left in the target's folder and the one for its results, then finds the
+/// target. Gives nothing if the run was interrupted, or the target is missing but was reported.
+fn repair_and_find(
     exec: &impl Exec,
     target: &Path,
-    target_folder: &Path,
+    home: Option<&Path>,
+    known_folder: &KnownFolder,
     results: &Path,
     send: impl Fn(Event),
-) -> Result<bool, WorkFolderError> {
+) -> Result<Option<Target>, RunError> {
+    let target_folder = known_folder.path();
     let mut places = vec![target_folder, results];
     places.dedup();
     let target_file = target.file_name().map(|name| target_folder.join(name));
@@ -224,7 +250,16 @@ fn repair(
             repair.original().is_some() && repair.original() == target_file.as_deref();
         send(Event::Repaired(repair));
     })?;
-    Ok(is_target_reported)
+    if exec.interruption().is_some() {
+        return Ok(None);
+    }
+    if !known_folder.is_there() {
+        return Err(RunError::TargetLost(target_folder.to_owned()));
+    }
+    match Target::find(target, home) {
+        Err(ScanError::Missing(_)) if is_target_reported => Ok(None),
+        found => Ok(Some(found?)),
+    }
 }
 
 /// Finds how originals give up their places, if they do.
@@ -246,21 +281,71 @@ fn choose_removal<'a, T: Trash>(
     }
 }
 
-/// Converts a file unless the run has been interrupted. If that happens partway, only a file whose
-/// result got as far as being put in place keeps its own outcome.
-fn unless_interrupted(exec: &impl Exec, convert: impl FnOnce() -> Outcome) -> Outcome {
-    if exec.interruption().is_some() {
+/// Losing the target explains any other error, and makes whatever was read from it unreliable.
+fn unless_lost<T, E: Into<RunError>>(
+    location: &Location,
+    result: Result<T, E>,
+) -> Result<T, RunError> {
+    if location.is_lost() {
+        return Err(RunError::TargetLost(location.path.clone()));
+    }
+    result.map_err(Into::into)
+}
+
+/// Gives a warning if the originals take up more space than is free where the results go.
+fn low_space(plan: &Plan, destination: &Destination) -> Option<Event> {
+    let images = plan.conversions.iter().map(|image| &image.original);
+    let videos = plan.video_conversions.iter().map(|video| &video.original);
+    let originals = images.chain(videos).map(|file| file.stamp.size).sum();
+    let Disk { free, .. } = Disk::around(destination.folder())
+        // The folder for the results may not be there yet, but it will be beside the originals.
+        .or_else(|| Disk::around(destination.originals()))?;
+    (free < originals).then_some(Event::SpaceIsLow { free, originals })
+}
+
+/// Converts a file if it fits, unless the run has been interrupted, which losing the target does
+/// too. If that happens partway, only a file whose result got as far as being put in place keeps its
+/// own outcome.
+fn convert_if_possible(
+    exec: &impl Exec,
+    location: &Location,
+    space: &Space,
+    space_needed: u64,
+    convert: impl FnOnce() -> Outcome,
+) -> Outcome {
+    let stop_if = |is_lost: bool| {
+        if is_lost {
+            exec.interrupt(Interruption::TargetLost);
+        }
+        exec.interruption()
+    };
+    if stop_if(location.is_lost()).is_some() {
         return Outcome::NotReached;
     }
-    match convert() {
-        outcome @ (Outcome::Converted { .. }
-        | Outcome::Failed(
-            Failure::NotPutInPlace(_)
-            | Failure::NotReplaced(ReplaceError::Displaced(_) | ReplaceError::ResultNotMoved(_)),
-        )
-        | Outcome::Skipped(_)) => outcome,
-        _ if exec.interruption().is_some() => Outcome::NotReached,
-        outcome => outcome,
+    let outcome = match space.set_aside(space_needed) {
+        Some(_set_aside) => convert(),
+        None => Outcome::Skipped(SkipReason::NoRoom),
+    };
+    let interruption = match &outcome {
+        // A lost disk can look like a reason to skip a file.
+        Outcome::Skipped(_) if !location.is_lost() => return outcome,
+        Outcome::Converted { .. }
+        | Outcome::Failed(Failure::NotReplaced(ReplaceError::Displaced(_))) => {
+            // A single file is out of its place even if its disk is still there.
+            stop_if(!location.folder.is_there());
+            return outcome;
+        }
+        _ => stop_if(location.is_lost()),
+    };
+    match (interruption, &outcome) {
+        (None, _) => outcome,
+        (
+            Some(cause),
+            Outcome::Failed(
+                Failure::NotPutInPlace(_) | Failure::NotReplaced(ReplaceError::ResultNotMoved(_)),
+            ),
+        ) if cause != Interruption::TargetLost => outcome,
+        _ => Outcome::NotReached,
     }
 }
 

@@ -164,20 +164,16 @@ fn repair_all(exec: &impl Exec, work_folder: &WorkFolder, on_repair: &mut impl F
     let path = &work_folder.path;
     let entries = match entries(path) {
         Ok(entries) => entries,
-        Err(reason) => {
-            return on_repair(Repair::NotMade {
-                kept: vec![path.clone()],
-                may_be_in_trash: true,
-                original: None,
-                reason,
-                result: None,
-            });
-        }
+        Err(error) => return on_repair(unread(path.clone(), error)),
     };
     let mut has_cleared = false;
     for entry in entries {
         if exec.interruption().is_some() {
             return;
+        }
+        if let Err(error) = work_folder.folder.check() {
+            on_repair(unread(entry, error));
+            continue;
         }
         match is_slot(&entry) {
             Ok(true) => {}
@@ -185,14 +181,8 @@ fn repair_all(exec: &impl Exec, work_folder: &WorkFolder, on_repair: &mut impl F
                 on_repair(unfamiliar(entry, true));
                 continue;
             }
-            Err(reason) => {
-                on_repair(Repair::NotMade {
-                    kept: vec![entry],
-                    may_be_in_trash: true,
-                    original: None,
-                    reason,
-                    result: None,
-                });
+            Err(error) => {
+                on_repair(unread(entry, error));
                 continue;
             }
         }
@@ -210,6 +200,16 @@ fn repair_all(exec: &impl Exec, work_folder: &WorkFolder, on_repair: &mut impl F
         if is_done && !matches!(is_there(slot.path()), Ok(false)) {
             on_repair(unfamiliar(slot.path().to_owned(), false));
         }
+    }
+}
+
+fn unread(kept: PathBuf, reason: io::Error) -> Repair {
+    Repair::NotMade {
+        kept: vec![kept],
+        may_be_in_trash: true,
+        original: None,
+        reason,
+        result: None,
     }
 }
 
@@ -288,7 +288,10 @@ fn repair(slot: &Slot, work_folder: &Path) -> Option<Repair> {
     let record = match slot.read_record() {
         Ok(Some(record)) => record,
         Ok(None) => {
-            if matches!(is_there(&slot.original()), Ok(false)) {
+            if let Err(error) = slot.check_reachable() {
+                return not_made(None, error);
+            }
+            if matches!(slot.has_original(), Ok(false)) {
                 slot.clear();
                 return Some(Repair::Cleared {
                     work_folder: work_folder.to_owned(),
@@ -357,8 +360,9 @@ fn put_right(slot: &Slot, record: &Record) -> io::Result<Option<Repair>> {
     if !is_there(slot.result())? && record.has_result_at(&aside)? {
         rename_without_overwriting(&aside, slot.result())?;
     }
-    let has_original = is_there(&slot.original())?;
-    let has_result = is_there(slot.result())?;
+    let has_original = slot.has_original()?;
+    let has_result = slot.has_result()?;
+    slot.check_reachable()?;
     if !has_original && !has_result {
         if is_there(&aside)? {
             return Err(unfamiliar_contents());
@@ -420,7 +424,7 @@ fn put_right(slot: &Slot, record: &Record) -> io::Result<Option<Repair>> {
 /// Fails if another program has edited a result that's about to be deleted, which it can do through a
 /// file that it opened while the result was in place.
 fn check_result_unedited(slot: &Slot, record: &Record) -> io::Result<()> {
-    if is_there(slot.result())? && !is_at(record.result_stamp, slot.result())? {
+    if slot.has_result()? && !is_at(record.result_stamp, slot.result())? {
         return Err(io::Error::other("its result was edited"));
     }
     Ok(())
@@ -431,12 +435,19 @@ fn finish_or_put_back(slot: &Slot, record: &Record) -> io::Result<Repair> {
     let original = Opened::new(&waiting)?;
     let changed = || io::Error::other("the original is damaged, or has changed");
     if !record.has_original_at(&waiting)? {
+        slot.check_reachable()?;
         return Err(changed());
     }
     let already_put = if is_at(record.result_stamp, &record.destination)? {
         let placement = Placement::recorded(record, slot, &record.destination)?;
         if !placement.is_put()? {
             return Err(damaged_result());
+        }
+        // Deleting one name of a file that a disk lists twice can damage the other.
+        if slot.has_result()? || slot.has_aside()? {
+            return Err(io::Error::other(
+                "its result is in its place, but in the work folder too",
+            ));
         }
         Some(placement)
     } else {
