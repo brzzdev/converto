@@ -62,7 +62,7 @@ impl<'e, E: Exec> Toolbox<'e, E> {
         let mut known = self
             .decodes_heic
             .lock()
-            .expect("nothing panics while holding it");
+            .expect("a panic while checking ends the run too");
         if let Some(decodes) = *known {
             return Ok(decodes);
         }

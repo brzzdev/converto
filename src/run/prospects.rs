@@ -76,20 +76,20 @@ impl<'a, E: Exec> Prospects<'a, E> {
                 ..flags
             };
             let plan = planner.plan(choices.settle(), destination, &Taken::default());
-            (format, plan.conversions, plan.downloads)
+            (plan.conversions, plan.downloads)
         });
-        let mut images: Vec<_> = formats
-            .into_iter()
-            .map(|format| (format, Vec::new()))
-            .collect();
+        let mut plans = plans.into_iter();
         let mut in_cloud = BTreeMap::new();
-        for (format, planned, downloads) in plans {
-            let downloads = downloads.into_iter();
-            in_cloud.extend(downloads.map(|file| (file.path.clone(), file)));
-            let image = images.iter_mut().find(|(offered, _)| *offered == format);
-            let (_, conversions) = image.expect("only these formats were planned");
-            conversions.extend(planned);
-        }
+        let images = formats.into_iter().map(|format| {
+            let mut conversions = Vec::new();
+            for (planned, downloads) in plans.by_ref().take(destinations.len()) {
+                let downloads = downloads.into_iter();
+                in_cloud.extend(downloads.map(|file| (file.path.clone(), file)));
+                conversions.extend(planned);
+            }
+            (format, conversions)
+        });
+        let images = images.collect();
         Self {
             destinations,
             flags,

@@ -12,14 +12,17 @@ pub fn work_together<T: Send>(items: Vec<T>, at_once: usize, work: impl Fn(T) + 
         let mut waiting = waiting.lock().expect("taking the next one doesn't panic");
         waiting.next()
     };
-    thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|| {
-                while let Some(item) = next() {
-                    work(item);
-                }
-            });
+    let work_through = || {
+        while let Some(item) = next() {
+            work(item);
         }
+    };
+    thread::scope(|scope| {
+        // This thread works too, because starting one takes longer than reading a small file.
+        for _ in 1..workers {
+            scope.spawn(work_through);
+        }
+        work_through();
     });
 }
 
