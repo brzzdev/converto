@@ -374,7 +374,11 @@ impl<E: Exec> Subject<'_, E> {
 /// Tells a tool that can't use a file from one that didn't get to its end.
 fn unless_refused<T>(result: Result<T, ToolFailure>) -> Result<Option<T>, Unfinished> {
     match result {
-        Err(ToolFailure::Failed { .. } | ToolFailure::Unreadable { .. }) => Ok(None),
+        Err(
+            ToolFailure::DamagedOriginal
+            | ToolFailure::Failed { .. }
+            | ToolFailure::Unreadable { .. },
+        ) => Ok(None),
         Err(ToolFailure::NotRun { .. } | ToolFailure::Stopped { .. }) => Err(Unfinished),
         Ok(value) => Ok(Some(value)),
     }

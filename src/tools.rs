@@ -25,10 +25,11 @@ pub mod webp;
 #[cfg(not(target_os = "macos"))]
 const INSTALLING: &str = "https://github.com/brzzdev/converto#installing";
 
-/// Errors that say nothing about a video, since it holds everything it did before.
-const HARMLESS_ERRORS: [&str; 2] = [
+/// Errors that say nothing about a result, since it holds everything that matters.
+const HARMLESS_ERRORS: [&str; 3] = [
     // Version 8.0 gives this at the end of every Opus track.
     "Error parsing Opus packet header",
+    "Ignoring additional '",
     "Referenced QT chapter track not found",
 ];
 
@@ -190,6 +191,8 @@ pub enum ToolError {
 /// A tool that failed on one file.
 #[derive(Debug, Error)]
 pub enum ToolFailure {
+    #[error("it's damaged: part of it is missing or can't be read")]
+    DamagedOriginal,
     #[error("`{tool}` gave an error: {errors}")]
     Failed { errors: String, tool: Tool },
     #[error("`{tool}` couldn't be run: {source}")]

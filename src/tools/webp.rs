@@ -3,7 +3,7 @@ use std::process::Command;
 
 use super::pam::{Measure, Picture};
 use super::sample::{Sample, Sampler};
-use super::{Tool, ToolFailure, run};
+use super::{Tool, ToolFailure, run, run_and_read_errors};
 use crate::exec::Exec;
 use crate::scan::{AnimatedWebp, Dimensions, MetadataKind};
 
@@ -14,6 +14,9 @@ pub const MOST_BITS_PER_CHANNEL: u32 = 8;
 
 /// The most pixels a side that WebP can store.
 pub const LONGEST_SIDE: u32 = 16_383;
+
+/// What `cwebp` says about a damaged JPEG, whether or not it goes on to succeed.
+const SIGNS_OF_DAMAGE: [&str; 2] = ["Corrupt JPEG data", "Input file read error"];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Encoding {
@@ -51,7 +54,13 @@ pub fn encode<'a>(
         .arg(result)
         .args(encoding.flags())
         .args(["-metadata", "all", "-mt", "-quiet"]);
-    run(exec, Tool::Cwebp, command, &mut |_| {})?;
+    let ending = run_and_read_errors(exec, Tool::Cwebp, command, &mut |_| {});
+    if let Ok(errors) | Err(ToolFailure::Failed { errors, .. }) = &ending
+        && SIGNS_OF_DAMAGE.iter().any(|sign| errors.contains(sign))
+    {
+        return Err(ToolFailure::DamagedOriginal);
+    }
+    ending?;
 
     // `webpmux` adds only one at a time.
     for (kind, contents) in metadata {

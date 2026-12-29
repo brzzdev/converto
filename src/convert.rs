@@ -146,9 +146,13 @@ fn encode_and_check(
         Err(reason) => return Ok(Outcome::Skipped(reason)),
         Ok(xmp) => xmp,
     };
-    if let Image::Png { .. } = conversion.image {
-        // `cjxl` and `cwebp` can pass over damage without an error.
-        pam::check_png(&conversion.original.path)?;
+    // The encoders can pass over damage without an error.
+    match conversion.image {
+        Image::Jpeg { .. } if !scan::jpeg_has_every_scan(&conversion.original.path)? => {
+            return Err(Failure::Damaged);
+        }
+        Image::Png { .. } => pam::check_png(&conversion.original.path)?,
+        _ => {}
     }
     let original_checksum = removal.map(|_| opened.checksum()).transpose()?;
     let source = Source::prepare(exec, &conversion, xmp, work_folder)?;
@@ -338,6 +342,11 @@ fn read_jpeg(
                 }
                 ending => ending?,
             }
+            if scan::repacked_jpeg_has_spare_bytes(original)?
+                || !scan::jpeg_has_every_scan(jpeg.path())?
+            {
+                return Ok(Err(SkipReason::DamagedJpeg));
+            }
             (
                 scan::jpeg_extra(jpeg.path())?,
                 scan::repacked_jpeg_xmp(jpeg.path(), original)?,
@@ -449,12 +458,34 @@ fn encode_smallest(
             },
             work_folder,
         ),
-        (ImageFormat::Jxl | ImageFormat::JxlLossless, _) => smallest(
-            jxl::Encoding::candidates(&conversion.image, conversion.format),
-            |encoding, file| encode_as_jxl(exec, encoding, source, file, work_folder),
-            |_| Ok(()),
-            work_folder,
-        ),
+        (ImageFormat::Jxl | ImageFormat::JxlLossless, _) => {
+            let mut may_be_damaged = false;
+            smallest(
+                jxl::Encoding::candidates(&conversion.image, conversion.format),
+                |encoding, file| {
+                    // Only an exact repack keeps what could still be rescued.
+                    if encoding.is_lossy() && may_be_damaged {
+                        return Ok(None);
+                    }
+                    let attempt = encode_as_jxl(exec, encoding, source, file, work_folder)?;
+                    if let Some(attempt) = &attempt
+                        && encoding == jxl::Encoding::ExactRepack
+                    {
+                        let repack = attempt.file.path();
+                        may_be_damaged = scan::repacked_jpeg_has_spare_bytes(repack)?;
+                        // `cjxl` can pack damage in a way that `djxl` can't undo.
+                        if may_be_damaged
+                            && !is_restorable(exec, source.path(), repack, work_folder)?
+                        {
+                            return Err(Failure::Damaged);
+                        }
+                    }
+                    Ok(attempt)
+                },
+                |_| Ok(()),
+                work_folder,
+            )
+        }
         (ImageFormat::Webp, _) => smallest(
             &webp::Encoding::CANDIDATES,
             |encoding, file| {
@@ -570,22 +601,31 @@ fn add_xmp_if_still_exact(
     };
     let candidate = work_folder.create_unfinished()?;
     fs::write(candidate.path(), &with_xmp)?;
-    let restored = work_folder.create_unfinished()?;
-    match jxl::restore_jpeg(exec, candidate.path(), restored.path()) {
-        Err(ToolFailure::Failed { .. }) => return Ok(()),
-        ending => ending?,
-    }
-    if fs::read(restored.path())? == fs::read(jpeg)? {
+    if is_restorable(exec, jpeg, candidate.path(), work_folder)? {
         fs::write(repack, with_xmp)?;
     }
     Ok(())
+}
+
+fn is_restorable(
+    exec: &impl Exec,
+    jpeg: &Path,
+    repack: &Path,
+    work_folder: &WorkFolder,
+) -> Result<bool, Failure> {
+    let restored = work_folder.create_unfinished()?;
+    match jxl::restore_jpeg(exec, repack, restored.path()) {
+        Err(ToolFailure::Failed { .. }) => return Ok(false),
+        ending => ending?,
+    }
+    Ok(fs::read(restored.path())? == fs::read(jpeg)?)
 }
 
 /// Finds the smallest file, out of those with the same `trait_to_match` as the first. At least one
 /// encoding has to give a file or a failure.
 fn smallest<E: Copy, T: PartialEq>(
     encodings: &[E],
-    encode: impl Fn(E, Unfinished) -> Result<Option<Attempt>, Failure>,
+    mut encode: impl FnMut(E, Unfinished) -> Result<Option<Attempt>, Failure>,
     trait_to_match: impl Fn(&Path) -> io::Result<T>,
     work_folder: &WorkFolder,
 ) -> Result<Encoded, Failure> {

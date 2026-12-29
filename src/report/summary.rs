@@ -563,6 +563,7 @@ const fn describe_skipped(reason: SkipReason) -> &'static str {
         SkipReason::CoverArtFormat => "with cover art in a format that can't be copied",
         SkipReason::CurveForLosslessJxl => "with brightness macOS misreads in lossless JPEG XL",
         SkipReason::Damaged => "damaged",
+        SkipReason::DamagedJpeg => "with a JPEG inside that may be damaged",
         SkipReason::DolbyVision => "in a kind of Dolby Vision that would be lost",
         SkipReason::DolbyVisionForH265 => {
             "in Dolby Vision without the screen it was made on, which H.265 needs but AV1 doesn't"

@@ -5,6 +5,10 @@ use super::{
     iptc, mpf,
 };
 
+mod damage;
+
+pub use damage::has_every_scan;
+
 pub const SIGNATURE: [u8; 3] = [0xFF, 0xD8, 0xFF];
 
 const APP1: u8 = 0xE1;
