@@ -87,7 +87,7 @@ would fail     locked.png, because a file couldn't be read or written: \
 "
         );
         let rest = text(&output.stderr);
-        let totals = "4 files would be converted, 1 file would be skipped, 1 file would fail.\n";
+        let totals = "4 files would be converted, 1 file would be skipped, 1 file would fail\n";
         assert!(rest.contains(totals), "{rest}");
         assert!(rest.contains("Converting the images saves"), "{rest}");
         assert!(rest.contains("There's no estimate for videos"), "{rest}");

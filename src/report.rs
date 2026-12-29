@@ -8,7 +8,7 @@ use crate::convert::{Failure, Outcome};
 use crate::offer::{Found, LowSpace};
 use crate::replace::{LeftBehind, Repair};
 use crate::run::{Event, FoundFolder};
-use crate::scan::{Kind, UnreadableFolder};
+use crate::scan::Kind;
 use crate::terminal::Clock;
 use crate::terminal::text::printable;
 
@@ -110,47 +110,6 @@ pub fn summarise(
         writeln!(output, "{line}")?;
     }
     Ok(totals)
-}
-
-/// Counts what a run left alone on purpose.
-fn write_not_opened(folder: &FoundFolder, output: &mut impl Write) -> io::Result<()> {
-    let FoundFolder {
-        closed_folders,
-        repositories,
-        ..
-    } = folder;
-    if closed_folders + repositories == 0 {
-        return Ok(());
-    }
-    writeln!(output, "Not opened:")?;
-    match closed_folders {
-        0 => {}
-        1 => writeln!(
-            output,
-            "  1 folder that belongs to an app, a disc, or a camcorder"
-        )?,
-        count => writeln!(
-            output,
-            "  {count} folders that belong to an app, a disc, or a camcorder"
-        )?,
-    }
-    match repositories {
-        0 => {}
-        1 => writeln!(output, "  1 Git repository")?,
-        count => writeln!(output, "  {count} Git repositories")?,
-    }
-    writeln!(output)
-}
-
-fn write_unreadable_folders(folder: &FoundFolder, output: &mut impl Write) -> io::Result<()> {
-    if folder.unreadable_folders.is_empty() {
-        return Ok(());
-    }
-    for UnreadableFolder { error, path } in &folder.unreadable_folders {
-        let name = printable(&name_in(&folder.path, path).to_string());
-        writeln!(output, "The folder {name} couldn't be read: {error}")?;
-    }
-    writeln!(output)
 }
 
 fn kinds(choices: Choices) -> &'static str {

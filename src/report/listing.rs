@@ -1,15 +1,16 @@
 use std::io::{self, BufWriter, ErrorKind, Write};
 use std::path::Path;
 
-use super::{
-    describe_found, describe_left_behind, describe_low_space, file_name, files, kinds, name_in,
-    write_not_opened, write_unreadable_folders,
+use super::page::{Look, Page, RAIL_END};
+use super::summary::{
+    NOTHING, not_opened, nothing_found, write_not_opened, write_unreadable_folders,
 };
+use super::{describe_found, describe_left_behind, describe_low_space, file_name, files, name_in};
 use crate::cli::Originals;
 use crate::cli::estimating::{Estimating, LITTLE_OR_NOTHING, Shown};
 use crate::estimate::Estimates;
 use crate::run::{Fate, Listing, Notice};
-use crate::terminal::text::printable;
+use crate::terminal::text::{Style, printable};
 
 #[must_use]
 pub fn describe_notice(notice: &Notice) -> String {
@@ -60,38 +61,46 @@ fn describe_fate(listing: &Listing, path: &Path, fate: &Fate) -> String {
 pub fn conclude(
     listing: &Listing,
     estimates: Option<Estimates>,
+    look: Look,
     output: &mut impl Write,
 ) -> io::Result<()> {
-    writeln!(output)?;
+    let mut page = Page::new(look);
     if let Some(folder) = &listing.folder {
-        write_not_opened(folder, output)?;
-        write_unreadable_folders(folder, output)?;
+        write_unreadable_folders(&mut page, folder);
     }
-    writeln!(output, "{}", count(listing))?;
+    page.say_at(NOTHING, Some(Style::Bold), &count(listing));
     if listing.images.files > 0 {
-        writeln!(output, "{}", describe_saving(listing, estimates))?;
+        page.say_wrapped(0, None, &describe_saving(listing, estimates));
     }
     if listing.videos > 0 {
-        writeln!(output, "There's no estimate for videos.")?;
+        page.say_wrapped(0, None, "There's no estimate for videos.");
     }
     let mut fates = listing.files.iter().map(|(_, fate)| fate);
     if fates.any(|fate| matches!(fate, Fate::Become(_))) {
         let mut folder = listing.folder.iter();
         if let Some(folder) = folder.find(|folder| folder.choices.originals == Originals::Keep) {
-            let results = printable(&file_name(&folder.results));
-            writeln!(output, "The results would go in “{results}”.")?;
+            let results = file_name(&folder.results);
+            let place = format!("The results would go in “{results}”.");
+            page.say_wrapped(0, None, &place);
         }
-        writeln!(
-            output,
-            "converto can't tell which results will be too large to keep until it converts them."
-        )?;
+        let unknown =
+            "converto can't tell which results will be too large to keep until it converts them.";
+        page.say_wrapped(0, None, unknown);
     }
-    writeln!(output, "Nothing was changed.")
+    if let Some(folder) = &listing.folder
+        && not_opened(folder) > 0
+    {
+        page.leave_a_line();
+        write_not_opened(&mut page, folder);
+    }
+    page.leave_a_line();
+    page.say_at((Style::Grey, RAIL_END), None, "Nothing was changed.");
+    writeln!(output, "\n{}", page.lines.join("\n"))
 }
 
 fn count(listing: &Listing) -> String {
     if let (Some(folder), []) = (&listing.folder, listing.files.as_slice()) {
-        return format!("No {} here.", kinds(folder.choices));
+        return nothing_found(folder);
     }
     let (mut converted, mut failed, mut skipped) = (0, 0, 0);
     for (_, fate) in &listing.files {
@@ -110,7 +119,7 @@ fn count(listing: &Listing) -> String {
     let counts: Vec<_> = counts
         .map(|(count, what)| format!("{} {what}", files(count, "file")))
         .collect();
-    format!("{}.", counts.join(", "))
+    counts.join(", ")
 }
 
 fn describe_saving(listing: &Listing, estimates: Option<Estimates>) -> String {

@@ -193,7 +193,8 @@ impl Start<'_> {
         };
         if self.commands.interruption().is_none() {
             // The list matters more than what it adds up to.
-            let _ = conclude(&preview.listing, estimates, &mut screen);
+            let look = look_on(&screen, self.term, self.paint);
+            let _ = conclude(&preview.listing, estimates, look, &mut screen);
         }
         (Ok(()), listed.map(|()| Totals::default()))
     }

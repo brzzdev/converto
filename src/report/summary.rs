@@ -22,7 +22,7 @@ const MKV: &str = "MKV, which QuickTime can't open";
 const NOTHING_SAVED: &str = "Nothing saved";
 
 const LIST: Mark = (Style::Grey, "◇");
-const NOTHING: Mark = (Style::Yellow, "◆");
+pub const NOTHING: Mark = (Style::Yellow, "◆");
 const SAVED: Mark = (Style::BoldGreen, "◆");
 const STOPPED: Mark = (Style::Yellow, "■");
 
@@ -293,15 +293,7 @@ impl<'a> FolderSummary<'a> {
         let title = "Skipped, because there wasn't enough free space";
         write_list(page, Some(Style::Yellow), title, rows);
 
-        let rows = self.folder.unreadable_folders.iter();
-        let rows =
-            rows.map(|UnreadableFolder { error, path }| (self.name(path), error.to_string()));
-        let title = one_or_many(
-            self.folder.unreadable_folders.len(),
-            "Not opened, because it couldn't be read",
-            "Not opened, because they couldn't be read",
-        );
-        write_list(page, Some(Style::Yellow), title, rows);
+        write_unreadable_folders(page, self.folder);
     }
 
     fn write_saving(&self, page: &mut Page, time_taken: Option<Duration>) {
@@ -313,13 +305,7 @@ impl<'a> FolderSummary<'a> {
             return;
         }
         if self.considered() == 0 {
-            // Any that are in a folder that wasn't opened are still here.
-            let place = if self.not_opened() == 0 {
-                "here"
-            } else {
-                "found"
-            };
-            let nothing = format!("No {} {place}", kinds(self.folder.choices));
+            let nothing = nothing_found(self.folder);
             page.say_at(NOTHING, Some(Style::Bold), &nothing);
             return;
         }
@@ -330,8 +316,7 @@ impl<'a> FolderSummary<'a> {
     }
 
     fn write_counts(&self, page: &mut Page) {
-        let not_opened = self.not_opened();
-        if self.considered() + not_opened == 0 {
+        if self.considered() + not_opened(self.folder) == 0 {
             return;
         }
         page.leave_a_line();
@@ -360,22 +345,7 @@ impl<'a> FolderSummary<'a> {
             write_detail(page, count, describe_skipped(reason));
         }
 
-        let folders = one_or_many(not_opened, "folder not opened", "folders not opened");
-        write_count(page, (Style::Grey, "○"), not_opened, folders);
-        let closed = one_or_many(
-            self.folder.closed_folders,
-            "belongs to an app, a disc, or a camcorder",
-            "belong to an app, a disc, or a camcorder",
-        );
-        write_detail(page, self.folder.closed_folders, closed);
-        let repositories = one_or_many(
-            self.folder.repositories,
-            "Git repository",
-            "Git repositories",
-        );
-        write_detail(page, self.folder.repositories, repositories);
-        let unreadable = self.folder.unreadable_folders.len();
-        write_detail(page, unreadable, "couldn't be read, listed above");
+        write_not_opened(page, self.folder);
     }
 
     fn explain(
@@ -394,11 +364,6 @@ impl<'a> FolderSummary<'a> {
         self.converted
             .as_ref()
             .map_or(0, |converted| converted.files)
-    }
-
-    fn not_opened(&self) -> usize {
-        let folder = self.folder;
-        folder.closed_folders + folder.repositories + folder.unreadable_folders.len()
     }
 
     fn tried(&self) -> usize {
@@ -620,6 +585,51 @@ const fn describe_skipped(reason: SkipReason) -> &'static str {
 
 const fn one_or_many(count: usize, one: &'static str, many: &'static str) -> &'static str {
     if count == 1 { one } else { many }
+}
+
+pub fn write_unreadable_folders(page: &mut Page, folder: &FoundFolder) {
+    let unreadable = &folder.unreadable_folders;
+    let rows = unreadable.iter().map(|UnreadableFolder { error, path }| {
+        let name = name_in(&folder.path, path).to_string();
+        (name, error.to_string())
+    });
+    let title = one_or_many(
+        unreadable.len(),
+        "Not opened, because it couldn't be read",
+        "Not opened, because they couldn't be read",
+    );
+    write_list(page, Some(Style::Yellow), title, rows);
+}
+
+/// Counts what a run doesn't look in.
+pub fn write_not_opened(page: &mut Page, folder: &FoundFolder) {
+    let not_opened = not_opened(folder);
+    let folders = one_or_many(not_opened, "folder not opened", "folders not opened");
+    write_count(page, (Style::Grey, "○"), not_opened, folders);
+    let closed = one_or_many(
+        folder.closed_folders,
+        "belongs to an app, a disc, or a camcorder",
+        "belong to an app, a disc, or a camcorder",
+    );
+    write_detail(page, folder.closed_folders, closed);
+    let repositories = one_or_many(folder.repositories, "Git repository", "Git repositories");
+    write_detail(page, folder.repositories, repositories);
+    let unreadable = folder.unreadable_folders.len();
+    write_detail(page, unreadable, "couldn't be read, listed above");
+}
+
+pub fn not_opened(folder: &FoundFolder) -> usize {
+    folder.closed_folders + folder.repositories + folder.unreadable_folders.len()
+}
+
+pub fn nothing_found(folder: &FoundFolder) -> String {
+    // Any that are in a folder that wasn't opened are still here.
+    let place = if not_opened(folder) == 0 {
+        "here"
+    } else {
+        "found"
+    };
+    format!("No {} {place}", kinds(folder.choices))
 }
 
 fn write_list(
