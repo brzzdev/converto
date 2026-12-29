@@ -2,6 +2,8 @@ use std::array;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::RangeInclusive;
 
+use flate2::read::ZlibDecoder;
+
 use super::{
     Coordinates, D65, Dimensions, Features, Image, ImageColours, JxlCurve, JxlReading, Motion,
     Orientation, Range, are_near, exif, read_array,
@@ -16,13 +18,16 @@ const HEADER_END: usize = 33;
 const HAS_ALPHA: u8 = 1 << 2;
 /// Set in the kind of pixels that a PNG has, unless they're grey.
 const HAS_COLOURS: u8 = 1 << 1;
+const EXIF_KEYWORD: &[u8] = b"Raw profile type exif\0";
 /// What the text chunks start with that every result keeps.
 const KEPT_KEYWORDS: [&[u8]; 3] = [
-    b"Raw profile type exif\0",
+    EXIF_KEYWORD,
     b"Raw profile type xmp\0",
     b"XML:com.adobe.xmp\0",
 ];
 const LONGEST_KEYWORD: u32 = 80;
+/// macOS and `cjxl` ignore any that's longer, compressed or not.
+const LONGEST_TEXT_CHUNK: u32 = 8_000_000;
 
 const SRGB_GAMMA: u32 = 45_455;
 
@@ -203,6 +208,77 @@ pub fn read_exif(reader: &mut (impl Read + Seek)) -> io::Result<Option<Vec<u8>>>
     Ok(None)
 }
 
+/// Reads the EXIF data to keep from a PNG that has some in a text chunk, where `ImageMagick` once
+/// wrote it. Its rotation is the one that macOS follows: from the first such chunk before the pixels
+/// that has any, or else from the `eXIf` chunk.
+pub fn read_exif_as_text(reader: &mut (impl Read + Seek)) -> io::Result<Option<Vec<u8>>> {
+    let mut decompressed = Vec::new();
+    let mut reached_pixels = false;
+    let mut unfollowed = None;
+    reader.seek(SeekFrom::Start(SIGNATURE.len() as u64))?;
+    while let Some([l1, l2, l3, l4, kind @ ..]) = read_array::<8>(reader)? {
+        let length = u32::from_be_bytes([l1, l2, l3, l4]);
+        reached_pixels |= kind == *b"IDAT";
+        if !matches!(&kind, b"tEXt" | b"zTXt") || length > LONGEST_TEXT_CHUNK {
+            reader.seek_relative(i64::from(length) + CHECKSUM_LENGTH)?;
+            continue;
+        }
+        let mut chunk = Vec::new();
+        reader.take(length.into()).read_to_end(&mut chunk)?;
+        reader.seek_relative(CHECKSUM_LENGTH)?;
+        let Some(tiff) = decode_exif_text(kind, &chunk, &mut decompressed) else {
+            continue;
+        };
+        if !reached_pixels && exif::has_orientation(&tiff) {
+            return Ok(Some(tiff));
+        }
+        unfollowed = Some(tiff);
+    }
+
+    let Some(mut unfollowed) = unfollowed else {
+        return Ok(None);
+    };
+    exif::reset_orientation(&mut unfollowed);
+    let unfollowed = Some(unfollowed).filter(|tiff| exif::is_exif(tiff));
+    Ok(read_exif(reader)?.or(unfollowed))
+}
+
+/// The text is a name, how many bytes there are, and then each byte as two hexadecimal digits, on
+/// lines of any length.
+fn decode_exif_text(kind: [u8; 4], chunk: &[u8], decompressed: &mut Vec<u8>) -> Option<Vec<u8>> {
+    const DEFLATE: u8 = 0;
+    const METHOD_AND_END: usize = 2;
+    const LONGEST: usize = LONGEST_TEXT_CHUNK as usize - EXIF_KEYWORD.len() - METHOD_AND_END;
+
+    let mut text = chunk.strip_prefix(EXIF_KEYWORD)?;
+    if kind == *b"zTXt" {
+        decompressed.clear();
+        let length = ZlibDecoder::new(text.strip_prefix(&[DEFLATE])?)
+            .take(LONGEST as u64 + 1)
+            .read_to_end(decompressed)
+            .ok()?;
+        if length > LONGEST {
+            return None;
+        }
+        text = decompressed;
+    }
+
+    let mut lines = text.strip_prefix(b"\n")?.splitn(3, |&byte| byte == b'\n');
+    let (_name, length, digits) = (lines.next()?, lines.next()?, lines.next()?);
+    let length: usize = str::from_utf8(length).ok()?.trim_start().parse().ok()?;
+    let mut digits = digits
+        .iter()
+        .filter(|&&byte| byte != b'\n')
+        .map(|&digit| char::from(digit).to_digit(16)?.try_into().ok());
+    let mut contents = Vec::new();
+    for _ in 0..length {
+        let (high, low): (u8, u8) = (digits.next()??, digits.next()??);
+        contents.push(high << 4 | low);
+    }
+    let tiff = contents.strip_prefix(exif::PREFIX).unwrap_or(&contents);
+    Some(tiff.to_vec())
+}
+
 pub fn read_kinds(reader: &mut (impl Read + Seek)) -> io::Result<Vec<[u8; 4]>> {
     let mut kinds = Vec::new();
     reader.seek(SeekFrom::Start(SIGNATURE.len() as u64))?;
@@ -219,6 +295,7 @@ pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>>
     let mut stored = None;
     let mut features = Features::PLAIN;
     let mut frames = 0;
+    let mut has_text = false;
     let mut has_transparency = false;
     let mut is_grey = false;
     let mut jxl_reading = JxlReading::ReadProperly;
@@ -290,11 +367,15 @@ pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>>
                     .unwrap_or(i64::MAX);
                 orientation = exif::orientation(&tiff);
             }
+            b"tEXt" | b"zTXt" => has_text = true,
             _ => {}
         }
         reader.seek_relative(i64::from(length) - read + CHECKSUM_LENGTH)?;
     }
 
+    if has_text && let Some(tiff) = read_exif_as_text(reader)? {
+        orientation = exif::orientation(&tiff);
+    }
     features.loses_colours_as_webp = colours.change_in_webp(is_grey);
     Ok(stored.map(|stored| Image::Png {
         dimensions: stored.displayed(orientation),

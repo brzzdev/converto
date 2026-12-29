@@ -1,5 +1,6 @@
+use std::fmt::Write as _;
 use std::fs::{self, FileTimes, Permissions};
-use std::io;
+use std::io::{self, Write as _};
 use std::ops::{self, ControlFlow};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -15,6 +16,8 @@ use converto::exec::{Ending, Exec, Installed};
 use converto::plan::SkipReason;
 use converto::replace::SystemTrash;
 use converto::run::{Event, RunError};
+use flate2::Compression;
+use flate2::write::ZlibEncoder;
 
 use files::{DETAILED, FLAT, Folder, cut_short, text, tool};
 use missing::Without;
@@ -230,12 +233,16 @@ fn png_checksum(checked: &[u8]) -> [u8; 4] {
     (!checksum).to_be_bytes()
 }
 
+fn png_chunk(kind: &[u8], contents: &[u8]) -> Vec<u8> {
+    let checked = [kind, contents].concat();
+    let length = u32::try_from(contents.len()).unwrap();
+    [&length.to_be_bytes()[..], &checked, &png_checksum(&checked)].concat()
+}
+
 /// Inserts a chunk just after a PNG's header.
 fn insert_png_chunk(png: &Path, kind: &[u8], contents: &[u8]) {
     const END_OF_HEADER: usize = 33;
-    let checked = [kind, contents].concat();
-    let length = u32::try_from(contents.len()).unwrap();
-    let chunk = [&length.to_be_bytes()[..], &checked, &png_checksum(&checked)].concat();
+    let chunk = png_chunk(kind, contents);
     let mut bytes = fs::read(png).unwrap();
     bytes.splice(END_OF_HEADER..END_OF_HEADER, chunk);
     fs::write(png, bytes).unwrap();
@@ -304,22 +311,39 @@ fn grey_profile_segment() -> Vec<u8> {
     jpeg_segment(0xE2, &[b"ICC_PROFILE\0\x01\x01", &profile])
 }
 
-/// Holds an ICC profile as a PNG does, in a single block of zlib's that isn't compressed.
+/// Holds an ICC profile as a PNG does.
 fn png_profile(profile: &[u8]) -> Vec<u8> {
-    const LARGEST: u32 = 65_521;
-    let length = u16::try_from(profile.len()).unwrap();
-    let (low, high) = profile.iter().fold((1, 0), |(low, high), &byte| {
-        let low = (low + u32::from(byte)) % LARGEST;
-        (low, (high + low) % LARGEST)
-    });
-    [
-        &b"profile\0\0\x78\x01\x01"[..],
-        &length.to_le_bytes(),
-        &(!length).to_le_bytes(),
-        profile,
-        &(high << 16 | low).to_be_bytes(),
-    ]
-    .concat()
+    [b"profile\0\0", &zlib(profile)[..]].concat()
+}
+
+fn zlib(contents: &[u8]) -> Vec<u8> {
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+    encoder.write_all(contents).unwrap();
+    encoder.finish().unwrap()
+}
+
+/// EXIF data as `ImageMagick` wrote it in a PNG before there was a chunk for it.
+fn exif_as_text(tiff: &[u8]) -> Vec<u8> {
+    const DIGITS_PER_LINE: usize = 72;
+    let contents = [b"Exif\0\0", tiff].concat();
+    let mut text = format!("\nexif\n{:8}", contents.len());
+    for (index, byte) in contents.iter().enumerate() {
+        if index * 2 % DIGITS_PER_LINE == 0 {
+            text.push('\n');
+        }
+        write!(text, "{byte:02x}").unwrap();
+    }
+    text.push('\n');
+    text.into_bytes()
+}
+
+fn exif_text_chunk(text: &[u8]) -> (&'static [u8], Vec<u8>) {
+    (b"tEXt", [b"Raw profile type exif\0", text].concat())
+}
+
+fn exif_compressed_text_chunk(text: &[u8]) -> (&'static [u8], Vec<u8>) {
+    let contents = [b"Raw profile type exif\0\0", &zlib(text)[..]].concat();
+    (b"zTXt", contents)
 }
 
 fn append(path: &Path, contents: &[u8]) {
@@ -599,9 +623,14 @@ fn every_route_keeps_metadata_and_turns_a_rotated_picture_upright() {
         &png,
     );
     let profile = fs::read(profile).unwrap();
+    let png_with_text = folder.path("text.png");
+    fs::copy(&png, &png_with_text).unwrap();
     insert_png_chunk(&png, b"eXIf", &exif(QUARTER_TURN));
+    let (kind, text) = exif_text_chunk(&exif_as_text(&exif(QUARTER_TURN)));
+    insert_png_chunk(&png_with_text, kind, &text);
     let itxt = [b"XML:com.adobe.xmp\0\0\0\0\0", XMP].concat();
     insert_png_chunk(&png, b"iTXt", &itxt);
+    insert_png_chunk(&png_with_text, b"iTXt", &itxt);
 
     let jpeg = folder.generate(
         MARKED,
@@ -645,6 +674,9 @@ fn every_route_keeps_metadata_and_turns_a_rotated_picture_upright() {
         ("png.png", "jxl"),
         ("png.png", "jxl-lossless"),
         ("png.png", "webp"),
+        ("text.png", "jxl"),
+        ("text.png", "jxl-lossless"),
+        ("text.png", "webp"),
         ("webp.webp", "jxl"),
         ("webp.webp", "jxl-lossless"),
         ("webp.webp", "webp"),
@@ -668,9 +700,12 @@ fn every_route_keeps_metadata_and_turns_a_rotated_picture_upright() {
 }
 
 #[test]
-fn every_rotation_tag_is_applied_to_the_pixels_of_a_webp() {
+fn every_rotation_tag_is_applied_wherever_a_png_has_it() {
     let folder = Folder::new();
-    for (tag, corner, size) in [
+    fs::create_dir(folder.path("rotated")).unwrap();
+    let unturned = folder.png(MARKED, "unturned.png");
+    let rotations = [
+        (1, "top left", (320, 240)),
         (2, "top right", (320, 240)),
         (3, "bottom right", (320, 240)),
         (4, "bottom left", (320, 240)),
@@ -678,16 +713,117 @@ fn every_rotation_tag_is_applied_to_the_pixels_of_a_webp() {
         (6, "top right", (240, 320)),
         (7, "bottom right", (240, 320)),
         (8, "bottom left", (240, 320)),
-    ] {
-        let original = folder.png(MARKED, &format!("{tag}.png"));
-        insert_png_chunk(&original, b"eXIf", &exif(tag));
+    ];
+    for (tag, ..) in rotations {
+        let text = exif_as_text(&exif(tag));
+        for (kind, contents) in [
+            (&b"eXIf"[..], exif(tag)),
+            exif_compressed_text_chunk(&text),
+            exif_text_chunk(&text),
+        ] {
+            let name = format!("rotated/{tag} {}.png", str::from_utf8(kind).unwrap());
+            fs::copy(&unturned, folder.path(&name)).unwrap();
+            insert_png_chunk(&folder.path(&name), kind, &contents);
+        }
+    }
 
-        let output = converto_to("webp", &original);
+    for format in ["jxl", "webp"] {
+        let output = converto_to(format, &folder.path("rotated"));
 
         assert_eq!(output.status.code(), Some(0), "{output:?}");
-        let decoded = Decoded::new(&folder.path(&format!("{tag} (converted).webp")));
-        assert_eq!(decoded.red_corners(), [corner], "tag {tag}");
-        assert_eq!(decoded.size(), size, "tag {tag}");
+        for (tag, corner, size) in rotations {
+            for kind in ["eXIf", "tEXt", "zTXt"] {
+                let result = format!("rotated (converted)/{tag} {kind}.{format}");
+                let decoded = Decoded::new(&folder.path(&result));
+                assert_eq!(decoded.red_corners(), [corner], "{result}");
+                assert_eq!(decoded.size(), size, "{result}");
+            }
+        }
+        fs::remove_dir_all(folder.path("rotated (converted)")).unwrap();
+    }
+}
+
+/// The rotations expected are those that macOS shows, and `cjxl` differs from it on some.
+#[test]
+fn a_png_with_exif_data_as_text_is_turned_as_macos_shows_it() {
+    const HALF_TURN: u8 = 3;
+    const UPRIGHT: u8 = 1;
+
+    let folder = Folder::new();
+    fs::create_dir(folder.path("rotated")).unwrap();
+    let unturned = fs::read(folder.png(MARKED, "unturned.png")).unwrap();
+    let chunk = |(kind, contents): (&[u8], Vec<u8>)| png_chunk(kind, &contents);
+    let text = |tag| chunk(exif_compressed_text_chunk(&exif_as_text(&exif(tag))));
+    let rotated_exif = exif(HALF_TURN);
+    let own_chunk = |tag| png_chunk(b"eXIf", &exif(tag));
+    let mut cut = exif_compressed_text_chunk(&exif_as_text(&exif(HALF_TURN)));
+    cut.1.truncate(40);
+    let without_rotation = exif_as_text(b"MM\0*\0\0\0\x08\0\0\0\0\0\0");
+    let without_rotation = chunk(exif_compressed_text_chunk(&without_rotation));
+    let oversized = [exif_as_text(&exif(HALF_TURN)), vec![b'\n'; 8_000_000]].concat();
+    let oversized = chunk(exif_compressed_text_chunk(&oversized));
+    let without_exif = chunk(exif_compressed_text_chunk(&exif_as_text(b"not EXIF")));
+
+    let cases = [
+        ("after the pixels", vec![], text(HALF_TURN), "top left"),
+        ("cut", chunk(cut), vec![], "top left"),
+        ("oversized", oversized, vec![], "top left"),
+        (
+            "text before another",
+            [text(HALF_TURN), text(UPRIGHT)].concat(),
+            vec![],
+            "bottom right",
+        ),
+        (
+            "text before its own chunk",
+            [text(HALF_TURN), own_chunk(UPRIGHT)].concat(),
+            vec![],
+            "bottom right",
+        ),
+        (
+            "text behind its own chunk",
+            [own_chunk(UPRIGHT), text(HALF_TURN)].concat(),
+            vec![],
+            "bottom right",
+        ),
+        (
+            "text without EXIF",
+            [without_exif, own_chunk(HALF_TURN)].concat(),
+            vec![],
+            "bottom right",
+        ),
+        (
+            "text without a rotation",
+            [without_rotation, own_chunk(HALF_TURN)].concat(),
+            vec![],
+            "bottom right",
+        ),
+    ];
+    for (name, before_pixels, after_pixels, _) in &cases {
+        const END_OF_HEADER: usize = 33;
+        let (header, rest) = unturned.split_at(END_OF_HEADER);
+        let (pixels, end) = rest.split_at(rest.len() - png_chunk(b"IEND", &[]).len());
+        let png = [header, before_pixels, pixels, after_pixels, end].concat();
+        fs::write(folder.path(&format!("rotated/{name}.png")), png).unwrap();
+    }
+
+    for format in ["jxl", "webp"] {
+        let output = converto_to(format, &folder.path("rotated"));
+
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        for (name, .., corner) in &cases {
+            let result = format!("rotated (converted)/{name}.{format}");
+            let decoded = Decoded::new(&folder.path(&result));
+            assert_eq!(decoded.red_corners(), [*corner], "{result}");
+            // A JPEG XL keeps the tag, but nothing applies it again.
+            let is_turned_again = format == "webp"
+                && fs::read(folder.path(&result))
+                    .unwrap()
+                    .windows(rotated_exif.len())
+                    .any(|bytes| bytes == rotated_exif);
+            assert!(!is_turned_again, "{result}");
+        }
+        fs::remove_dir_all(folder.path("rotated (converted)")).unwrap();
     }
 }
 

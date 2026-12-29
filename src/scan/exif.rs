@@ -17,6 +17,11 @@ pub fn orientation(tiff: &[u8]) -> Orientation {
         .unwrap_or(Orientation::UPRIGHT)
 }
 
+/// Whether there's a rotation tag that isn't cut short, whatever it says.
+pub fn has_orientation(tiff: &[u8]) -> bool {
+    orientation_value(tiff).is_some_and(|(_, value)| tiff.len() >= value.start + 4)
+}
+
 /// Changes the rotation tag, if there is one, to say that the picture is upright.
 pub fn reset_orientation(tiff: &mut [u8]) {
     let Some((order, value)) = orientation_value(tiff) else {
