@@ -667,6 +667,23 @@ fn an_original_is_not_deleted_if_it_or_its_result_changed_without_a_new_date() {
 }
 
 #[test]
+fn an_edited_result_is_not_deleted_with_its_work_folder() {
+    use Place::{Final, WorkFolder};
+
+    for at in [[Final, WorkFolder], [WorkFolder, WorkFolder]] {
+        let crashed = Crashed::leaving(Folder::new(), "photo.jpg", at);
+        fs::write(&crashed.waiting[RESULT], "an edit").unwrap();
+
+        let ended = crashed.next_run();
+
+        assert_eq!(ended.status.code(), Some(3), "{at:?}: {ended:?}");
+        let original = fs::read(&crashed.places[ORIGINAL]).unwrap();
+        assert_eq!(original, crashed.contents[ORIGINAL]);
+        assert_eq!(fs::read(&crashed.waiting[RESULT]).unwrap(), b"an edit");
+    }
+}
+
+#[test]
 fn a_repair_waits_until_what_it_moved_is_on_the_disk() {
     use Place::{Nowhere, WorkFolder};
 

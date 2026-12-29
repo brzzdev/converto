@@ -395,6 +395,7 @@ fn put_right(slot: &Slot, record: &Record) -> io::Result<Option<Repair>> {
         write_folder_above_to_disk(&record.original)?;
     }
     if record.has_original_at(&record.original)? {
+        check_result_unedited(slot, record)?;
         return Ok(Some(Repair::ResultDiscarded {
             original: record.original.clone(),
         }));
@@ -414,6 +415,15 @@ fn put_right(slot: &Slot, record: &Record) -> io::Result<Option<Repair>> {
         original: record.original.clone(),
         result: record.destination.clone(),
     }))
+}
+
+/// Fails if another program has edited a result that's about to be deleted, which it can do through a
+/// file that it opened while the result was in place.
+fn check_result_unedited(slot: &Slot, record: &Record) -> io::Result<()> {
+    if is_there(slot.result())? && !is_at(record.result_stamp, slot.result())? {
+        return Err(io::Error::other("its result was edited"));
+    }
+    Ok(())
 }
 
 fn finish_or_put_back(slot: &Slot, record: &Record) -> io::Result<Repair> {
@@ -444,6 +454,7 @@ fn finish_or_put_back(slot: &Slot, record: &Record) -> io::Result<Repair> {
     if !record.has_original_at(&record.original)? {
         return Err(changed());
     }
+    check_result_unedited(slot, record)?;
     Ok(Repair::OriginalPutBack {
         original: record.original.clone(),
     })

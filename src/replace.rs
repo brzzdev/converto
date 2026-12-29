@@ -295,6 +295,17 @@ pub enum Displaced {
         result: PathBuf,
         result_error: io::Error,
     },
+    /// The original is in its place. Another program had opened the result while that was in place
+    /// too, and saved to it since.
+    #[error(
+        "the result couldn't stay in place ({result_error}). The original is back in its place, but \
+         the result was edited meanwhile, so it was kept. It is {}",
+        result.display()
+    )]
+    ResultEdited {
+        result: PathBuf,
+        result_error: io::Error,
+    },
 }
 
 /// Moves an original out, then its result into its place. If the second step fails, the original
@@ -366,6 +377,7 @@ pub fn replace(
             original_checksum,
             moved,
             not_placed,
+            &placement,
             &mut file,
         )),
         (Ok(()), Removal::Delete) => {
@@ -396,6 +408,7 @@ fn put_back(
         result,
         result_error,
     }: NotPlaced,
+    placement: &Placement,
     file: &mut Unfinished,
 ) -> ReplaceError {
     let original = opened.path();
@@ -417,6 +430,13 @@ fn put_back(
     }
     let flushed = write_folder_above_to_disk(original);
     if opened.is_known_whole(original_checksum) {
+        let is_edited = !matches!(placement.opened.is_edited(), Ok(false));
+        if result != placement.destination && is_edited {
+            return ReplaceError::Displaced(Displaced::ResultEdited {
+                result,
+                result_error,
+            });
+        }
         file.is_needed = flushed.is_err();
         return ReplaceError::ResultNotMoved(result_error);
     }
@@ -675,7 +695,9 @@ fn write_folder_above_to_disk(path: &Path) -> io::Result<()> {
 /// there.
 pub fn put_in_place(checked: &Checked, original: &Path, destination: &Path) -> io::Result<()> {
     let placement = Placement::prepare(checked, original, destination)?;
-    if checksum(checked.result())? != checked.result_checksum() {
+    if placement.opened.checksum()? != placement.checksum
+        || !placement.opened.is_unchanged_at(placement.result)?
+    {
         return Err(damaged_result());
     }
     create_folders_above(original, destination)?;
