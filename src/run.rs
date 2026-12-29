@@ -173,7 +173,7 @@ pub fn run(
     let (target_folder, results) =
         find_work_folder_places(target, home, |folder| trash.around(folder))?;
     let known_folder = KnownFolder::new(&target_folder);
-    let known_results = KnownFolder::find(&results);
+    let known_results = find_results(None, flags.originals, &results);
     let _claim = Claim::take(&target_folder)?;
     let has_trash = |folder: &Path| trash.is_available(folder);
     let removing = find_removing(flags.originals, has_trash, &target_folder)?;
@@ -439,9 +439,7 @@ fn prepare<'a, E: Exec>(
         is_for_one_file: scanned_folder.is_none(),
         results,
     };
-    // It can be created at any time before it's needed, even while a question is open.
-    let find_results = || KnownFolder::find(&places.results);
-    let known_results = known_results.or_else(find_results);
+    let known_results = find_results(known_results, flags.originals, &places.results);
     let planner = Planner::new(tools, &files, cores()).around(&waiting_repairs);
     let ways = Ways {
         keeping: check_keeping(flags.originals, &files, &places, home),
@@ -454,9 +452,7 @@ fn prepare<'a, E: Exec>(
         return Ok(None);
     };
     exec.set_mode(choices.mode);
-    if choices.originals == Originals::Keep {
-        location.results = known_results.or_else(find_results);
-    }
+    location.results = find_results(known_results, Some(choices.originals), &places.results);
     let destination = places.destination(choices.originals);
     let plan = plan_with_tools(&planner, choices, &destination, &Taken::default());
     let plan = if exec.interruption().is_some() {
@@ -544,6 +540,23 @@ fn make_choices<'a, E: Exec>(
     Ok(choices.map(|choices| (choices, estimator)))
 }
 
+const fn can_keep(chosen: Option<Originals>) -> bool {
+    matches!(chosen, None | Some(Originals::Keep))
+}
+
+/// Finds the folder for results, unless it's known already or originals won't be kept. It can be
+/// created at any time before it's needed, even while a question is open.
+fn find_results(
+    known: Option<KnownFolder>,
+    chosen: Option<Originals>,
+    results: &Path,
+) -> Option<KnownFolder> {
+    if !can_keep(chosen) {
+        return None;
+    }
+    known.or_else(|| KnownFolder::find(results))
+}
+
 /// Finds whether originals can be kept, unless something else was chosen.
 fn check_keeping(
     chosen: Option<Originals>,
@@ -551,7 +564,7 @@ fn check_keeping(
     places: &Places,
     home: Option<&Path>,
 ) -> Result<(), RunError> {
-    if !matches!(chosen, None | Some(Originals::Keep)) {
+    if !can_keep(chosen) {
         return Ok(());
     }
     check_destination(&places.destination(Originals::Keep), files, home)?;

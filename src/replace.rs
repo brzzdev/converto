@@ -800,8 +800,14 @@ fn write_folder_above_to_disk(path: &Path) -> io::Result<()> {
 
 /// Moves a result to its destination, creating the folders above it. Fails if anything is already
 /// there.
-pub fn put_in_place(checked: &Checked, original: &Path, destination: &Path) -> io::Result<()> {
+pub fn put_in_place(
+    checked: &Checked,
+    file: &Unfinished,
+    original: &Path,
+    destination: &Path,
+) -> io::Result<()> {
     let placement = Placement::prepare(checked, original, destination)?;
+    file.slot.check_reachable()?;
     create_folders_above(original, destination)?;
     Ok(placement.put()?)
 }

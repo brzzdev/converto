@@ -101,10 +101,10 @@ pub fn summarise(
             .count()
             + not_repaired,
     };
-    // Checked last, because it may have disappeared while a stuck terminal was waited for.
     let has_results = ended
         .iter()
         .any(|(_, outcome)| matches!(outcome, Outcome::Converted { .. }));
+    // Checked last, because it may have disappeared while a stuck terminal was waited for.
     let lost_folder = location.and_then(|location| {
         let lost = match interruption {
             Some(Interruption::Lost(lost)) => Some(lost),

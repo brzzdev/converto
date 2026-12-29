@@ -623,12 +623,10 @@ pub struct Location {
 impl Location {
     #[must_use]
     pub fn lost(&self) -> Option<Watched> {
-        let lost_folder = self.lost_folder();
-        if self.path.exists() {
-            lost_folder
-        } else {
-            Some(Watched::Target)
+        if !self.path.exists() {
+            return Some(Watched::Target);
         }
+        self.lost_folder()
     }
 
     /// Finds which folder is lost, whatever became of a single file in it.
