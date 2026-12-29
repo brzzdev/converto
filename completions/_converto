@@ -1,0 +1,44 @@
+#compdef converto
+
+autoload -U is-at-least
+
+_converto() {
+    typeset -A opt_args
+    typeset -a _arguments_options
+    local ret=1
+
+    if is-at-least 5.2; then
+        _arguments_options=(-s -S -C)
+    else
+        _arguments_options=(-s -C)
+    fi
+
+    local context curcontext="$curcontext" state line
+    _arguments "${_arguments_options[@]}" : \
+'--cloud=[Leave cloud-only files alone, or download them]:CLOUD:(download leave)' \
+'--images=[The format images become]:IMAGES:(jxl jxl-lossless webp)' \
+'--mode=[How the run shares the computer with other work]:MODE:(fast gentle)' \
+'--only=[Convert only images or only videos]:ONLY:(images videos)' \
+'--originals=[What happens to originals once their results are ready]:ORIGINALS:(delete keep trash)' \
+'--videos=[The format videos become]:VIDEOS:(av1 h265)' \
+'--dry-run[Show what a run would do, without changing anything]' \
+'--no-subfolders[Leave out files in subfolders]' \
+'-h[Print help]' \
+'--help[Print help]' \
+'-V[Print version]' \
+'--version[Print version]' \
+':target -- The folder or file to convert:_files' \
+&& ret=0
+}
+
+(( $+functions[_converto_commands] )) ||
+_converto_commands() {
+    local commands; commands=()
+    _describe -t commands 'converto commands' commands "$@"
+}
+
+if [ "$funcstack[1]" = "_converto" ]; then
+    _converto "$@"
+else
+    compdef _converto converto
+fi

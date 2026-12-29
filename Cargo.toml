@@ -39,6 +39,7 @@ objc2 = { version = "0.6", default-features = false, features = ["std"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "FoundationErrors", "NSError", "NSFileManager", "NSPathUtilities", "NSString", "NSURL", "NSValue"] }
 
 [dev-dependencies]
+clap_complete = "4"
 rustix = { version = "1", features = ["pty"] }
 tempfile = "3"
 vt100 = "0.18"
