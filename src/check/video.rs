@@ -326,6 +326,7 @@ mod tests {
         };
         let timeline = Timeline {
             frame_times: FrameTimes {
+                count: 1500,
                 first: 0,
                 first_to_last: Duration::from_millis(59_960),
                 last_length: Duration::from_millis(40),

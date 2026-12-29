@@ -1,6 +1,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use thiserror::Error;
 
@@ -35,6 +36,18 @@ pub enum Outcome {
     /// Left unfinished by an interruption, even if it also hit an error.
     NotReached,
     Skipped(SkipReason),
+}
+
+/// How far a video has got, once it has been read.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Stage {
+    Checking,
+    Encoding {
+        encoded_frames: u64,
+        frames: u64,
+        length: Duration,
+    },
+    Sampling,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

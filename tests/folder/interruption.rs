@@ -3,7 +3,7 @@ use std::fs::{self, File};
 use std::mem::MaybeUninit;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{self, Child, Command, ExitStatus};
+use std::process::{self, Child, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -26,9 +26,9 @@ const PHOTOS: [&str; 3] = ["1.png", "2.png", "3.png"];
 
 /// A run of the finished program on photos and a video, killed with its encoders if a test ends
 /// before it does. The encoders don't end by themselves until they're let through.
-struct Run {
+pub struct Run {
     child: Child,
-    folder: Folder,
+    pub folder: Folder,
     /// The name and contents of each.
     originals: Vec<(String, Vec<u8>)>,
     target: PathBuf,
@@ -38,13 +38,39 @@ impl Run {
     /// Starts a run, and waits until it's encoding both a photo and the video.
     fn start(launcher: &[&str], mode: &str) -> Self {
         let folder = Folder::new();
+        let screen = File::create(folder.path("screen")).unwrap();
+        Self::start_showing_on(screen.try_clone().unwrap(), screen, folder, launcher, mode)
+    }
+
+    /// Starts a run that writes to files or a terminal.
+    pub fn start_showing_on(
+        output: File,
+        progress: File,
+        folder: Folder,
+        launcher: &[&str],
+        mode: &str,
+    ) -> Self {
         let target = folder.path("Holiday");
         fs::create_dir(&target).unwrap();
-        Self::start_on(target, folder, launcher, mode)
+        Self::start_with(target, folder, launcher, mode, output, progress)
     }
 
     /// Starts a run on an empty folder, with a folder for everything else that the run needs.
+    #[cfg(target_os = "macos")]
     fn start_on(target: PathBuf, folder: Folder, launcher: &[&str], mode: &str) -> Self {
+        let screen = File::create(folder.path("screen")).unwrap();
+        let output = screen.try_clone().unwrap();
+        Self::start_with(target, folder, launcher, mode, output, screen)
+    }
+
+    fn start_with(
+        target: PathBuf,
+        folder: Folder,
+        launcher: &[&str],
+        mode: &str,
+        output: File,
+        progress: File,
+    ) -> Self {
         let photo = fs::read(folder.png(DETAILED, "original.png")).unwrap();
         let h264: Vec<_> = H264.split(' ').collect();
         let video = fs::read(folder.generate(CLIP, &h264, "original.mp4")).unwrap();
@@ -57,7 +83,6 @@ impl Run {
             fs::write(target.join(name), contents).unwrap();
         }
         let path = hold_encoders(&folder);
-        let screen = File::create(folder.path("screen")).unwrap();
 
         let program = [launcher, &[env!("CARGO_BIN_EXE_converto")]].concat();
         let mut command = Command::new(program[0]);
@@ -69,10 +94,12 @@ impl Run {
             .env("PATH", path)
             // Bash takes its options from this, and would end the watcher at its first failure.
             .env("SHELLOPTS", "errexit")
+            .env("TERM", "xterm")
             // A process whose whole group is orphaned, as it may be in CI, can't be paused.
             .process_group(0)
-            .stderr(screen.try_clone().unwrap())
-            .stdout(screen);
+            .stdin(Stdio::null())
+            .stderr(progress)
+            .stdout(output);
         // A shell script that starts the tests with `&` makes them ignore Ctrl+C.
         // SAFETY: `signal` can be called between `fork` and `exec`.
         unsafe {
@@ -98,7 +125,7 @@ impl Run {
         Pid::from_child(&self.child)
     }
 
-    fn send(&self, signal: Signal) {
+    pub fn send(&self, signal: Signal) {
         kill_process(self.id(), signal).unwrap();
     }
 
@@ -111,13 +138,18 @@ impl Run {
         });
     }
 
-    fn let_encoders_through(&self) {
+    pub fn let_encoders_through(&self) {
         fs::remove_file(self.folder.path("hold")).unwrap();
     }
 
-    fn end(&mut self) -> ExitStatus {
+    pub fn end(&mut self) -> ExitStatus {
+        self.end_while(|| {})
+    }
+
+    pub fn end_while(&mut self, mut meanwhile: impl FnMut()) -> ExitStatus {
         let mut ended = None;
         wait_until("the run ends", || {
+            meanwhile();
             ended = self.child.try_wait().unwrap();
             ended.is_some()
         });
@@ -129,7 +161,7 @@ impl Run {
         encoders_held(&self.folder)
     }
 
-    fn screen(&self) -> String {
+    pub fn screen(&self) -> String {
         fs::read_to_string(self.folder.path("screen")).unwrap()
     }
 

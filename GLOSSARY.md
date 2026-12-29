@@ -33,7 +33,7 @@ The **Mode** that gives way to other work, so a **Run** takes longer.
 _Avoid_: Background, slow, low priority
 
 **Batch**:
-The **Originals** of one kind, images or videos, that a **Run** sets out to convert under the same choices. One that is **Skipped** later, such as for lack of disk space, stays in it.
+The **Originals** of one kind, images or videos, that a **Run** sets out to convert under the same choices. One that is **Skipped** later, such as for lack of disk space, stays in it. So does one that **Failed** because it couldn't be read.
 _Avoid_: Job, queue, group
 
 **Original**:

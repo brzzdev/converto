@@ -6,18 +6,18 @@ use std::{fs, io, mem, thread};
 use thiserror::Error;
 
 use crate::cli::{Choices, Originals};
-use crate::convert::{Failure, Outcome, convert, convert_video};
+use crate::convert::{Failure, Outcome, Stage, convert, convert_video};
 use crate::exec::{Exec, Interruption};
 use crate::known_folder::KnownFolder;
 use crate::measure::Estimator;
-use crate::offer::{Choose, Found, LowSpace, Offer, Purpose};
+use crate::offer::{Choose, Found, LowSpace, Offer, Purpose, Tally};
 use crate::plan::{Destination, EarlierFile, Plan, SkipReason};
 use crate::replace::{
     Claim, Removal, Repair, ReplaceError, Trash, WorkFolder, WorkFolderError, check_replaceable,
     check_results_can_go_in, has_work_folder, repair_left_in,
 };
 use crate::scan::{
-    Location, ScanError, Scanned, ScannedFile, ScannedFolder, Target, UnreadableFile,
+    Kind, Location, ScanError, Scanned, ScannedFile, ScannedFolder, Target, UnreadableFile,
     UnreadableFolder, check_results,
 };
 use crate::space::{Disk, Space};
@@ -50,10 +50,27 @@ pub enum Event {
         /// The target can disappear after another cause has already stopped the run.
         is_target_lost: bool,
     },
+    /// Sent once a run is ready to convert, which it isn't if there's nothing to.
+    Planned {
+        images: Tally,
+        videos: Tally,
+    },
+    /// Sent as a video moves on, and now and then while it's encoded.
+    Progressed {
+        path: PathBuf,
+        stage: Stage,
+    },
     /// Sent before anything else, as each repair is made.
     Repaired(Repair),
     /// Sent just after what was found.
     SpaceIsLow(LowSpace),
+    /// Sent for each file in a batch once there's room for it, or never will be. A file that was
+    /// skipped beforehand isn't in one.
+    Started {
+        kind: Kind,
+        path: PathBuf,
+        size: u64,
+    },
 }
 
 #[derive(Debug)]
@@ -127,8 +144,7 @@ pub enum RunError {
 }
 
 /// Repairs what a crash left, makes whatever choices are left, then converts the target, given the
-/// user's home folder. Sends an event as each repair is made and each file ends, or none about files
-/// if it stops before converting.
+/// user's home folder. Sends events as it goes, but none about files if it stops before converting.
 pub fn run(
     exec: &impl Exec,
     trash: &impl Trash,
@@ -177,19 +193,19 @@ pub fn run(
         destination,
         folder,
         location,
-        plan,
+        mut plan,
         unreadable_files,
         ..
     } = prepared;
     let has_conversions = plan.has_conversions();
     let removal = removal(choices.originals, trash);
+    let images = plan.conversions.iter().map(|image| &image.original);
+    let images = batch(Kind::Image, images, &unreadable_files);
+    let videos = plan.video_conversions.iter().map(|video| &video.original);
+    let videos = batch(Kind::Video, videos, &unreadable_files);
     let mut found: Vec<_> = folder.map(Event::FolderScanned).into_iter().collect();
-    let unreadable_files = unreadable_files.into_iter();
-    found.extend(unreadable_files.map(|file| Event::Ended {
-        outcome: Outcome::Failed(Failure::File(file.error)),
-        path: file.path,
-    }));
-    found.extend(plan.skipped.into_iter().map(|(path, reason)| Event::Ended {
+    found.extend(unreadable_files.into_iter().flat_map(fail_unread));
+    found.extend(plan.skipped.drain(..).map(|(path, reason)| Event::Ended {
         outcome: Outcome::Skipped(reason),
         path,
     }));
@@ -204,33 +220,69 @@ pub fn run(
     }
     let work_folder = WorkFolder::open(destination.folder(), destination.originals());
     let work_folder = unless_lost(&location, work_folder)?;
+    send(Event::Planned { images, videos });
     found.into_iter().for_each(send);
-    let removal = removal.as_ref();
-    let reason_since = |original: &ScannedFile| live_photos::find_beside(exec, original);
     let space = Space::new(destination.folder());
+    convert_all(
+        exec,
+        &location,
+        plan,
+        removal.as_ref(),
+        &space,
+        &work_folder,
+        send,
+    );
+    exec.interruption()
+        .map(|cause| interrupted(cause, &location))
+        .map(send);
+    Ok(())
+}
+
+fn convert_all<T: Trash>(
+    exec: &impl Exec,
+    location: &Location,
+    plan: Plan,
+    removal: Option<&Removal<T>>,
+    space: &Space,
+    work_folder: &WorkFolder,
+    send: impl Fn(Event) + Copy + Send + Sync,
+) {
+    let reason_since = |original: &ScannedFile| live_photos::find_beside(exec, original);
     thread::scope(|scope| {
         scope.spawn(|| {
             for conversion in plan.video_conversions {
                 let path = conversion.original.path.clone();
                 let needed = conversion.space_needed();
-                let convert =
-                    || convert_video(exec, conversion, &work_folder, removal, reason_since);
-                let outcome = convert_if_possible(exec, &location, &space, needed, convert);
+                let started = started(Kind::Video, &conversion.original);
+                let start = || send(started);
+                let move_on = |stage| {
+                    let path = path.clone();
+                    send(Event::Progressed { path, stage });
+                };
+                let convert = || {
+                    convert_video(
+                        exec,
+                        conversion,
+                        work_folder,
+                        removal,
+                        reason_since,
+                        &move_on,
+                    )
+                };
+                let outcome = convert_if_possible(exec, location, space, needed, start, convert);
                 send(Event::Ended { outcome, path });
             }
         });
         work_together(plan.conversions, images_at_once(cores()), |conversion| {
             let path = conversion.original.path.clone();
             let needed = conversion.space_needed();
-            let convert = || convert(exec, conversion, &work_folder, removal, reason_since);
-            let outcome = convert_if_possible(exec, &location, &space, needed, convert);
+            let started = started(Kind::Image, &conversion.original);
+            let start = || send(started);
+            let convert = || convert(exec, conversion, work_folder, removal, reason_since);
+            let outcome = convert_if_possible(exec, location, space, needed, start, convert);
             send(Event::Ended { outcome, path });
         });
     });
-    exec.interruption()
-        .map(|cause| interrupted(cause, &location))
-        .map(send);
-    Ok(())
 }
 
 fn interrupted(cause: Interruption, location: &Location) -> Event {
@@ -555,6 +607,42 @@ fn unless_lost<T, E: Into<RunError>>(
     result.map_err(Into::into)
 }
 
+fn fail_unread(file: UnreadableFile) -> [Event; 2] {
+    let UnreadableFile { error, kind, path } = file;
+    [
+        Event::Started {
+            kind,
+            path: path.clone(),
+            size: 0,
+        },
+        Event::Ended {
+            outcome: Outcome::Failed(Failure::File(error)),
+            path,
+        },
+    ]
+}
+
+fn started(kind: Kind, original: &ScannedFile) -> Event {
+    Event::Started {
+        kind,
+        path: original.path.clone(),
+        size: original.stamp.size,
+    }
+}
+
+fn batch<'a>(
+    kind: Kind,
+    originals: impl Iterator<Item = &'a ScannedFile>,
+    unreadable_files: &[UnreadableFile],
+) -> Tally {
+    let unreadable = unreadable_files.iter().filter(|file| file.kind == kind);
+    let sizes: Vec<_> = originals.map(|original| original.stamp.size).collect();
+    Tally {
+        bytes: sizes.iter().sum(),
+        files: sizes.len() + unreadable.count(),
+    }
+}
+
 /// Gives a warning if some originals take up more space than is free where their results go.
 fn low_space(originals: u64, places: &Places) -> Option<LowSpace> {
     let Disk { free, .. } = Disk::around(&places.results)
@@ -571,6 +659,7 @@ fn convert_if_possible(
     location: &Location,
     space: &Space,
     space_needed: u64,
+    start: impl FnOnce(),
     convert: impl FnOnce() -> Outcome,
 ) -> Outcome {
     let stop_if = |is_lost: bool| {
@@ -582,7 +671,9 @@ fn convert_if_possible(
     if stop_if(location.is_lost()).is_some() {
         return Outcome::NotReached;
     }
-    let outcome = match space.set_aside(space_needed) {
+    let set_aside = space.set_aside(space_needed);
+    start();
+    let outcome = match set_aside {
         Some(_set_aside) => convert(),
         None => Outcome::Skipped(SkipReason::NoRoom),
     };

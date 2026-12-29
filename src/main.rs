@@ -1,4 +1,5 @@
 use std::env;
+use std::fmt::Display;
 use std::hash::{BuildHasher, RandomState};
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
@@ -11,11 +12,11 @@ use converto::cli::{Cli, Conversation};
 use converto::exec::{Exec, Installed, Signals};
 use converto::offer::Choose;
 use converto::replace::SystemTrash;
-use converto::report::{Totals, conclude, describe_notice, list, summarise};
+use converto::report::{Canvas, Totals, conclude, describe_notice, list, summarise};
 use converto::run::{RunError, preview, run};
 use converto::scan::ScanError;
 use converto::terminal::text::{Paint, printable};
-use converto::terminal::{Region, Size, can_draw_on, release_on_panic, say};
+use converto::terminal::{ImpatientStderr, Region, Size, can_draw_on, release_on_panic, say};
 use converto::tools::ToolError;
 
 const NEEDS_FIXING: u8 = 1;
@@ -30,17 +31,22 @@ fn main() -> ExitCode {
     let can_draw = can_draw_on(&io::stderr(), env::var_os("TERM").as_deref());
     // The standard library draws new keys for each run.
     let seed = RandomState::new().hash_one(());
+    let paint = Paint::new(env::var_os("NO_COLOR").as_deref());
     let (choose, notices): (Box<dyn Choose>, Box<dyn Write + Send>) = if can_draw
         && io::stdin().is_terminal()
     {
         let flags = cli.flags().unwrap_or_else(|error| error.exit());
-        let paint = Paint::new(env::var_os("NO_COLOR").as_deref());
         let conversation = Conversation::new(cli.target.clone(), flags, home.clone(), paint, seed);
         // The conversation shows them itself.
         (Box::new(conversation), Box::new(io::sink()))
     } else {
         let choices = cli.choices().unwrap_or_else(|error| error.exit());
-        (Box::new(choices), Box::new(io::stderr()))
+        let notices: Box<dyn Write + Send> = if can_draw {
+            Box::new(ImpatientStderr)
+        } else {
+            Box::new(io::stderr())
+        };
+        (Box::new(choices), notices)
     };
 
     let commands = Arc::new(Installed::default());
@@ -64,7 +70,12 @@ fn main() -> ExitCode {
     let (ended, reported) = if cli.dry_run {
         start.preview(can_draw, seed)
     } else {
-        start.run()
+        let canvas = can_draw.then(|| Canvas {
+            is_shared: io::stdout().is_terminal(),
+            paint,
+            terminal: io::stderr(),
+        });
+        start.run(canvas)
     };
 
     if let Some(interruption) = commands.interruption() {
@@ -75,7 +86,7 @@ fn main() -> ExitCode {
         return ExitCode::from(NEEDS_FIXING);
     }
     if let Err(error) = ended {
-        eprintln!("error: {}", printable(&error.to_string()));
+        report_error(&error);
         return ExitCode::from(match error {
             RunError::NoImageFormat(_)
             | RunError::NoVideoFormat
@@ -97,7 +108,7 @@ fn main() -> ExitCode {
         Ok(totals) if totals.failed == 0 => ExitCode::SUCCESS,
         Ok(_) => ExitCode::from(SOME_FILES_FAILED),
         Err(error) => {
-            eprintln!("error: the summary couldn't be written: {error}");
+            report_error(format_args!("the summary couldn't be written: {error}"));
             ExitCode::from(NEEDS_FIXING)
         }
     }
@@ -115,10 +126,11 @@ struct Start<'a> {
 type Ended = (Result<(), RunError>, io::Result<Totals>);
 
 impl Start<'_> {
-    fn run(mut self) -> Ended {
+    fn run(mut self, canvas: Option<Canvas>) -> Ended {
         let (events, received) = mpsc::channel();
         thread::scope(|scope| {
-            let summary = scope.spawn(|| summarise(received, &mut io::stdout(), &mut self.notices));
+            let summary = scope
+                .spawn(move || summarise(&received, &mut io::stdout(), &mut self.notices, canvas));
             let ended = run(
                 self.commands,
                 &self.trash,
@@ -170,4 +182,14 @@ impl Start<'_> {
         }
         (Ok(()), listed.map(|()| Totals::default()))
     }
+}
+
+fn report_error(error: impl Display) {
+    let error = printable(&error.to_string());
+    if io::stderr().is_terminal() {
+        say(&format!("error: {error}"));
+        return;
+    }
+    // Unlike `eprintln!`, doesn't panic if nothing reads it, which would change the exit code.
+    let _ = writeln!(io::stderr(), "error: {error}");
 }

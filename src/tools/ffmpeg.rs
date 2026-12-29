@@ -202,8 +202,12 @@ pub enum Encoding {
 }
 
 /// Encodes the picture and copies everything else but hidden data, stopping if the result passes its
-/// largest size.
-pub fn encode(exec: &impl Exec, request: &Request) -> Result<Encoding, ToolFailure> {
+/// largest size. Says how many frames are encoded, from none and then now and then.
+pub fn encode(
+    exec: &impl Exec,
+    request: &Request,
+    on_frames: impl Fn(u64),
+) -> Result<Encoding, ToolFailure> {
     let Request {
         container,
         cover_art,
@@ -244,11 +248,16 @@ pub fn encode(exec: &impl Exec, request: &Request) -> Result<Encoding, ToolFailu
     }
     command.arg(result);
 
+    on_frames(0);
     let mut lines = Lines::default();
     let mut is_too_large = false;
     let ending = run_until(exec, Tool::Ffmpeg, command, &mut |bytes| {
         lines.read(bytes, |line| {
-            is_too_large |= size_so_far(line).is_some_and(|size| size > largest_size);
+            is_too_large |= progress(line, b"total_size=").is_some_and(|size| size > largest_size);
+            // Its time would be no use, since that can go backwards, and includes the sound.
+            if let Some(frames) = progress(line, b"frame=") {
+                on_frames(frames);
+            }
         });
         if is_too_large {
             ControlFlow::Break(())
@@ -439,10 +448,10 @@ pub fn has_dolby_vision_throughout(
             .all(|(kept, stripped)| kept.size > stripped.size))
 }
 
-/// Reads a line of `ffmpeg`'s progress, which gives the size as `total_size=1234`.
-fn size_so_far(line: &[u8]) -> Option<u64> {
-    let size = line.strip_prefix(b"total_size=")?;
-    str::from_utf8(size).ok()?.trim().parse().ok()
+/// Reads a line of `ffmpeg`'s progress, such as `total_size=1234`.
+fn progress(line: &[u8], name: &[u8]) -> Option<u64> {
+    let number = line.strip_prefix(name)?;
+    str::from_utf8(number).ok()?.trim().parse().ok()
 }
 
 /// Adds up a list of packets, with the encoded ones as stream 0 and the original's as stream 1.
