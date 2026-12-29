@@ -298,7 +298,9 @@ Any other Linux system on arm64 or x86-64 should work if its tools are new enoug
 
 With tab completion, pressing Tab fills in converto's options as you type. If you installed converto with Homebrew, you already have it, though you may need to [turn it on](https://docs.brew.sh/Shell-Completion).
 
-If you downloaded or built converto, go to the folder you unpacked or cloned. Then run the commands for your shell, which is the program that reads what you type in the terminal. `echo $SHELL` says which one you have.
+If you downloaded converto, use the same terminal window straight after the download steps, because it's already in the right folder. If you've closed it, run those steps again first. If you built converto, go to the `converto` folder that you cloned.
+
+Then run the commands for your shell, which is the program that reads what you type in the terminal. `echo $SHELL` says which one you have.
 
 - **zsh**, which Macs use:
 
