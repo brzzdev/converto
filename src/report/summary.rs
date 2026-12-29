@@ -95,7 +95,7 @@ impl FinishedRun {
                         "Its folder has disappeared since then. {RECONNECT}"
                     ));
                 }
-                sentences.push(converted.describe_space(self.is_trash_needed));
+                sentences.push(converted.describe_space(self.interruption, self.is_trash_needed));
                 page.say_wrapped(0, None, &sentences.join(" "));
                 return;
             }
@@ -121,7 +121,7 @@ impl FinishedRun {
             }
             Outcome::Skipped(reason) => format!("{name} was skipped, because {reason}."),
         };
-        if let Some(cause) = cut_short(self.interruption, is_unfinished) {
+        if let Some(cause) = self.interruption.filter(|_| is_unfinished) {
             write_stopped(page, cause, path);
             let again = running_again(cause, "this file again");
             page.say_wrapped(0, None, &format!("{NOTHING_SAVED}. {reason} {again}"));
@@ -238,21 +238,22 @@ impl<'a> FolderSummary<'a> {
     ) {
         self.write_lists(page);
         let is_unfinished = self.not_reached + self.displaced.len() > 0;
-        let cut_short = cut_short(interruption, is_unfinished);
+        let cut_short = interruption.filter(|_| is_unfinished);
         if let Some(cause) = cut_short {
             write_stopped(page, cause, &self.folder.path);
         }
-        self.write_saving(page, time_taken);
+        self.write_saving(page, interruption, time_taken);
         self.write_counts(page);
-        if let Some(cause) = cut_short {
-            page.leave_a_line();
-            let again = if is_unfinished {
-                running_again(cause, "this folder again to do the rest")
-            } else {
-                RECONNECT.to_owned()
-            };
-            page.say_wrapped(0, Some(Style::Yellow), &again);
-        }
+        let next = match (cut_short, interruption) {
+            (Some(cause), _) => running_again(cause, "this folder again to do the rest"),
+            (None, Some(Interruption::TargetLost)) => {
+                let folder = self.folder.path.display();
+                format!("{folder} has disappeared since then. {RECONNECT}")
+            }
+            _ => return,
+        };
+        page.leave_a_line();
+        page.say_wrapped(0, Some(Style::Yellow), &next);
     }
 
     fn write_lists(&self, page: &mut Page) {
@@ -297,11 +298,16 @@ impl<'a> FolderSummary<'a> {
         write_list(page, Some(Style::Yellow), title, rows);
     }
 
-    fn write_saving(&self, page: &mut Page, time_taken: Option<Duration>) {
+    fn write_saving(
+        &self,
+        page: &mut Page,
+        interruption: Option<Interruption>,
+        time_taken: Option<Duration>,
+    ) {
         if let Some(converted) = &self.converted {
             converted.write_saving(page, time_taken);
             let sizes = converted.describe_sizes(&self.folder.results);
-            let space = converted.describe_space(self.is_trash_needed);
+            let space = converted.describe_space(interruption, self.is_trash_needed);
             page.say_wrapped(0, None, &format!("{sizes} {space}"));
             return;
         }
@@ -348,7 +354,7 @@ impl<'a> FolderSummary<'a> {
         let skipped = self.skipped.values().sum();
         write_count(page, (Style::Grey, "○"), skipped, "skipped");
         let mut reasons: Vec<_> = self.skipped.iter().collect();
-        reasons.sort_by_key(|&(reason, count)| (Reverse(count), reason));
+        reasons.sort_by_key(|&(_, count)| Reverse(count));
         for (&reason, &count) in reasons {
             write_detail(page, count, describe_skipped(reason));
         }
@@ -439,7 +445,7 @@ impl Converted {
     }
 
     /// Says what became of the space that the originals took up.
-    fn describe_space(&self, is_trash_needed: bool) -> String {
+    fn describe_space(&self, interruption: Option<Interruption>, is_trash_needed: bool) -> String {
         let text = match (self.original_place, self.files) {
             (OriginalPlace::Deleted, 1) => "The original was deleted, so its space is free now.",
             (OriginalPlace::Deleted, _) => {
@@ -448,23 +454,32 @@ impl Converted {
             (OriginalPlace::Kept, 1) => "The original was kept, so nothing is freed yet.",
             (OriginalPlace::Kept, _) => "The originals were kept, so nothing is freed yet.",
             (OriginalPlace::Trash, _) => {
-                let original_size = bytes(self.original_size);
+                let mut precautions = Vec::new();
                 if is_trash_needed {
-                    return format!(
-                        "Before you empty the Trash to free {original_size}, take out any \
-                         originals of the files that failed or couldn't be repaired."
+                    precautions.push(
+                        "take out any originals of the files that failed or couldn't be repaired",
                     );
                 }
-                return format!("Empty the Trash to free {original_size}.");
+                // A lost target may have been moved to the Trash itself.
+                if interruption == Some(Interruption::TargetLost) {
+                    precautions.push(one_or_many(
+                        self.files,
+                        "make sure that the result isn't in there too",
+                        "make sure that the results aren't in there too",
+                    ));
+                }
+                let original_size = bytes(self.original_size);
+                if precautions.is_empty() {
+                    return format!("Empty the Trash to free {original_size}.");
+                }
+                let precautions = precautions.join(", and ");
+                return format!(
+                    "Before you empty the Trash to free {original_size}, {precautions}."
+                );
             }
         };
         text.to_owned()
     }
-}
-
-/// Gives what ended a run early, unless every file had ended by then and the target is still there.
-fn cut_short(interruption: Option<Interruption>, is_unfinished: bool) -> Option<Interruption> {
-    interruption.filter(|&cause| is_unfinished || cause == Interruption::TargetLost)
 }
 
 fn write_stopped(page: &mut Page, cause: Interruption, target: &Path) {
@@ -918,12 +933,12 @@ Saved 2.0 kB (66%) in 12 s
   beach.png became “beach.jxl”, which takes up 1.0 kB. Before you empty the Trash to free 3.0 kB, take out any originals of the files that failed or couldn't be repaired.",
             ),
             (
-                converted(OriginalPlace::Kept, 3000, 1000),
+                converted(OriginalPlace::Trash, 3000, 1000),
                 false,
                 Some(Interruption::TargetLost),
                 "\
-The result is 2.0 kB smaller (66%) in 12 s
-  beach.png became “beach.jxl” beside it, which takes up 1.0 kB. Its folder has disappeared since then. If its disk was disconnected, connect it. The original was kept, so nothing is freed yet.",
+Saved 2.0 kB (66%) in 12 s
+  beach.png became “beach.jxl”, which takes up 1.0 kB. Its folder has disappeared since then. If its disk was disconnected, connect it. Before you empty the Trash to free 3.0 kB, make sure that the result isn't in there too.",
             ),
             (
                 dropped(1000, 1030),
