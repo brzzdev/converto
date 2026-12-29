@@ -6,14 +6,14 @@ use std::thread;
 
 use thiserror::Error;
 
-use crate::cli::Choices;
+use crate::cli::{Choices, Originals};
 use crate::convert::{Failure, Outcome, convert, convert_video};
 use crate::exec::Exec;
 use crate::plan::{Destination, EarlierFile, Plan, SkipReason, plan, would_read_video};
-use crate::replace::{WorkFolder, WorkFolderError};
+use crate::replace::{Claim, Trash, WorkFolder, WorkFolderError, check_replaceable};
 use crate::scan::{
-    Image, ScanError, Scanned, ScannedFile, UnreadableFolder, Video, check_results,
-    read_video_edits, scan,
+    Image, ScanError, Scanned, ScannedFile, Target, UnreadableFolder, Video, check_results,
+    read_video_edits,
 };
 use crate::tools::{Tool, ToolError, check_installed, ffmpeg, ffprobe, heif, needed};
 
@@ -44,6 +44,12 @@ pub struct FoundFolder {
 /// A problem that stops the run.
 #[derive(Debug, Error)]
 pub enum RunError {
+    #[error(
+        "the disk that {} is on has no Trash. Use `--originals keep` to leave the originals where \
+         they are",
+        .0.display()
+    )]
+    NoTrash(PathBuf),
     #[error(transparent)]
     Scan(#[from] ScanError),
     #[error(transparent)]
@@ -55,28 +61,55 @@ pub enum RunError {
 /// Sends nothing if it stops before converting.
 pub fn run(
     exec: &impl Exec,
+    trash: &impl Trash,
     target: &Path,
     home: Option<&Path>,
     choices: Choices,
     events: &Sender<Event>,
 ) -> Result<(), RunError> {
+    let target = Target::find(target, home)?;
+    let target_folder = target.folder().to_owned();
+    let _claim = Claim::take(&target_folder)?;
+    let trash = (choices.originals == Originals::Trash).then_some(trash);
+    if let Some(trash) = trash {
+        check_can_go_to(trash, &target_folder)?;
+    }
+    let results = target.results()?;
+    for folder in [&target_folder, &results] {
+        WorkFolder::check_unused(folder)?;
+    }
+
     let mut found = Vec::new();
-    let (files, destination) = match scan(target, choices.subfolders, home)? {
+    let (files, destination) = match target.scan(choices.subfolders)? {
         Scanned::File(file) => {
-            let folder = file.path.parent().unwrap_or(Path::new("/")).to_owned();
-            (vec![file], Destination::Beside(folder))
+            let destination = if trash.is_some() {
+                Destination::InPlace {
+                    folder: target_folder,
+                    is_for_one_file: true,
+                }
+            } else {
+                Destination::Beside(target_folder)
+            };
+            (vec![file], destination)
         }
         Scanned::Folder(folder) => {
-            let destination = Destination::Separate {
-                originals: folder.path.clone(),
-                results: folder.results.clone(),
+            let destination = if trash.is_some() {
+                Destination::InPlace {
+                    folder: target_folder,
+                    is_for_one_file: false,
+                }
+            } else {
+                Destination::Separate {
+                    originals: target_folder,
+                    results: results.clone(),
+                }
             };
             found.push(Event::FolderScanned(FoundFolder {
                 choices,
                 closed_folders: folder.closed_folders,
                 path: folder.path,
                 repositories: folder.repositories,
-                results: folder.results,
+                results,
                 unreadable_folders: folder.unreadable_folders,
             }));
             let unreadable_files = folder.unreadable_files.into_iter();
@@ -118,16 +151,24 @@ pub fn run(
         scope.spawn(|| {
             for conversion in plan.video_conversions {
                 let path = conversion.original.path.clone();
-                let outcome = convert_video(exec, conversion, &work_folder);
+                let outcome = convert_video(exec, conversion, &work_folder, trash);
                 send(Event::Ended { outcome, path });
             }
         });
         work_together(plan.conversions, images_at_once(cores), |conversion| {
             let path = conversion.original.path.clone();
-            let outcome = convert(exec, conversion, &work_folder);
+            let outcome = convert(exec, conversion, &work_folder, trash);
             send(Event::Ended { outcome, path });
         });
     });
+    Ok(())
+}
+
+fn check_can_go_to(trash: &impl Trash, originals: &Path) -> Result<(), RunError> {
+    check_replaceable(originals)?;
+    if !trash.is_available(originals) {
+        return Err(RunError::NoTrash(originals.to_owned()));
+    }
     Ok(())
 }
 

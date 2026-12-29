@@ -1,0 +1,187 @@
+use std::ffi::{CStr, OsStr, OsString};
+use std::fs::{File, TryLockError};
+use std::io::{self, ErrorKind};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use objc2::rc::autoreleasepool;
+use objc2_foundation::{
+    NSFileManager, NSFileWriteUnknownError, NSSearchPathDirectory, NSSearchPathDomainMask, NSURL,
+};
+
+use super::{Opened, Trash};
+
+/// macOS sometimes can't find the Trash's folder while another file is being moved there.
+const TRIES: usize = 5;
+
+pub struct SystemTrash {
+    /// Files of one run wait here for as long as it takes, so that only another run can hold them up.
+    queue: Mutex<()>,
+}
+
+impl SystemTrash {
+    #[must_use]
+    pub fn new(_: Option<&Path>, _: Option<OsString>) -> Self {
+        Self {
+            queue: Mutex::new(()),
+        }
+    }
+}
+
+impl Trash for SystemTrash {
+    fn is_available(&self, folder: &Path) -> bool {
+        // Until a disk's Trash is created, macOS says that the disk has none.
+        let create = true;
+        autoreleasepool(|_| {
+            NSURL::from_directory_path(folder).is_some_and(|folder| {
+                NSFileManager::defaultManager()
+                    .URLForDirectory_inDomain_appropriateForURL_create_error(
+                        NSSearchPathDirectory::TrashDirectory,
+                        NSSearchPathDomainMask::UserDomainMask,
+                        Some(&folder),
+                        create,
+                    )
+                    .is_ok()
+            })
+        })
+    }
+
+    fn put(&self, original: &Opened) -> io::Result<PathBuf> {
+        autoreleasepool(|_| {
+            let url = NSURL::from_file_path(original.path()).ok_or(ErrorKind::InvalidFilename)?;
+            let mut trashed = None;
+            let take_turn = || {
+                let queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+                Ok((queue, wait_for_other_runs()?))
+            };
+            put_in_turn(original, take_turn, || {
+                NSFileManager::defaultManager()
+                    .trashItemAtURL_resultingItemURL_error(&url, Some(&mut trashed))
+                    .map_err(|error| {
+                        let message = error.localizedDescription().to_string();
+                        Refusal {
+                            error: io::Error::other(message.trim_end_matches('.').to_owned()),
+                            may_pass: error.code() == NSFileWriteUnknownError,
+                        }
+                    })
+            })?;
+            trashed
+                .and_then(|trashed| trashed.to_file_path())
+                .ok_or_else(|| io::Error::other("macOS didn't say where it went"))
+        })
+    }
+}
+
+struct Refusal {
+    error: io::Error,
+    may_pass: bool,
+}
+
+/// Never moves another file that takes the original's place in the meantime.
+fn put_in_turn<T>(
+    original: &Opened,
+    take_turn: impl FnOnce() -> io::Result<T>,
+    mut put: impl FnMut() -> Result<(), Refusal>,
+) -> io::Result<()> {
+    let _turn = take_turn()?;
+    let mut tries_left = TRIES;
+    loop {
+        original.check_movable()?;
+        tries_left -= 1;
+        match put() {
+            Err(refusal) if refusal.may_pass && tries_left > 0 => {}
+            other => return other.map_err(|refusal| refusal.error),
+        }
+    }
+}
+
+/// Waits until no other run is using the Trash. macOS names a trashed file after the time, and
+/// overwrites one that another process trashed under the same name in the same millisecond.
+fn wait_for_other_runs() -> io::Result<File> {
+    const PATIENCE: Duration = Duration::from_secs(10);
+    const PAUSE: Duration = Duration::from_millis(1);
+
+    let shared = File::open(private_folder()?)?;
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        match shared.try_lock() {
+            Ok(()) => return Ok(shared),
+            Err(TryLockError::Error(error)) => return Err(error),
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => thread::sleep(PAUSE),
+            Err(TryLockError::WouldBlock) => {
+                let message = "another run is still moving a file there, and may be paused";
+                return Err(io::Error::new(ErrorKind::TimedOut, message));
+            }
+        }
+    }
+}
+
+/// Finds a folder that macOS keeps for each user, whatever their environment says.
+fn private_folder() -> io::Result<PathBuf> {
+    let mut path = [0; libc::PATH_MAX as usize];
+    // SAFETY: `path` can be written to for the length given, which includes the final zero.
+    let length = unsafe { libc::confstr(libc::_CS_DARWIN_USER_DIR, path.as_mut_ptr(), path.len()) };
+    if length == 0 || length > path.len() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `confstr` ends what it writes with a zero.
+    let path = unsafe { CStr::from_ptr(path.as_ptr()) };
+    Ok(OsStr::from_bytes(path.to_bytes()).into())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::fs;
+
+    use super::*;
+
+    #[test]
+    fn a_version_saved_or_linked_to_while_waiting_or_between_tries_is_never_moved() {
+        let folder = tempfile::tempdir().unwrap();
+        let photo = folder.path().join("photo.png");
+        let other = folder.path().join("other");
+        let save_beside_a_backup = || {
+            fs::rename(&photo, &other).unwrap();
+            fs::write(&photo, "the original").unwrap();
+        };
+        let save_in_place = || fs::write(&photo, "an edit").unwrap();
+        let link = || fs::hard_link(&photo, &other).unwrap();
+
+        for meanwhile in [&save_beside_a_backup as &dyn Fn(), &save_in_place, &link] {
+            for (is_while_waiting, expected_tries) in [(true, 0), (false, 1)] {
+                fs::write(&photo, "the original").unwrap();
+                let original = Opened::new(&photo).unwrap();
+                let tries = Cell::new(0);
+
+                let moved = put_in_turn(
+                    &original,
+                    || {
+                        if is_while_waiting {
+                            meanwhile();
+                        }
+                        Ok(())
+                    },
+                    || {
+                        tries.set(tries.get() + 1);
+                        if tries.get() == 1 {
+                            meanwhile();
+                        }
+                        Err(Refusal {
+                            error: ErrorKind::Other.into(),
+                            may_pass: true,
+                        })
+                    },
+                );
+
+                assert!(moved.is_err());
+                assert_eq!(tries.get(), expected_tries);
+                fs::remove_file(&photo).unwrap();
+                let _ = fs::remove_file(&other);
+            }
+        }
+    }
+}

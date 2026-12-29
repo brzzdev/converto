@@ -451,11 +451,7 @@ pub struct Stamp {
 }
 
 impl Stamp {
-    pub fn read(path: &Path) -> io::Result<Self> {
-        Self::of(&fs::metadata(path)?)
-    }
-
-    fn of(metadata: &Metadata) -> io::Result<Self> {
+    pub fn of(metadata: &Metadata) -> io::Result<Self> {
         Ok(Self {
             modified: metadata.modified()?,
             size: metadata.len(),
@@ -463,48 +459,76 @@ impl Stamp {
     }
 }
 
-/// Scans a target, given the user's home folder to tell which folders are closed.
-pub fn scan(
-    target: &Path,
-    subfolders: Subfolders,
-    home: Option<&Path>,
-) -> Result<Scanned, ScanError> {
-    let unreadable = |source: io::Error| match source.kind() {
+/// A target that a run may scan.
+pub struct Target {
+    closed_folders: ClosedFolders,
+    metadata: Metadata,
+    path: PathBuf,
+}
+
+impl Target {
+    /// Finds a target, given the user's home folder to tell which folders are closed.
+    pub fn find(target: &Path, home: Option<&Path>) -> Result<Self, ScanError> {
+        let unreadable = |source| unreadable(target, source);
+        let path = fs::canonicalize(target).map_err(unreadable)?;
+        let metadata = fs::metadata(&path).map_err(unreadable)?;
+        let found = Self {
+            closed_folders: ClosedFolders::new(home),
+            metadata,
+            path,
+        };
+        if let Some(closed) = found.closed_folders.around(found.folder()) {
+            return Err(ScanError::Closed {
+                closed: closed.to_owned(),
+                target: target.to_owned(),
+            });
+        }
+        if found.metadata.is_dir() {
+            if walk::holds_results(&found.path).map_err(unreadable)? {
+                return Err(ScanError::HoldsResults(target.to_owned()));
+            }
+        } else if !found.metadata.is_file() {
+            return Err(ScanError::NotAFileOrFolder(target.to_owned()));
+        }
+        Ok(found)
+    }
+
+    /// The target itself, or the folder it's in if it's a single file.
+    #[must_use]
+    pub fn folder(&self) -> &Path {
+        if self.metadata.is_dir() {
+            return &self.path;
+        }
+        self.path.parent().unwrap_or(&self.path)
+    }
+
+    /// Where the results go when originals are kept.
+    pub fn results(&self) -> Result<PathBuf, ScanError> {
+        if self.metadata.is_dir() {
+            return walk::results_folder(&self.path)
+                .map_err(|source| unreadable(&self.path, source));
+        }
+        Ok(self.folder().to_owned())
+    }
+
+    pub fn scan(self, subfolders: Subfolders) -> Result<Scanned, ScanError> {
+        let scanned = if self.metadata.is_dir() {
+            walk::walk(self.path.clone(), subfolders, &self.closed_folders).map(Scanned::Folder)
+        } else {
+            read_file(self.path.clone(), &self.metadata).map(Scanned::File)
+        };
+        scanned.map_err(|source| unreadable(&self.path, source))
+    }
+}
+
+fn unreadable(target: &Path, source: io::Error) -> ScanError {
+    match source.kind() {
         ErrorKind::NotADirectory | ErrorKind::NotFound => ScanError::Missing(target.to_owned()),
         _ => ScanError::Unreadable {
             path: target.to_owned(),
             source,
         },
-    };
-
-    let path = fs::canonicalize(target).map_err(unreadable)?;
-    let metadata = fs::metadata(&path).map_err(unreadable)?;
-    let closed_folders = ClosedFolders::new(home);
-    let folder = if metadata.is_dir() {
-        Some(path.as_path())
-    } else {
-        path.parent()
-    };
-    if let Some(closed) = folder.and_then(|folder| closed_folders.around(folder)) {
-        return Err(ScanError::Closed {
-            closed: closed.to_owned(),
-            target: target.to_owned(),
-        });
     }
-    if metadata.is_dir() {
-        if walk::holds_results(&path).map_err(unreadable)? {
-            return Err(ScanError::HoldsResults(target.to_owned()));
-        }
-        return walk::walk(path, subfolders, &closed_folders)
-            .map(Scanned::Folder)
-            .map_err(unreadable);
-    }
-    if !metadata.is_file() {
-        return Err(ScanError::NotAFileOrFolder(target.to_owned()));
-    }
-    read_file(path, &metadata)
-        .map(Scanned::File)
-        .map_err(unreadable)
 }
 
 /// Gives nothing if the file isn't an animated WebP.

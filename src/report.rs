@@ -3,8 +3,9 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 
-use crate::convert::{Failure, Outcome, SideEffects};
+use crate::convert::{Failure, OriginalPlace, Outcome, SideEffects};
 use crate::plan::SkipReason;
+use crate::replace::{Displaced, ReplaceError};
 use crate::run::{Event, FoundFolder};
 use crate::scan::{Kind, UnreadableFolder};
 
@@ -45,6 +46,7 @@ pub fn summarise(events: Receiver<Event>, output: &mut impl Write) -> io::Result
 struct FolderSummary<'a> {
     became_mkv: usize,
     converted: usize,
+    displaced: Vec<(PathBuf, Displaced)>,
     dropped: Vec<(u64, PathBuf)>,
     failed: Vec<(PathBuf, Failure)>,
     folder: &'a FoundFolder,
@@ -52,6 +54,7 @@ struct FolderSummary<'a> {
     original_size: u64,
     result_size: u64,
     skipped: BTreeMap<SkipReason, usize>,
+    trashed_size: u64,
 }
 
 impl<'a> FolderSummary<'a> {
@@ -59,6 +62,7 @@ impl<'a> FolderSummary<'a> {
         let mut summary = Self {
             became_mkv: 0,
             converted: 0,
+            displaced: Vec::new(),
             dropped: Vec::new(),
             failed: Vec::new(),
             folder,
@@ -66,26 +70,37 @@ impl<'a> FolderSummary<'a> {
             original_size: 0,
             result_size: 0,
             skipped: BTreeMap::new(),
+            trashed_size: 0,
         };
         for (path, outcome) in ended {
             match outcome {
                 Outcome::Converted {
+                    original_place,
                     original_size,
                     result_size,
                     side_effects,
                     ..
                 } => {
                     summary.became_mkv += usize::from(side_effects.became_mkv);
+                    if original_place == OriginalPlace::Trash {
+                        summary.trashed_size += original_size;
+                    }
                     summary.converted += 1;
                     summary.lost_hidden_data += usize::from(side_effects.lost_hidden_data);
                     summary.original_size += original_size;
                     summary.result_size += result_size;
                 }
                 Outcome::Dropped { original_size } => summary.dropped.push((original_size, path)),
+                Outcome::Failed(Failure::NotReplaced(ReplaceError::Displaced(displaced))) => {
+                    summary.displaced.push((path, displaced));
+                }
                 Outcome::Failed(failure) => summary.failed.push((path, failure)),
                 Outcome::Skipped(reason) => *summary.skipped.entry(reason).or_default() += 1,
             }
         }
+        summary
+            .displaced
+            .sort_by(|(one, _), (other, _)| one.cmp(other));
         summary.dropped.sort();
         summary
             .failed
@@ -108,6 +123,13 @@ impl<'a> FolderSummary<'a> {
             writeln!(output, "Failed, and left as they were:")?;
             for (path, failure) in &self.failed {
                 writeln!(output, "  {}: {failure}", self.name(path))?;
+            }
+            writeln!(output)?;
+        }
+        if !self.displaced.is_empty() {
+            writeln!(output, "Failed, and no longer where they were:")?;
+            for (path, displaced) in &self.displaced {
+                writeln!(output, "  {}: {displaced}", self.name(path))?;
             }
             writeln!(output)?;
         }
@@ -163,7 +185,8 @@ impl<'a> FolderSummary<'a> {
 
     fn write_totals(&self, output: &mut impl Write) -> io::Result<()> {
         let skipped: usize = self.skipped.values().sum();
-        let tried = self.converted + self.dropped.len() + self.failed.len();
+        let failed = self.displaced.len() + self.failed.len();
+        let tried = self.converted + self.dropped.len() + failed;
         if tried + skipped == 0 {
             return writeln!(output, "No {} here.", self.kinds());
         }
@@ -173,6 +196,21 @@ impl<'a> FolderSummary<'a> {
 
         if self.converted == 0 {
             writeln!(output, "Nothing saved.")?;
+        } else if self.trashed_size > 0 {
+            let advice = if self.displaced.is_empty() {
+                emptying_frees(self.trashed_size)
+            } else {
+                format!(
+                    "Before you empty the Trash to free {}, take out any originals of the files \
+                     that failed.",
+                    bytes(self.trashed_size)
+                )
+            };
+            writeln!(
+                output,
+                "The results are {}.\n{advice}",
+                smaller(self.original_size, self.result_size),
+            )?;
         } else {
             writeln!(
                 output,
@@ -191,10 +229,9 @@ impl<'a> FolderSummary<'a> {
         }
         writeln!(
             output,
-            "{} converted, {} left as they were, {} failed, {skipped} skipped.",
+            "{} converted, {} left as they were, {failed} failed, {skipped} skipped.",
             self.converted,
             self.dropped.len(),
-            self.failed.len(),
         )
     }
 
@@ -221,6 +258,10 @@ fn videos(count: usize) -> String {
     }
 }
 
+fn emptying_frees(trashed_size: u64) -> String {
+    format!("Empty the Trash to free {}.", bytes(trashed_size))
+}
+
 fn smaller(original_size: u64, result_size: u64) -> String {
     let saved = original_size - result_size;
     format!(
@@ -234,6 +275,7 @@ fn describe(path: &Path, outcome: &Outcome) -> String {
     let name = file_name(path);
     match outcome {
         Outcome::Converted {
+            original_place,
             original_size,
             result,
             result_size,
@@ -243,8 +285,15 @@ fn describe(path: &Path, outcome: &Outcome) -> String {
                     lost_hidden_data,
                 },
         } => {
+            let (beside, advice) = match original_place {
+                OriginalPlace::Kept => (
+                    " beside it",
+                    "The original is still there, so nothing is freed yet.".to_owned(),
+                ),
+                OriginalPlace::Trash => ("", emptying_frees(*original_size)),
+            };
             let mut lines = vec![format!(
-                "{name} became “{}” beside it, which is {}.",
+                "{name} became “{}”{beside}, which is {}.",
                 file_name(result),
                 smaller(*original_size, *result_size),
             )];
@@ -254,12 +303,15 @@ fn describe(path: &Path, outcome: &Outcome) -> String {
             if *became_mkv {
                 lines.push(format!("It became {MKV}."));
             }
-            lines.push("The original is still there, so nothing is freed yet.".to_owned());
+            lines.push(advice);
             lines.join("\n")
         }
         Outcome::Dropped { .. } => format!(
             "{name} was left as it was, because the result wasn't enough smaller.\nNothing saved."
         ),
+        Outcome::Failed(Failure::NotReplaced(ReplaceError::Displaced(displaced))) => {
+            format!("{name} failed: {displaced}.\nNothing saved.")
+        }
         Outcome::Failed(failure) => {
             format!("{name} failed, and was left as it was: {failure}.\nNothing saved.")
         }
@@ -299,7 +351,7 @@ mod tests {
     use std::sync::mpsc;
 
     use super::*;
-    use crate::cli::{Choices, ImageFormat};
+    use crate::cli::{Choices, ImageFormat, Originals};
     use crate::scan::Subfolders;
 
     #[test]
@@ -309,6 +361,7 @@ mod tests {
             path: Path::new("/Holiday").join(name),
         };
         let converted = |original_size, result_size| Outcome::Converted {
+            original_place: OriginalPlace::Kept,
             original_size,
             result: "/Holiday (converted)/a.jxl".into(),
             result_size,
@@ -319,6 +372,7 @@ mod tests {
             Event::FolderScanned(FoundFolder {
                 choices: Choices {
                     images: Some(ImageFormat::Jxl),
+                    originals: Originals::Keep,
                     subfolders: Subfolders::Included,
                     videos: None,
                 },

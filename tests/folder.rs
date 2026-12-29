@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime};
 use clap::Parser;
 use converto::cli::Cli;
 use converto::exec::{Ending, Exec, Installed};
-use converto::replace::WorkFolder;
+use converto::replace::{SystemTrash, WorkFolder};
 use converto::run::RunError;
 use converto::scan::Kind;
 
@@ -50,7 +50,14 @@ fn run_with(exec: &impl Exec, target: &Path, choices: &str) -> Result<(), RunErr
     let args = ["converto", target.to_str().unwrap()];
     let cli = Cli::try_parse_from(args.into_iter().chain(choices.split(' '))).unwrap();
     let (events, _received) = mpsc::channel();
-    converto::run::run(exec, &cli.target, None, cli.choices().unwrap(), &events)
+    converto::run::run(
+        exec,
+        &SystemTrash::new(None, None),
+        &cli.target,
+        None,
+        cli.choices().unwrap(),
+        &events,
+    )
 }
 
 fn set_mode(path: &Path, mode: u32) {

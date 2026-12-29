@@ -20,8 +20,6 @@ pub struct ScannedFolder {
     pub path: PathBuf,
     /// How many Git repositories inside the folder were left alone.
     pub repositories: usize,
-    /// Where the results go when originals are kept.
-    pub results: PathBuf,
     pub unreadable_files: Vec<UnreadableFile>,
     pub unreadable_folders: Vec<UnreadableFolder>,
 }
@@ -52,7 +50,6 @@ pub fn walk(
         closed_folders: 0,
         files: Vec::new(),
         repositories: 0,
-        results: results_folder(&folder)?,
         path: folder,
         unreadable_files: Vec::new(),
         unreadable_folders: Vec::new(),
@@ -173,7 +170,7 @@ pub fn holds_results(folder: &Path) -> io::Result<bool> {
     }
 }
 
-fn results_folder(originals: &Path) -> io::Result<PathBuf> {
+pub fn results_folder(originals: &Path) -> io::Result<PathBuf> {
     let mut name = OsString::from(originals.file_name().unwrap_or(OsStr::new(UNNAMED_DISK)));
     name.push(RESULTS_SUFFIX);
     Ok(if is_whole_disk(originals)? {

@@ -8,8 +8,8 @@ use crate::check::{Animations, Candidate, Checked, Efficiency, Facts, FailedChec
 use crate::cli::ImageFormat;
 use crate::exec::Exec;
 use crate::plan::{Conversion, SkipReason};
-use crate::replace::{self, Unfinished, WorkFolder};
-use crate::scan::{self, Compression, Dimensions, Image, ScannedFile, Stamp, Unread};
+use crate::replace::{self, Opened, ReplaceError, Trash, Unfinished, WorkFolder};
+use crate::scan::{self, Compression, Dimensions, Image, ScannedFile, Unread};
 use crate::tools::{self, ToolFailure, gif, jxl, webp};
 
 mod source;
@@ -22,6 +22,7 @@ pub use video::convert_video;
 #[derive(Debug)]
 pub enum Outcome {
     Converted {
+        original_place: OriginalPlace,
         original_size: u64,
         result: PathBuf,
         result_size: u64,
@@ -34,7 +35,13 @@ pub enum Outcome {
     Skipped(SkipReason),
 }
 
-/// How a kept result differs from its original.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OriginalPlace {
+    Kept,
+    Trash,
+}
+
+/// How a result differs from its original.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SideEffects {
     pub became_mkv: bool,
@@ -50,22 +57,31 @@ pub enum Failure {
     #[error("the result couldn't be put in place: {0}")]
     NotPutInPlace(io::Error),
     #[error(transparent)]
+    NotReplaced(#[from] ReplaceError),
+    #[error(transparent)]
     Tool(#[from] ToolFailure),
 }
 
-pub fn convert(exec: &impl Exec, conversion: Conversion, work_folder: &WorkFolder) -> Outcome {
-    encode_and_check(exec, conversion, work_folder).unwrap_or_else(Outcome::Failed)
+/// Converts one original, and moves it to the Trash if there's one given.
+pub fn convert(
+    exec: &impl Exec,
+    conversion: Conversion,
+    work_folder: &WorkFolder,
+    trash: Option<&impl Trash>,
+) -> Outcome {
+    encode_and_check(exec, conversion, work_folder, trash).unwrap_or_else(Outcome::Failed)
 }
 
 fn encode_and_check(
     exec: &impl Exec,
     conversion: Conversion,
     work_folder: &WorkFolder,
+    trash: Option<&impl Trash>,
 ) -> Result<Outcome, Failure> {
-    // This may have changed since the scan.
-    if let Some(unread) = Unread::check(&conversion.original.path)? {
-        return Ok(Outcome::Skipped(unread.into()));
-    }
+    let opened = match open_original(&conversion.original)? {
+        Err(unread) => return Ok(Outcome::Skipped(unread.into())),
+        Ok(opened) => opened,
+    };
     if let Some(reason) = reason_out_of_sight(exec, &conversion, work_folder)? {
         return Ok(Outcome::Skipped(reason));
     }
@@ -103,39 +119,78 @@ fn encode_and_check(
         | Image::Png { .. }
         | Image::WebP { .. } => true,
     };
-    let attributes_copied =
-        replace::copy_attributes(&original.path, result).map_err(|error| error.to_string());
+    let attributes_copied = finish_writing(trash, &original.path, result)?;
     let facts = Facts {
         animations,
         attributes_copied,
         encoding_failure: encoded.other_failure.map(|failure| failure.to_string()),
         original_dimensions: image.dimensions(),
         original_is_complete,
-        original_is_unchanged: Stamp::read(&original.path)? == original.stamp,
+        original_is_unchanged: opened.is_unchanged()?,
         result_dimensions: result_dimensions.map_err(|failure| failure.to_string()),
     };
     let checked = candidate.check(facts)?;
 
-    keep_original(
+    put_in_place(
+        trash,
         &checked,
-        &original,
+        encoded.file,
+        &opened,
         destination,
         encoded.size,
         SideEffects::default(),
     )
 }
 
-/// Puts a result in place beside or apart from its original, which stays.
-fn keep_original(
+/// Opens an original for as long as it's being converted, unless it's best left unread.
+fn open_original(original: &ScannedFile) -> Result<Result<Opened, Unread>, Failure> {
+    // It may have changed since the scan.
+    if let Some(unread) = Unread::check(&original.path)? {
+        return Ok(Err(unread));
+    }
+    let opened = Opened::new(&original.path)?;
+    if opened.stamp() != original.stamp {
+        return Err(FailedCheck::OriginalChanged.into());
+    }
+    Ok(Ok(opened))
+}
+
+/// Copies the original's attributes, and says why if that failed. A result whose original will go to
+/// the Trash is then also written to disk.
+fn finish_writing(
+    trash: Option<&impl Trash>,
+    original: &Path,
+    result: &Path,
+) -> io::Result<Result<(), String>> {
+    let attributes_copied =
+        replace::copy_attributes(original, result).map_err(|error| error.to_string());
+    if trash.is_some() {
+        replace::write_to_disk(result)?;
+    }
+    Ok(attributes_copied)
+}
+
+/// Puts a result in the place its original leaves for the Trash, or else beside or apart from it.
+fn put_in_place(
+    trash: Option<&impl Trash>,
     checked: &Checked,
-    original: &ScannedFile,
+    file: Unfinished,
+    original: &Opened,
     destination: PathBuf,
     result_size: u64,
     side_effects: SideEffects,
 ) -> Result<Outcome, Failure> {
-    replace::put_in_place(checked, &original.path, &destination).map_err(Failure::NotPutInPlace)?;
+    let original_place = if let Some(trash) = trash {
+        replace::replace(trash, checked, file, original, &destination)?;
+        OriginalPlace::Trash
+    } else {
+        replace::put_in_place(checked, original.path(), &destination)
+            .map_err(Failure::NotPutInPlace)?;
+        OriginalPlace::Kept
+    };
     Ok(Outcome::Converted {
-        original_size: original.stamp.size,
+        original_place,
+        original_size: original.stamp().size,
         result: destination,
         result_size,
         side_effects,

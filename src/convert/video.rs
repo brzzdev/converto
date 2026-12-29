@@ -4,14 +4,14 @@ use std::path::Path;
 use std::time::Duration;
 
 use super::tags::add_details;
-use super::{Failure, Outcome, SideEffects, keep_original};
+use super::{Failure, Outcome, SideEffects, finish_writing, open_original, put_in_place};
 use crate::check::{Candidate, Efficiency, FailedCheck, SampleSizes, VideoFacts};
 use crate::cli::VideoFormat;
 use crate::exec::Exec;
 use crate::plan::video::ResultContainer;
 use crate::plan::{self, SkipReason, VideoConversion};
-use crate::replace::{self, Unfinished, WorkFolder};
-use crate::scan::{self, Colours, Container, Stamp, Timeline, Unread, Video, hevc};
+use crate::replace::{Opened, Trash, Unfinished, WorkFolder};
+use crate::scan::{self, Colours, Container, Timeline, Video, hevc};
 use crate::tools::ffmpeg::{self, Encoding, Picture, Request};
 use crate::tools::{ToolFailure, ffprobe};
 
@@ -27,18 +27,21 @@ pub fn convert_video(
     exec: &impl Exec,
     conversion: VideoConversion,
     work_folder: &WorkFolder,
+    trash: Option<&impl Trash>,
 ) -> Outcome {
-    encode_and_check(exec, conversion, work_folder).unwrap_or_else(Outcome::Failed)
+    encode_and_check(exec, conversion, work_folder, trash).unwrap_or_else(Outcome::Failed)
 }
 
 fn encode_and_check(
     exec: &impl Exec,
     conversion: VideoConversion,
     work_folder: &WorkFolder,
+    trash: Option<&impl Trash>,
 ) -> Result<Outcome, Failure> {
     let Contents {
         colours,
         hdr_data,
+        opened,
         timeline,
     } = match read_original(exec, &conversion)? {
         Err(reason) => return Ok(Outcome::Skipped(reason)),
@@ -60,11 +63,7 @@ fn encode_and_check(
         colours: &colours,
         is_dolby_vision: track.is_some_and(|track| track.dolby_vision.is_some()),
     };
-    let efficiency = if codec.is_some_and(|codec| EFFICIENT_CODECS.contains(&codec)) {
-        Efficiency::Efficient
-    } else {
-        Efficiency::Ordinary
-    };
+    let efficiency = efficiency_of(codec);
     let frame_times = timeline.frame_times;
     let picture_start = frame_times.first.abs_diff(timeline.start(&video));
     let samples = encode_samples(
@@ -113,10 +112,7 @@ fn encode_and_check(
         return Ok(Outcome::Dropped { original_size });
     };
 
-    let read_back = ffprobe::read(exec, result_container.into(), result).and_then(|video| {
-        let timeline = ffprobe::read_timeline(exec, result_container.into(), result, &video)?;
-        Ok((video, timeline))
-    });
+    let read_back = read_back(exec, result_container.into(), result);
     let side_effects = SideEffects {
         became_mkv: result_container == ResultContainer::Mkv && container != Container::Matroska,
         // An MP4 gets a new track for its timecode, so not every one is lost.
@@ -126,8 +122,7 @@ fn encode_and_check(
     };
     let keeps_dolby_vision = !picture.is_dolby_vision
         || ffmpeg::has_dolby_vision_throughout(exec, result_container.into(), result)?;
-    let attributes_copied =
-        replace::copy_attributes(&original.path, result).map_err(|error| error.to_string());
+    let attributes_copied = finish_writing(trash, &original.path, result)?;
     let checked = candidate.check_video(VideoFacts {
         attributes_copied,
         codec: format.codec(),
@@ -135,17 +130,44 @@ fn encode_and_check(
         hdr_data,
         keeps_dolby_vision,
         original: (video, timeline),
-        original_is_unchanged: Stamp::read(&original.path)? == original.stamp,
+        original_is_unchanged: opened.is_unchanged()?,
         result: read_back.map_err(|failure| failure.to_string()),
     })?;
 
-    keep_original(&checked, &original, destination, result_size, side_effects)
+    put_in_place(
+        trash,
+        &checked,
+        unfinished,
+        &opened,
+        destination,
+        result_size,
+        side_effects,
+    )
+}
+
+fn read_back(
+    exec: &impl Exec,
+    container: Container,
+    result: &Path,
+) -> Result<(Video, Timeline), ToolFailure> {
+    let video = ffprobe::read(exec, container, result)?;
+    let timeline = ffprobe::read_timeline(exec, container, result, &video)?;
+    Ok((video, timeline))
+}
+
+fn efficiency_of(codec: Option<&str>) -> Efficiency {
+    if codec.is_some_and(|codec| EFFICIENT_CODECS.contains(&codec)) {
+        Efficiency::Efficient
+    } else {
+        Efficiency::Ordinary
+    }
 }
 
 struct Contents {
     colours: Colours,
     /// The types of HDR data that the result has to have.
     hdr_data: BTreeSet<String>,
+    opened: Opened,
     timeline: Timeline,
 }
 
@@ -162,10 +184,10 @@ fn read_original(
         video,
         ..
     } = conversion;
-    // It may have changed since the scan.
-    if let Some(unread) = Unread::check(&original.path)? {
-        return Ok(Err(unread.into()));
-    }
+    let opened = match open_original(original)? {
+        Err(unread) => return Ok(Err(unread.into())),
+        Ok(opened) => opened,
+    };
     if scan::video_is_cut_short(&original.path, *container)? {
         return Err(FailedCheck::OriginalCutShort.into());
     }
@@ -211,6 +233,7 @@ fn read_original(
     Ok(Ok(Contents {
         colours,
         hdr_data,
+        opened,
         timeline: Timeline {
             frame_times: frames.times.unwrap_or(timeline.frame_times),
             ..timeline

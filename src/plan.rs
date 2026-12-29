@@ -55,10 +55,16 @@ pub struct VideoConversion {
     pub video: Video,
 }
 
-/// Where results go when originals are kept.
+/// Where results go.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Destination {
+    /// The folder a single file is in, where the file is kept.
     Beside(PathBuf),
+    /// The originals' own places. The folder is the target, or the one a single file is in.
+    InPlace {
+        folder: PathBuf,
+        is_for_one_file: bool,
+    },
     /// A folder with the same layout as the originals' own.
     Separate {
         originals: PathBuf,
@@ -70,7 +76,7 @@ impl Destination {
     #[must_use]
     pub fn folder(&self) -> &Path {
         match self {
-            Self::Beside(folder) => folder,
+            Self::Beside(folder) | Self::InPlace { folder, .. } => folder,
             Self::Separate { results, .. } => results,
         }
     }
@@ -78,7 +84,7 @@ impl Destination {
     #[must_use]
     pub fn originals(&self) -> &Path {
         match self {
-            Self::Beside(folder) => folder,
+            Self::Beside(folder) | Self::InPlace { folder, .. } => folder,
             Self::Separate { originals, .. } => originals,
         }
     }
@@ -87,10 +93,21 @@ impl Destination {
     pub fn folder_for(&self, original: &Path) -> PathBuf {
         match self {
             Self::Beside(folder) => folder.clone(),
+            Self::InPlace { folder, .. } => original.parent().unwrap_or(folder).to_owned(),
             Self::Separate { originals, results } => {
                 let folder = original.parent().unwrap_or(originals);
                 results.join(folder.strip_prefix(originals).unwrap_or(folder))
             }
+        }
+    }
+
+    fn is_for_one_file(&self) -> bool {
+        match self {
+            Self::Beside(_) => true,
+            Self::InPlace {
+                is_for_one_file, ..
+            } => *is_for_one_file,
+            Self::Separate { .. } => false,
         }
     }
 
@@ -103,7 +120,7 @@ impl Destination {
                 name.push(RESULTS_SUFFIX);
                 vec![name]
             }
-            Self::Separate { .. } => {
+            Self::InPlace { .. } | Self::Separate { .. } => {
                 vec![
                     stem.to_owned(),
                     original.file_name().unwrap_or_default().to_owned(),
@@ -179,7 +196,7 @@ pub enum SkipReason {
     MissingExtension,
     #[error("it's a motion photo, and its video would be lost")]
     MotionPhoto,
-    #[error("other results already have the names its own could have")]
+    #[error("other files already have the names its result could have")]
     NamesTaken,
     #[error("the installed `heif-dec` can't decode HEIC")]
     NoHeicDecoder,
@@ -278,7 +295,7 @@ pub fn plan(
     };
     let mut plan = Plan::default();
     for file in files {
-        if matches!(destination, Destination::Separate { .. }) && !is_considered(&file, choices) {
+        if !destination.is_for_one_file() && !is_considered(&file, choices) {
             continue;
         }
         if let Some(&reason) = left_alone.get(&file.path) {
@@ -321,10 +338,10 @@ pub fn would_read_video(file: &ScannedFile, choices: Choices, destination: &Dest
 }
 
 fn check_extension(file: &ScannedFile, destination: &Destination) -> Result<(), SkipReason> {
-    match (file.extension, destination) {
-        (Extension::Missing, Destination::Separate { .. }) => Err(SkipReason::MissingExtension),
-        (Extension::Unfamiliar, _) => Err(SkipReason::UnfamiliarExtension),
-        (Extension::Common(_) | Extension::Missing, _) => Ok(()),
+    match file.extension {
+        Extension::Missing if !destination.is_for_one_file() => Err(SkipReason::MissingExtension),
+        Extension::Unfamiliar => Err(SkipReason::UnfamiliarExtension),
+        Extension::Common(_) | Extension::Missing => Ok(()),
     }
 }
 
@@ -349,7 +366,7 @@ fn is_considered(file: &ScannedFile, choices: Choices) -> bool {
 
 struct Names<'a, List> {
     destination: &'a Destination,
-    earlier: HashMap<PathBuf, HashMap<OsString, Vec<(Extension, SystemTime)>>>,
+    earlier: HashMap<PathBuf, HashMap<OsString, Vec<EarlierFile>>>,
     list: List,
     taken: HashSet<(PathBuf, Kind, OsString)>,
 }
@@ -363,6 +380,9 @@ impl<List: FnMut(&Path) -> Vec<EarlierFile>> Names<'_, List> {
         extension: &str,
     ) -> Result<PathBuf, SkipReason> {
         let folder = self.destination.folder_for(&original.path);
+        if matches!(self.destination, Destination::InPlace { .. }) {
+            return self.assign_in_place(original, kind, extension, &folder);
+        }
         let mut name = self
             .destination
             .names_for(&original.path)
@@ -388,28 +408,57 @@ impl<List: FnMut(&Path) -> Vec<EarlierFile>> Names<'_, List> {
     /// The modification dates of the files already there with this name and any extension, apart
     /// from those of the other kind.
     fn earlier_dates(&mut self, folder: &Path, name: &OsStr, kind: Kind) -> Vec<SystemTime> {
+        self.earlier_files(folder, name)
+            .iter()
+            .filter(|file| match Extension::of(Path::new(&file.name)) {
+                Extension::Common(other) => other == kind,
+                Extension::Missing | Extension::Unfamiliar => true,
+            })
+            .map(|file| file.modified)
+            .collect()
+    }
+
+    /// Finds a name that no other file has, though the original itself may.
+    fn assign_in_place(
+        &mut self,
+        original: &ScannedFile,
+        kind: Kind,
+        extension: &str,
+        folder: &Path,
+    ) -> Result<PathBuf, SkipReason> {
+        for mut name in self.destination.names_for(&original.path) {
+            let has_other = self.earlier_files(folder, &name).iter().any(|file| {
+                let is_original = Some(file.name.as_os_str()) == original.path.file_name();
+                !is_original && has_extension(&file.name, extension)
+            });
+            name.push(".");
+            name.push(extension);
+            let taken = (folder.to_owned(), kind, ignoring_case(&name));
+            if !has_other && self.taken.insert(taken) {
+                return Ok(folder.join(name));
+            }
+        }
+        Err(SkipReason::NamesTaken)
+    }
+
+    /// The files already there with this name and any extension.
+    fn earlier_files(&mut self, folder: &Path, name: &OsStr) -> &[EarlierFile] {
         let earlier = self.earlier.entry(folder.to_owned()).or_insert_with(|| {
             let mut files: HashMap<_, Vec<_>> = HashMap::new();
             for file in (self.list)(folder) {
-                let path = Path::new(&file.name);
-                files
-                    .entry(ignoring_case(path.file_stem().unwrap_or_default()))
-                    .or_default()
-                    .push((Extension::of(path), file.modified));
+                let name = Path::new(&file.name).file_stem().unwrap_or_default();
+                files.entry(ignoring_case(name)).or_default().push(file);
             }
             files
         });
-        earlier
-            .get(&ignoring_case(name))
-            .into_iter()
-            .flatten()
-            .filter(|(extension, _)| match extension {
-                Extension::Common(other) => *other == kind,
-                Extension::Missing | Extension::Unfamiliar => true,
-            })
-            .map(|&(_, modified)| modified)
-            .collect()
+        earlier.get(&ignoring_case(name)).map_or(&[], Vec::as_slice)
     }
+}
+
+fn has_extension(name: &OsStr, extension: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .is_some_and(|found| found.eq_ignore_ascii_case(extension))
 }
 
 /// Many disks take names that differ only in case as the same.
@@ -560,10 +609,12 @@ fn plan_video<List: FnMut(&Path) -> Vec<EarlierFile>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::Originals;
     use crate::scan::{Features, Orientation, Stamp, Subfolders};
 
     const CHOICES: Choices = Choices {
         images: Some(ImageFormat::Jxl),
+        originals: Originals::Keep,
         subfolders: Subfolders::Included,
         videos: None,
     };
@@ -656,6 +707,68 @@ mod tests {
         assert_eq!(
             plan.skipped,
             [("/Holiday/IMG_1.png".into(), SkipReason::NamesTaken)]
+        );
+    }
+
+    #[test]
+    fn a_result_in_its_originals_place_takes_no_other_files_name() {
+        let names = [
+            "a.jpg",
+            "b.jpg",
+            "b.JXL",
+            "c.jpg",
+            "c.jpg.jxl",
+            "c.jxl",
+            "d.jxl",
+            "d.mp4",
+        ];
+        let files = names
+            .map(|name| file(name, PNG, Extension::Common(Kind::Image)))
+            .to_vec();
+        let destination = Destination::InPlace {
+            folder: "/Holiday".into(),
+            is_for_one_file: false,
+        };
+        let list = |_: &Path| {
+            names
+                .map(|name| EarlierFile {
+                    modified: SystemTime::UNIX_EPOCH,
+                    name: name.into(),
+                })
+                .to_vec()
+        };
+
+        let plan = plan(
+            files,
+            CHOICES,
+            &BTreeMap::new(),
+            &destination,
+            list,
+            |_, _| None,
+        );
+
+        let results: Vec<_> = plan
+            .conversions
+            .iter()
+            .map(|conversion| {
+                let name = |path: &Path| path.file_name().unwrap().to_str().unwrap().to_owned();
+                (name(&conversion.original.path), name(&conversion.result))
+            })
+            .collect();
+        let expected = [
+            ("a.jpg", "a.jxl"),
+            ("b.JXL", "b.jxl"),
+            ("b.jpg", "b.jpg.jxl"),
+            ("c.jpg.jxl", "c.jpg.jxl"),
+            ("c.jxl", "c.jxl"),
+            ("d.jxl", "d.jxl"),
+            ("d.mp4", "d.mp4.jxl"),
+        ]
+        .map(|(original, result)| (original.to_owned(), result.to_owned()));
+        assert_eq!(results, expected);
+        assert_eq!(
+            plan.skipped,
+            [("/Holiday/c.jpg".into(), SkipReason::NamesTaken)]
         );
     }
 

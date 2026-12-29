@@ -13,6 +13,7 @@ use converto::cli::Cli;
 use converto::convert::{Failure, Outcome};
 use converto::exec::{Ending, Exec, Installed};
 use converto::plan::SkipReason;
+use converto::replace::SystemTrash;
 use converto::run::{Event, RunError};
 
 use files::{DETAILED, FLAT, Folder, cut_short, text, tool};
@@ -1450,21 +1451,6 @@ fn share_new_files_in(folder: &Path) {
 }
 
 #[test]
-fn a_file_already_in_the_work_folder_is_left_there() {
-    let folder = Folder::new();
-    let original = folder.png(DETAILED, "photo.png");
-    let stranger = folder.path(".converto/stranger");
-    fs::create_dir(folder.path(".converto")).unwrap();
-    fs::write(&stranger, "someone else's").unwrap();
-
-    assert_eq!(converto(&original).status.code(), Some(0));
-
-    assert_eq!(fs::read(stranger).unwrap(), b"someone else's");
-    let left = fs::read_dir(folder.path(".converto")).unwrap().count();
-    assert_eq!(left, 1);
-}
-
-#[test]
 fn a_missing_flag_is_reported_before_the_target_is_read() {
     let output = Command::new(env!("CARGO_BIN_EXE_converto"))
         .args(["no-such-file.png", "--images", "jxl", "--mode", "fast"])
@@ -1585,7 +1571,14 @@ fn run_to(format: &str, exec: &impl Exec, original: &Path) -> Result<Outcome, Ru
     let args = ["converto", original.to_str().unwrap(), "--images", format];
     let cli = Cli::try_parse_from(args.into_iter().chain(CHOICES)).unwrap();
     let (events, received) = mpsc::channel();
-    converto::run::run(exec, &cli.target, None, cli.choices().unwrap(), &events)?;
+    converto::run::run(
+        exec,
+        &SystemTrash::new(None, None),
+        &cli.target,
+        None,
+        cli.choices().unwrap(),
+        &events,
+    )?;
     match received.recv().unwrap() {
         Event::Ended { outcome, .. } => Ok(outcome),
         Event::FolderScanned(_) => panic!("the target is a file"),

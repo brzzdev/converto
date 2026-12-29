@@ -1,9 +1,7 @@
-use std::ffi::{CString, c_char, c_int, c_uint, c_void};
+use std::ffi::{c_int, c_uint, c_void};
 use std::fs::File;
 use std::io::{self, ErrorKind};
 use std::os::fd::AsRawFd;
-use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
 use std::ptr::NonNull;
 
 /// `ACL_TYPE_EXTENDED` in `<sys/acl.h>`, the only type macOS supports.
@@ -13,14 +11,14 @@ unsafe extern "C" {
     fn acl_free(acl: *mut c_void) -> c_int;
     fn acl_get_fd_np(file: c_int, kind: c_uint) -> *mut c_void;
     fn acl_init(count: c_int) -> *mut c_void;
-    fn acl_set_file(path: *const c_char, kind: c_uint, acl: *mut c_void) -> c_int;
+    fn acl_set_fd_np(file: c_int, acl: *mut c_void, kind: c_uint) -> c_int;
 }
 
 pub struct Acl(NonNull<c_void>);
 
 impl Acl {
     /// Removes a file's ACL, including what it inherited from its folder.
-    pub fn clear(file: &Path) -> io::Result<()> {
+    pub fn clear(file: &File) -> io::Result<()> {
         // SAFETY: `acl_init` has no preconditions.
         let empty = NonNull::new(unsafe { acl_init(0) }).ok_or_else(io::Error::last_os_error)?;
         match Self(empty).write(file) {
@@ -42,10 +40,9 @@ impl Acl {
         }
     }
 
-    pub fn write(&self, file: &Path) -> io::Result<()> {
-        let path = CString::new(file.as_os_str().as_bytes())?;
-        // SAFETY: `path` is a C string and `self.0` an ACL, and both outlive the call.
-        match unsafe { acl_set_file(path.as_ptr(), EXTENDED, self.0.as_ptr()) } {
+    pub fn write(&self, file: &File) -> io::Result<()> {
+        // SAFETY: the descriptor stays open for the call, and `self.0` is an ACL that outlives it.
+        match unsafe { acl_set_fd_np(file.as_raw_fd(), self.0.as_ptr(), EXTENDED) } {
             0 => Ok(()),
             _ => Err(io::Error::last_os_error()),
         }
