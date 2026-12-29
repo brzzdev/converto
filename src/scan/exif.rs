@@ -9,9 +9,11 @@ const ORIENTATION: [u16; 2] = [0x0112, 3];
 /// What marks EXIF data in a JPEG, and in a WebP from some encoders.
 pub const PREFIX: &[u8] = b"Exif\0\0";
 
-/// Reads the rotation tag from the TIFF structure that EXIF data is stored in.
+/// Reads the rotation tag from the TIFF structure that EXIF data is stored in. One that's cut short
+/// counts for nothing.
 pub fn orientation(tiff: &[u8]) -> Orientation {
     orientation_value(tiff)
+        .filter(|_| has_orientation(tiff))
         .and_then(|(order, value)| order.read_u16(tiff, value.start))
         .and_then(|tag| Orientation::from_tag(tag.into()))
         .unwrap_or(Orientation::UPRIGHT)

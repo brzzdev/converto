@@ -182,6 +182,7 @@ fn encode_and_check(
     let restored_jpeg = compare_restored_jpeg(exec, image, &original.path, &encoded)?;
     let encoded_source = encoded.converted.as_ref().unwrap_or(&source);
     let compared = encoded_source.compare(exec, result, expected_pixels, work_folder)?;
+    let orientation = encoded_source.compare_orientation(result)?;
     // Their other files take up space that the checks may need.
     drop(encoded.converted);
     let added_xmp = source.into_added_xmp();
@@ -220,6 +221,7 @@ fn encode_and_check(
         original_dimensions: image.dimensions(),
         original_is_complete,
         original_is_unchanged: opened.is_unchanged()?,
+        orientation,
         pixels,
         restored_jpeg,
         result_checksum,
@@ -509,6 +511,7 @@ fn encode_smallest(
                     source.metadata(),
                     file.path(),
                 )?;
+                scan::reset_webp_orientation(file.path())?;
                 Ok(Some(Attempt::from_source(file)))
             },
             |_| Ok(()),

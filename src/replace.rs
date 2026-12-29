@@ -1388,6 +1388,7 @@ mod tests {
             original_dimensions: size,
             original_is_complete: true,
             original_is_unchanged: true,
+            orientation: Likeness::Same,
             pixels: Likeness::Same,
             restored_jpeg: Likeness::Same,
             result_checksum: checksum(unfinished.path()).unwrap(),

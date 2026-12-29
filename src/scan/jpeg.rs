@@ -207,7 +207,9 @@ fn read_segments_before_scan(reader: &mut (impl BufRead + Seek)) -> io::Result<O
     }
 
     let extra = extra.max(details.xmp_with_iptc().err());
-    let orientation = exif.map_or(Orientation::UPRIGHT, |exif| {
+    let orientation = exif.map_or(Orientation::UPRIGHT, |mut exif| {
+        // Only in a JPEG does macOS follow a rotation tag that's missing the padding at its end.
+        exif.extend([0; 2]);
         exif::orientation(&exif[exif::PREFIX.len()..])
     });
     Ok(

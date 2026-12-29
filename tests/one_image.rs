@@ -794,7 +794,8 @@ fn every_rotation_tag_is_applied_wherever_a_png_has_it() {
 
 /// The rotations expected are those that macOS shows, and `cjxl` differs from it on some.
 #[test]
-fn a_png_with_exif_data_as_text_is_turned_as_macos_shows_it() {
+fn a_png_with_unusual_exif_data_is_turned_as_macos_shows_it() {
+    const EXIF_AS_UNICODE: &[u8] = b"Raw profile type exif\0\x01\0en\0Exif\0";
     const HALF_TURN: u8 = 3;
     const UPRIGHT: u8 = 1;
 
@@ -804,6 +805,7 @@ fn a_png_with_exif_data_as_text_is_turned_as_macos_shows_it() {
     let chunk = |(kind, contents): (&[u8], Vec<u8>)| png_chunk(kind, &contents);
     let text = |tag| chunk(exif_compressed_text_chunk(&exif_as_text(&exif(tag))));
     let rotated_exif = exif(HALF_TURN);
+    let rotated_text = exif_as_text(&rotated_exif);
     let own_chunk = |tag| png_chunk(b"eXIf", &exif(tag));
     let mut cut = exif_compressed_text_chunk(&exif_as_text(&exif(HALF_TURN)));
     cut.1.truncate(40);
@@ -812,11 +814,23 @@ fn a_png_with_exif_data_as_text_is_turned_as_macos_shows_it() {
     let oversized = [exif_as_text(&exif(HALF_TURN)), vec![b'\n'; 8_000_000]].concat();
     let oversized = chunk(exif_compressed_text_chunk(&oversized));
     let without_exif = chunk(exif_compressed_text_chunk(&exif_as_text(b"not EXIF")));
+    let from_exiftool = [b"Raw profile type APP1\0", &rotated_text[..]].concat();
+    let from_exiftool = png_chunk(b"tEXt", &from_exiftool);
+    let rotated_text = zlib(&rotated_text);
+    let from_imagemagick = [b"Raw profile type app1\0\0", &rotated_text[..]].concat();
+    let from_imagemagick = png_chunk(b"zTXt", &from_imagemagick);
+    let unicode = [EXIF_AS_UNICODE, &rotated_text[..]].concat();
+    let unicode = png_chunk(b"iTXt", &unicode);
+    let cut_tag = png_chunk(b"eXIf", &rotated_exif[..rotated_exif.len() - 5]);
 
     let cases = [
         ("after the pixels", vec![], text(HALF_TURN), "top left"),
         ("cut", chunk(cut), vec![], "top left"),
+        ("cut in its own chunk", cut_tag, vec![], "top left"),
+        ("from ExifTool", from_exiftool, vec![], "top left"),
+        ("from ImageMagick", from_imagemagick, vec![], "top left"),
         ("oversized", oversized, vec![], "top left"),
+        ("text as Unicode", unicode, vec![], "bottom right"),
         (
             "text before another",
             [text(HALF_TURN), text(UPRIGHT)].concat(),
@@ -873,6 +887,45 @@ fn a_png_with_exif_data_as_text_is_turned_as_macos_shows_it() {
             assert!(!is_turned_again, "{result}");
         }
         fs::remove_dir_all(folder.path("rotated (converted)")).unwrap();
+    }
+}
+
+/// `cjxl` passes over a rotation tag that nothing comes after, but macOS follows it.
+#[test]
+fn a_rotation_that_a_jpeg_xl_would_lose_fails() {
+    const HALF_TURN: u8 = 3;
+
+    let folder = Folder::new();
+    let rotated_exif = exif(HALF_TURN);
+    let ends_at_tag = &rotated_exif[..rotated_exif.len() - 4];
+    let png = folder.png(DETAILED, "from-png.png");
+    let jpeg = folder.jpeg("2", "from-jpeg.jpg");
+    let webp = folder.path("from-webp.webp");
+    insert_after_start(&jpeg, &jpeg_segment(0xE1, &[b"Exif\0\0", ends_at_tag]));
+    let args = ["-quiet", "-z", "0", "-metadata", "all"];
+    let args = [&args[..], &[jpeg.to_str().unwrap(), "-o"]].concat();
+    tool("cwebp", &args, &webp);
+    insert_png_chunk(&png, b"eXIf", ends_at_tag);
+
+    for (original, format) in [
+        (&jpeg, "jxl"),
+        (&jpeg, "jxl-lossless"),
+        (&png, "jxl"),
+        (&webp, "jxl"),
+    ] {
+        let outcome = run_to(format, &Installed::default(), original).unwrap();
+
+        assert!(
+            matches!(
+                outcome,
+                Outcome::Failed(Failure::Check(FailedCheck::Turned))
+            ),
+            "{original:?} to {format}: {outcome:?}"
+        );
+        assert_eq!(
+            folder.names(),
+            ["from-jpeg.jpg", "from-png.png", "from-webp.webp"]
+        );
     }
 }
 
