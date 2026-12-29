@@ -944,6 +944,11 @@ pub fn png_exif(path: &Path) -> io::Result<Option<Vec<u8>>> {
     png::read_exif(&mut BufReader::new(File::open(path)?))
 }
 
+/// Gives nothing for a PNG that has none in a text chunk, even if it has some elsewhere.
+pub fn png_exif_as_text(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    png::read_exif_as_text(&mut BufReader::new(File::open(path)?))
+}
+
 /// How many bytes hold metadata that every result keeps, in an original or in the PNG that a HEIC was
 /// decoded to.
 pub fn metadata_size(file: &mut (impl BufRead + Seek), original: &Image) -> io::Result<u64> {

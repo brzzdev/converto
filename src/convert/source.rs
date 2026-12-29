@@ -168,7 +168,11 @@ impl Source {
             (ImageFormat::Webp, Image::Png { orientation, .. }) => {
                 let (copy, mut metadata) = turn_upright(exec, original, orientation, work_folder)?;
                 // `cwebp` from before 1.6 passes over EXIF data that isn't in a text chunk.
-                if let Some(mut exif) = scan::png_exif(original)? {
+                let exif = match scan::png_exif_as_text(original)? {
+                    None => scan::png_exif(original)?,
+                    exif => exif,
+                };
+                if let Some(mut exif) = exif {
                     scan::reset_orientation(&mut exif);
                     metadata.retain(|(kind, _)| *kind != MetadataKind::Exif);
                     metadata.push((MetadataKind::Exif, exif));
@@ -459,24 +463,29 @@ fn prepare_png(
         .map(|png| write(&png, work_folder))
         .transpose()?;
     let original = with_every_bit.as_ref().map_or(original, Unfinished::path);
+    // `cjxl` can follow another of the chunks that have it as text.
+    let exif = scan::png_exif_as_text(original)?;
+    let metadata = Vec::from_iter(exif.map(|exif| (MetadataKind::Exif, exif)));
     let copying = match reading {
         JxlReading::Misread { gamma, .. } => Copying::FromGamma(gamma),
         JxlReading::DependsOnProfile
         | JxlReading::MisreadWithCoordinates
         | JxlReading::ReadProperly => {
-            return Ok((with_every_bit, Vec::new()));
+            return Ok((with_every_bit, metadata));
         }
         JxlReading::OfSrgb => {
             // macOS shows a JPEG XL too bright if it holds sRGB's gamma instead of its name.
             let copy = write(&scan::png_marked_as_srgb(original)?, work_folder)?;
-            return Ok((Some(copy), Vec::new()));
+            return Ok((Some(copy), metadata));
         }
         JxlReading::Unseen(ImageColours::Profile | ImageColours::Undescribed) => {
             Copying::WithProfile
         }
         JxlReading::Unseen(_) => Copying::Unchanged,
     };
-    let decodable = encode_for_djxl(exec, original, None, [], work_folder)?;
+    let metadata = write_each(metadata, work_folder)?;
+    let metadata = metadata.iter().map(|(kind, file)| (*kind, file.path()));
+    let decodable = encode_for_djxl(exec, original, None, metadata, work_folder)?;
     copy_as_rgb(exec, decodable.path(), copying, work_folder)
 }
 
