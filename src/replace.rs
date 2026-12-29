@@ -24,7 +24,7 @@ mod repair;
 mod slot;
 mod trash;
 
-pub use repair::{LeftBehind, Repair, find_left_in, has_work_folder, repair_left_in};
+pub use repair::{InTrash, LeftBehind, Repair, find_left_in, has_work_folder, repair_left_in};
 pub use slot::checksum;
 use slot::{Contents, READS, Record, Slot, is_there, kept_changing};
 pub use trash::{FindTrash, SystemTrash, Trash};

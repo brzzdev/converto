@@ -7,7 +7,7 @@ use crate::cli::Choices;
 use crate::convert::{Failure, Outcome};
 use crate::exec::Interruption;
 use crate::offer::{Found, LowSpace, Tally};
-use crate::replace::{LeftBehind, Repair};
+use crate::replace::{InTrash, LeftBehind, Repair};
 use crate::run::{Event, FoundFolder};
 use crate::scan::Kind;
 use crate::terminal::Clock;
@@ -23,7 +23,7 @@ pub use drawing::Canvas;
 use drawing::Drawing;
 pub use listing::{conclude, describe_notice, list};
 pub use page::Look;
-use summary::FinishedRun;
+use summary::{FinishedRun, TrashRisk};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Totals {
@@ -48,7 +48,7 @@ pub fn summarise(
     let mut interruption = None;
     let mut target_folder = None;
     let mut not_repaired = 0;
-    let mut is_trash_needed = false;
+    let mut trash_risk = TrashRisk::default();
     let mut clock = None;
     let mut notice = |text: &str| {
         // Losing it is better than losing the summary.
@@ -76,7 +76,11 @@ pub fn summarise(
             Event::Progressed { .. } | Event::Started { .. } => {}
             Event::Repaired(repair) => {
                 not_repaired += usize::from(!repair.is_made());
-                is_trash_needed |= repair.may_need_trash();
+                match repair.in_trash() {
+                    InTrash::Nothing => {}
+                    InTrash::OnlyGoodCopy => trash_risk.may_have_only_copy = true,
+                    InTrash::SameFile => trash_risk.may_share_original = true,
+                }
                 notice(&describe_repair(&repair));
             }
             Event::Found(found) => notice(&format!("{}.", describe_found(&found))),
@@ -105,9 +109,9 @@ pub fn summarise(
         ended,
         folder,
         interruption,
-        is_trash_needed,
         lost_folder,
         time_taken,
+        trash_risk,
     };
     for line in run.summary(look()) {
         writeln!(output, "{line}")?;
@@ -135,11 +139,17 @@ fn describe_failure(path: &Path, folder: Option<&Path>, failure: &Failure) -> St
     format!("{name} failed: {failure}")
 }
 
-const fn looking_in_trash(may_be_in_trash: bool) -> &'static str {
-    if may_be_in_trash {
-        " The original may be in the Trash if its disk has one, so look there before you empty it."
-    } else {
-        ""
+const fn before_emptying_trash(in_trash: InTrash) -> &'static str {
+    match in_trash {
+        InTrash::Nothing => "",
+        InTrash::OnlyGoodCopy => {
+            " The original may be in the Trash if its disk has one, so look there before you empty \
+             it."
+        }
+        InTrash::SameFile => {
+            " If the original is in the Trash too, its disk may have given one file both names, so \
+             copy it to another folder, and keep that copy, before you empty the Trash."
+        }
     }
 }
 
@@ -182,7 +192,7 @@ pub fn describe_repair(repair: &Repair) -> String {
             work_folder.display()
         ),
         Repair::ListedTwice {
-            may_be_in_trash,
+            in_trash,
             original,
             places: [waiting, place],
         } => format!(
@@ -192,11 +202,16 @@ pub fn describe_repair(repair: &Repair) -> String {
             original.display(),
             waiting.display(),
             place.display(),
-            looking_in_trash(*may_be_in_trash)
+            before_emptying_trash(*in_trash)
+        ),
+        Repair::MayShareTrash { original } => format!(
+            "Repaired {}: the original is in place.{}",
+            original.display(),
+            before_emptying_trash(repair.in_trash())
         ),
         Repair::NotMade {
+            in_trash,
             kept,
-            may_be_in_trash,
             original,
             reason,
             result,
@@ -221,7 +236,7 @@ pub fn describe_repair(repair: &Repair) -> String {
             format!(
                 "{problem} couldn't be repaired: {reason}. What's left is still {kept}.{result} \
                  Move out what you need of that, then delete the rest from the work folder.{}",
-                looking_in_trash(*may_be_in_trash)
+                before_emptying_trash(*in_trash)
             )
         }
         Repair::OriginalDeleted { original, result } => format!(

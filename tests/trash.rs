@@ -428,6 +428,10 @@ fn check_repairs(new_folder: impl Fn() -> Folder, placeholders: Placeholders) {
             assert!(previewed.contains(notice), "{case}");
             assert_eq!(ended.status.code(), Some(0), "{case}");
             assert!(text(&ended.stderr).contains(name), "{case}");
+            let may_share_trash =
+                placeholders == Placeholders::Everywhere && matches!(at[ORIGINAL], Final);
+            let warns = text(&ended.stderr).contains("before you empty the Trash");
+            assert_eq!(warns, may_share_trash, "{case}");
             crashed.assert_only_survivor(survivor, &case);
         }
     }
@@ -445,10 +449,18 @@ fn repairs_clear_the_empty_files_that_claim_names_on_a_disk_that_overwrites() {
     let stick = folder.path("Stick");
     let _disk = Disk::mount("ExFAT", &folder.path("stick.dmg"), &stick);
 
-    check_repairs(
-        || Folder(tempfile::tempdir_in(&stick).unwrap()),
-        Placeholders::Everywhere,
+    let new_folder = || Folder(tempfile::tempdir_in(&stick).unwrap());
+    check_repairs(new_folder, Placeholders::Everywhere);
+
+    // A power cut can bring back the name that an original had before it moved to the Trash.
+    let crashed = Crashed::leaving(new_folder(), "photo.jpg", [Place::Final, Place::Final]);
+    assert!(crashed.dry_run().contains("would try to repair"));
+    let ended = crashed.next_run();
+    assert!(
+        text(&ended.stderr).contains("before you empty the Trash"),
+        "{ended:?}"
     );
+    assert!(crashed.places.iter().all(|place| place.exists()));
 }
 
 #[test]
@@ -583,6 +595,8 @@ fn the_trash_is_not_to_be_emptied_while_it_may_have_an_original_that_was_not_rep
     blank(&damaged.places[RESULT]);
     let replaced = Crashed::leaving(Folder::new(), "photo.jpg", [Nowhere, WorkFolder]);
     fs::write(&replaced.waiting[ORIGINAL], "someone else's").unwrap();
+    let listed_twice = Crashed::leaving(Folder::new(), "photo.jpg", [Final, WorkFolder]);
+    fs::hard_link(&listed_twice.waiting[RESULT], &listed_twice.places[RESULT]).unwrap();
 
     for (crashed, target, mode) in [
         (&taken, "Holiday/beach.png", 0o700),
@@ -590,6 +604,7 @@ fn the_trash_is_not_to_be_emptied_while_it_may_have_an_original_that_was_not_rep
         (&taken, "Holiday", 0o000),
         (&damaged, "Holiday", 0o700),
         (&replaced, "Holiday", 0o700),
+        (&listed_twice, "Holiday/beach.png", 0o700),
     ] {
         let trash = StandIn::new(crashed.folder.path("Trash"), |_| {});
         let slot = crashed.waiting[RESULT].parent().unwrap();
