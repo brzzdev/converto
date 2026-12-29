@@ -106,6 +106,8 @@ pub enum LeftBehind {
         can_be_repaired: bool,
         path: PathBuf,
     },
+    /// A work folder that a run couldn't use, so that nothing in it could be repaired.
+    UnusableWorkFolder(PathBuf),
     /// Anything else in a work folder.
     WorkFolder(PathBuf),
 }
@@ -115,7 +117,7 @@ impl LeftBehind {
     pub fn original(&self) -> Option<&Path> {
         match self {
             Self::Original { path, .. } => Some(path),
-            Self::WorkFolder(_) => None,
+            Self::UnusableWorkFolder(_) | Self::WorkFolder(_) => None,
         }
     }
 }
@@ -196,9 +198,12 @@ pub fn find_left_in(folders: &[&Path]) -> Result<Vec<LeftBehind>, WorkFolderErro
             checked => checked.is_ok(),
         };
         let path = folder.join(WORK_FOLDER_NAME);
-        let Ok(entries) = entries(&path) else {
-            left.push(LeftBehind::WorkFolder(path));
-            continue;
+        let entries = match entries(&path) {
+            Ok(entries) if is_usable || entries.is_empty() => entries,
+            _ => {
+                left.push(LeftBehind::UnusableWorkFolder(path));
+                continue;
+            }
         };
         let mut has_others = false;
         for entry in entries {
@@ -217,7 +222,7 @@ pub fn find_left_in(folders: &[&Path]) -> Result<Vec<LeftBehind>, WorkFolderErro
                 continue;
             }
             left.push(LeftBehind::Original {
-                can_be_repaired: is_usable && foreseen.is_ok(),
+                can_be_repaired: foreseen.is_ok(),
                 path: record.original,
             });
         }

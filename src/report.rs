@@ -455,6 +455,10 @@ pub fn describe_left_behind(left: &LeftBehind) -> String {
              that.",
             path.display()
         ),
+        LeftBehind::UnusableWorkFolder(work_folder) => format!(
+            "An earlier run left something in {}, and a real run couldn't repair that.",
+            work_folder.display()
+        ),
         LeftBehind::WorkFolder(work_folder) => format!(
             "An earlier run left something in {}. A real run would clear what it can of that \
              before anything else.",
