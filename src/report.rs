@@ -5,11 +5,11 @@ use std::time::Duration;
 
 use crate::cli::{Choices, quoted};
 use crate::convert::{Failure, Outcome};
-use crate::exec::Interruption;
+use crate::exec::{Interruption, Watched};
 use crate::offer::{Found, LowSpace, Tally};
 use crate::replace::{InTrash, LeftBehind, Repair, WaitingRepair, WaitsFor};
 use crate::run::{Event, FoundFolder};
-use crate::scan::Kind;
+use crate::scan::{Kind, Location};
 use crate::terminal::Clock;
 use crate::terminal::text::printable;
 
@@ -46,7 +46,7 @@ pub fn summarise(
     let mut folder: Option<FoundFolder> = None;
     let mut ended = Vec::new();
     let mut interruption = None;
-    let mut target_folder = None;
+    let mut location: Option<Location> = None;
     let mut not_repaired = 0;
     let mut trash_risk = TrashRisk::default();
     let mut clock = None;
@@ -69,7 +69,7 @@ pub fn summarise(
                 }
                 ended.push((path, outcome));
             }
-            Event::Finished(known) => target_folder = Some(known),
+            Event::Finished(known) => location = Some(known),
             Event::FolderScanned(found) => folder = Some(found),
             Event::Interrupted(cause) => interruption = Some(cause),
             Event::Planned { .. } => clock = Some(Clock::start()),
@@ -101,10 +101,20 @@ pub fn summarise(
             .count()
             + not_repaired,
     };
+    let has_results = ended
+        .iter()
+        .any(|(_, outcome)| matches!(outcome, Outcome::Converted { .. }));
     // Checked last, because it may have disappeared while a stuck terminal was waited for.
-    let lost_folder = target_folder
-        .filter(|folder| interruption == Some(Interruption::TargetLost) || !folder.is_there())
-        .map(|folder| folder.path().to_owned());
+    let lost_folder = location.and_then(|location| {
+        let lost = match interruption {
+            Some(Interruption::Lost(lost)) => Some(lost),
+            // The run removes a folder that it created for results if there are none.
+            _ => location
+                .lost_folder()
+                .filter(|&lost| lost == Watched::Target || has_results),
+        };
+        lost.map(|lost| location.folder_of(lost).to_owned())
+    });
     let run = FinishedRun {
         ended,
         folder,

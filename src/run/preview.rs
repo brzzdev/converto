@@ -5,7 +5,8 @@ use super::planner::Toolbox;
 use super::prospects::{candidates_among, count_candidates};
 use super::{
     FoundFolder, Prepared, RunError, Setting, cores, find_after_repairs, find_removing,
-    find_work_folder_places, images_at_once, may_need_repairs, prepare, target_file, unless_lost,
+    find_results, find_work_folder_places, images_at_once, may_need_repairs, prepare, target_file,
+    unless_lost,
 };
 use crate::cli::Choices;
 use crate::convert::Failure;
@@ -86,6 +87,7 @@ pub fn preview<'a, E: Exec>(
     let (target_folder, results) =
         find_work_folder_places(target, home, |folder| trash.around(folder))?;
     let known_folder = KnownFolder::new(&target_folder);
+    let known_results = find_results(None, flags.originals, &results);
     Claim::check(&target_folder)?;
     let has_trash = |folder: &Path| trash.could_be_available(folder);
     let removing = find_removing(flags.originals, has_trash, &target_folder)?;
@@ -116,6 +118,7 @@ pub fn preview<'a, E: Exec>(
     let setting = Setting {
         home,
         known_folder,
+        known_results,
         purpose: Purpose::Preview,
         removing,
         results,

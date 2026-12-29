@@ -250,7 +250,7 @@ fn put_in_place(
             Removal::Trash(_) => OriginalPlace::Trash,
         }
     } else {
-        replace::put_in_place(checked, original.path(), &destination)
+        replace::put_in_place(checked, &file, original.path(), &destination)
             .map_err(Failure::NotPutInPlace)?;
         OriginalPlace::Kept
     };

@@ -7,7 +7,7 @@ use thiserror::Error;
 
 use crate::cli::{Choices, Cloud, Originals};
 use crate::convert::{Failure, Outcome, Stage, convert, convert_video};
-use crate::exec::{Exec, Interruption};
+use crate::exec::{Exec, Interruption, Watched};
 use crate::known_folder::KnownFolder;
 use crate::measure::Estimator;
 use crate::offer::{Choose, Found, LowSpace, Offer, Purpose, Tally};
@@ -43,8 +43,8 @@ pub enum Event {
         outcome: Outcome,
         path: PathBuf,
     },
-    /// Sent after every file has ended, with the target's folder. That may have disappeared by now.
-    Finished(KnownFolder),
+    /// Sent after every file has ended, with the folders in use. They may have disappeared by now.
+    Finished(Location),
     /// Sent before any file ends, and only if the target is a folder.
     FolderScanned(FoundFolder),
     /// Sent after any repairs, if there may be something to convert.
@@ -124,6 +124,8 @@ pub enum RunError {
         .0.display()
     )]
     HasTrash(PathBuf),
+    #[error("{} disappeared before anything was converted", .0.display())]
+    Lost(PathBuf),
     #[error(
         "none of the image formats can be used here. {}",
         .0.iter().map(ToString::to_string).collect::<Vec<_>>().join(" ")
@@ -144,8 +146,6 @@ pub enum RunError {
     Scan(#[from] ScanError),
     #[error("Stopped before anything was converted")]
     Stopped,
-    #[error("{} disappeared before anything was converted", .0.display())]
-    TargetLost(PathBuf),
     #[error("the terminal couldn't be used: {0}")]
     Terminal(io::Error),
     #[error(transparent)]
@@ -173,6 +173,7 @@ pub fn run(
     let (target_folder, results) =
         find_work_folder_places(target, home, |folder| trash.around(folder))?;
     let known_folder = KnownFolder::new(&target_folder);
+    let known_results = find_results(None, flags.originals, &results);
     let _claim = Claim::take(&target_folder)?;
     let has_trash = |folder: &Path| trash.is_available(folder);
     let removing = find_removing(flags.originals, has_trash, &target_folder)?;
@@ -191,6 +192,7 @@ pub fn run(
     let setting = Setting {
         home,
         known_folder,
+        known_results,
         purpose: Purpose::Convert,
         removing,
         results,
@@ -208,13 +210,12 @@ pub fn run(
         choices,
         destination,
         folder,
-        location,
+        mut location,
         mut plan,
         unreadable_files,
         ..
     } = prepared;
     let has_conversions = plan.has_conversions();
-    let removal = removal(choices.originals, trash);
     let taken = mem::take(&mut plan.taken);
     let skipped = mem::take(&mut plan.skipped);
     let (images, videos) = turns(plan);
@@ -241,8 +242,12 @@ pub fn run(
     if exec.interruption().is_some() {
         return Err(RunError::Stopped);
     }
+    unless_lost(&location, Ok::<_, RunError>(()))?;
     let work_folder = WorkFolder::open(destination.folder(), destination.originals());
     let work_folder = unless_lost(&location, work_folder)?;
+    if choices.originals == Originals::Keep && location.results.is_none() {
+        location.results = Some(KnownFolder::new(destination.folder()));
+    }
     send(planned);
     found.into_iter().for_each(send);
     let space = Space::new(destination.folder());
@@ -251,12 +256,12 @@ pub fn run(
         &arrivals,
         &location,
         (images, videos),
-        removal.as_ref(),
+        removal(choices.originals, trash).as_ref(),
         &space,
         &work_folder,
         send,
     );
-    send(Event::Finished(location.folder));
+    send(Event::Finished(location));
     if let Some(interruption) = exec.interruption() {
         send(Event::Interrupted(interruption));
     }
@@ -377,6 +382,8 @@ struct Setting<'a> {
     home: Option<&'a Path>,
     /// The target, or the folder it's in if it's a single file.
     known_folder: KnownFolder,
+    /// Nothing if originals won't be kept, or until it's there.
+    known_results: Option<KnownFolder>,
     purpose: Purpose,
     /// How originals can give up their places. Not looked into if they're kept anyway.
     removing: Option<Result<Originals, WorkFolderError>>,
@@ -410,6 +417,7 @@ fn prepare<'a, E: Exec>(
     let Setting {
         home,
         known_folder,
+        known_results,
         purpose,
         removing,
         results,
@@ -418,7 +426,7 @@ fn prepare<'a, E: Exec>(
     let exec = tools.exec;
     let flags = choose.flags();
     let folder = known_folder.path().to_owned();
-    let location = target.location(known_folder);
+    let mut location = target.location(known_folder);
     choose.show_searching();
     let scanned = unless_lost(&location, target.scan(flags.subfolders))?;
     let (files, scanned_folder) = match scanned {
@@ -430,6 +438,7 @@ fn prepare<'a, E: Exec>(
         is_for_one_file: scanned_folder.is_none(),
         results,
     };
+    let known_results = find_results(known_results, flags.originals, &places.results);
     let planner = Planner::new(tools, &files, cores()).around(&waiting_repairs);
     let ways = Ways {
         keeping: check_keeping(flags.originals, &files, &places, home),
@@ -442,6 +451,7 @@ fn prepare<'a, E: Exec>(
         return Ok(None);
     };
     exec.set_mode(choices.mode);
+    location.results = find_results(known_results, Some(choices.originals), &places.results);
     let destination = places.destination(choices.originals);
     let plan = plan_with_tools(&planner, choices, &destination, &Taken::default());
     let plan = if exec.interruption().is_some() {
@@ -529,6 +539,23 @@ fn make_choices<'a, E: Exec>(
     Ok(choices.map(|choices| (choices, estimator)))
 }
 
+const fn can_keep(chosen: Option<Originals>) -> bool {
+    matches!(chosen, None | Some(Originals::Keep))
+}
+
+/// Finds the folder for results, unless it's known already or originals won't be kept. It can be
+/// created at any time before it's needed, even while a question is open.
+fn find_results(
+    known: Option<KnownFolder>,
+    chosen: Option<Originals>,
+    results: &Path,
+) -> Option<KnownFolder> {
+    if !can_keep(chosen) {
+        return None;
+    }
+    known.or_else(|| KnownFolder::find(results))
+}
+
 /// Finds whether originals can be kept, unless something else was chosen.
 fn check_keeping(
     chosen: Option<Originals>,
@@ -536,7 +563,7 @@ fn check_keeping(
     places: &Places,
     home: Option<&Path>,
 ) -> Result<(), RunError> {
-    if !matches!(chosen, None | Some(Originals::Keep)) {
+    if !can_keep(chosen) {
         return Ok(());
     }
     check_destination(&places.destination(Originals::Keep), files, home)?;
@@ -659,7 +686,7 @@ fn find_after_repairs(
     is_target_reported: bool,
 ) -> Result<Option<Target>, RunError> {
     if !known_folder.is_there() {
-        return Err(RunError::TargetLost(known_folder.path().to_owned()));
+        return Err(RunError::Lost(known_folder.path().to_owned()));
     }
     match Target::find(target, home) {
         Err(ScanError::Missing(_)) if is_target_reported => Ok(None),
@@ -702,15 +729,16 @@ const fn removal<T: Trash>(originals: Originals, trash: &T) -> Option<Removal<'_
     }
 }
 
-/// Losing the target explains any other error, and makes whatever was read from it unreliable.
+/// Losing a folder explains any other error, and makes whatever was read from it unreliable.
 fn unless_lost<T, E: Into<RunError>>(
     location: &Location,
     result: Result<T, E>,
 ) -> Result<T, RunError> {
-    if location.is_lost() {
-        return Err(RunError::TargetLost(location.path.clone()));
+    match location.lost() {
+        None => result.map_err(Into::into),
+        Some(Watched::Target) => Err(RunError::Lost(location.path.clone())),
+        Some(lost) => Err(RunError::Lost(location.folder_of(lost).to_owned())),
     }
-    result.map_err(Into::into)
 }
 
 fn fail_unread(file: UnreadableFile) -> [Event; 2] {
@@ -744,34 +772,33 @@ fn low_space(originals: u64, places: &Places) -> Option<LowSpace> {
     (free < originals).then_some(LowSpace { free, originals })
 }
 
-/// Takes a file's turn, unless the run has been interrupted, which losing the target does too. If
-/// that happens partway, only a file whose result got as far as being put in place keeps its own
-/// outcome.
+/// Takes a file's turn, unless the run has been interrupted, which losing a folder does too. If that
+/// happens partway, only a file whose result got as far as being put in place keeps its own outcome.
 fn unless_interrupted(
     exec: &impl Exec,
     location: &Location,
     take: impl FnOnce() -> Outcome,
 ) -> Outcome {
-    let stop_if = |is_lost: bool| {
-        if is_lost {
-            exec.interrupt(Interruption::TargetLost);
+    let stop_if = |lost: Option<Watched>| {
+        if let Some(lost) = lost {
+            exec.interrupt(Interruption::Lost(lost));
         }
         exec.interruption()
     };
-    if stop_if(location.is_lost()).is_some() {
+    if stop_if(location.lost()).is_some() {
         return Outcome::NotReached;
     }
     let outcome = take();
     let interruption = match &outcome {
         // A lost disk can look like a reason to skip a file.
-        Outcome::Skipped(_) if !location.is_lost() => return outcome,
+        Outcome::Skipped(_) if location.lost().is_none() => return outcome,
         Outcome::Converted { .. }
         | Outcome::Failed(Failure::NotReplaced(ReplaceError::Displaced(_))) => {
             // A single file is out of its place even if its disk is still there.
-            stop_if(!location.folder.is_there());
+            stop_if(location.lost_folder());
             return outcome;
         }
-        _ => stop_if(location.is_lost()),
+        _ => stop_if(location.lost()),
     };
     match (interruption, &outcome) {
         (None, _) => outcome,
@@ -780,7 +807,7 @@ fn unless_interrupted(
             Outcome::Failed(
                 Failure::NotPutInPlace(_) | Failure::NotReplaced(ReplaceError::ResultNotMoved(_)),
             ),
-        ) if cause != Interruption::TargetLost => outcome,
+        ) if !matches!(cause, Interruption::Lost(_)) => outcome,
         _ => Outcome::NotReached,
     }
 }

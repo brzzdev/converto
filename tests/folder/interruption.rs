@@ -1,6 +1,7 @@
 use std::fs::{self, File};
 #[cfg(target_os = "macos")]
 use std::mem::MaybeUninit;
+use std::os::unix::fs::symlink;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{self, Child, Command, ExitStatus, Stdio};
@@ -176,12 +177,12 @@ impl Run {
         }
     }
 
-    fn assert_lost_its_target(&mut self) {
+    fn assert_stopped_without(&mut self, lost: &str) {
         assert_eq!(self.end().code(), Some(1), "{}", self.screen());
         wait_until_ended(&self.encoders());
         let screen = self.screen();
         assert!(screen.contains("\n\n  ■      4  not reached\n"), "{screen}");
-        assert!(screen.contains("Holiday disappeared"), "{screen}");
+        assert!(screen.contains(&format!("{lost} disappeared")), "{screen}");
     }
 }
 
@@ -437,8 +438,27 @@ fn a_run_stops_early_if_its_target_disappears() {
     fs::rename(&run.target, &elsewhere).unwrap();
     run.let_encoders_through();
 
-    run.assert_lost_its_target();
+    run.assert_stopped_without("Holiday");
     run.assert_originals_are_in(&elsewhere);
+}
+
+#[test]
+fn a_run_stops_early_if_another_folder_takes_the_place_of_the_one_for_its_results() {
+    let folder = Folder::new();
+    let disk = folder.path("Disk");
+    fs::create_dir(&disk).unwrap();
+    symlink(&disk, folder.path("Holiday (converted)")).unwrap();
+    let screen = File::create(folder.path("screen")).unwrap();
+    let output = screen.try_clone().unwrap();
+    let mut run = Run::start_showing_on(output, screen, folder, &[], "fast");
+
+    fs::rename(&disk, run.folder.path("Elsewhere")).unwrap();
+    fs::create_dir(&disk).unwrap();
+    run.let_encoders_through();
+
+    run.assert_stopped_without("Holiday (converted)");
+    run.assert_originals_untouched();
+    assert_eq!(fs::read_dir(&disk).unwrap().count(), 0);
 }
 
 #[cfg(target_os = "macos")]
@@ -452,7 +472,7 @@ fn a_run_stops_early_if_its_disk_is_detached() {
     drop(disk);
     run.let_encoders_through();
 
-    run.assert_lost_its_target();
+    run.assert_stopped_without("Holiday");
 }
 
 #[cfg(target_os = "macos")]

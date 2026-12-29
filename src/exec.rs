@@ -96,8 +96,16 @@ pub enum Ending {
 pub enum Interruption {
     AskedToQuit,
     CtrlC,
-    TargetLost,
+    Lost(Watched),
     TerminalClosed,
+}
+
+/// What ends a run if it's lost.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Watched {
+    /// The folder for results, if originals are kept.
+    Results,
+    Target,
 }
 
 /// Runs the tools installed on this computer.

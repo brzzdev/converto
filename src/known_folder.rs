@@ -62,6 +62,12 @@ impl KnownFolder {
         }
     }
 
+    /// Gives nothing if no folder is there yet.
+    #[must_use]
+    pub fn find(path: &Path) -> Option<Self> {
+        path.is_dir().then(|| Self::new(path))
+    }
+
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
