@@ -28,6 +28,9 @@ const FIRST_TO_FIND_PATCHES_CHEAPLY: Version = Version {
 const MOST_PIXELS_FOR_PATCHES: u64 = 21_000_000;
 /// Pictures that take more than this as lossless are nearly all photos, which have no patches.
 const MOST_BITS_PER_PIXEL_FOR_PATCHES: u64 = 6;
+/// The same for pictures without a lossy result. Dense text takes up to about 3, and what takes more
+/// saves little for the time.
+const MOST_BITS_PER_PIXEL_WITHOUT_LOSSY: u64 = 3;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Encoding {
@@ -55,12 +58,17 @@ impl Encoding {
     /// The encoding that may turn out smaller still, going by the sizes of the first ones. A result stays
     /// lossless if it is already.
     #[must_use]
-    pub fn worth_adding(image: &Image, format: ImageFormat, sizes: &[(Self, u64)]) -> Option<Self> {
+    pub fn worth_adding(image: &Image, sizes: &[(Self, u64)]) -> Option<Self> {
         let size_of = |wanted| {
             let found = sizes.iter().find(|(encoding, _)| *encoding == wanted);
             found.map(|&(_, size)| size)
         };
-        let lossless = size_of(Self::Lossless).filter(|_| format == ImageFormat::Jxl)?;
+        let lossless = size_of(Self::Lossless)?;
+        let lossy = size_of(Self::Lossy);
+        let most_bits_per_pixel = match lossy {
+            Some(_) => MOST_BITS_PER_PIXEL_FOR_PATCHES,
+            None => MOST_BITS_PER_PIXEL_WITHOUT_LOSSY,
+        };
         let pixels = image.dimensions().pixels();
         // Lossy encoding has made the same letter slightly different each time.
         let is_from_lossy = matches!(
@@ -73,11 +81,11 @@ impl Encoding {
         );
         if is_from_lossy
             || pixels > MOST_PIXELS_FOR_PATCHES
-            || lossless.saturating_mul(8) > pixels * MOST_BITS_PER_PIXEL_FOR_PATCHES
+            || lossless.saturating_mul(8) > pixels * most_bits_per_pixel
         {
             return None;
         }
-        let is_lossy = size_of(Self::Lossy).is_some_and(|lossy| lossy <= lossless);
+        let is_lossy = lossy.is_some_and(|lossy| lossy <= lossless);
         Some(if is_lossy {
             Self::LossyWithPatches
         } else {

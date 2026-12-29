@@ -3167,7 +3167,7 @@ fn repeated_shapes_are_stored_once_unless_cjxl_is_too_old_or_fails() {
             Err("NotReached"),
         ),
         (&letters, "jxl", OLD, None, Ok(without)),
-        (&letters, "jxl-lossless", NEW, None, Ok(without)),
+        (&letters, "jxl-lossless", NEW, None, Ok(with)),
     ] {
         let route = format!("{original:?} to {format} with {version} and {ending:?}");
         let exec = WithPatches {
