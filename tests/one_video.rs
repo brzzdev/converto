@@ -791,14 +791,17 @@ fn a_video_is_skipped_if_its_edits_would_be_lost() {
     let waits_at_end = late("waits-at-end.mp4");
     change_last_edit(&waits_at_end, 0, 20, &[0; 4]);
     change_last_edit(&waits_at_end, 0, 8, &(-1_i32).to_be_bytes());
-    // `ffmpeg` ignores where the edits of a streamed video start and stop.
-    let streamed = |name: &str| {
+    // `ffmpeg` ignores most edits of a streamed video, and of one with a track that holds nothing.
+    let streamed = |delay: &str, name: &str| {
         let format = "-movflags empty_moov+delay_moov+frag_keyframe -movie_timescale 1000";
-        folder.clip(&format!("{sound} {format}"), name)
+        folder.clip(&format!("{sound} -vf setpts=PTS+{delay}/TB {format}"), name)
     };
-    let streamed_without_start = streamed("streamed-without-start.mp4");
+    let streamed_twice = streamed("0.5", "streamed-twice.mp4");
+    let first_half = [500_u32.to_be_bytes(), 2048_u32.to_be_bytes(), [0, 1, 0, 0]].concat();
+    change_last_edit(&streamed_twice, 1, 24, &first_half.repeat(2));
+    let streamed_without_start = streamed("0", "streamed-without-start.mp4");
     change_last_edit(&streamed_without_start, 1, 8, &8192_i32.to_be_bytes());
-    let streamed_without_end = streamed("streamed-without-end.mp4");
+    let streamed_without_end = streamed("0", "streamed-without-end.mp4");
     change_last_edit(&streamed_without_end, 1, 12, &500_u32.to_be_bytes());
     let only_late = late("only-late.mp4");
 
@@ -809,6 +812,7 @@ fn a_video_is_skipped_if_its_edits_would_be_lost() {
         joined,
         delayed_and_cut,
         waits_at_end,
+        streamed_twice,
         streamed_without_start,
         streamed_without_end,
     ] {

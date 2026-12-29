@@ -303,16 +303,16 @@ fn would_lose_edits(file: &mut (impl Read + Seek), track: Mp4Box) -> io::Result<
 
     let edits = read_track_edits(file, track)?;
     let parts: Vec<_> = edits.iter().filter(|edit| !edit.is_wait()).collect();
-    // Two packets would then have the same time, which a copy can't.
-    let has_part_without_length = parts.len() > 1 && parts.iter().any(|part| part.length == 0);
     if parts.iter().any(|part| part.speed != NORMAL_SPEED)
-        || has_part_without_length
         || edits.last().is_some_and(Edit::is_wait)
     {
         return Ok(true);
     }
-    if handler(file, track)? != Some(SOUND) {
-        return Ok(false);
+    match handler(file, track)? {
+        Some(PICTURE) => return Ok(false),
+        Some(SOUND) => {}
+        // Two packets would then have the same time, which a copy can't.
+        _ => return Ok(parts.len() > 1 && parts.iter().any(|part| part.length == 0)),
     }
     let is_delayed = parts.len() < edits.len();
     // An encoder adds a little before the sound, which every file cuts. Apple's adds the most.
