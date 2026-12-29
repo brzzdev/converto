@@ -14,6 +14,9 @@ use converto::replace::WorkFolder;
 
 use files::{DETAILED, FLAT, Folder, cut_short, text};
 
+#[cfg(target_os = "macos")]
+#[path = "support/disk.rs"]
+mod disk;
 #[path = "support/files.rs"]
 mod files;
 
@@ -316,37 +319,13 @@ fn half_as_many_images_run_at_once_as_there_are_cores() {
     );
 }
 
-/// A disk image, which macOS can create and mount without a password.
-#[cfg(target_os = "macos")]
-struct Disk<'a>(&'a Path);
-
-#[cfg(target_os = "macos")]
-impl<'a> Disk<'a> {
-    fn mount(image: &Path, at: &'a Path) -> Self {
-        fs::create_dir(at).unwrap();
-        let create = "create -quiet -size 20m -fs APFS -volname Photos";
-        files::tool("hdiutil", &create.split(' ').collect::<Vec<_>>(), image);
-        let image = image.to_str().unwrap();
-        let attach = ["attach", "-quiet", "-nobrowse", image, "-mountpoint"];
-        files::tool("hdiutil", &attach, at);
-        Self(at)
-    }
-}
-
-#[cfg(target_os = "macos")]
-impl Drop for Disk<'_> {
-    fn drop(&mut self) {
-        files::tool("hdiutil", &["detach", "-quiet", "-force"], self.0);
-    }
-}
-
 #[cfg(target_os = "macos")]
 #[test]
 fn a_whole_disk_keeps_its_results_at_its_top_level_and_is_left_out_of_a_folder_around_it() {
     let folder = Folder::new();
     folder.png(DETAILED, "Holiday/beach.png");
     let stick = folder.path("Holiday/Stick");
-    let _disk = Disk::mount(&folder.path("stick.dmg"), &stick);
+    let _disk = disk::Disk::mount(&folder.path("stick.dmg"), &stick);
     folder.png(DETAILED, "Holiday/Stick/sunset.png");
     let on_stick = || {
         let mut names = tree(&stick);
