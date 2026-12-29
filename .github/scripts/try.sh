@@ -14,10 +14,10 @@ fi
 folder="$(mktemp -d)/Holiday"
 mkdir "$folder"
 generate() {
-  ffmpeg -v error -f lavfi -i "$@"
+  ffmpeg -v warning -f lavfi -i "$@" 2>&1 | sed 's/^/::warning::/'
 }
-generate testsrc2=size=320x240:rate=10:duration=1 "$folder/animation.gif"
-generate mandelbrot=size=640x480:start_scale=0.3 -frames:v 1 "$folder/photo.png"
+generate testsrc=size=320x240:rate=10:duration=1 "$folder/animation.gif"
+generate mandelbrot=size=640x480:start_scale=0.3 -frames:v 1 -update 1 "$folder/photo.png"
 generate testsrc2=size=320x240:duration=1 -c:v libx264 -crf 1 -pix_fmt yuv420p "$folder/video.mp4"
 
 "$program" "$folder" --images jxl --videos h265 --originals keep --mode fast < /dev/null

@@ -25,8 +25,9 @@ use converto::scan::Dimensions;
 
 #[cfg(target_os = "macos")]
 use crate::disk::Disk;
-use crate::files::{DETAILED, FLAT, Folder, cut_short, text, tool};
+use crate::files::{DETAILED, FLAT, Folder, cut_short, text};
 use crate::live_photos::{IDENTIFIER, live_photo_video};
+use crate::tools::{output_of, read, tool};
 use crate::videos::{CLIP, H264};
 
 const DELETE: &str = "--images jxl --videos h265 --originals delete --mode fast";
@@ -70,9 +71,9 @@ fn names(folder: &Path) -> Vec<String> {
 }
 
 fn decodes(result: &Path) -> bool {
-    let args = ["--disable_output", result.to_str().unwrap()];
-    let ended = Command::new("djxl").args(args).output().unwrap();
-    ended.status.success()
+    let mut decode = Command::new("djxl");
+    decode.args(["--quiet", "--disable_output"]).arg(result);
+    output_of(&mut decode).status.success()
 }
 
 /// Moves originals to a folder of its own, and then does something else.
@@ -1378,19 +1379,15 @@ fn a_result_that_cannot_have_its_originals_acl_comes_back_out_and_neither_copy_i
         let refused =
             format!("(version 1)(allow default)(deny file-write-acl (literal {result:?}))");
 
-        let ended = Command::new("sandbox-exec")
-            .args(["-p", &refused])
-            .arg(env::current_exe().unwrap())
-            .args(["--exact", name, "--nocapture"])
-            .env(ACL_REFUSED_FOR, &photo)
-            .output()
-            .unwrap();
-
-        assert!(ended.status.success(), "{ended:?}");
-        assert!(
-            text(&ended.stdout).contains("photo.png failed"),
-            "{ended:?}"
+        let printed = read(
+            Command::new("sandbox-exec")
+                .args(["-p", &refused])
+                .arg(env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture"])
+                .env(ACL_REFUSED_FOR, &photo),
         );
+
+        assert!(printed.contains("photo.png failed"), "{printed}");
         assert!(!result.exists());
         if !is_taken {
             assert_eq!(fs::read(&photo).unwrap(), original);
@@ -1399,7 +1396,7 @@ fn a_result_that_cannot_have_its_originals_acl_comes_back_out_and_neither_copy_i
         }
         assert_eq!(fs::read(folder.path("Trash/photo.png")).unwrap(), original);
         let result = only_result(&photo.with_file_name(".converto"));
-        assert!(text(&ended.stdout).contains(result.to_str().unwrap()));
+        assert!(printed.contains(result.to_str().unwrap()));
     }
 }
 
@@ -1844,7 +1841,7 @@ fn an_original_lands_in_the_trash_that_linux_desktops_share() {
     let lines: Vec<_> = info.lines().collect();
     assert_eq!(lines[..2], ["[Trash Info]", &path]);
     let date = lines[2].strip_prefix("DeletionDate=").unwrap();
-    tool("date", &["--date"], Path::new(date));
+    read(Command::new("date").args(["--date", date]));
     assert_eq!(names(&trash).len(), 3);
 }
 

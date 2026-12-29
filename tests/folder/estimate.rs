@@ -116,14 +116,19 @@ fn run_after_estimating(exec: &impl Exec, target: &Path, stop: &Stop) -> Option<
     estimating.estimates
 }
 
-fn measure_within(limit: Duration, exec: &impl Exec, folder: &Path) -> Option<Estimates> {
+pub fn measure_within(
+    limit: Duration,
+    exec: &impl Exec,
+    formats: &[ImageFormat],
+    folder: &Path,
+) -> Option<Estimates> {
     let target = Target::find(folder, None).unwrap();
     let Scanned::Folder(folder) = target.scan(Subfolders::Included).unwrap() else {
         panic!("it isn't a folder");
     };
     let candidates = folder.files.into_iter().map(|file| match file.contents {
         Contents::Image(image) => Candidate {
-            formats: vec![ImageFormat::Jxl],
+            formats: formats.to_vec(),
             image,
             path: file.path,
             size: file.stamp.size,
@@ -136,13 +141,7 @@ fn measure_within(limit: Duration, exec: &impl Exec, folder: &Path) -> Option<Es
         seed: SEED,
     };
     let candidates: Vec<_> = candidates.collect();
-    measure(
-        exec,
-        &candidates,
-        &[ImageFormat::Jxl],
-        sampling,
-        &Stop::default(),
-    )
+    measure(exec, &candidates, formats, sampling, &Stop::default())
 }
 
 #[test]
@@ -161,7 +160,12 @@ fn an_estimate_holds_what_the_run_then_saves() {
 
     for name in ["Holiday", "Screenshots"] {
         let originals = folder.path(name);
-        let estimates = measure_within(LONGEST_WAIT, &Installed::default(), &originals);
+        let estimates = measure_within(
+            LONGEST_WAIT,
+            &Installed::default(),
+            &[ImageFormat::Jxl],
+            &originals,
+        );
         converto(&originals);
 
         let results = folder.path(&format!("{name} (converted)"));
@@ -231,7 +235,12 @@ fn measuring_ends_once_its_time_is_up() {
         started,
     };
 
-    let estimates = measure_within(Duration::from_millis(100), &exec, &folder.path("Holiday"));
+    let estimates = measure_within(
+        Duration::from_millis(100),
+        &exec,
+        &[ImageFormat::Jxl],
+        &folder.path("Holiday"),
+    );
 
     assert_eq!(estimates, None);
 }

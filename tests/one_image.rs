@@ -20,12 +20,15 @@ use converto::run::{Event, RunError};
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
 
-use crate::files::{DETAILED, FLAT, Folder, cut_short, text, tool};
+use crate::files::{DETAILED, FLAT, Folder, cut_short, text};
 use crate::lettering::LETTERING;
 use crate::missing::Without;
+#[cfg(target_os = "macos")]
+use crate::tools::output_of;
+use crate::tools::{read, report, tool};
 
 #[path = "one_image/iptc.rs"]
-mod iptc;
+pub mod iptc;
 
 const CHOICES: [&str; 6] = ["--only", "images", "--originals", "keep", "--mode", "fast"];
 
@@ -65,12 +68,14 @@ impl Folder {
             .chain(pictures)
             .chain(["-o"])
             .collect();
-        tool("heif-enc", &args, &path);
+        let progress = report("heif-enc", &args, &path);
+        let mut lines = progress.split(['\n', '\r']);
+        assert!(lines.all(|line| line.is_empty() || line.starts_with("encoding tile")));
         path
     }
 
     /// Makes an ICC profile for colours that are named as `cjxl` does.
-    fn profile(&self, colours: &str) -> Vec<u8> {
+    pub fn profile(&self, colours: &str) -> Vec<u8> {
         let grey = colours.starts_with("Gra");
         let format = if grey { "gray" } else { "rgb24" };
         let white = format!("color=white:s=64x64,format={format}");
@@ -164,7 +169,7 @@ impl Decoded {
 }
 
 /// EXIF data with a camera's make and a rotation tag.
-fn exif(orientation: u8) -> Vec<u8> {
+pub fn exif(orientation: u8) -> Vec<u8> {
     let mut tiff = b"MM\0*\0\0\0\x08\0\x02\
         \x01\x0F\0\x02\0\0\0\x04Abc\0\
         \x01\x12\0\x03\0\0\0\x01\0?\0\0\
@@ -201,7 +206,7 @@ fn metadata(result: &Path, kind: &str) -> Vec<u8> {
         .to_vec()
 }
 
-fn jpeg_segment(marker: u8, contents: &[&[u8]]) -> Vec<u8> {
+pub fn jpeg_segment(marker: u8, contents: &[&[u8]]) -> Vec<u8> {
     let contents = contents.concat();
     let length = u16::try_from(contents.len() + 2).unwrap();
     [&[0xFF, marker], &length.to_be_bytes()[..], &contents].concat()
@@ -242,7 +247,7 @@ fn png_chunk(kind: &[u8], contents: &[u8]) -> Vec<u8> {
 }
 
 /// Inserts a chunk just after a PNG's header.
-fn insert_png_chunk(png: &Path, kind: &[u8], contents: &[u8]) {
+pub fn insert_png_chunk(png: &Path, kind: &[u8], contents: &[u8]) {
     const END_OF_HEADER: usize = 33;
     let chunk = png_chunk(kind, contents);
     let mut bytes = fs::read(png).unwrap();
@@ -326,12 +331,12 @@ fn grey_profile_segment() -> Vec<u8> {
 }
 
 /// Holds an ICC profile as a JPEG does.
-fn profile_segment(profile: &[u8]) -> Vec<u8> {
+pub fn profile_segment(profile: &[u8]) -> Vec<u8> {
     jpeg_segment(0xE2, &[b"ICC_PROFILE\0\x01\x01", profile])
 }
 
 /// Holds an ICC profile as a PNG does.
-fn png_profile(profile: &[u8]) -> Vec<u8> {
+pub fn png_profile(profile: &[u8]) -> Vec<u8> {
     [b"profile\0\0", &zlib(profile)[..]].concat()
 }
 
@@ -536,15 +541,11 @@ fn lossless_jpeg_xl_keeps_every_pixel_and_a_whole_jpeg() {
 
 /// Reads how many frames an animated WebP has, and how many times it plays.
 fn frames_and_plays(webp: &Path) -> (String, String) {
-    let output = Command::new("webpmux")
-        .arg("-info")
-        .arg(webp)
-        .output()
-        .unwrap();
+    let described = read(Command::new("webpmux").arg("-info").arg(webp));
     let value = |name: &str| {
-        text(&output.stdout)
+        described
             .split_once(name)
-            .unwrap_or_else(|| panic!("no {name} in {output:?}"))
+            .unwrap_or_else(|| panic!("no {name} in {described}"))
             .1
             .split_whitespace()
             .next()
@@ -621,7 +622,7 @@ fn a_still_gif_becomes_the_chosen_format_with_its_metadata() {
     let folder = Folder::new();
     let gif = folder.generate(FLAT, &["-frames:v", "1"], "still.gif");
     let ppm = folder.path("expected.ppm");
-    let args = ["-v", "error", "-i", gif.to_str().unwrap(), "-frames:v", "1"];
+    let args = ["-i", gif.to_str().unwrap(), "-frames:v", "1"];
     tool("ffmpeg", &[&args[..], &["-update", "1"]].concat(), &ppm);
     let mut bytes = fs::read(&gif).unwrap();
     let xmp_padding: Vec<_> = [1].into_iter().chain((0..=u8::MAX).rev()).collect();
@@ -695,11 +696,7 @@ fn every_route_keeps_metadata_and_turns_a_rotated_picture_upright() {
     append_xmp(&png);
     append_xmp(&png_with_text);
 
-    let jpeg = folder.generate(
-        MARKED,
-        &["-frames:v", "1", "-q:v", "2", "-update", "1"],
-        "jpeg.jpg",
-    );
+    let jpeg = folder.generate(MARKED, &["-frames:v", "1", "-q:v", "2"], "jpeg.jpg");
     for segment in [
         profile_segment(&profile),
         jpeg_segment(0xE1, &[b"http://ns.adobe.com/xap/1.0/\0", XMP]),
@@ -719,7 +716,7 @@ fn every_route_keeps_metadata_and_turns_a_rotated_picture_upright() {
     tool("cwebp", &args, &folder.path("webp.webp"));
     tool(
         "cjxl",
-        &["--quiet", &path("jpeg.jpg")],
+        &["--quiet", "--lossless_jpeg=1", &path("jpeg.jpg")],
         &folder.path("jxl.jxl"),
     );
 
@@ -1356,8 +1353,7 @@ fn jpeg_xl_keeps_hdr_and_colour_depth() {
 
         let name = original.file_stem().unwrap().to_str().unwrap();
         let result = folder.path(&format!("{name} (converted).jxl"));
-        let described = Command::new("jxlinfo").arg(&result).output().unwrap();
-        let described = text(&described.stdout);
+        let described = read(Command::new("jxlinfo").arg(&result));
         assert!(described.contains("16-bit"), "{format}: {described}");
         assert!(described.contains("PQ"), "{format}: {described}");
         fs::remove_file(result).unwrap();
@@ -1373,8 +1369,7 @@ fn a_png_with_only_the_gamma_of_srgb_becomes_a_jpeg_xl_that_names_srgb() {
     assert_eq!(converto(&png).status.code(), Some(0));
 
     let result = folder.path("photo (converted).jxl");
-    let described = Command::new("jxlinfo").arg(result).output().unwrap();
-    let described = text(&described.stdout);
+    let described = read(Command::new("jxlinfo").arg(result));
     // Once for the primary colours, and once for the curve.
     assert_eq!(described.matches("sRGB").count(), 2, "{described}");
 }
@@ -1489,12 +1484,12 @@ impl Patches {
         let png = folder.path(&format!("{}.png", self.name));
         // Not compressed, so that any result is smaller.
         let args = [
-            "-v",
-            "error",
             "-i",
             pam.to_str().unwrap(),
             "-compression_level",
             "0",
+            "-update",
+            "1",
         ];
         tool("ffmpeg", &args, &png);
         for (kind, contents) in chunks {
@@ -1574,8 +1569,7 @@ fn a_png_with_a_gamma_that_macos_misreads_looks_the_same_as_a_jpeg_xl() {
         assert_eq!(output.status.code(), Some(0), "{name}: {output:?}");
 
         let result = folder.path(&format!("{name} (converted).jxl"));
-        let described = Command::new("jxlinfo").arg(&result).output().unwrap();
-        let described = text(&described.stdout);
+        let described = read(Command::new("jxlinfo").arg(&result));
         assert!(!described.to_lowercase().contains("gamma"), "{described}");
         assert_eq!(described.contains("P3"), name == "wide", "{described}");
         assert_eq!(metadata(&result, "exif"), exif(1), "{name}");
@@ -1656,16 +1650,7 @@ fn write_photos_with_gamma(folder: &Folder) {
     };
     let bare = bare.png(folder, &[]);
     let jpeg = folder.path("jpeg.jpg");
-    let args = [
-        "-v",
-        "error",
-        "-i",
-        bare.to_str().unwrap(),
-        "-q:v",
-        "1",
-        "-update",
-        "1",
-    ];
+    let args = ["-i", bare.to_str().unwrap(), "-q:v", "1", "-update", "1"];
     tool("ffmpeg", &args, &jpeg);
     for segment in [
         profile_segment(&wide),
@@ -1688,7 +1673,7 @@ fn write_photos_with_gamma(folder: &Folder) {
 }
 
 /// Hides a profile's numbers for its colours, which would count instead of its curve.
-fn leave_out_numbers(profile: &mut [u8]) {
+pub fn leave_out_numbers(profile: &mut [u8]) {
     let mut parts = profile.windows(4);
     let name = parts.position(|part| part == b"cicp").unwrap();
     profile[name..][..4].copy_from_slice(b"none");
@@ -1733,8 +1718,7 @@ fn a_heic_with_the_colours_of_an_old_dvd_keeps_the_gamma_that_macos_draws_it_wit
     assert_eq!(converto(&heic).status.code(), Some(0));
 
     let result = folder.path("dvd (converted).jxl");
-    let described = Command::new("jxlinfo").arg(result).output().unwrap();
-    let described = text(&described.stdout);
+    let described = read(Command::new("jxlinfo").arg(result));
     assert!(described.contains("0.5099"), "{described}");
 }
 
@@ -1764,10 +1748,9 @@ fn a_photo_with_a_profile_that_macos_misreads_looks_the_same_as_a_jpeg_xl() {
 
         let (name, _) = original.split_once('.').unwrap();
         let result = folder.path(&format!("{name} (converted).jxl"));
-        let described = Command::new("jxlinfo").arg(&result).output().unwrap();
-        let described = text(&described.stdout);
+        let described = read(Command::new("jxlinfo").arg(&result));
         assert!(described.contains("lossy"), "{original}: {described}");
-        assert!(names_srgb_curve(described), "{original}: {described}");
+        assert!(names_srgb_curve(&described), "{original}: {described}");
         assert_eq!(metadata(&result, "exif"), exif(1), "{original}");
         assert_eq!(metadata(&result, "xmp"), XMP, "{original}");
 
@@ -1860,10 +1843,9 @@ fn a_photo_with_a_video_curve_looks_the_same_as_a_jpeg_xl() {
         assert_eq!(output.status.code(), Some(0), "{name}: {output:?}");
 
         let result = folder.path(&format!("{name} (converted).jxl"));
-        let described = Command::new("jxlinfo").arg(&result).output().unwrap();
-        let described = text(&described.stdout);
+        let described = read(Command::new("jxlinfo").arg(&result));
         assert!(described.contains("lossy"), "{name}: {described}");
-        assert!(names_srgb_curve(described), "{name}: {described}");
+        assert!(names_srgb_curve(&described), "{name}: {described}");
         for (number, levels) in Patches::from_result(&result, u16::MAX)
             .into_iter()
             .enumerate()
@@ -1915,8 +1897,7 @@ fn a_photo_whose_profile_macos_draws_black_in_a_lossy_jpeg_xl_becomes_a_lossless
     assert_eq!(converto(&png).status.code(), Some(0));
 
     let result = folder.path("photo (converted).jxl");
-    let described = Command::new("jxlinfo").arg(&result).output().unwrap();
-    let described = text(&described.stdout);
+    let described = read(Command::new("jxlinfo").arg(&result));
     assert!(described.contains("lossless"), "{described}");
 }
 
@@ -1939,10 +1920,9 @@ fn a_png_with_a_profile_whose_dark_levels_macos_lightens_keeps_its_gamma() {
         assert_eq!(converto(&png).status.code(), Some(0), "{name}");
 
         let result = folder.path(&format!("{name} (converted).jxl"));
-        let described = Command::new("jxlinfo").arg(&result).output().unwrap();
-        let described = text(&described.stdout);
+        let described = read(Command::new("jxlinfo").arg(&result));
         assert_eq!(described.contains("lossy"), is_lossy, "{described}");
-        assert!(!names_srgb_curve(described), "{described}");
+        assert!(!names_srgb_curve(&described), "{described}");
     }
 }
 
@@ -1992,8 +1972,7 @@ fn a_grey_png_with_transparency_becomes_a_jpeg_xl_with_colours() {
             assert_eq!(output.status.code(), Some(0), "{route}: {output:?}");
 
             let result = folder.path(&format!("{name} (converted).jxl"));
-            let described = Command::new("jxlinfo").arg(&result).output().unwrap();
-            let described = text(&described.stdout);
+            let described = read(Command::new("jxlinfo").arg(&result));
             assert!(described.contains("RGB+Alpha"), "{route}: {described}");
 
             if name == "profile" {
@@ -2042,8 +2021,7 @@ fn a_lossless_grey_jpeg_xl_with_transparency_becomes_a_lossy_one_with_colours() 
 
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     let result = folder.path("photo (converted).jxl");
-    let described = Command::new("jxlinfo").arg(result).output().unwrap();
-    let described = text(&described.stdout);
+    let described = read(Command::new("jxlinfo").arg(result));
     assert!(described.contains("RGB+Alpha"), "{described} {output:?}");
 }
 
@@ -2203,7 +2181,7 @@ fn a_result_whose_gamma_was_not_converted_properly_fails() {
     insert_png_chunk(&original, b"cHRM", &points(DISPLAY_P3));
     insert_png_chunk(&original, b"gAMA", &41_667_u32.to_be_bytes());
     let with_profile = |profile: &[u8], name: &str| {
-        let args = ["-frames:v", "1", "-q:v", "2", "-update", "1"];
+        let args = ["-frames:v", "1", "-q:v", "2"];
         let jpeg = folder.generate(FLAT, &args, name);
         insert_after_start(&jpeg, &profile_segment(profile));
         jpeg
@@ -2237,10 +2215,7 @@ fn a_result_whose_gamma_was_not_converted_properly_fails() {
         encode_again(&pixels, "sRGB", result);
         fs::remove_file(pixels).unwrap();
     };
-    let description = |result: &Path| {
-        let described = Command::new("jxlinfo").arg(result).output().unwrap();
-        text(&described.stdout).to_owned()
-    };
+    let description = |result: &Path| read(Command::new("jxlinfo").arg(result));
     let leave_the_pixels_of_a_profile = |result: &Path| {
         if names_srgb_curve(&description(result)) {
             leave_the_pixels(result);
@@ -2302,8 +2277,8 @@ fn a_lossy_result_whose_pixels_changed_before_they_were_converted_fails() {
     let names = folder.names();
     // The file that the pixels are converted from still has the original's curve.
     let change_the_pixels = |result: &Path| {
-        let described = Command::new("jxlinfo").arg(result).output().unwrap();
-        if !names_srgb_curve(text(&described.stdout)) {
+        let described = read(Command::new("jxlinfo").arg(result));
+        if !names_srgb_curve(&described) {
             let args = ["--quiet", "-d", "0", darker.to_str().unwrap()];
             tool("cjxl", &args, result);
         }
@@ -2377,8 +2352,8 @@ fn a_lossless_result_with_a_single_wrong_pixel_fails() {
     let picture = format!("movie={},format=gbrp,{one_step_off}", png.display());
     let wrong = folder.png(&picture, "wrong.png");
     let change_a_pixel = |result: &Path| {
-        let described = Command::new("jxlinfo").arg(result).output().unwrap();
-        if text(&described.stdout).contains("(possibly) lossless") {
+        let described = read(Command::new("jxlinfo").arg(result));
+        if described.contains("(possibly) lossless") {
             let args = ["--quiet", "-d", "0", wrong.to_str().unwrap()];
             tool("cjxl", &args, result);
         }
@@ -2414,7 +2389,7 @@ fn photos_with_another_picture_or_a_video_inside_are_skipped_for_every_format() 
     let small = folder.generate("color=size=16x16", &["-frames:v", "1"], "small.jpg");
     let small = fs::read(small).unwrap();
     let clip = "testsrc2=duration=1:rate=5:size=64x64";
-    let video = folder.generate(clip, &["-c:v", "mpeg4"], "clip.mp4");
+    let video = folder.generate(clip, &["-c:v", "mpeg4", "-threads", "1"], "clip.mp4");
     let video = fs::read(video).unwrap();
 
     let photo = |name: &str| folder.jpeg("2", name);
@@ -2566,7 +2541,7 @@ fn a_jpeg_with_more_xmp_than_one_segment_holds_converts_only_if_all_of_it_is_kep
 fn a_jpeg_xl_that_would_lose_another_picture_or_a_video_is_skipped() {
     let folder = Folder::new();
     let clip = "testsrc2=duration=1:rate=5:size=64x64";
-    let video = folder.generate(clip, &["-c:v", "mpeg4"], "clip.mp4");
+    let video = folder.generate(clip, &["-c:v", "mpeg4", "-threads", "1"], "clip.mp4");
     let motion_photo = folder.jpeg("2", "motion.jpg");
     insert_after_start(&motion_photo, &xmp_segment("dc:title=\"Kite\"/>"));
     append(&motion_photo, &fs::read(video).unwrap());
@@ -2584,6 +2559,7 @@ fn a_jpeg_xl_that_would_lose_another_picture_or_a_video_is_skipped() {
         let source = source.to_str().unwrap();
         let args = [
             "--quiet",
+            "--lossless_jpeg=1",
             "-d",
             "0",
             "--compress_boxes=0",
@@ -2622,7 +2598,7 @@ fn a_jpeg_xl_that_would_lose_another_picture_or_a_video_is_skipped() {
 fn a_heic_that_would_lose_something_or_is_cut_short_is_skipped() {
     let folder = Folder::new();
     let clip = "testsrc2=duration=1:rate=5:size=64x64";
-    let video = folder.generate(clip, &["-c:v", "mpeg4"], "clip.mp4");
+    let video = folder.generate(clip, &["-c:v", "mpeg4", "-threads", "1"], "clip.mp4");
     let video = fs::read(video).unwrap();
     let png = folder.png(DETAILED, "picture.png");
     let transparent = "color=red@0.5:size=320x240,format=rgba";
@@ -2758,11 +2734,7 @@ fn a_heic_needs_a_result_of_half_its_size() {
 #[test]
 fn a_result_that_saves_too_little_is_dropped_even_if_its_original_is_damaged() {
     let folder = Folder::new();
-    let original = folder.generate(
-        FLAT,
-        &["-frames:v", "1", "-q:v", "31", "-update", "1"],
-        "photo.jpg",
-    );
+    let original = folder.generate(FLAT, &["-frames:v", "1", "-q:v", "31"], "photo.jpg");
     cut_short(&original);
 
     let output = converto(&original);
@@ -2806,7 +2778,13 @@ fn a_jpeg_cut_short_fails() {
     let folder = Folder::new();
     let original = folder.jpeg("2", "photo.jpg");
     let repacked = folder.path("repacked.jxl");
-    let args = ["--quiet", "-d", "0", original.to_str().unwrap()];
+    let args = [
+        "--quiet",
+        "--lossless_jpeg=1",
+        "-d",
+        "0",
+        original.to_str().unwrap(),
+    ];
     tool("cjxl", &args, &repacked);
     cut_short(&original);
     cut_short(&repacked);
@@ -2886,12 +2864,15 @@ fn an_acl_that_forbids_deleting_carries_over_and_leaves_nothing_behind() {
 
     let output = converto(&original);
 
-    let listing = Command::new("ls").arg("-le").arg(&result).output().unwrap();
+    let listing = output_of(Command::new("ls").arg("-le").arg(&result));
     // Otherwise the temporary folder couldn't be deleted either.
-    for file in [&original, &result] {
-        let _ = Command::new("chmod").arg("-N").arg(file).status();
-    }
+    let cleared =
+        [&original, &result].map(|file| output_of(Command::new("chmod").arg("-N").arg(file)));
     assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(
+        cleared.iter().all(|chmod| chmod.status.success()),
+        "{cleared:?}"
+    );
     let listing = text(&listing.stdout);
     assert!(listing.contains(RULE), "{listing}");
     assert_eq!(folder.names(), ["photo (converted).jxl", "photo.png"]);
@@ -2911,8 +2892,8 @@ fn a_result_is_not_shared_with_people_its_original_is_not_shared_with() {
 
 #[cfg(target_os = "macos")]
 fn has_acl(file: &Path) -> bool {
-    let listing = Command::new("ls").arg("-le").arg(file).output().unwrap();
-    text(&listing.stdout).lines().count() > 1
+    let listing = read(Command::new("ls").arg("-le").arg(file));
+    listing.lines().count() > 1
 }
 
 #[cfg(target_os = "linux")]

@@ -9,7 +9,8 @@ use super::{
     DamagedAfterEncoding, XMP, append, assert_skipped, converto_to, insert_at, jpeg_segment,
     metadata, run_with, xmp_segment,
 };
-use crate::files::{Folder, tool};
+use crate::files::Folder;
+use crate::tools::tool;
 
 const DC: &str = "http://purl.org/dc/elements/1.1/";
 const IPTC_CORE: &str = "http://iptc.org/std/Iptc4xmpCore/1.0/xmlns/";
@@ -24,11 +25,11 @@ const OTHER_CAPTION: &str = "xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\
         </dc:description></rdf:Description>";
 
 const CAPTION: u8 = 120;
-const CITY: u8 = 90;
+pub const CITY: u8 = 90;
 
 const IS_UTF_8: ([u8; 2], &[u8]) = ([1, 90], b"\x1B%G");
 
-fn iptc_segment(fields: &[([u8; 2], &[u8])]) -> Vec<u8> {
+pub fn iptc_segment(fields: &[([u8; 2], &[u8])]) -> Vec<u8> {
     let mut block = Vec::new();
     for ([record, number], value) in fields {
         let length = u16::try_from(value.len()).unwrap().to_be_bytes();
@@ -89,7 +90,7 @@ fn expected(properties: &[(&str, &str, &[&str])]) -> BTreeMap<(String, String), 
 }
 
 /// Inserts a segment where `cjxl` 0.13 accepts any kind, after the one that starts a JFIF file.
-fn insert(jpeg: &Path, segment: &[u8]) {
+pub fn insert(jpeg: &Path, segment: &[u8]) {
     const END_OF_JFIF: usize = 20;
     insert_at(END_OF_JFIF, jpeg, segment);
 }
@@ -217,7 +218,7 @@ fn an_exact_repack_gains_xmp_only_where_the_jpeg_can_still_be_restored() {
     /// At a low quality, its smallest JPEG XL is an exact repack.
     const LARGE: &str = "mandelbrot=size=960x720:start_scale=0.3";
     let folder = Folder::new();
-    let args = ["-frames:v", "1", "-q:v", "8", "-update", "1"];
+    let args = ["-frames:v", "1", "-q:v", "8"];
     let photo = |name: &str| folder.generate(LARGE, &args, name);
     let caption = iptc_segment(&[([2, CAPTION], b"A kite")]);
     let bare = photo("bare.jpg");

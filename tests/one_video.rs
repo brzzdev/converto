@@ -15,14 +15,15 @@ use converto::memory::Memory;
 use converto::replace::SystemTrash;
 use converto::run::Event;
 
-use crate::files::{Folder, cut_short, text, tool};
+use crate::files::{Folder, cut_short, text};
+use crate::tools::{report, tool};
 use crate::videos::{CLIP, H264};
 
 #[path = "one_video/tracks.rs"]
 mod tracks;
 
-const X265: &str = "-c:v libx265 -tag:v hvc1 -x265-params log-level=error";
-const HLG: &str = "arib-std-b67";
+const X265: &str = "-c:v libx265 -tag:v hvc1 -x265-params log-level=warning";
+pub const HLG: &str = "arib-std-b67";
 const PQ: &str = "smpte2084";
 /// The screen a video was made on, and its light levels, as x265 takes them.
 const HDR10_DETAILS: &str = ":master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,50)\
@@ -53,7 +54,7 @@ impl Folder {
     fn clip(&self, args: &str, name: &str) -> PathBuf {
         let path = self.path(name);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let start = ["-v", "error", "-y", "-f", "lavfi", "-i", CLIP];
+        let start = ["-y", "-f", "lavfi", "-i", CLIP];
         let args: Vec<_> = start.into_iter().chain(args.split_whitespace()).collect();
         tool("ffmpeg", &args, &path);
         path
@@ -71,7 +72,7 @@ impl Folder {
             &format!(
                 "-vf format=yuv420p10le,setparams=color_primaries=bt2020:color_trc={transfer}\
                  :colorspace=bt2020nc:range=tv \
-                 -c:v libx265 -crf 1 -x265-params log-level=error:aud=1:bframes=0{details}"
+                 -c:v libx265 -crf 1 -x265-params log-level=warning:aud=1:bframes=0{details}"
             ),
             "frames.hevc",
         );
@@ -95,15 +96,21 @@ impl Folder {
         });
         fs::write(&raw, frames.collect::<Vec<_>>()).unwrap();
 
+        self.wrapped(&raw, "-tag:v hvc1", name)
+    }
+
+    /// Puts raw video that has no times of its own in a container.
+    fn wrapped(&self, raw: &Path, options: &str, name: &str) -> PathBuf {
         let path = self.path(name);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         let raw = raw.to_str().unwrap();
-        let args = format!("-v error -y -framerate 10 -i {raw} -c copy -tag:v hvc1");
-        tool("ffmpeg", &args.split(' ').collect::<Vec<_>>(), &path);
+        let args = format!("-y -framerate 10 -i {raw} -c copy -bsf:v setts=ts=N/(10*TB) {options}");
+        let args: Vec<_> = args.split_whitespace().collect();
+        tool("ffmpeg", &args, &path);
         path
     }
 
-    fn dolby_vision_clip(
+    pub fn dolby_vision_clip(
         &self,
         transfer: &str,
         details: &str,
@@ -118,7 +125,7 @@ impl Folder {
     fn remuxed(&self, video: &Path, name: &str) -> PathBuf {
         let path = self.path(name);
         let video = video.to_str().unwrap();
-        let args = ["-v", "error", "-y", "-i", video, "-c", "copy"];
+        let args = ["-y", "-i", video, "-c", "copy"];
         tool(
             "ffmpeg",
             &[&args[..], &["-strict", "unofficial"]].concat(),
@@ -132,7 +139,7 @@ impl Folder {
         let path = self.path(name);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         let video = video.to_str().unwrap();
-        let args = format!("-v error -y -i {video} -c copy -tag:v hvc1 -bsf:v {filter}");
+        let args = format!("-y -i {video} -c copy -tag:v hvc1 -bsf:v {filter}");
         tool("ffmpeg", &args.split(' ').collect::<Vec<_>>(), &path);
         path
     }
@@ -166,22 +173,8 @@ fn converto_with_tools_in(path: &str, target: &Path, flags: &[&str]) -> Output {
         .unwrap()
 }
 
-/// Whatever a tool writes to standard output.
-fn report(name: &str, args: &[&str], last: &Path) -> String {
-    let output = Command::new(name).args(args).arg(last).output().unwrap();
-    assert!(output.status.success(), "{name} {args:?}: {output:?}");
-    text(&output.stdout).to_owned()
-}
-
 fn probe(entries: &str, video: &Path) -> String {
-    let args = [
-        "-v",
-        "error",
-        "-of",
-        "default=nw=1",
-        "-show_entries",
-        entries,
-    ];
+    let args = ["-of", "default=nw=1", "-show_entries", entries];
     report("ffprobe", &args, video)
 }
 
@@ -215,7 +208,7 @@ fn hdr_details(video: &Path) -> Vec<String> {
 
 /// The time each frame is shown.
 fn frame_times(video: &Path) -> Vec<String> {
-    let args = "-v error -select_streams v:0 -of csv=p=0 -show_entries frame=pts_time";
+    let args = "-select_streams v:0 -of csv=p=0 -show_entries frame=pts_time";
     let args: Vec<_> = args.split(' ').collect();
     report("ffprobe", &args, video)
         .lines()
@@ -225,7 +218,7 @@ fn frame_times(video: &Path) -> Vec<String> {
 
 /// A hash of the packets in each track of a kind, which change if it's encoded again.
 fn hashes(kind: &str, video: &Path) -> Vec<String> {
-    let args = ["-v", "error", "-i", video.to_str().unwrap()];
+    let args = ["-i", video.to_str().unwrap()];
     let map = format!("0:{kind}");
     let copy = ["-map", &map, "-c", "copy", "-f", "streamhash"];
     report("ffmpeg", &[&args[..], &copy].concat(), Path::new("-"))
@@ -311,14 +304,7 @@ fn a_video_keeps_its_audio_and_details_in_either_format() {
         "upright.mov",
     );
     let original = folder.path("clip.MOV");
-    let turn = [
-        "-v",
-        "error",
-        "-display_rotation",
-        "90",
-        "-i",
-        upright.to_str().unwrap(),
-    ];
+    let turn = ["-display_rotation", "90", "-i", upright.to_str().unwrap()];
     let copy =
         "-map 0 -c copy -metadata creation_time=2024-06-01T10:20:30Z -movflags use_metadata_tags";
     let args: Vec<_> = turn.into_iter().chain(copy.split(' ')).collect();
@@ -416,7 +402,7 @@ fn a_trimmed_video_keeps_the_frames_that_can_be_shown() {
         "whole.mp4",
     );
     let original = folder.path("clip.mp4");
-    let from = ["-v", "error", "-ss", "0.4", "-i", whole.to_str().unwrap()];
+    let from = ["-ss", "0.4", "-i", whole.to_str().unwrap()];
     let args = "-c copy -avoid_negative_ts make_zero";
     let args: Vec<_> = from.into_iter().chain(args.split(' ')).collect();
     tool("ffmpeg", &args, &original);
@@ -509,14 +495,14 @@ fn a_video_that_would_lose_something_is_skipped_with_the_reason() {
     let folder = Folder::new();
     let clip = |args: &str, name: &str| folder.clip(args, &format!("Clips/{name}"));
     clip(
-        &format!("-vf setfield=tff {H264} -flags +ildct+ilme"),
+        &format!("-vf setfield=tff {H264} -flags +ildct+ilme -x264-params weightp=0"),
         "interlaced.mp4",
     );
     clip("-c:v libx264 -pix_fmt yuv422p", "422.mp4");
     clip("-c:v libx264 -pix_fmt yuv444p", "444.mp4");
-    clip("-c:v ffv1 -pix_fmt yuv420p12le", "12-bit.mov");
+    clip("-c:v ffv1 -pix_fmt yuv420p12le", "12-bit.mkv");
     clip(&format!("-map 0 -map 0 {H264}"), "two-pictures.mp4");
-    clip("-vf scale=127:96 -c:v mpeg4", "odd.mp4");
+    clip("-vf scale=127:96 -c:v mpeg4 -threads 1", "odd.mp4");
     clip("-f lavfi -i sine=duration=1 -map 1 -c:a aac", "sound.mp4");
     rename_codec(&clip(H264, "undecodable.mp4"));
     cut_short(&clip(H264, "cut-short.mp4"));
@@ -546,9 +532,7 @@ fn a_video_that_would_lose_something_is_skipped_with_the_reason() {
     ] {
         let path = folder.path("clip.h264");
         fs::write(&path, stream).unwrap();
-        let path = path.to_str().unwrap();
-        let args = ["-v", "error", "-framerate", "10", "-i", path, "-c", "copy"];
-        tool("ffmpeg", &args, &folder.path(&format!("Clips/{name}")));
+        folder.wrapped(&path, "", &format!("Clips/{name}"));
     }
 
     assert_skipped(
@@ -604,9 +588,9 @@ fn hdr_and_special_pictures_that_would_lose_something_are_skipped_with_the_reaso
     let raw = folder.remuxed(&transparent, "transparent.hevc");
     partly_transparent.extend(fs::read(&raw).unwrap());
     fs::write(&raw, partly_transparent).unwrap();
-    folder.remuxed(&raw, "Clips/partly-transparent.mp4");
+    folder.wrapped(&raw, "", "Clips/partly-transparent.mp4");
     folder.clip(
-        "-vf format=yuva420p -c:v libvpx-vp9 -deadline realtime",
+        "-vf format=yuva420p -c:v libvpx-vp9 -crf 32 -b:v 0 -deadline realtime",
         "Clips/transparent.webm",
     );
     // `ffmpeg` capitalises the tag that says so when it copies it.
@@ -753,7 +737,7 @@ fn a_result_with_dolby_vision_data_missing_fails() {
          case \"$*\" in *-dolbyvision*) ;; *) exec $real \"$@\";; esac\n\
          $real \"$@\" || exit\n\
          for result; do :; done\n\
-         $real -v error -i \"$result\" -c copy -bsf:v filter_units=remove_types=62 -tag:v hvc1 \
+         $real -v repeat+warning -i \"$result\" -c copy -bsf:v filter_units=remove_types=62 -tag:v hvc1 \
          -strict unofficial -f mp4 \"$result.new\" && /bin/mv \"$result.new\" \"$result\"",
         real.display()
     );
@@ -824,7 +808,10 @@ fn a_video_is_skipped_if_its_edits_would_be_lost() {
 #[test]
 fn av1_keeps_an_odd_width_and_height() {
     let folder = Folder::new();
-    let original = folder.clip("-vf scale=127:95 -c:v mpeg4 -q:v 1", "clip.mp4");
+    let original = folder.clip(
+        "-vf scale=127:95,setsar=1 -c:v mpeg4 -q:v 1 -threads 1",
+        "clip.mp4",
+    );
 
     let output = converto(&original, "av1");
 
@@ -855,14 +842,7 @@ fn a_damaged_video_fails_and_is_left_as_it_was() {
     let cut_off = folder.clip(&format!("{H264} -bf 0 -movflags faststart"), "cut-off.mp4");
     let starts = report(
         "ffprobe",
-        &[
-            "-v",
-            "error",
-            "-of",
-            "csv=p=0",
-            "-show_entries",
-            "packet=pos",
-        ],
+        &["-of", "csv=p=0", "-show_entries", "packet=pos"],
         &cut_off,
     );
     let last = starts.lines().last().unwrap().trim_end_matches(',');
@@ -887,14 +867,7 @@ fn a_damaged_video_fails_and_is_left_as_it_was() {
     );
     let frames = report(
         "ffprobe",
-        &[
-            "-v",
-            "error",
-            "-of",
-            "csv=p=0",
-            "-show_entries",
-            "packet=size,pos",
-        ],
+        &["-of", "csv=p=0", "-show_entries", "packet=size,pos"],
         &half_lost,
     );
     let (_, start) = frames

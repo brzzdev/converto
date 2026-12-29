@@ -281,6 +281,7 @@ fn read_output(exec: &impl Exec, tool: Tool, flag: &str) -> Result<String, ToolE
     }
 }
 
+/// Passes over what a tool prints if it succeeds. [`run_without_errors`] is for when that means damage.
 fn run(
     exec: &impl Exec,
     tool: Tool,

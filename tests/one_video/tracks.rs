@@ -5,22 +5,20 @@ use std::process::Output;
 
 use super::{
     H264, assert_skipped, change_last_edit, converto_with_tools_in, frame_times, hashes, insert,
-    installed, probe, report, tools_without_ffmpeg, write_script,
+    installed, probe, tools_without_ffmpeg, write_script,
 };
-use crate::files::{FLAT, Folder, text, tool};
+use crate::files::{FLAT, Folder, text};
+use crate::tools::{report, tool};
 
-const MPEG2: &str = "-c:v mpeg2video -q:v 1";
+const MPEG2: &str = "-c:v mpeg2video -q:v 1 -maxrate 9M -bufsize 1835k -threads 1";
 const CLIP: &str = "-f lavfi -i testsrc2=duration=1:rate=10:size=128x96";
 const SOUND: &str = "-f lavfi -i sine=duration=1";
 
 /// Runs `ffmpeg` on arguments separated by spaces.
 fn generate(args: &str, path: &Path) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let args: Vec<_> = "-v error -y"
-        .split(' ')
-        .chain(args.split_whitespace())
-        .collect();
-    tool("ffmpeg", &args, path);
+    let args = format!("-y {args}");
+    tool("ffmpeg", &args.split_whitespace().collect::<Vec<_>>(), path);
 }
 
 fn converto(target: &Path) -> Output {
@@ -31,14 +29,7 @@ fn converto(target: &Path) -> Output {
 
 /// What `ffprobe` finds in the tracks of a kind.
 fn probe_tracks(kind: &str, entries: &str, video: &Path) -> String {
-    let args = [
-        "-v",
-        "error",
-        "-of",
-        "default=nw=1",
-        "-select_streams",
-        kind,
-    ];
+    let args = ["-of", "default=nw=1", "-select_streams", kind];
     report(
         "ffprobe",
         &[&args[..], &["-show_entries", entries]].concat(),
@@ -87,7 +78,7 @@ fn every_container_becomes_an_mp4_unless_its_audio_needs_an_mkv() {
         ("3gp", H264, "-c:a aac", "clip.mp4"),
         (
             "avi",
-            "-c:v mpeg4 -q:v 1 -bf 2",
+            "-c:v mpeg4 -q:v 1 -bf 2 -threads 1",
             "-c:a libmp3lame",
             "clip.avi.mkv",
         ),
@@ -106,7 +97,7 @@ fn every_container_becomes_an_mp4_unless_its_audio_needs_an_mkv() {
         (
             "webm",
             "-c:v libvpx -crf 4 -b:v 10M",
-            "-c:a libopus",
+            "-c:a libopus -b:a 64k",
             "clip.webm.mp4",
         ),
         ("wmv", "-c:v wmv2 -q:v 1", "-c:a wmav2", "clip.wmv.mkv"),
@@ -434,7 +425,7 @@ fn streamed_subtitles_keep_their_times_when_the_picture_starts_later() {
     let result = folder.path("clip (converted).mp4");
     assert!(result.exists(), "{output:?}");
     let shown = |video: &Path| {
-        let args = ["-v", "error", "-i", video.to_str().unwrap()];
+        let args = ["-i", video.to_str().unwrap()];
         let read = ["-map", "0:s", "-f", "srt"];
         report("ffmpeg", &[&args[..], &read].concat(), Path::new("-"))
     };
@@ -470,7 +461,7 @@ fn a_result_whose_last_subtitle_is_lost_or_cut_short_fails() {
              case \"$*\" in *0:s*) ;; *) exec $real \"$@\";; esac\n\
              $real \"$@\" || exit\n\
              for result; do :; done\n\
-             $real -v error -i \"$result\" -i {} -map 0:v -map 1 -c copy -f matroska \
+             $real -v repeat+warning -i \"$result\" -i {} -map 0:v -map 1 -c copy -f matroska \
              \"$result.new\" && /bin/mv \"$result.new\" \"$result\"",
             installed("ffmpeg").display(),
             damaged.display()
@@ -622,7 +613,10 @@ fn subtitles_that_would_count_from_the_wrong_time_are_skipped() {
 fn a_video_that_loses_hidden_data_says_so() {
     let folder = Folder::new();
     let original = folder.path("Clips/clip.mov");
-    generate(&format!("{CLIP} -timecode 01:00:00:00 {H264}"), &original);
+    generate(
+        &format!("{CLIP} {H264} -r 25 -metadata timecode=01:00:00:00"),
+        &original,
+    );
     // A phone's motion data, as far as `ffmpeg` can tell.
     let mut bytes = fs::read(&original).unwrap();
     while let Some(start) = bytes.windows(4).position(|name| name == b"tmcd") {
@@ -630,7 +624,7 @@ fn a_video_that_loses_hidden_data_says_so() {
     }
     fs::write(&original, bytes).unwrap();
     generate(
-        &format!("{CLIP} -timecode 01:00:00:00 {H264}"),
+        &format!("{CLIP} {H264} -r 25 -metadata timecode=01:00:00:00"),
         &folder.path("Clips/timecode.mov"),
     );
 

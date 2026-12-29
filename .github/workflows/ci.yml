@@ -14,6 +14,10 @@ permissions:
 env:
   # A failed test still names its file and line, but a backtrace doesn't.
   CARGO_PROFILE_DEV_DEBUG: 0
+  # Git warns about the name it gives a new repository's first branch unless one is chosen.
+  GIT_CONFIG_COUNT: 1
+  GIT_CONFIG_KEY_0: init.defaultBranch
+  GIT_CONFIG_VALUE_0: main
   # More than there are processors, because some tests spend most of their time waiting.
   RUST_TEST_THREADS: 6
 
@@ -33,6 +37,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo fmt --check
       - run: |
@@ -47,6 +52,8 @@ jobs:
     container:
       image: debian:13
       options: --init
+    env:
+      DEBIAN_FRONTEND: noninteractive
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: apt-get update
@@ -55,10 +62,12 @@ jobs:
       - run: |
           useradd --create-home tester
           chown --recursive tester .
+      # One package's start-up script can't run in a container, and says so.
       - id: tools
         run: |
-          apt-get install --yes ffmpeg libjxl-tools webp libheif-examples libheif-plugin-libde265
-          apt-get install --yes libheif-plugin-x265
+          apt-get install --no-install-recommends --yes \
+            --option Dpkg::Options::=--path-exclude=/etc/init.d/x11-common \
+            ffmpeg libjxl-tools webp libheif-examples libheif-plugin-libde265 libheif-plugin-x265
         background: true
       # `rust-toolchain.toml` also lists Clippy and the other systems' targets, which only `lint` needs.
       - run: |
