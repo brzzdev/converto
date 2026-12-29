@@ -4,7 +4,7 @@ use std::ops::ControlFlow;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, chown, symlink};
 use std::path::Path;
 use std::process::{Command, Output};
-use std::sync::{Condvar, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
@@ -24,6 +24,8 @@ use videos::{CLIP, H264};
 mod disk;
 #[path = "support/files.rs"]
 mod files;
+#[path = "folder/interruption.rs"]
+mod interruption;
 #[path = "support/missing.rs"]
 mod missing;
 #[path = "support/videos.rs"]
@@ -52,7 +54,7 @@ fn run_with(exec: &impl Exec, target: &Path, choices: &str) -> Result<(), RunErr
     let (events, _received) = mpsc::channel();
     converto::run::run(
         exec,
-        &SystemTrash::new(None, None),
+        &SystemTrash::new(Arc::default(), None, None),
         &cli.target,
         None,
         cli.choices().unwrap(),
@@ -480,7 +482,7 @@ fn a_tool_that_only_one_original_needs_is_missed_before_anything_converts() {
         ["Holiday/beach.png", "Holiday/sunset.jxl"]
     );
 
-    run_with(&Installed, &holiday, WEBP).unwrap();
+    run_with(&Installed::default(), &holiday, WEBP).unwrap();
 
     assert_eq!(
         tree(&folder.path("Holiday (converted)")),
@@ -618,7 +620,7 @@ impl Exec for Gathering {
         const LONG_ENOUGH: Duration = Duration::from_secs(20);
 
         let Some(kind) = kind_encoded_by(&command) else {
-            return Installed.run(command, on_output);
+            return Installed::default().run(command, on_output);
         };
         let mut state = self.state.lock().unwrap();
         let running = state.running(kind);
@@ -633,7 +635,7 @@ impl Exec for Gathering {
         state.is_over = true;
         drop(state);
 
-        let ending = Installed.run(command, on_output);
+        let ending = Installed::default().run(command, on_output);
         self.state.lock().unwrap().running(kind).now -= 1;
         ending
     }

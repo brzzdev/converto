@@ -6,12 +6,14 @@ use std::mem::MaybeUninit;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rustix::fs::{AtFlags, CWD, StatxFlags, statx};
 use rustix::process::getuid;
 
 use super::Trash;
+use crate::exec::Installed;
 use crate::replace::{Opened, PRIVATE_FOLDER, check_writable, rename_without_overwriting};
 
 const FILES: &str = "files";
@@ -28,7 +30,7 @@ pub struct SystemTrash {
 impl SystemTrash {
     /// Finds the user's Trash, given their home folder and `XDG_DATA_HOME`.
     #[must_use]
-    pub fn new(home: Option<&Path>, data_home: Option<OsString>) -> Self {
+    pub fn new(_: Arc<Installed>, home: Option<&Path>, data_home: Option<OsString>) -> Self {
         let data_home = data_home
             .map(PathBuf::from)
             .filter(|folder| folder.is_absolute())

@@ -1,7 +1,15 @@
-use std::io::{self, Read};
+use std::io::{self, ErrorKind, Read};
 use std::ops::ControlFlow;
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, MutexGuard};
 use std::thread;
+
+use group::Group;
+
+mod group;
+mod signals;
+
+pub use signals::Signals;
 
 const READ_SIZE: usize = 64 * 1024;
 
@@ -13,6 +21,15 @@ pub trait Exec: Sync {
         command: Command,
         on_output: &mut dyn FnMut(&[u8]) -> ControlFlow<()>,
     ) -> io::Result<Ending>;
+
+    /// Called before a run first changes a file. From then on, an interruption waits for the run
+    /// to tidy up, rather than end the process at once.
+    fn begin_changes(&self) {}
+
+    /// Why the whole run has to stop, if it does. No command starts from then on.
+    fn interruption(&self) -> Option<Interruption> {
+        None
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -26,10 +43,77 @@ pub enum Ending {
         /// still succeeding.
         errors: String,
     },
+    /// Killed before its end.
     Stopped,
 }
 
-pub struct Installed;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Interruption {
+    AskedToQuit,
+    CtrlC,
+    TerminalClosed,
+}
+
+/// Runs the tools installed on this computer.
+#[derive(Default)]
+pub struct Installed {
+    /// Locked while a command starts, so that an interruption or a pause can't miss one.
+    state: Mutex<State>,
+}
+
+#[derive(Default)]
+struct State {
+    /// Started with the first command.
+    group: Option<Group>,
+    interruption: Option<Interruption>,
+    is_changing_files: bool,
+}
+
+impl State {
+    fn group(&mut self) -> io::Result<&mut Group> {
+        if self.group.is_none() {
+            // Any other kind of error would be taken for the command's own.
+            let group = Group::start().map_err(|error| {
+                io::Error::other(format!(
+                    "the shell that watches over it didn't start: {error}"
+                ))
+            })?;
+            self.group = Some(group);
+        }
+        Ok(self.group.as_mut().expect("it was just started"))
+    }
+}
+
+impl Installed {
+    /// Kills every running command, and starts no more.
+    pub fn interrupt(&self, interruption: Interruption) {
+        let mut state = self.state();
+        state.interruption.get_or_insert(interruption);
+        if let Some(group) = &state.group {
+            group.kill();
+        }
+    }
+
+    /// Pauses every running command until `pause` returns.
+    fn pause_around(&self, pause: impl FnOnce()) {
+        let state = self.state();
+        if let Some(group) = &state.group {
+            group.pause();
+        }
+        pause();
+        if let Some(group) = &state.group {
+            group.resume();
+        }
+    }
+
+    fn is_changing_files(&self) -> bool {
+        self.state().is_changing_files
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().expect("nothing panics while holding it")
+    }
+}
 
 impl Exec for Installed {
     fn run(
@@ -37,11 +121,14 @@ impl Exec for Installed {
         mut command: Command,
         on_output: &mut dyn FnMut(&[u8]) -> ControlFlow<()>,
     ) -> io::Result<Ending> {
-        let mut child = command
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = {
+            let mut state = self.state();
+            if state.interruption.is_some() {
+                return Ok(Ending::Stopped);
+            }
+            state.group()?.spawn(&mut command)?
+        };
         let output = child.stdout.take().expect("standard output is piped");
         let mut errors = child.stderr.take().expect("standard error is piped");
 
@@ -65,6 +152,9 @@ impl Exec for Installed {
         if status.success() {
             return Ok(Ending::Finished { errors });
         }
+        if self.interruption().is_some() {
+            return Ok(Ending::Stopped);
+        }
         Ok(Ending::Failed {
             errors: if errors.is_empty() {
                 status.to_string()
@@ -72,6 +162,24 @@ impl Exec for Installed {
                 errors
             },
         })
+    }
+
+    fn begin_changes(&self) {
+        let mut state = self.state();
+        if state.is_changing_files {
+            return;
+        }
+        state.is_changing_files = true;
+        #[cfg(target_os = "macos")]
+        if state.interruption.is_none()
+            && let Ok(group) = state.group()
+        {
+            group.keep_awake();
+        }
+    }
+
+    fn interruption(&self) -> Option<Interruption> {
+        self.state().interruption
     }
 }
 
@@ -81,12 +189,16 @@ fn pass_on(
 ) -> io::Result<ControlFlow<()>> {
     let mut buffer = vec![0; READ_SIZE];
     loop {
-        let length = output.read(&mut buffer)?;
-        if length == 0 {
-            return Ok(ControlFlow::Continue(()));
-        }
-        if on_output(&buffer[..length]).is_break() {
-            return Ok(ControlFlow::Break(()));
+        match output.read(&mut buffer) {
+            Ok(0) => return Ok(ControlFlow::Continue(())),
+            Ok(length) => {
+                if on_output(&buffer[..length]).is_break() {
+                    return Ok(ControlFlow::Break(()));
+                }
+            }
+            // Pausing can interrupt it.
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
         }
     }
 }
@@ -104,7 +216,7 @@ mod tests {
         let mut command = Command::new("sh");
         command.args(["-c", "echo started; exec sleep 30"]);
         let started = Instant::now();
-        let ending = Installed.run(command, &mut |_| ControlFlow::Break(()));
+        let ending = Installed::default().run(command, &mut |_| ControlFlow::Break(()));
 
         assert_eq!(ending.unwrap(), Ending::Stopped);
         assert!(started.elapsed() < LEFT_RUNNING);

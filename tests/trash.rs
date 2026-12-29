@@ -14,7 +14,7 @@ use std::sync::{Mutex, mpsc};
 use clap::Parser;
 use converto::cli::Cli;
 use converto::convert::{Failure, Outcome};
-use converto::exec::{Ending, Exec, Installed};
+use converto::exec::{Ending, Exec, Installed, Interruption};
 use converto::replace::{Displaced, Opened, ReplaceError, Trash, WorkFolderError};
 use converto::report::summarise;
 use converto::run::{Event, RunError, run};
@@ -173,7 +173,7 @@ fn each_original_goes_to_the_trash_and_its_result_takes_its_place() {
     let unrelated = folder.path("Holiday (converted)");
     fs::write(&unrelated, "someone else's").unwrap();
 
-    let events = run_with(&Installed, &trash, &holiday).unwrap();
+    let events = run_with(&Installed::default(), &trash, &holiday).unwrap();
 
     assert_eq!(
         names(&holiday),
@@ -212,7 +212,7 @@ fn a_crash_between_the_two_steps_leaves_a_result_that_nothing_clears() {
         let trash = target.with_file_name("Trash");
         // Leaves without cleaning up, as a crash does.
         let trash = StandIn::new(trash, |_| process::exit(0));
-        run_with(&Installed, &trash, &target).unwrap();
+        run_with(&Installed::default(), &trash, &target).unwrap();
         unreachable!("the Trash ends the process");
     }
     let folder = Folder::new();
@@ -238,7 +238,7 @@ fn a_crash_between_the_two_steps_leaves_a_result_that_nothing_clears() {
     folder.png(DETAILED, "Holiday/sunset.png");
     let left = contents(&holiday);
     let trash = StandIn::new(folder.path("Trash"), |_| {});
-    let trashing = run_with(&Installed, &trash, &holiday).unwrap_err();
+    let trashing = run_with(&Installed::default(), &trash, &holiday).unwrap_err();
     assert!(
         matches!(
             &trashing,
@@ -261,7 +261,7 @@ fn an_original_that_cannot_be_trashed_stays_put_and_fails() {
     let photo = folder.png(DETAILED, "Holiday/photo.png");
     let before = contents(&folder.path("Holiday"));
 
-    let events = run_with(&Installed, &Refuses, &photo).unwrap();
+    let events = run_with(&Installed::default(), &Refuses, &photo).unwrap();
 
     assert!(
         matches!(
@@ -295,7 +295,7 @@ impl<F: FnOnce() + Send> Exec for MeanwhileOnce<F> {
         let is_converting = command
             .get_args()
             .any(|arg| arg.to_string_lossy().contains("/.converto/"));
-        let ending = Installed.run(command, on_output)?;
+        let ending = Installed::default().run(command, on_output)?;
         if is_converting && let Some(meanwhile) = self.0.lock().unwrap().take() {
             meanwhile();
         }
@@ -338,7 +338,7 @@ fn a_photo_or_video_goes_to_the_trash_unless_it_is_replaced_or_linked_to_as_it_i
         fs::rename(&other, original).unwrap();
     }
 
-    run_with(&Installed, &trash, &folder.path("Holiday")).unwrap();
+    run_with(&Installed::default(), &trash, &folder.path("Holiday")).unwrap();
 
     assert_eq!(names(&folder.path("Trash")), ["photo.png", "video.mov"]);
     assert_eq!(names(&folder.path("Holiday")), ["photo.jxl", "video.mp4"]);
@@ -354,7 +354,7 @@ fn an_original_is_put_back_if_its_result_will_not_go_in() {
         fs::write(&taken, "someone else's").unwrap();
     });
 
-    let events = run_with(&Installed, &trash, &photo).unwrap();
+    let events = run_with(&Installed::default(), &trash, &photo).unwrap();
 
     assert!(
         matches!(
@@ -406,7 +406,7 @@ fn if_neither_copy_will_go_back_both_stay_and_the_summary_says_where() {
     });
 
     for target in [folder.path("Holiday"), photo.clone()] {
-        let events = run_with(&Installed, &trash, &target).unwrap();
+        let events = run_with(&Installed::default(), &trash, &target).unwrap();
 
         let (trashed, result) = displaced(&events);
         assert_eq!(fs::read(&trashed).unwrap(), original);
@@ -462,7 +462,7 @@ fn another_file_with_the_originals_name_is_never_taken_for_it() {
         fs::remove_file(emptied).unwrap();
     });
 
-    let after_emptying = run_with(&Installed, &emptied, &photo).unwrap();
+    let after_emptying = run_with(&Installed::default(), &emptied, &photo).unwrap();
 
     assert!(trashed.exists());
     assert!(!photo.exists());
@@ -478,7 +478,7 @@ fn another_file_with_the_originals_name_is_never_taken_for_it() {
         fs::set_permissions(&locked_away, Permissions::from_mode(0o000)).unwrap();
     });
 
-    let after_destroying = run_with(&Installed, &destroys, &photo).unwrap();
+    let after_destroying = run_with(&Installed::default(), &destroys, &photo).unwrap();
 
     fs::set_permissions(&locked_away, Permissions::from_mode(0o755)).unwrap();
     let result = only_result(&folder.path("May/.converto"));
@@ -492,7 +492,7 @@ fn another_file_with_the_originals_name_is_never_taken_for_it() {
         fs::set_permissions(&locked_away, Permissions::from_mode(0o000)).unwrap();
     });
 
-    let after_saving = run_with(&Installed, &takes_the_edit, &photo).unwrap();
+    let after_saving = run_with(&Installed::default(), &takes_the_edit, &photo).unwrap();
 
     fs::set_permissions(&locked_away, Permissions::from_mode(0o755)).unwrap();
     let result = only_result(&folder.path("July/.converto"));
@@ -507,7 +507,8 @@ fn another_file_with_the_originals_name_is_never_taken_for_it() {
 
     let photo = folder.png(DETAILED, "June/photo.png");
 
-    let after_losing = run_with(&Installed, &Loses(folder.path("lost")), &photo).unwrap();
+    let after_losing =
+        run_with(&Installed::default(), &Loses(folder.path("lost")), &photo).unwrap();
 
     let result = only_result(&folder.path("June/.converto"));
     assert!(summary(after_losing).contains(result.to_str().unwrap()));
@@ -530,7 +531,7 @@ fn an_edit_made_as_the_original_moves_is_put_back_in_its_place() {
         fs::write(&trashed, "an edit").unwrap();
     });
 
-    let events = run_with(&Installed, &trash, &photo).unwrap();
+    let events = run_with(&Installed::default(), &trash, &photo).unwrap();
 
     assert_eq!(fs::read(&photo).unwrap(), b"an edit");
     assert_eq!(names(&folder.path("Holiday")), ["photo.png"]);
@@ -545,7 +546,7 @@ fn an_edit_made_as_the_original_moves_is_put_back_in_its_place() {
         fs::set_permissions(&locked_away, Permissions::from_mode(0o000)).unwrap();
     });
 
-    let events = run_with(&Installed, &trash, &photo).unwrap();
+    let events = run_with(&Installed::default(), &trash, &photo).unwrap();
 
     fs::set_permissions(&locked_away, Permissions::from_mode(0o755)).unwrap();
     assert_eq!(fs::read(locked_away.join("photo.png")).unwrap(), b"an edit");
@@ -563,7 +564,7 @@ fn both_copies_are_where_the_summary_says_if_their_folder_becomes_unreadable_par
         fs::set_permissions(&holiday, Permissions::from_mode(0o000)).unwrap();
     });
 
-    let events = run_with(&Installed, &trash, &photo).unwrap();
+    let events = run_with(&Installed::default(), &trash, &photo).unwrap();
 
     fs::set_permissions(&holiday, Permissions::from_mode(0o755)).unwrap();
     let (trashed, result) = displaced(&events);
@@ -589,7 +590,7 @@ fn a_result_that_cannot_have_its_originals_acl_comes_back_out_and_neither_copy_i
                 fs::write(original, "someone else's").unwrap();
             }
         });
-        let events = run_with(&Installed, &trash, &photo).unwrap();
+        let events = run_with(&Installed::default(), &trash, &photo).unwrap();
         print!("{}", summary(events));
         return;
     }
@@ -631,6 +632,42 @@ fn a_result_that_cannot_have_its_originals_acl_comes_back_out_and_neither_copy_i
     }
 }
 
+#[test]
+fn a_replacement_under_way_finishes_when_the_run_is_interrupted() {
+    let folder = Folder::new();
+    let original = fs::read(folder.png(DETAILED, "Holiday/photo.png")).unwrap();
+    let commands = Installed::default();
+    let trash = StandIn::new(folder.path("Trash"), |_| {
+        commands.interrupt(Interruption::CtrlC);
+    });
+    let holiday = folder.path("Holiday");
+
+    run_with(&commands, &trash, &holiday).unwrap();
+
+    assert_eq!(fs::read(trash.folder.join("photo.png")).unwrap(), original);
+    assert_eq!(names(&holiday), ["photo.jxl"]);
+    assert!(decodes(&holiday.join("photo.jxl")));
+}
+
+#[test]
+fn an_interruption_while_neither_copy_will_go_back_keeps_both() {
+    let folder = Folder::new();
+    let original = fs::read(folder.png(DETAILED, "Holiday/photo.png")).unwrap();
+    let commands = Installed::default();
+    let trash = StandIn::new(folder.path("Trash"), |original: &Path| {
+        commands.interrupt(Interruption::CtrlC);
+        fs::write(original, "someone else's").unwrap();
+        fs::write(original.with_extension("jxl"), "someone else's").unwrap();
+    });
+
+    let events = run_with(&commands, &trash, &folder.path("Holiday")).unwrap();
+
+    assert_eq!(fs::read(trash.folder.join("photo.png")).unwrap(), original);
+    let result = only_result(&folder.path("Holiday/.converto"));
+    let summary = summary(events);
+    assert!(summary.contains(result.to_str().unwrap()), "{summary}");
+}
+
 /// Starts other runs before every command of its own run, from its first check of the tools.
 struct StartsOthers<'a> {
     outputs: Mutex<Vec<Output>>,
@@ -645,7 +682,7 @@ impl Exec for StartsOthers<'_> {
     ) -> io::Result<Ending> {
         let others = self.targets.map(|target| output(converto(target, KEEP)));
         self.outputs.lock().unwrap().extend(others);
-        Installed.run(command, on_output)
+        Installed::default().run(command, on_output)
     }
 }
 
@@ -682,9 +719,9 @@ fn nothing_is_encoded_if_the_target_cannot_be_written_to_or_has_no_trash() {
     let trash = StandIn::new(folder.path("Trash"), |_| {});
 
     fs::set_permissions(&holiday, Permissions::from_mode(0o555)).unwrap();
-    let not_writable = run_with(&Installed, &trash, &holiday).unwrap_err();
+    let not_writable = run_with(&Installed::default(), &trash, &holiday).unwrap_err();
     fs::set_permissions(&holiday, Permissions::from_mode(0o755)).unwrap();
-    let no_trash = run_with(&Installed, &Absent, &holiday).unwrap_err();
+    let no_trash = run_with(&Installed::default(), &Absent, &holiday).unwrap_err();
 
     assert!(
         matches!(
@@ -723,6 +760,8 @@ fn originals_on_another_disk_go_to_its_own_trash_and_a_locked_one_stays_put() {
 #[cfg(target_os = "macos")]
 #[test]
 fn runs_that_trash_files_with_the_same_name_at_once_overwrite_none_in_the_trash() {
+    use std::sync::Arc;
+
     use converto::replace::SystemTrash;
 
     const FILES: usize = 100;
@@ -734,7 +773,9 @@ fn runs_that_trash_files_with_the_same_name_at_once_overwrite_none_in_the_trash(
         for folder in fs::read_dir(originals).unwrap() {
             let photo = folder.unwrap().path().join("photo.png");
             let photo = Opened::new(&photo).unwrap();
-            SystemTrash::new(None, None).put(&photo).unwrap();
+            SystemTrash::new(Arc::default(), None, None)
+                .put(&photo)
+                .unwrap();
         }
         return;
     }

@@ -8,9 +8,9 @@ use thiserror::Error;
 
 use crate::cli::{Choices, Originals};
 use crate::convert::{Failure, Outcome, convert, convert_video};
-use crate::exec::Exec;
+use crate::exec::{Exec, Interruption};
 use crate::plan::{Destination, EarlierFile, Plan, SkipReason, plan, would_read_video};
-use crate::replace::{Claim, Trash, WorkFolder, WorkFolderError, check_replaceable};
+use crate::replace::{Claim, ReplaceError, Trash, WorkFolder, WorkFolderError, check_replaceable};
 use crate::scan::{
     Image, ScanError, Scanned, ScannedFile, Target, UnreadableFolder, Video, check_results,
     read_video_edits,
@@ -29,6 +29,8 @@ pub enum Event {
     },
     /// Sent first, and only if the target is a folder.
     FolderScanned(FoundFolder),
+    /// Sent last.
+    Interrupted(Interruption),
 }
 
 #[derive(Debug)]
@@ -145,23 +147,51 @@ pub fn run(
     }
 
     check_installed(exec, &needed(&plan.conversions))?;
+    exec.begin_changes();
+    if exec.interruption().is_some() {
+        // Nothing has changed yet, so there's nothing to tidy up.
+        return Ok(());
+    }
     let work_folder = WorkFolder::open(destination.folder(), destination.originals())?;
     found.into_iter().for_each(send);
     thread::scope(|scope| {
         scope.spawn(|| {
             for conversion in plan.video_conversions {
                 let path = conversion.original.path.clone();
-                let outcome = convert_video(exec, conversion, &work_folder, trash);
+                let convert = || convert_video(exec, conversion, &work_folder, trash);
+                let outcome = unless_interrupted(exec, convert);
                 send(Event::Ended { outcome, path });
             }
         });
         work_together(plan.conversions, images_at_once(cores), |conversion| {
             let path = conversion.original.path.clone();
-            let outcome = convert(exec, conversion, &work_folder, trash);
+            let convert = || convert(exec, conversion, &work_folder, trash);
+            let outcome = unless_interrupted(exec, convert);
             send(Event::Ended { outcome, path });
         });
     });
+    if let Some(interruption) = exec.interruption() {
+        send(Event::Interrupted(interruption));
+    }
     Ok(())
+}
+
+/// Converts a file unless the run has been interrupted. If that happens partway, only a file whose
+/// result got as far as being put in place keeps its own outcome.
+fn unless_interrupted(exec: &impl Exec, convert: impl FnOnce() -> Outcome) -> Outcome {
+    if exec.interruption().is_some() {
+        return Outcome::NotReached;
+    }
+    match convert() {
+        outcome @ (Outcome::Converted { .. }
+        | Outcome::Failed(
+            Failure::NotPutInPlace(_)
+            | Failure::NotReplaced(ReplaceError::Displaced(_) | ReplaceError::ResultNotMoved(_)),
+        )
+        | Outcome::Skipped(_)) => outcome,
+        _ if exec.interruption().is_some() => Outcome::NotReached,
+        outcome => outcome,
+    }
 }
 
 fn check_can_go_to(trash: &impl Trash, originals: &Path) -> Result<(), RunError> {

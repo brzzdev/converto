@@ -16,6 +16,6 @@ impl Exec for Without {
         if command.get_program() == self.0 {
             return Err(io::ErrorKind::NotFound.into());
         }
-        Installed.run(command, on_output)
+        Installed::default().run(command, on_output)
     }
 }

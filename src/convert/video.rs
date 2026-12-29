@@ -135,12 +135,12 @@ fn encode_and_check(
     })?;
 
     put_in_place(
+        exec,
         trash,
         &checked,
         unfinished,
         &opened,
         destination,
-        result_size,
         side_effects,
     )
 }
