@@ -27,7 +27,7 @@ lint:
 on-copy tree +recipes:
   #!/usr/bin/env bash
   set -euo pipefail
-  # Outside the checkout, whose unstaged Cargo and rustfmt settings would otherwise apply.
+  # Outside the checkout, whose own Cargo and rustfmt settings would otherwise apply.
   copy="$(mktemp -d)"
   trap 'rm -rf "$copy"' EXIT
   # `-m` gives the files new times, since Cargo skips any older than its last build.
