@@ -126,10 +126,7 @@ fn encode_samples(
     if duration < SHORTEST_SAMPLED {
         return Ok(None);
     }
-    let mut total = SampleSizes {
-        encoded: 0,
-        original: 0,
-    };
+    let mut total = SampleSizes::default();
     for percentage in SAMPLE_PERCENTAGES {
         let start = duration * percentage / 100;
         let sample = ffmpeg::encode_sample(exec, format, container, original, start, SAMPLE_LENGTH);

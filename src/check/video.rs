@@ -18,7 +18,7 @@ const AUDIO_TOLERANCE: f64 = 4096.0;
 const PREDICTION_TOLERANCE_PERCENTAGE: u128 = 15;
 
 /// The size of parts of a video's picture, before and after encoding them.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SampleSizes {
     pub encoded: u64,
     pub original: u64,
@@ -181,12 +181,12 @@ mod tests {
 
     #[test]
     fn samples_rule_out_a_video_only_if_they_miss_its_limit_by_more_than_15_percent() {
-        let are_too_large = |encoded, original| {
+        let are_too_large = |encoded, efficiency| {
             let sizes = SampleSizes {
                 encoded,
                 original: 1000,
             };
-            sizes.rule_out(original)
+            sizes.rule_out(efficiency)
         };
 
         assert!(!are_too_large(1035, Efficiency::Ordinary));

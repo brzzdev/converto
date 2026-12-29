@@ -608,8 +608,9 @@ fn a_video_that_would_not_shrink_enough_is_given_up_on_early() {
     };
     let folder = Folder::new();
     let moving = "testsrc2=rate=5:size=64x64";
-    // As in a screen recording, whose key frames are most of its size, and far apart.
-    let still = "mandelbrot=rate=5:size=320x240:start_scale=0.3:end_scale=0.3";
+    // As in a slideshow, whose key frames are most of its size. The picture changes at every key
+    // frame, which is once in every sample.
+    let still = "mandelbrot=rate=1/6:size=320x240:start_scale=0.4:end_scale=0.2:end_pts=4,fps=5";
 
     for (name, picture, seconds, quality, converts, encodes) in [
         ("long-and-hopeless", moving, "21", "34", false, vec![]),
@@ -622,12 +623,13 @@ fn a_video_that_would_not_shrink_enough_is_given_up_on_early() {
             vec![Ending::Stopped],
         ),
         ("long", moving, "21", "1", true, vec![finished.clone()]),
-        ("long-and-still", still, "21", "1", true, vec![finished]),
+        ("long-and-still", still, "21", "21", true, vec![finished]),
     ] {
         let original = folder.generate(
             picture,
             &[
-                "-t", seconds, "-c:v", "libx264", "-crf", quality, "-pix_fmt", "yuv420p",
+                "-t", seconds, "-c:v", "libx264", "-crf", quality, "-g", "30", "-pix_fmt",
+                "yuv420p",
             ],
             &format!("{name}.mp4"),
         );

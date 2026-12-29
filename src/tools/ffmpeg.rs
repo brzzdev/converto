@@ -159,7 +159,7 @@ pub fn encode_sample(
     command.args(["-ss", &start.as_secs_f64().to_string()]);
     read_from(&mut command, container, original);
     // Once to encode, and once to list the original's own packets.
-    command.args(["-map", "0:v:0", "-map", "0:v:0"]);
+    command.args(["-map", "0:V:0", "-map", "0:V:0"]);
     encode_picture(&mut command, format);
     command
         .args(["-c:v:1", "copy"])
@@ -224,13 +224,13 @@ fn sample_sizes(report: &str) -> Option<SampleSizes> {
         return None;
     }
     let mut original_size = shown.iter().map(|packet| packet.size).sum();
-    // The encoded sample always has a key frame, which in a still picture is most of its size.
-    if !shown.iter().any(|packet| packet.is_key) {
-        original_size += original
-            .iter()
-            .filter(|packet| packet.is_key && packet.time < first)
-            .max_by_key(|packet| packet.time)?
-            .size;
+    // The encoded sample always opens with a key frame, most of the size of a still picture.
+    if !shown
+        .iter()
+        .any(|packet| packet.is_key && packet.time == first)
+    {
+        let mut earlier = original.iter().filter(|packet| packet.time < first);
+        original_size += earlier.rfind(|packet| packet.is_key)?.size;
     }
     Some(SampleSizes {
         encoded: encoded.iter().map(|packet| packet.size).sum(),
@@ -247,9 +247,8 @@ struct Packet {
 }
 
 impl Packet {
-    /// Reads a line such as `1, 1024, 2048, 1024, 190, 0x99b65aac, F=0x0`: the stream, when it's
-    /// decoded and shown, its duration, its size, a checksum, and its flags. A key frame with no
-    /// other flag leaves them out.
+    /// Reads a line such as `1, 1024, 2048, 1024, 190, 0x99b65aac, F=0x0`. A key frame with no other
+    /// flag leaves its flags out.
     fn read(line: &str) -> Option<Self> {
         const KEY: u32 = 1;
         const UNKNOWN_TIME: i64 = i64::MIN;
