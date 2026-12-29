@@ -226,7 +226,7 @@ While it asks about photos, converto tries a few of yours to estimate how much e
 | `webp` | WebP. Opens almost everywhere |
 | `jxl-lossless` | JPEG XL lossless. Keeps every pixel exactly, but usually saves less |
 
-Screenshots of text can make much smaller JPEG XLs with version 0.12 or later of `cjxl`. Homebrew has that, but Debian 13 and Ubuntu 26.04 have 0.11.
+Screenshots of text can be much smaller as either kind of JPEG XL with version 0.12 or later of `cjxl`. Homebrew has that, but Debian 13 and Ubuntu 26.04 have 0.11.
 
 | Videos | |
 | --- | --- |
