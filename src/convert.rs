@@ -146,10 +146,7 @@ fn encode_and_check(
         Err(reason) => return Ok(Outcome::Skipped(reason)),
         Ok(xmp) => xmp,
     };
-    if let Image::Png { .. } = conversion.image {
-        // `cjxl` and `cwebp` can pass over damage without an error.
-        pam::check_png(&conversion.original.path)?;
-    }
+    find_damage(conversion.image, &conversion.original.path)?;
     let original_checksum = removal.map(|_| opened.checksum()).transpose()?;
     let source = Source::prepare(exec, &conversion, xmp, work_folder)?;
     let encoded = encode_smallest(exec, &conversion, &source, work_folder)?;
@@ -182,6 +179,7 @@ fn encode_and_check(
     } else {
         None
     };
+    let restored_jpeg = compare_restored_jpeg(exec, image, &original.path, &encoded)?;
     let encoded_source = encoded.converted.as_ref().unwrap_or(&source);
     let compared = encoded_source.compare(exec, result, expected_pixels, work_folder)?;
     // Their other files take up space that the checks may need.
@@ -223,6 +221,7 @@ fn encode_and_check(
         original_is_complete,
         original_is_unchanged: opened.is_unchanged()?,
         pixels,
+        restored_jpeg,
         result_checksum,
         result_dimensions: result_dimensions.map_err(|failure| failure.to_string()),
     };
@@ -240,6 +239,29 @@ fn encode_and_check(
         destination,
         SideEffects::default(),
     )
+}
+
+/// Fails if an original has damage that the encoders can pass over without an error.
+fn find_damage(image: Image, original: &Path) -> Result<(), Failure> {
+    match image {
+        Image::Jpeg { .. } if !scan::jpeg_has_every_scan(original)? => Err(Failure::Damaged),
+        Image::Png { .. } => Ok(pam::check_png(original)?),
+        _ => Ok(()),
+    }
+}
+
+/// Compares a JPEG with the one that's restored from its exact repack, if that's what it became.
+fn compare_restored_jpeg(
+    exec: &impl Exec,
+    image: Image,
+    original: &Path,
+    encoded: &Encoded,
+) -> Result<Likeness, Failure> {
+    if !encoded.is_lossless_jxl || !matches!(image, Image::Jpeg { .. }) {
+        return Ok(Likeness::Same);
+    }
+    let is_same = jxl::restores(exec, encoded.file.path(), &fs::read(original)?)?;
+    Ok(Likeness::of(is_same))
 }
 
 /// Opens an original for as long as it's being converted, unless it's best left unread.
@@ -337,6 +359,12 @@ fn read_jpeg(
                     return Ok(Err(SkipReason::UnrestorableJpeg));
                 }
                 ending => ending?,
+            }
+            if scan::repacked_jpeg_has_spare_bytes(original)?
+                || !scan::jpeg_has_every_scan(jpeg.path())?
+                || !scan::jpeg_reaches_end_marker(jpeg.path())?
+            {
+                return Ok(Err(SkipReason::DamagedJpeg));
             }
             (
                 scan::jpeg_extra(jpeg.path())?,
@@ -449,12 +477,28 @@ fn encode_smallest(
             },
             work_folder,
         ),
-        (ImageFormat::Jxl | ImageFormat::JxlLossless, _) => smallest(
-            jxl::Encoding::candidates(&conversion.image, conversion.format),
-            |encoding, file| encode_as_jxl(exec, encoding, source, file, work_folder),
-            |_| Ok(()),
-            work_folder,
-        ),
+        (ImageFormat::Jxl | ImageFormat::JxlLossless, _) => {
+            let mut may_be_damaged = false;
+            smallest(
+                jxl::Encoding::candidates(&conversion.image, conversion.format),
+                |encoding, file| {
+                    // Only an exact repack keeps what could still be rescued.
+                    if encoding.is_lossy() && may_be_damaged {
+                        return Ok(None);
+                    }
+                    let attempt = encode_as_jxl(exec, encoding, source, file, work_folder)?;
+                    if let Some(attempt) = &attempt
+                        && encoding == jxl::Encoding::ExactRepack
+                    {
+                        let repack = attempt.file.path();
+                        may_be_damaged = scan::repacked_jpeg_has_spare_bytes(repack)?;
+                    }
+                    Ok(attempt)
+                },
+                |_| Ok(()),
+                work_folder,
+            )
+        }
         (ImageFormat::Webp, _) => smallest(
             &webp::Encoding::CANDIDATES,
             |encoding, file| {
@@ -570,12 +614,7 @@ fn add_xmp_if_still_exact(
     };
     let candidate = work_folder.create_unfinished()?;
     fs::write(candidate.path(), &with_xmp)?;
-    let restored = work_folder.create_unfinished()?;
-    match jxl::restore_jpeg(exec, candidate.path(), restored.path()) {
-        Err(ToolFailure::Failed { .. }) => return Ok(()),
-        ending => ending?,
-    }
-    if fs::read(restored.path())? == fs::read(jpeg)? {
+    if jxl::restores(exec, candidate.path(), &fs::read(jpeg)?)? {
         fs::write(repack, with_xmp)?;
     }
     Ok(())
@@ -585,7 +624,7 @@ fn add_xmp_if_still_exact(
 /// encoding has to give a file or a failure.
 fn smallest<E: Copy, T: PartialEq>(
     encodings: &[E],
-    encode: impl Fn(E, Unfinished) -> Result<Option<Attempt>, Failure>,
+    mut encode: impl FnMut(E, Unfinished) -> Result<Option<Attempt>, Failure>,
     trait_to_match: impl Fn(&Path) -> io::Result<T>,
     work_folder: &WorkFolder,
 ) -> Result<Encoded, Failure> {

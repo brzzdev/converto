@@ -190,6 +190,8 @@ pub enum ToolError {
 /// A tool that failed on one file.
 #[derive(Debug, Error)]
 pub enum ToolFailure {
+    #[error("it's damaged: part of it is missing or can't be read")]
+    DamagedOriginal,
     #[error("`{tool}` gave an error: {errors}")]
     Failed { errors: String, tool: Tool },
     #[error("`{tool}` couldn't be run: {source}")]

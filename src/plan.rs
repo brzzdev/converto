@@ -311,6 +311,8 @@ pub enum SkipReason {
     CurveForLosslessJxl,
     #[error("it's damaged")]
     Damaged,
+    #[error("the JPEG inside it may be damaged, so it's best kept as it is")]
+    DamagedJpeg,
     #[error("it's in a kind of Dolby Vision that would be lost")]
     DolbyVision,
     #[error(

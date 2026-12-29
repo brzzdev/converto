@@ -406,18 +406,63 @@ fn an_image_becomes_the_smaller_of_lossy_and_lossless_beside_an_untouched_origin
 }
 
 #[test]
-fn a_jpeg_that_cannot_be_encoded_as_lossy_is_repacked_exactly() {
+fn a_jpeg_that_cannot_be_encoded_as_lossy_or_may_be_damaged_is_repacked_exactly() {
     let folder = Folder::new();
-    let original = folder.jpeg("16", "photo.jpg");
+    let refused = folder.jpeg("16", "refused.jpg");
     // `cjxl` 0.13 refuses this start. 0.11 accepts it, but at this quality the repack is smaller.
-    insert_after_start(&original, b"\xFF\xFE\x00\x05abc");
+    insert_after_start(&refused, b"\xFF\xFE\x00\x05abc");
+    let left_over = folder.jpeg("2", "left-over.jpg");
+    let end = fs::read(&left_over).unwrap().len() - 2;
+    insert_at(end, &left_over, &[0; 500]);
 
-    assert_eq!(converto(&original).status.code(), Some(0));
+    for original in [refused, left_over] {
+        assert_eq!(converto(&original).status.code(), Some(0));
 
-    let restored = folder.path("restored.jpg");
-    let result = folder.path("photo (converted).jxl");
-    tool("djxl", &["--quiet", result.to_str().unwrap()], &restored);
-    assert_eq!(fs::read(restored).unwrap(), fs::read(original).unwrap());
+        let name = original.file_stem().unwrap().to_str().unwrap();
+        let restored = folder.path("restored.jpg");
+        let result = folder.path(&format!("{name} (converted).jxl"));
+        tool("djxl", &["--quiet", result.to_str().unwrap()], &restored);
+        assert_eq!(
+            fs::read(restored).unwrap(),
+            fs::read(&original).unwrap(),
+            "{name}"
+        );
+    }
+
+    let repack = folder.path("left-over (converted).jxl");
+    for format in ["jxl", "webp"] {
+        let outcome = run_to(format, &Installed::default(), &repack).unwrap();
+        assert!(
+            matches!(outcome, Outcome::Skipped(SkipReason::DamagedJpeg)),
+            "{format}: {outcome:?}"
+        );
+    }
+}
+
+#[test]
+fn an_exact_repack_fails_if_its_jpeg_cannot_be_restored() {
+    let folder = Folder::new();
+    let original = folder.jpeg("2", "photo.jpg");
+    let spoil_restoration = |repack: &Path| {
+        let mut contents = fs::read(repack).unwrap();
+        let kind = contents.windows(4).position(|kind| kind == b"jbrd");
+        let start = kind.unwrap() - 4;
+        let length = u32::from_be_bytes(*contents[start..].first_chunk().unwrap());
+        contents[start + length as usize - 1] ^= 0xFF;
+        fs::write(repack, contents).unwrap();
+    };
+
+    let exec = DamagedAfterEncoding(spoil_restoration);
+    let outcome = run_to("jxl-lossless", &exec, &original).unwrap();
+
+    assert!(
+        matches!(
+            outcome,
+            Outcome::Failed(Failure::Check(FailedCheck::Restoration))
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(folder.names(), ["photo.jpg"]);
 }
 
 #[test]
@@ -2559,6 +2604,35 @@ fn a_result_that_saves_too_little_is_dropped_even_if_its_original_is_damaged() {
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert!(text(&output.stdout).contains("photo.jpg was left as it was, because its result was "));
     assert_eq!(folder.names(), ["photo.jpg"]);
+}
+
+#[test]
+fn a_damaged_jpeg_fails_as_a_webp() {
+    const END_OF_IMAGE: &[u8] = b"\xFF\xD9";
+    let folder = Folder::new();
+    let whole = fs::read(folder.jpeg("2", "whole.jpg")).unwrap();
+    let first_half = &whole[..whole.len() / 2];
+    let zeros = vec![0; first_half.len()];
+
+    for (name, contents) in [
+        ("cut-short.jpg", first_half.to_vec()),
+        ("gap.jpg", [first_half, END_OF_IMAGE].concat()),
+        ("zeros.jpg", [first_half, &zeros, END_OF_IMAGE].concat()),
+    ] {
+        let original = folder.path(name);
+        fs::write(&original, contents).unwrap();
+
+        let outcome = run_to("webp", &Installed::default(), &original).unwrap();
+
+        let Outcome::Failed(failure) = outcome else {
+            panic!("{name}: {outcome:?}");
+        };
+        assert_eq!(
+            failure.to_string(),
+            "it's damaged: part of it is missing or can't be read",
+            "{name}"
+        );
+    }
 }
 
 #[test]

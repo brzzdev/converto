@@ -941,6 +941,15 @@ pub fn jpeg_extra(path: &Path) -> io::Result<Option<Extra>> {
     jpeg::read_extra(&mut BufReader::new(File::open(path)?))
 }
 
+/// Whether an exact repack holds a JPEG with bytes that are no part of its contents.
+pub fn repacked_jpeg_has_spare_bytes(jxl: &Path) -> io::Result<bool> {
+    jxl::has_spare_bytes_in_jpeg(&mut BufReader::new(File::open(jxl)?))
+}
+
+pub fn jpeg_has_every_scan(path: &Path) -> io::Result<bool> {
+    jpeg::has_every_scan(&mut BufReader::new(File::open(path)?))
+}
+
 pub fn jpeg_reaches_end_marker(path: &Path) -> io::Result<bool> {
     jpeg::reaches_end_marker(&mut BufReader::new(File::open(path)?))
 }

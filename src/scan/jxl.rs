@@ -1,4 +1,5 @@
 use std::io::{self, Read, Seek, SeekFrom};
+use std::iter;
 use std::ops;
 
 use super::{
@@ -100,6 +101,30 @@ pub fn read_xmp(reader: &mut (impl Read + Seek)) -> io::Result<Vec<Option<Vec<u8
     Ok(packets)
 }
 
+/// Whether the JPEG that an exact repack was made from has bytes that are no part of its picture or
+/// its other contents. Damage can leave them over.
+pub fn has_spare_bytes_in_jpeg(reader: &mut (impl Read + Seek)) -> io::Result<bool> {
+    const BITS: u32 = 6;
+    const END_OF_IMAGE: u32 = 0x19;
+    const LONGEST_LIST: u64 = 16 * 1024;
+    const SPARE_BYTES: u32 = 0x3F;
+
+    let Some(place) = read_boxes(reader)?.restoration else {
+        return Ok(false);
+    };
+    let mut restoration = Vec::new();
+    reader.seek(SeekFrom::Start(place.start))?;
+    reader
+        .take(LONGEST_LIST.min(place.end - place.start))
+        .read_to_end(&mut restoration)?;
+    let mut bits = Bits::new(&restoration);
+    let _is_grey = bits.flag();
+    // It lists the JPEG's markers in order, and what's between them.
+    Ok(iter::from_fn(|| bits.number(BITS))
+        .take_while(|&marker| marker != END_OF_IMAGE)
+        .any(|marker| marker == SPARE_BYTES))
+}
+
 /// Adds a box of XMP just after those that have to come first. Gives nothing if it isn't a container.
 pub fn with_xmp(mut file: Vec<u8>, xmp: &[u8]) -> Option<Vec<u8>> {
     const COME_FIRST: [&[u8; 4]; 3] = [b"JXL ", b"ftyp", b"jxll"];
@@ -127,9 +152,10 @@ struct Boxes {
     /// The start of the codestream, which can be whole or in several parts.
     codestream: Vec<u8>,
     has_gain_map: bool,
-    has_restorable_jpeg: bool,
     /// Where the contents of each box of metadata are.
     metadata: Vec<(MetadataKind, ops::Range<u64>)>,
+    /// Where it says how to restore the JPEG that it was made from.
+    restoration: Option<ops::Range<u64>>,
     /// Where the first two packets of XMP are, or nothing for one that's compressed.
     xmp: Vec<Option<ops::Range<u64>>>,
 }
@@ -188,7 +214,10 @@ fn read_boxes(reader: &mut (impl Read + Seek)) -> io::Result<Boxes> {
         }
         match &kind {
             b"Exif" => boxes.metadata.push((MetadataKind::Exif, contents..end)),
-            b"jbrd" => boxes.has_restorable_jpeg = true,
+            b"jbrd" => {
+                // `djxl` goes by the first.
+                boxes.restoration.get_or_insert(contents..end);
+            }
             b"jhgm" => boxes.has_gain_map = true,
             b"xml " => boxes.metadata.push((MetadataKind::Xmp, contents..end)),
             b"jxlc" | b"jxlp" => {
@@ -305,7 +334,7 @@ impl<'a> Bits<'a> {
         } else if !all_default {
             colours = self.colours()?;
         }
-        if boxes.has_restorable_jpeg {
+        if boxes.restoration.is_some() {
             colours.compression = Compression::RepackedJpeg;
         }
         if boxes.has_gain_map {

@@ -554,15 +554,14 @@ const fn describe_skipped(reason: SkipReason) -> &'static str {
         SkipReason::ColoursDiffer => "with colours or HDR details that change partway, or disagree",
         SkipReason::ColoursIgnored => "with colours described in a way that macOS ignores",
         SkipReason::ColoursUnknown => "with no mention of what the colours are",
-        SkipReason::ColoursUnsupported => {
-            "with colours described in a way that the chosen format can't store"
-        }
+        SkipReason::ColoursUnsupported => "with colours that the chosen format can't describe",
         SkipReason::CompressedDescription => {
             "with compressed track details, which can't be checked for edits"
         }
         SkipReason::CoverArtFormat => "with cover art in a format that can't be copied",
         SkipReason::CurveForLosslessJxl => "with brightness macOS misreads in lossless JPEG XL",
         SkipReason::Damaged => "damaged",
+        SkipReason::DamagedJpeg => "with a JPEG inside that may be damaged",
         SkipReason::DolbyVision => "in a kind of Dolby Vision that would be lost",
         SkipReason::DolbyVisionForH265 => {
             "in Dolby Vision without the screen it was made on, which H.265 needs but AV1 doesn't"
