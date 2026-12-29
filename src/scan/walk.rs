@@ -1,5 +1,5 @@
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, DirEntry};
+use std::fs::{self, DirEntry, Metadata};
 use std::io::{self, ErrorKind};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
@@ -58,16 +58,16 @@ pub fn walk(
         unreadable_folders: Vec::new(),
     };
 
-    let mut found = Found::default();
-    found.add(&list(&scanned.path)?);
+    let entries = list(&scanned.path)?;
+    let mut waiting = scanned.add(&entries);
     if subfolders == Subfolders::LeftOut {
-        found.folders.clear();
+        return Ok(scanned);
     }
-    while let Some(path) = found.folders.pop() {
+    while let Some(path) = waiting.pop() {
         match enter(&path, disk, closed_folders) {
             Ok(Entered::Closed) => scanned.closed_folders += 1,
             Ok(Entered::LeftOut) => {}
-            Ok(Entered::Listed(entries)) => found.add(&entries),
+            Ok(Entered::Listed(entries)) => waiting.extend(scanned.add(&entries)),
             Ok(Entered::Repository) => scanned.repositories += 1,
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => scanned
@@ -78,55 +78,23 @@ pub fn walk(
     scanned
         .unreadable_folders
         .sort_by(|one, other| one.path.cmp(&other.path));
-    let read = map_together(found.files, READS_AT_ONCE, read);
-    for (path, file) in read.into_iter().flatten() {
-        scanned.add(path, file);
-    }
     Ok(scanned)
 }
 
-/// What the folders that were entered hold, before any file is opened.
-#[derive(Default)]
-struct Found {
-    files: Vec<PathBuf>,
-    /// Those still to be entered.
-    folders: Vec<PathBuf>,
-}
-
-impl Found {
-    fn add(&mut self, entries: &[DirEntry]) {
-        for entry in entries {
-            if entry.file_name().as_bytes().starts_with(b".") {
-                continue;
-            }
-            match entry.file_type() {
-                Ok(kind) if kind.is_dir() => {
-                    if !entry
-                        .metadata()
-                        .is_ok_and(|folder| system::is_hidden(&folder))
-                    {
-                        self.folders.push(entry.path());
-                    }
-                }
-                Ok(kind) if kind.is_file() => self.files.push(entry.path()),
-                _ => {}
+impl ScannedFolder {
+    fn add(&mut self, entries: &[DirEntry]) -> Vec<PathBuf> {
+        let mut folders = Vec::new();
+        let found = map_together(entries.iter().collect(), READS_AT_ONCE, look_at);
+        for found in found.into_iter().flatten() {
+            match found {
+                Found::File(path, file) => self.add_file(path, file),
+                Found::Folder(path) => folders.push(path),
             }
         }
+        folders
     }
-}
 
-/// Gives nothing if it's hidden, or no longer a file.
-fn read(path: PathBuf) -> Option<(PathBuf, io::Result<ScannedFile>)> {
-    // Only now, because it may have gone to the cloud since its folder was listed.
-    let file = match fs::symlink_metadata(&path) {
-        Ok(metadata) if !metadata.is_file() || system::is_hidden(&metadata) => return None,
-        metadata => metadata.and_then(|metadata| read_file(path.clone(), &metadata)),
-    };
-    Some((path, file))
-}
-
-impl ScannedFolder {
-    fn add(&mut self, path: PathBuf, file: io::Result<ScannedFile>) {
+    fn add_file(&mut self, path: PathBuf, file: io::Result<ScannedFile>) {
         match file {
             Ok(file) if file.contents == Contents::Unread(Unread::SeveralHardLinks) => {}
             Ok(file) => self.files.push(file),
@@ -138,6 +106,28 @@ impl ScannedFolder {
                 }
             }
         }
+    }
+}
+
+enum Found {
+    File(PathBuf, io::Result<ScannedFile>),
+    Folder(PathBuf),
+}
+
+/// Reads it if it's a file. Gives nothing for whatever a run leaves alone.
+fn look_at(entry: &DirEntry) -> Option<Found> {
+    let metadata = entry.metadata();
+    if is_hidden(&entry.file_name(), metadata.as_ref().ok()) {
+        return None;
+    }
+    let path = entry.path();
+    match entry.file_type() {
+        Ok(kind) if kind.is_dir() => Some(Found::Folder(path)),
+        Ok(kind) if kind.is_file() => {
+            let file = metadata.and_then(|metadata| read_file(path.clone(), &metadata));
+            Some(Found::File(path, file))
+        }
+        _ => None,
     }
 }
 
@@ -161,6 +151,10 @@ fn enter(folder: &Path, disk: u64, closed_folders: &ClosedFolders) -> io::Result
         return Ok(Entered::Repository);
     }
     Ok(Entered::Listed(entries))
+}
+
+fn is_hidden(name: &OsStr, metadata: Option<&Metadata>) -> bool {
+    name.as_bytes().starts_with(b".") || metadata.is_some_and(system::is_hidden)
 }
 
 fn list(folder: &Path) -> io::Result<Vec<DirEntry>> {
