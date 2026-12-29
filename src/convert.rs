@@ -9,7 +9,7 @@ use crate::cli::ImageFormat;
 use crate::exec::Exec;
 use crate::plan::{Conversion, SkipReason};
 use crate::replace::{self, Unfinished, WorkFolder};
-use crate::scan::{self, Compression, Extra, Image, Stamp};
+use crate::scan::{self, Compression, Image, Stamp};
 use crate::tools::{self, ToolFailure, jxl, webp};
 
 mod source;
@@ -55,8 +55,8 @@ fn encode_and_check(
     if scan::is_only_in_cloud(&conversion.original.path)? {
         return Ok(Outcome::Skipped(SkipReason::OnlyInCloud));
     }
-    if let Some(extra) = extra_out_of_sight(exec, &conversion, work_folder)? {
-        return Ok(Outcome::Skipped(extra.into()));
+    if let Some(reason) = reason_out_of_sight(exec, &conversion, work_folder)? {
+        return Ok(Outcome::Skipped(reason));
     }
     let encoded = encode_smallest(exec, &conversion, work_folder)?;
     let Conversion {
@@ -99,22 +99,25 @@ fn encode_and_check(
     })
 }
 
-/// Finds what the header of an original didn't show.
-fn extra_out_of_sight(
+/// Finds a reason to skip an original that its header didn't show.
+fn reason_out_of_sight(
     exec: &impl Exec,
     conversion: &Conversion,
     work_folder: &WorkFolder,
-) -> Result<Option<Extra>, Failure> {
+) -> Result<Option<SkipReason>, Failure> {
     let original = &conversion.original.path;
     match conversion.image {
-        Image::Jpeg { .. } => Ok(scan::jpeg_extra(original)?),
+        Image::Jpeg { .. } => Ok(scan::jpeg_extra(original)?.map(SkipReason::from)),
         Image::JpegXl {
             compression: Compression::RepackedJpeg,
             ..
         } => {
             let jpeg = work_folder.create_unfinished()?;
-            jxl::restore_jpeg(exec, original, jpeg.path())?;
-            Ok(scan::jpeg_extra(jpeg.path())?)
+            match jxl::restore_jpeg(exec, original, jpeg.path()) {
+                Err(ToolFailure::Failed { .. }) => Ok(Some(SkipReason::UnrestorableJpeg)),
+                Err(failure) => Err(failure.into()),
+                Ok(()) => Ok(scan::jpeg_extra(jpeg.path())?.map(SkipReason::from)),
+            }
         }
         Image::JpegXl { .. } | Image::Png { .. } | Image::WebP { .. } => Ok(None),
     }

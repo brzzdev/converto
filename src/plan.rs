@@ -10,7 +10,7 @@ use crate::scan::{
     Compression, Contents, Dimensions, Extension, Extra, Image, Ink, Kind, Motion, RESULTS_SUFFIX,
     Range, ScannedFile, Unread,
 };
-use crate::tools::webp;
+use crate::tools::{jxl, webp};
 
 /// What a run does with every file it considers, by name.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -105,7 +105,7 @@ pub enum SkipReason {
     #[error("it's damaged")]
     Damaged,
     #[error(
-        "it holds another picture, such as an HDR gain map or a depth map, which would be lost"
+        "it holds more than its main picture, such as an HDR gain map or a depth map, which would be lost"
     )]
     ExtraPicture,
     #[error("it's HDR, which a WebP can't store")]
@@ -128,10 +128,14 @@ pub enum SkipReason {
     TooDeepForWebP,
     #[error("it's over 16,383 pixels a side, which is the most a WebP can store")]
     TooLargeForWebP,
+    #[error("its colours are more precise than converto can keep")]
+    TooPrecise,
     #[error("its extension isn't a common one for images or videos")]
     UnfamiliarExtension,
     #[error("converto can't convert this kind of file")]
     Unsupported,
+    #[error("the JPEG inside it can't be restored, so converto can't tell what would be lost")]
+    UnrestorableJpeg,
 }
 
 impl From<Extra> for SkipReason {
@@ -305,7 +309,9 @@ fn reason_to_skip(image: &Image, format: ImageFormat) -> Option<SkipReason> {
         return Some(extra.into());
     }
     match format {
-        ImageFormat::Jxl | ImageFormat::JxlLossless => None,
+        ImageFormat::Jxl | ImageFormat::JxlLossless => (image.features().bits_per_channel
+            > jxl::MOST_BITS_PER_CHANNEL)
+            .then_some(SkipReason::TooPrecise),
         ImageFormat::Webp => reason_against_webp(image),
     }
 }

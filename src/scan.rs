@@ -165,7 +165,8 @@ impl Features {
     };
 }
 
-/// Something stored in a photo as well as its main picture and thumbnails.
+/// Something stored in a photo as well as its main picture and thumbnails, with the one that matters
+/// more last.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Extra {
     Picture,

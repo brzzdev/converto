@@ -20,6 +20,9 @@ const ALPHA: u32 = 0;
 const SPOT_COLOUR: u32 = 2;
 const COLOUR_FILTER: u32 = 5;
 
+/// Whole numbers need about this many bits to hold what a floating-point number of any size can.
+const FLOATING_POINT: u32 = 32;
+
 const GREY: u32 = 1;
 const XYB: u32 = 2;
 
@@ -62,7 +65,7 @@ fn read_boxes(reader: &mut (impl Read + Seek)) -> io::Result<Boxes> {
     let mut start = 0;
     while start < file_end {
         reader.seek(SeekFrom::Start(start))?;
-        let Some([s1, s2, s3, s4, kind @ ..]) = read_array::<8>(reader)? else {
+        let Some([s1, s2, s3, s4, mut kind @ ..]) = read_array::<8>(reader)? else {
             break;
         };
         let mut contents = start + 8;
@@ -77,6 +80,10 @@ fn read_boxes(reader: &mut (impl Read + Seek)) -> io::Result<Boxes> {
             }
             length => start + u64::from(length),
         };
+        if kind == *b"brob" {
+            // A compressed box starts with the kind it had before.
+            kind = read_array(reader)?.unwrap_or(kind);
+        }
         if kind == *b"jxlp" {
             contents += PART_NUMBER_LENGTH;
         }
@@ -111,6 +118,11 @@ struct Bits<'a> {
 struct Colours {
     compression: Compression,
     features: Features,
+}
+
+struct ExtraChannel {
+    bits: u32,
+    kind: u32,
 }
 
 /// A number stored as an offset and the bits to add to it.
@@ -237,15 +249,16 @@ impl<'a> Bits<'a> {
     }
 
     fn colours(&mut self) -> Option<Colours> {
-        let bits_per_channel = self.bit_depth()?;
+        let mut bits_per_channel = self.bit_depth()?;
         let _fits_16_bit_buffers = self.flag()?;
         let extra_channels = self.one_of([(0, 0), (1, 0), (2, 4), (1, 12)])?;
-        let mut extra = None;
+        let mut alphas = 0;
         for _ in 0..extra_channels {
-            if self.extra_channel()? != ALPHA {
-                extra = Some(Extra::Picture);
-            }
+            let channel = self.extra_channel()?;
+            bits_per_channel = bits_per_channel.max(channel.bits);
+            alphas += u32::from(channel.kind == ALPHA);
         }
+        let has_only_alpha = extra_channels == alphas && alphas <= 1;
         // Only lossy encoding turns the colours into XYB.
         let is_xyb = self.flag()?;
         Some(Colours {
@@ -256,7 +269,7 @@ impl<'a> Bits<'a> {
             },
             features: Features {
                 bits_per_channel,
-                extra,
+                extra: (!has_only_alpha).then_some(Extra::Picture),
                 range: self.range()?,
             },
         })
@@ -267,9 +280,9 @@ impl<'a> Bits<'a> {
         if !is_floating_point {
             return self.one_of(INTEGER_BITS);
         }
-        let bits = self.one_of(FLOATING_POINT_BITS)?;
+        let _bits = self.one_of(FLOATING_POINT_BITS)?;
         let _exponent_bits = self.number(4)?;
-        Some(bits)
+        Some(FLOATING_POINT)
     }
 
     fn range(&mut self) -> Option<Range> {
@@ -304,14 +317,16 @@ impl<'a> Bits<'a> {
         Some(())
     }
 
-    /// Reads what kind of channel comes next, and passes over the rest of its fields.
-    fn extra_channel(&mut self) -> Option<u32> {
+    fn extra_channel(&mut self) -> Option<ExtraChannel> {
         let all_default = self.flag()?;
         if all_default {
-            return Some(ALPHA);
+            return Some(ExtraChannel {
+                bits: 8,
+                kind: ALPHA,
+            });
         }
         let kind = self.one_of(NAMED)?;
-        self.bit_depth()?;
+        let bits = self.bit_depth()?;
         let _scale = self.one_of([(0, 0), (3, 0), (4, 0), (1, 3)])?;
         let name_length = self.one_of([(0, 0), (0, 4), (16, 5), (48, 10)])?;
         for _ in 0..name_length {
@@ -331,6 +346,6 @@ impl<'a> Bits<'a> {
             }
             _ => {}
         }
-        Some(kind)
+        Some(ExtraChannel { bits, kind })
     }
 }

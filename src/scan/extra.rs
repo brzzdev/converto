@@ -3,7 +3,6 @@ use super::Extra;
 /// Names that belong to depth and gain maps, and appear in no other photo's XMP.
 const PICTURE_NAMES: [&str; 4] = ["GDepth:", "GImage:", "HDRGainMap:", "hdrgm:"];
 
-/// Finds what a photo's XMP says is stored with its main picture.
 pub fn in_xmp(xmp: &[u8]) -> Option<Extra> {
     let xmp = String::from_utf8_lossy(xmp);
     let roles: Vec<_> = values(&xmp, ":Semantic").collect();

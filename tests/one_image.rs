@@ -26,6 +26,9 @@ const MARKED: &str = "mandelbrot=size=320x240:start_scale=0.3,drawbox=0:0:64:48:
 const XMP: &[u8] = b"<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF \
     xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"/></x:xmpmeta>";
 
+/// The type that the MPF standard gives to a thumbnail the size of a screen.
+const LARGE_THUMBNAIL: u32 = 0x01_0002;
+
 /// How a PNG says that its colours are HDR, using the PQ curve.
 const PQ: &[u8] = &[9, 16, 0, 1];
 
@@ -214,6 +217,14 @@ fn add_listed_picture(jpeg: &Path, picture: &[u8], kind: u32) {
     assert_eq!(index.len(), LENGTH_OF_INDEX);
     insert_after_start(jpeg, &index);
     append(jpeg, picture);
+}
+
+fn assert_skipped(folder: &Folder, name: &str, format: &str, reason: &str) {
+    let output = converto_to(format, &folder.path(name));
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let summary = text(&output.stdout);
+    assert!(summary.contains("skipped"), "{name} to {format}: {summary}");
+    assert!(summary.contains(reason), "{name} to {format}: {summary}");
 }
 
 fn append(path: &Path, contents: &[u8]) {
@@ -535,7 +546,14 @@ fn files_that_suit_only_some_formats_are_skipped_for_the_others() {
     insert_png_chunk(&hlg, b"cICP", &[9, 18, 0, 1]);
     let pq = folder.png(DETAILED, "pq.png");
     insert_png_chunk(&pq, b"cICP", PQ);
-    let [deep, hlg, pq] = [&deep, &hlg, &pq].map(|path| path.to_str().unwrap());
+    let precise = folder.path("precise.pfm");
+    let brighter_than_white = 4_f32.to_le_bytes().repeat(8 * 8 * 3);
+    fs::write(
+        &precise,
+        [b"PF\n8 8\n-1.0\n", &brighter_than_white[..]].concat(),
+    )
+    .unwrap();
+    let [deep, hlg, pq, precise] = [&deep, &hlg, &pq, &precise].map(|path| path.to_str().unwrap());
     for (name, tool_name, args) in [
         (
             "animated.jxl",
@@ -548,6 +566,7 @@ fn files_that_suit_only_some_formats_are_skipped_for_the_others() {
         ("lossless.jxl", "cjxl", &["--quiet", "-d", "0", png]),
         ("lossy.jxl", "cjxl", &["--quiet", "-d", "1", png]),
         ("lossy.webp", "cwebp", &["-quiet", png, "-o"]),
+        ("precise.jxl", "cjxl", &["--quiet", "-d", "0", precise]),
         ("pq.jxl", "cjxl", &["--quiet", "-d", "0", pq]),
     ] {
         tool(tool_name, args, &folder.path(name));
@@ -578,13 +597,11 @@ fn files_that_suit_only_some_formats_are_skipped_for_the_others() {
         ("lossy.webp", "webp", "efficient lossy format"),
         ("pq.jxl", "webp", "HDR"),
         ("pq.png", "webp", "HDR"),
+        ("precise.jxl", "jxl", "more precise"),
+        ("precise.jxl", "webp", "more than the 8 bits"),
         ("wide.png", "webp", "16,383 pixels"),
     ] {
-        let output = converto_to(format, &folder.path(name));
-        assert_eq!(output.status.code(), Some(0), "{output:?}");
-        let summary = text(&output.stdout);
-        assert!(summary.contains("skipped"), "{name} to {format}: {summary}");
-        assert!(summary.contains(reason), "{name} to {format}: {summary}");
+        assert_skipped(&folder, name, format, reason);
     }
     assert_eq!(folder.names(), names);
 
@@ -597,30 +614,31 @@ fn files_that_suit_only_some_formats_are_skipped_for_the_others() {
 
 #[test]
 fn jpeg_xl_keeps_hdr_and_colour_depth() {
-    const BITS_A_CHANNEL: usize = 24;
-
     let folder = Folder::new();
-    let original = folder.deep_png(FLAT, "photo.png");
-    insert_png_chunk(&original, b"cICP", PQ);
+    let png = folder.deep_png(FLAT, "photo.png");
+    insert_png_chunk(&png, b"cICP", PQ);
+    let detailed = folder.deep_png(DETAILED, "detailed.png");
+    insert_png_chunk(&detailed, b"cICP", PQ);
+    let jxl = folder.path("picture.jxl");
+    let args = ["--quiet", "-d", "0", detailed.to_str().unwrap()];
+    tool("cjxl", &args, &jxl);
 
-    for format in ["jxl", "jxl-lossless"] {
-        let output = converto_to(format, &original);
+    for (original, format) in [(&png, "jxl"), (&png, "jxl-lossless"), (&jxl, "jxl")] {
+        let output = converto_to(format, original);
         assert_eq!(output.status.code(), Some(0), "{output:?}");
 
-        let result = folder.path("photo (converted).jxl");
-        let decoded = folder.path("decoded.png");
-        tool("djxl", &["--quiet", result.to_str().unwrap()], &decoded);
-        let decoded = fs::read(decoded).unwrap();
-        let hdr = [b"cICP", PQ].concat();
-        assert_eq!(decoded[BITS_A_CHANNEL], 16, "{format}");
-        assert!(decoded.windows(8).any(|bytes| bytes == hdr), "{format}");
+        let name = original.file_stem().unwrap().to_str().unwrap();
+        let result = folder.path(&format!("{name} (converted).jxl"));
+        let described = Command::new("jxlinfo").arg(&result).output().unwrap();
+        let described = text(&described.stdout);
+        assert!(described.contains("16-bit"), "{format}: {described}");
+        assert!(described.contains("PQ"), "{format}: {described}");
         fs::remove_file(result).unwrap();
     }
 }
 
 #[test]
 fn photos_with_another_picture_or_a_video_inside_are_skipped_for_every_format() {
-    const LARGE_THUMBNAIL: u32 = 0x01_0002;
     const DISPARITY: u32 = 0x02_0002;
     const UNDEFINED: u32 = 0;
 
@@ -668,27 +686,23 @@ fn photos_with_another_picture_or_a_video_inside_are_skipped_for_every_format() 
     let names = folder.names();
 
     for (name, reason) in [
-        ("beside-thumbnail.jpg", "another picture"),
-        ("depth-at-end.jpg", "another picture"),
-        ("depth-in-xmp.jpg", "another picture"),
-        ("depth.jpg", "another picture"),
-        ("gain-map-by-standard.jpg", "another picture"),
-        ("gain-map-by-version.jpg", "another picture"),
-        ("gain-map-in-a-list.jpg", "another picture"),
-        ("listed.jpg", "another picture"),
+        ("beside-thumbnail.jpg", "more than its main picture"),
+        ("depth-at-end.jpg", "more than its main picture"),
+        ("depth-in-xmp.jpg", "more than its main picture"),
+        ("depth.jpg", "more than its main picture"),
+        ("gain-map-by-standard.jpg", "more than its main picture"),
+        ("gain-map-by-version.jpg", "more than its main picture"),
+        ("gain-map-in-a-list.jpg", "more than its main picture"),
+        ("listed.jpg", "more than its main picture"),
         ("motion-attribute.jpg", "motion photo"),
         ("motion-element.jpg", "motion photo"),
         ("motion-older.jpg", "motion photo"),
         ("motion-unmarked.jpg", "motion photo"),
-        ("thermal.jpg", "another picture"),
-        ("unlisted.jpg", "another picture"),
+        ("thermal.jpg", "more than its main picture"),
+        ("unlisted.jpg", "more than its main picture"),
     ] {
         for format in ["jxl", "jxl-lossless", "webp"] {
-            let output = converto_to(format, &folder.path(name));
-            assert_eq!(output.status.code(), Some(0), "{output:?}");
-            let summary = text(&output.stdout);
-            assert!(summary.contains("skipped"), "{name} to {format}: {summary}");
-            assert!(summary.contains(reason), "{name} to {format}: {summary}");
+            assert_skipped(&folder, name, format, reason);
         }
     }
     assert_eq!(folder.names(), names);
@@ -696,8 +710,6 @@ fn photos_with_another_picture_or_a_video_inside_are_skipped_for_every_format() 
 
 #[test]
 fn photos_with_only_thumbnails_convert() {
-    const LARGE_THUMBNAIL: u32 = 0x01_0002;
-
     let folder = Folder::new();
     let small = folder.generate("color=size=16x16", &["-frames:v", "1"], "small.jpg");
     let small = fs::read(small).unwrap();
@@ -732,6 +744,7 @@ fn a_jpeg_xl_that_would_lose_another_picture_or_a_video_is_skipped() {
     let clip = "testsrc2=duration=1:rate=5:size=64x64";
     let video = folder.generate(clip, &["-c:v", "mpeg4"], "clip.mp4");
     let motion_photo = folder.jpeg("2", "motion.jpg");
+    insert_after_start(&motion_photo, &xmp_segment("dc:title=\"Kite\"/>"));
     append(&motion_photo, &fs::read(video).unwrap());
     let header = "P7\nWIDTH 32\nHEIGHT 32\nDEPTH 4\nMAXVAL 255\n\
                   TUPLTYPE RGB\nTUPLTYPE Depth\nENDHDR\n";
@@ -744,23 +757,32 @@ fn a_jpeg_xl_that_would_lose_another_picture_or_a_video_is_skipped() {
         (&png, "gain-map.jxl"),
     ] {
         let source = source.to_str().unwrap();
-        let args = ["--quiet", "-d", "0", "--container=1", source];
+        let args = [
+            "--quiet",
+            "-d",
+            "0",
+            "--compress_boxes=0",
+            "--container=1",
+            source,
+        ];
         tool("cjxl", &args, &folder.path(name));
     }
+    // An editor that takes the XMP out leaves a JPEG that can't be put back together.
+    let mut edited = fs::read(folder.path("motion.jxl")).unwrap();
+    let xmp = edited.windows(4).position(|kind| kind == b"xml ").unwrap();
+    edited[xmp..xmp + 4].copy_from_slice(b"free");
+    fs::write(folder.path("motion-edited.jxl"), edited).unwrap();
     append(&folder.path("gain-map.jxl"), b"\0\0\0\x0Cjhgmdata");
     let names = folder.names();
 
     for (name, reason) in [
-        ("depth.jxl", "another picture"),
-        ("gain-map.jxl", "another picture"),
+        ("depth.jxl", "more than its main picture"),
+        ("gain-map.jxl", "more than its main picture"),
+        ("motion-edited.jxl", "can't be restored"),
         ("motion.jxl", "motion photo"),
     ] {
         for format in ["jxl", "webp"] {
-            let output = converto_to(format, &folder.path(name));
-            assert_eq!(output.status.code(), Some(0), "{output:?}");
-            let summary = text(&output.stdout);
-            assert!(summary.contains("skipped"), "{name} to {format}: {summary}");
-            assert!(summary.contains(reason), "{name} to {format}: {summary}");
+            assert_skipped(&folder, name, format, reason);
         }
     }
     assert_eq!(folder.names(), names);
