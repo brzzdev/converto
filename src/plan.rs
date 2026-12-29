@@ -7,10 +7,10 @@ use thiserror::Error;
 
 use crate::cli::{Choices, ImageFormat};
 use crate::scan::{
-    Compression, Contents, Dimensions, Extension, Image, Ink, Kind, Motion, RESULTS_SUFFIX,
-    ScannedFile, Unread,
+    Compression, Contents, Dimensions, Extension, Extra, Image, Ink, Kind, Motion, RESULTS_SUFFIX,
+    Range, ScannedFile, Unread,
 };
-use crate::tools::webp;
+use crate::tools::{jxl, webp};
 
 /// What a run does with every file it considers, by name.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -104,10 +104,18 @@ pub enum SkipReason {
     Cmyk,
     #[error("it's damaged")]
     Damaged,
+    #[error(
+        "it holds more than its main picture, such as an HDR gain map or a depth map, which would be lost"
+    )]
+    ExtraPicture,
+    #[error("it's HDR, which a WebP can't store")]
+    HdrForWebP,
     #[error("it's an image, and this run only converts videos")]
     ImagesLeftOut,
     #[error("it has no extension")]
     MissingExtension,
+    #[error("it's a motion photo, and its video would be lost")]
+    MotionPhoto,
     #[error("other results already have the names its own could have")]
     NamesTaken,
     #[error("it's only in the cloud")]
@@ -116,12 +124,27 @@ pub enum SkipReason {
     ResultDiffers,
     #[error("it has several hard links, so converting it would free no space")]
     SeveralHardLinks,
+    #[error("it has more than the 8 bits a channel that a WebP can store")]
+    TooDeepForWebP,
     #[error("it's over 16,383 pixels a side, which is the most a WebP can store")]
     TooLargeForWebP,
+    #[error("its colours are more precise than converto can keep")]
+    TooPrecise,
     #[error("its extension isn't a common one for images or videos")]
     UnfamiliarExtension,
+    #[error("the JPEG inside it can't be restored, so converto can't tell what would be lost")]
+    UnrestorableJpeg,
     #[error("converto can't convert this kind of file")]
     Unsupported,
+}
+
+impl From<Extra> for SkipReason {
+    fn from(extra: Extra) -> Self {
+        match extra {
+            Extra::Picture => Self::ExtraPicture,
+            Extra::Video => Self::MotionPhoto,
+        }
+    }
 }
 
 /// Plans every file, where `list` gives the files already in a folder of results.
@@ -282,9 +305,29 @@ fn reason_to_skip(image: &Image, format: ImageFormat) -> Option<SkipReason> {
         } => return Some(SkipReason::AlreadyLossy),
         _ => {}
     }
+    let features = image.features();
+    if let Some(extra) = features.extra {
+        return Some(extra.into());
+    }
+    match format {
+        ImageFormat::Jxl | ImageFormat::JxlLossless => {
+            let is_too_precise = features.bits_per_channel > jxl::MOST_BITS_PER_CHANNEL;
+            is_too_precise.then_some(SkipReason::TooPrecise)
+        }
+        ImageFormat::Webp => reason_against_webp(image),
+    }
+}
+
+fn reason_against_webp(image: &Image) -> Option<SkipReason> {
+    let features = image.features();
+    if features.range == Range::High {
+        return Some(SkipReason::HdrForWebP);
+    }
+    if features.bits_per_channel > webp::MOST_BITS_PER_CHANNEL {
+        return Some(SkipReason::TooDeepForWebP);
+    }
     let Dimensions { height, width } = image.dimensions();
-    let fits_in_webp = height.max(width) <= webp::LONGEST_SIDE;
-    (format == ImageFormat::Webp && !fits_in_webp).then_some(SkipReason::TooLargeForWebP)
+    (height.max(width) > webp::LONGEST_SIDE).then_some(SkipReason::TooLargeForWebP)
 }
 
 const fn extension(format: ImageFormat) -> &'static str {
@@ -297,7 +340,7 @@ const fn extension(format: ImageFormat) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scan::{Orientation, Stamp, Subfolders};
+    use crate::scan::{Features, Orientation, Stamp, Subfolders};
 
     const CHOICES: Choices = Choices {
         images: Some(ImageFormat::Jxl),
@@ -310,6 +353,7 @@ mod tests {
             height: 1,
             width: 1,
         },
+        features: Features::PLAIN,
         motion: Motion::Still,
         orientation: Orientation::UPRIGHT,
     });

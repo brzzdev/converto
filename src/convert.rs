@@ -9,7 +9,7 @@ use crate::cli::ImageFormat;
 use crate::exec::Exec;
 use crate::plan::{Conversion, SkipReason};
 use crate::replace::{self, Unfinished, WorkFolder};
-use crate::scan::{self, Image, Stamp};
+use crate::scan::{self, Compression, Image, Stamp};
 use crate::tools::{self, ToolFailure, jxl, webp};
 
 mod source;
@@ -55,6 +55,9 @@ fn encode_and_check(
     if scan::is_only_in_cloud(&conversion.original.path)? {
         return Ok(Outcome::Skipped(SkipReason::OnlyInCloud));
     }
+    if let Some(reason) = reason_out_of_sight(exec, &conversion, work_folder)? {
+        return Ok(Outcome::Skipped(reason));
+    }
     let encoded = encode_smallest(exec, &conversion, work_folder)?;
     let Conversion {
         format,
@@ -94,6 +97,34 @@ fn encode_and_check(
         result: destination,
         result_size: encoded.size,
     })
+}
+
+/// Finds a reason to skip an original that its header didn't show.
+fn reason_out_of_sight(
+    exec: &impl Exec,
+    conversion: &Conversion,
+    work_folder: &WorkFolder,
+) -> Result<Option<SkipReason>, Failure> {
+    let original = &conversion.original.path;
+    match conversion.image {
+        Image::Jpeg { .. } => Ok(scan::jpeg_extra(original)?.map(SkipReason::from)),
+        Image::JpegXl {
+            compression: Compression::RepackedJpeg,
+            ..
+        } => {
+            let jpeg = work_folder.create_unfinished()?;
+            match jxl::restore_jpeg(exec, original, jpeg.path()) {
+                Err(ToolFailure::Failed { .. }) => {
+                    // A damaged file fails here too.
+                    jxl::decode(exec, original)?;
+                    Ok(Some(SkipReason::UnrestorableJpeg))
+                }
+                Err(failure) => Err(failure.into()),
+                Ok(()) => Ok(scan::jpeg_extra(jpeg.path())?.map(SkipReason::from)),
+            }
+        }
+        Image::JpegXl { .. } | Image::Png { .. } | Image::WebP { .. } => Ok(None),
+    }
 }
 
 struct Encoded {

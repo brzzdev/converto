@@ -1,6 +1,6 @@
 use std::io::{self, Read, Seek, SeekFrom};
 
-use super::{Dimensions, Image, Motion, Orientation, exif, read_array};
+use super::{Dimensions, Features, Image, Motion, Orientation, Range, exif, read_array};
 
 pub const SIGNATURE: [u8; 8] = *b"\x89PNG\r\n\x1A\n";
 
@@ -22,6 +22,7 @@ pub fn read_exif(reader: &mut (impl Read + Seek)) -> io::Result<Option<Vec<u8>>>
 
 pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>> {
     let mut stored = None;
+    let mut features = Features::PLAIN;
     let mut frames = 0;
     let mut orientation = Orientation::UPRIGHT;
     let mut reached_pixels = false;
@@ -34,10 +35,11 @@ pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>>
             b"IEND" => break,
             b"IDAT" => reached_pixels = true,
             b"IHDR" => {
-                let Some([w1, w2, w3, w4, h1, h2, h3, h4]) = read_array(reader)? else {
+                let Some([w1, w2, w3, w4, h1, h2, h3, h4, bits]) = read_array(reader)? else {
                     break;
                 };
-                read = 8;
+                read = 9;
+                features.bits_per_channel = bits.into();
                 stored = Some(Dimensions {
                     height: u32::from_be_bytes([h1, h2, h3, h4]),
                     width: u32::from_be_bytes([w1, w2, w3, w4]),
@@ -49,6 +51,13 @@ pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>>
                 };
                 read = 4;
                 frames = u32::from_be_bytes(count);
+            }
+            b"cICP" => {
+                let Some([_primaries, curve]) = read_array(reader)? else {
+                    break;
+                };
+                read = 2;
+                features.range = Range::of_curve(curve.into());
             }
             b"eXIf" => {
                 let mut tiff = Vec::new();
@@ -67,6 +76,7 @@ pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>>
 
     Ok(stored.map(|stored| Image::Png {
         dimensions: stored.displayed(orientation),
+        features,
         motion: if frames > 1 {
             Motion::Animated
         } else {

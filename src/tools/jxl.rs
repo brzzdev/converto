@@ -10,6 +10,9 @@ use crate::scan::{Dimensions, Image, MetadataKind};
 
 pub const TOOLS: [Tool; 2] = [Tool::Cjxl, Tool::Djxl];
 
+/// The most bits a channel that the PNGs `djxl` writes can store.
+pub const MOST_BITS_PER_CHANNEL: u32 = 16;
+
 const THREADS: &str = "--num_threads=2";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -84,6 +87,18 @@ pub fn decode(exec: &impl Exec, result: &Path) -> Result<Option<Dimensions>, Too
     let mut measure = Measure::default();
     run(exec, Tool::Djxl, command, &mut |bytes| measure.add(bytes))?;
     Ok(measure.dimensions())
+}
+
+/// Restores the JPEG that a file was repacked from, or fails if it can't be restored exactly.
+pub fn restore_jpeg(exec: &impl Exec, source: &Path, jpeg: &Path) -> Result<(), ToolFailure> {
+    let mut command = Command::new(Tool::Djxl.command());
+    command
+        .args([source, jpeg])
+        .args(["--output_format", "jpeg", THREADS, "--quiet"])
+        // Instead of failing, `djxl` would encode a new JPEG from the pixels. Only that reads the
+        // colour space, so one that doesn't exist makes it fail.
+        .args(["--color_space", "none"]);
+    run(exec, Tool::Djxl, command, &mut |_| {})
 }
 
 /// Decodes to an upright PNG, with its metadata.
