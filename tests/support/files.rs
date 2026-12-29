@@ -7,9 +7,13 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use tempfile::TempDir;
 
 /// A picture that shrinks most when it's encoded as lossy.
-pub const DETAILED: &str = "mandelbrot=size=320x240:start_scale=0.3";
+///
+/// It's drawn smaller and enlarged, so that it takes about as few bits for each pixel as [`LARGE_DETAILED`].
+pub const DETAILED: &str = "mandelbrot=size=80x60:start_scale=0.3,scale=160:120";
 /// A picture that shrinks most when it's encoded as lossless.
 pub const FLAT: &str = "testsrc2=size=320x240";
+/// As [`DETAILED`], for a test that depends on how much is saved or how long encoding takes.
+pub const LARGE_DETAILED: &str = "mandelbrot=size=320x240:start_scale=0.3";
 
 /// A file's contents, once the first test to need it has generated it.
 type Generated = Arc<OnceLock<Vec<u8>>>;
@@ -53,6 +57,14 @@ impl Folder {
     }
 
     pub fn jpeg(&self, quality: &str, name: &str) -> PathBuf {
+        self.jpeg_of(DETAILED, quality, name)
+    }
+
+    pub fn large_jpeg(&self, quality: &str, name: &str) -> PathBuf {
+        self.jpeg_of(LARGE_DETAILED, quality, name)
+    }
+
+    fn jpeg_of(&self, picture: &str, quality: &str, name: &str) -> PathBuf {
         let args = [
             "-frames:v",
             "1",
@@ -63,7 +75,7 @@ impl Folder {
             "-f",
             "image2",
         ];
-        self.generate(DETAILED, &args, name)
+        self.generate(picture, &args, name)
     }
 }
 

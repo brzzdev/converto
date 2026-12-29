@@ -15,7 +15,7 @@ use super::path_with_tools_after;
 use super::space::take_up;
 #[cfg(target_os = "macos")]
 use crate::disk::Disk;
-use crate::files::{DETAILED, Folder, text};
+use crate::files::{Folder, LARGE_DETAILED, text};
 use crate::videos::{CLIP, H264};
 
 const CHOICES: &str = "--images jxl --videos h265 --originals keep";
@@ -72,7 +72,7 @@ impl Run {
         output: File,
         progress: File,
     ) -> Self {
-        let photo = fs::read(folder.png(DETAILED, "original.png")).unwrap();
+        let photo = fs::read(folder.png(LARGE_DETAILED, "original.png")).unwrap();
         let h264: Vec<_> = H264.split(' ').collect();
         let video = fs::read(folder.generate(CLIP, &h264, "original.mp4")).unwrap();
         let originals: Vec<_> = PHOTOS

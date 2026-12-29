@@ -24,7 +24,7 @@ use converto::scan::Dimensions;
 
 #[cfg(target_os = "macos")]
 use crate::disk::Disk;
-use crate::files::{DETAILED, FLAT, Folder, cut_short, text, tool};
+use crate::files::{DETAILED, FLAT, Folder, LARGE_DETAILED, cut_short, text, tool};
 use crate::live_photos::{IDENTIFIER, live_photo_video};
 use crate::videos::{CLIP, H264};
 
@@ -213,12 +213,12 @@ fn a_target_in_any_trash_is_refused_before_anything_changes() {
 fn each_original_goes_to_the_trash_and_its_result_takes_its_place() {
     let folder = Folder::new();
     let originals = ["Holiday/beach.png", "Holiday/June/sunset.png"]
-        .map(|name| fs::read(folder.png(DETAILED, name)).unwrap());
+        .map(|name| fs::read(folder.png(LARGE_DETAILED, name)).unwrap());
     // A result that needs its original's own name.
-    let mislabelled = folder.jpeg("2", "Holiday/photo.jxl");
+    let mislabelled = folder.large_jpeg("2", "Holiday/photo.jxl");
     let mislabelled = fs::read(mislabelled).unwrap();
     // One that can't pass every check, and one that would save too little.
-    cut_short(&folder.jpeg("2", "Holiday/broken.jpg"));
+    cut_short(&folder.large_jpeg("2", "Holiday/broken.jpg"));
     folder.generate(FLAT, &["-frames:v", "1", "-q:v", "31"], "Holiday/tiny.jpg");
     let trash = StandIn::new(folder.path("Trash"), |_| {});
     let holiday = folder.path("Holiday");

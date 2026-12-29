@@ -21,7 +21,7 @@ use rustix::process::Pid;
 
 use super::converto;
 use super::interruption::{LONGEST_WAIT, wait_until_ended};
-use crate::files::{DETAILED, FLAT, Folder, text};
+use crate::files::{DETAILED, FLAT, Folder, LARGE_DETAILED, text};
 use crate::lettering::LETTERING;
 
 const SEED: u64 = 51;
@@ -147,13 +147,13 @@ fn measure_within(limit: Duration, exec: &impl Exec, folder: &Path) -> Option<Es
 fn an_estimate_holds_what_the_run_then_saves() {
     let folder = Folder::new();
     // Only parts of it are tried, and any part is much like the rest.
-    let large = format!("{DETAILED},tile=8x8");
+    let large = format!("{LARGE_DETAILED},tile=8x8");
     let as_jpeg = ["-frames:v", "1", "-q:v", "2"];
     folder.generate(&large, &as_jpeg, "Holiday/large.jpg");
-    folder.png(DETAILED, "Holiday/small.png");
+    folder.png(LARGE_DETAILED, "Holiday/small.png");
     folder.png(FLAT, "Holiday/small flat.png");
-    folder.jpeg("2", "Holiday/photo.jpg");
-    folder.jpeg("31", "Holiday/shrunk already.jpg");
+    folder.large_jpeg("2", "Holiday/photo.jpg");
+    folder.large_jpeg("31", "Holiday/shrunk already.jpg");
     // Saves something only if repeated shapes are stored once, which an older `cjxl` isn't asked to do.
     folder.png(LETTERING, "Screenshots/letters.png");
 

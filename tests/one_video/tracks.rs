@@ -146,7 +146,7 @@ fn an_mkv_keeps_every_track_chapter_cover_and_attachment() {
     let folder = Folder::new();
     let [subtitles, chapters] = [subtitles(&folder), chapters(&folder)];
     let cover = folder.png(FLAT, "cover.png");
-    let small_cover = folder.jpeg("2", "small.jpg");
+    let small_cover = folder.large_jpeg("2", "small.jpg");
     let font = folder.path("font.ttf");
     fs::write(&font, "not much of a font").unwrap();
     let [subtitles, chapters, cover, small_cover, font] =

@@ -19,7 +19,7 @@ use converto::run::{Event, RunError};
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
 
-use crate::files::{DETAILED, FLAT, Folder, cut_short, text, tool};
+use crate::files::{DETAILED, FLAT, Folder, LARGE_DETAILED, cut_short, text, tool};
 use crate::lettering::LETTERING;
 use crate::missing::Without;
 
@@ -384,9 +384,9 @@ fn insert_at(position: usize, jpeg: &Path, segment: &[u8]) {
 fn an_image_becomes_the_smaller_of_lossy_and_lossless_beside_an_untouched_original() {
     let folder = Folder::new();
     let originals = [
-        (folder.png(DETAILED, "detailed.png"), "-j 0"),
+        (folder.png(LARGE_DETAILED, "detailed.png"), "-j 0"),
         (folder.png(FLAT, "flat.png"), "-j 0"),
-        (folder.jpeg("2", "photo.jpg"), "-j 1"),
+        (folder.large_jpeg("2", "photo.jpg"), "-j 1"),
     ];
 
     for (original, lossless_flag) in originals {
@@ -422,10 +422,10 @@ fn an_image_becomes_the_smaller_of_lossy_and_lossless_beside_an_untouched_origin
 #[test]
 fn a_jpeg_that_cannot_be_encoded_as_lossy_or_may_be_damaged_is_repacked_exactly() {
     let folder = Folder::new();
-    let refused = folder.jpeg("16", "refused.jpg");
+    let refused = folder.large_jpeg("16", "refused.jpg");
     // `cjxl` 0.13 refuses this start. 0.11 accepts it, but at this quality the repack is smaller.
     insert_after_start(&refused, b"\xFF\xFE\x00\x05abc");
-    let left_over = folder.jpeg("2", "left-over.jpg");
+    let left_over = folder.large_jpeg("2", "left-over.jpg");
     let end = fs::read(&left_over).unwrap().len() - 2;
     insert_at(end, &left_over, &[0; 500]);
 
@@ -456,7 +456,7 @@ fn a_jpeg_that_cannot_be_encoded_as_lossy_or_may_be_damaged_is_repacked_exactly(
 #[test]
 fn an_exact_repack_fails_if_its_jpeg_cannot_be_restored() {
     let folder = Folder::new();
-    let original = folder.jpeg("2", "photo.jpg");
+    let original = folder.large_jpeg("2", "photo.jpg");
     let spoil_restoration = |repack: &Path| {
         let mut contents = fs::read(repack).unwrap();
         let kind = contents.windows(4).position(|kind| kind == b"jbrd");
@@ -509,7 +509,7 @@ fn a_webp_is_the_smaller_of_lossy_and_lossless() {
 #[test]
 fn lossless_jpeg_xl_keeps_every_pixel_and_a_whole_jpeg() {
     let folder = Folder::new();
-    let png = folder.png(DETAILED, "from-png.png");
+    let png = folder.png(LARGE_DETAILED, "from-png.png");
     insert_png_chunk(&png, b"sBIT", &[5, 6, 5]);
     let png_name = png.to_str().unwrap();
     let pixels = folder.path("pixels.webp");
@@ -517,7 +517,7 @@ fn lossless_jpeg_xl_keeps_every_pixel_and_a_whole_jpeg() {
     let pixels = Decoded::new(&pixels).pixels;
     let webp = folder.path("from-webp.webp");
     tool("cwebp", &["-quiet", "-z", "0", png_name, "-o"], &webp);
-    let jpeg = folder.jpeg("2", "from-jpeg.jpg");
+    let jpeg = folder.large_jpeg("2", "from-jpeg.jpg");
 
     for original in [&png, &webp, &jpeg] {
         let output = converto_to("jxl-lossless", original);
@@ -954,7 +954,7 @@ fn a_picture_with_different_rotations_in_exif_and_xmp_converts_only_if_no_app_fo
             "><tiff:Orientation>3</tiff:Orientation></rdf:Description>",
         ),
     ] {
-        let jpeg = folder.jpeg("2", &format!("originals/jpeg-{name}.jpg"));
+        let jpeg = folder.large_jpeg("2", &format!("originals/jpeg-{name}.jpg"));
         insert_after_start(&jpeg, &xmp_segment(properties));
         if let Some(tag) = tag {
             insert_after_start(&jpeg, &jpeg_segment(0xE1, &[b"Exif\0\0", &exif(tag)]));
@@ -1007,8 +1007,8 @@ fn a_rotation_that_a_jpeg_xl_would_lose_fails() {
     let folder = Folder::new();
     let rotated_exif = exif(HALF_TURN);
     let ends_at_tag = &rotated_exif[..rotated_exif.len() - 4];
-    let png = folder.png(DETAILED, "from-png.png");
-    let jpeg = folder.jpeg("2", "from-jpeg.jpg");
+    let png = folder.png(LARGE_DETAILED, "from-png.png");
+    let jpeg = folder.large_jpeg("2", "from-jpeg.jpg");
     let webp = folder.path("from-webp.webp");
     insert_after_start(&jpeg, &jpeg_segment(0xE1, &[b"Exif\0\0", ends_at_tag]));
     let args = ["-quiet", "-z", "0", "-metadata", "all"];
@@ -2493,7 +2493,7 @@ fn photos_with_only_thumbnails_or_details_convert() {
     let small = folder.generate("color=size=16x16", &["-frames:v", "1"], "small.jpg");
     let small = fs::read(small).unwrap();
 
-    let in_exif = folder.jpeg("2", "in-exif.jpg");
+    let in_exif = folder.large_jpeg("2", "in-exif.jpg");
     let length = u32::try_from(small.len()).unwrap().to_be_bytes();
     let with_thumbnail = [
         b"Exif\0\0MM\0*\0\0\0\x08\0\0\0\0\0\x0E\0\x02\
@@ -2504,12 +2504,12 @@ fn photos_with_only_thumbnails_or_details_convert() {
         &small,
     ];
     insert_after_start(&in_exif, &jpeg_segment(0xE1, &with_thumbnail));
-    let at_end = folder.jpeg("2", "at-end.jpg");
+    let at_end = folder.large_jpeg("2", "at-end.jpg");
     add_listed_picture(&at_end, &small, LARGE_THUMBNAIL);
-    let kodak = folder.jpeg("2", "kodak.jpg");
+    let kodak = folder.large_jpeg("2", "kodak.jpg");
     insert_after_start(&kodak, &jpeg_segment(0xE1, &[b"Exif\0\0", &exif(6)]));
     insert_after_start(&kodak, &jpeg_segment(0xE3, &[b"Exif\0\0II*\0"]));
-    let still = folder.jpeg("2", "still.jpg");
+    let still = folder.large_jpeg("2", "still.jpg");
     insert_after_start(&still, &xmp_segment("GCamera:MotionPhoto=\"0\"/>"));
 
     for original in [in_exif, at_end, kodak, still] {
@@ -2741,7 +2741,7 @@ fn a_heic_with_a_damaged_tile_or_unreadable_exif_fails() {
 #[test]
 fn a_heic_needs_a_result_of_half_its_size() {
     let folder = Folder::new();
-    let png = folder.png(DETAILED, "picture.png");
+    let png = folder.png(LARGE_DETAILED, "picture.png");
     let original = folder.path("photo.heic");
     let args = ["-q", "70", png.to_str().unwrap(), "-o"];
     tool("heif-enc", &args, &original);
