@@ -1,10 +1,13 @@
 pub mod check;
 pub mod cli;
 pub mod convert;
+pub mod estimate;
 pub mod exec;
 pub mod known_folder;
+pub mod measure;
 pub mod offer;
 pub mod plan;
+mod random;
 pub mod replace;
 pub mod report;
 pub mod run;

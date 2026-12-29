@@ -1,4 +1,5 @@
 use std::env;
+use std::hash::{BuildHasher, RandomState};
 use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
 use std::sync::{Arc, mpsc};
@@ -26,17 +27,20 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let home = env::home_dir();
     let can_draw = can_draw_on(&io::stderr(), env::var_os("TERM").as_deref());
-    let (choose, mut notices): (Box<dyn Choose>, Box<dyn Write + Send>) =
-        if can_draw && io::stdin().is_terminal() {
-            let flags = cli.flags().unwrap_or_else(|error| error.exit());
-            let paint = Paint::new(env::var_os("NO_COLOR").as_deref());
-            let conversation = Conversation::new(cli.target.clone(), flags, home.clone(), paint);
-            // The conversation shows them itself.
-            (Box::new(conversation), Box::new(io::sink()))
-        } else {
-            let choices = cli.choices().unwrap_or_else(|error| error.exit());
-            (Box::new(choices), Box::new(io::stderr()))
-        };
+    let (choose, mut notices): (Box<dyn Choose>, Box<dyn Write + Send>) = if can_draw
+        && io::stdin().is_terminal()
+    {
+        let flags = cli.flags().unwrap_or_else(|error| error.exit());
+        // The standard library draws new keys for each run.
+        let seed = RandomState::new().hash_one(());
+        let paint = Paint::new(env::var_os("NO_COLOR").as_deref());
+        let conversation = Conversation::new(cli.target.clone(), flags, home.clone(), paint, seed);
+        // The conversation shows them itself.
+        (Box::new(conversation), Box::new(io::sink()))
+    } else {
+        let choices = cli.choices().unwrap_or_else(|error| error.exit());
+        (Box::new(choices), Box::new(io::stderr()))
+    };
 
     let commands = Arc::new(Installed::default());
     thread::spawn({

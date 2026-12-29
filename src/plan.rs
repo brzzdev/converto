@@ -607,7 +607,7 @@ fn reason_against_webp(image: &Image) -> Option<SkipReason> {
 }
 
 /// An animated GIF becomes a WebP whichever format is chosen.
-const fn becomes_webp(image: &Image, format: ImageFormat) -> bool {
+pub(crate) const fn becomes_webp(image: &Image, format: ImageFormat) -> bool {
     matches!(format, ImageFormat::Webp) || image.is_animated_gif()
 }
 

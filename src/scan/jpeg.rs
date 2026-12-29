@@ -19,6 +19,9 @@ const START_OF_SCAN: u8 = 0xDA;
 const THERMAL_PREFIXES: [&[u8]; 2] = [b"FLIR\0", b"PARROT\0"];
 const XMP_PREFIX: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
 
+/// What the segments start with that hold metadata every result keeps.
+const KEPT_PREFIXES: [&[u8]; 3] = [exif::PREFIX, b"ICC_PROFILE\0", XMP_PREFIX];
+
 /// How every known use of APP3 starts, except thermal pictures, which have no mark of their own.
 const APP3_PREFIXES: [&[u8]; 6] = [
     b"Exif\0",
@@ -43,6 +46,29 @@ pub fn reaches_end_marker(reader: &mut (impl BufRead + Seek)) -> io::Result<bool
 
 pub fn read_xmp(reader: &mut (impl BufRead + Seek)) -> io::Result<Option<Vec<u8>>> {
     none_if_cut_short(find_xmp(reader))
+}
+
+/// Adds up the segments before the pixels that hold metadata every result keeps.
+pub fn metadata_size(reader: &mut (impl BufRead + Seek)) -> io::Result<u64> {
+    let mut size = 0;
+    loop {
+        let marker = next_marker(reader)?;
+        if [END_OF_IMAGE, START_OF_SCAN].contains(&marker) {
+            return Ok(size);
+        }
+        let length = segment_length(reader)?;
+        if ![APP1, APP2].contains(&marker) {
+            reader.seek_relative(length)?;
+            continue;
+        }
+        let segment = read_segment(reader, length)?;
+        if KEPT_PREFIXES
+            .iter()
+            .any(|prefix| segment.starts_with(prefix))
+        {
+            size += length.unsigned_abs();
+        }
+    }
 }
 
 fn skip_to_end_marker(reader: &mut (impl BufRead + Seek)) -> io::Result<()> {

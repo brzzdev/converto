@@ -13,7 +13,7 @@ use crate::tools::{Tool, ToolError, check_installed, ffmpeg, ffprobe, heif, need
 /// Plans the same files with different choices, and finds out what each one needs only once.
 pub struct Planner<'a, E> {
     at_once: usize,
-    exec: &'a E,
+    pub exec: &'a E,
     files: &'a [ScannedFile],
     /// Whether the installed `heif-dec` can.
     decodes_heic: OnceCell<bool>,

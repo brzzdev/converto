@@ -1,6 +1,7 @@
 use std::path::Path;
 use std::process::Command;
 
+use super::sample::{Sample, Sampler};
 use super::{Tool, ToolFailure, run};
 use crate::cli::ImageFormat;
 use crate::exec::Exec;
@@ -39,6 +40,22 @@ pub fn encode_as_webp(
     original: &Path,
     result: &Path,
 ) -> Result<(), ToolFailure> {
+    let command = encoding_as_webp(encoding, original, result);
+    run(exec, Tool::Gif2webp, command, &mut |_| {})
+}
+
+pub fn encode_sample(
+    sampler: &Sampler<'_, impl Exec>,
+    encoding: Encoding,
+    sample: Sample<'_>,
+    on_output: &mut dyn FnMut(&[u8]),
+) -> Result<(), ToolFailure> {
+    let (name, input) = sample.name_and_input();
+    let command = encoding_as_webp(encoding, name, Path::new("-"));
+    sampler.run(Tool::Gif2webp, command, input, on_output)
+}
+
+fn encoding_as_webp(encoding: Encoding, original: &Path, result: &Path) -> Command {
     let mut command = Command::new(Tool::Gif2webp.command());
     command
         .arg(original)
@@ -46,5 +63,5 @@ pub fn encode_as_webp(
         .arg(result)
         .args(encoding.flags())
         .args(["-metadata", "all", "-mt", "-quiet"]);
-    run(exec, Tool::Gif2webp, command, &mut |_| {})
+    command
 }

@@ -1,4 +1,4 @@
-use std::io::{self, ErrorKind, Read};
+use std::io::{self, ErrorKind, Read, Write};
 use std::ops::ControlFlow;
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, MutexGuard};
@@ -12,8 +12,10 @@ use group::Group;
 mod gentle;
 mod group;
 mod signals;
+mod stop;
 
 pub use signals::Signals;
+pub use stop::Stop;
 
 const READ_SIZE: usize = 64 * 1024;
 
@@ -25,6 +27,17 @@ pub trait Exec: Sync {
         command: Command,
         on_output: &mut dyn FnMut(&[u8]) -> ControlFlow<()>,
     ) -> io::Result<Ending>;
+
+    /// As [`Self::run`], but always at full speed, with some input, and not started once it's stopped.
+    fn run_with_input(
+        &self,
+        _: Command,
+        _input: &[u8],
+        _: &Stop,
+        _on_output: &mut dyn FnMut(&[u8]) -> ControlFlow<()>,
+    ) -> io::Result<Ending> {
+        Err(ErrorKind::Unsupported.into())
+    }
 
     /// Chooses how the commands that start from then on share the computer with other work.
     fn set_mode(&self, _: Mode) {}
@@ -40,6 +53,9 @@ pub trait Exec: Sync {
     /// Called before a run waits for the user. From then on, an interruption waits for the run,
     /// rather than end the process at once.
     fn leave_interruptions_to_run(&self) {}
+
+    /// Kills every running command, with whatever those started. More can start afterwards.
+    fn kill_running(&self) {}
 
     /// Kills every running command, and starts no more.
     fn interrupt(&self, _: Interruption) {}
@@ -132,37 +148,43 @@ impl Installed {
         state.is_changing_files || state.leaves_interruptions_to_run
     }
 
-    fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock().expect("nothing panics while holding it")
-    }
-}
-
-impl Exec for Installed {
-    fn run(
+    fn run_unless_stopped(
         &self,
         mut command: Command,
+        input: Option<&[u8]>,
+        mode: Mode,
+        stop: &Stop,
         on_output: &mut dyn FnMut(&[u8]) -> ControlFlow<()>,
     ) -> io::Result<Ending> {
-        let mode = self.state().mode;
         if mode == Mode::Gentle {
             gentle::give_way(&mut command);
         }
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        command.stdin(match input {
+            Some(_) => Stdio::piped(),
+            None => Stdio::null(),
+        });
         let mut child = {
             let mut state = self.state();
-            if state.interruption.is_some() {
+            if state.interruption.is_some() || stop.is_stopped() {
                 return Ok(Ending::Stopped);
             }
             state.group()?.spawn(&mut command)?
         };
         let output = child.stdout.take().expect("standard output is piped");
         let mut errors = child.stderr.take().expect("standard error is piped");
+        let feed = child.stdin.take().zip(input);
 
         let (passed_on, errors) = thread::scope(|scope| {
             let errors = scope.spawn(move || {
                 let mut text = Vec::new();
                 errors.read_to_end(&mut text).map(|_| text)
             });
+            if let Some((mut pipe, input)) = feed {
+                // It fails only if the command ends without reading everything, and how that ended
+                // says more.
+                scope.spawn(move || pipe.write_all(input));
+            }
             let mut passed_on = pass_on(output, on_output);
             if let Ok(ControlFlow::Break(())) = passed_on {
                 passed_on = child.kill().map(ControlFlow::Break);
@@ -178,7 +200,7 @@ impl Exec for Installed {
         if status.success() {
             return Ok(Ending::Finished { errors });
         }
-        if self.interruption().is_some() {
+        if self.interruption().is_some() || stop.is_stopped() {
             return Ok(Ending::Stopped);
         }
         Ok(Ending::Failed {
@@ -188,6 +210,31 @@ impl Exec for Installed {
                 errors
             },
         })
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().expect("nothing panics while holding it")
+    }
+}
+
+impl Exec for Installed {
+    fn run(
+        &self,
+        command: Command,
+        on_output: &mut dyn FnMut(&[u8]) -> ControlFlow<()>,
+    ) -> io::Result<Ending> {
+        let mode = self.state().mode;
+        self.run_unless_stopped(command, None, mode, &Stop::default(), on_output)
+    }
+
+    fn run_with_input(
+        &self,
+        command: Command,
+        input: &[u8],
+        stop: &Stop,
+        on_output: &mut dyn FnMut(&[u8]) -> ControlFlow<()>,
+    ) -> io::Result<Ending> {
+        self.run_unless_stopped(command, Some(input), Mode::Fast, stop, on_output)
     }
 
     fn set_mode(&self, mode: Mode) {
@@ -220,6 +267,10 @@ impl Exec for Installed {
 
     fn leave_interruptions_to_run(&self) {
         self.state().leaves_interruptions_to_run = true;
+    }
+
+    fn kill_running(&self) {
+        self.state().group = None;
     }
 
     fn interrupt(&self, interruption: Interruption) {

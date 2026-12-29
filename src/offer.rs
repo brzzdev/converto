@@ -1,7 +1,8 @@
 use std::path::Path;
 
 use crate::cli::{Choices, Flags, ImageFormat, Originals, VideoFormat};
-use crate::exec::Exec;
+use crate::estimate::Estimates;
+use crate::exec::{Exec, Stop};
 use crate::replace::{Repair, WorkFolderError};
 use crate::run::RunError;
 use crate::scan::Kind;
@@ -58,6 +59,10 @@ impl<T: Choose + ?Sized> Choose for Box<T> {
     }
 }
 
+/// Estimates how much each of some formats would save on the images that were found, unless it's
+/// stopped before it has enough to go by. The number decides which images it tries.
+pub type EstimateImages<'a> = dyn Fn(&[ImageFormat], u64, &Stop) -> Option<Estimates> + Sync + 'a;
+
 /// What a run can do with its target.
 pub struct Offer<'a> {
     /// Finds whether every tool that a format needs for these images is installed.
@@ -66,6 +71,7 @@ pub struct Offer<'a> {
     pub check_video_tools: &'a dyn Fn(VideoFormat) -> Result<(), ToolError>,
     /// Counts the images that a format would convert.
     pub count_images: &'a dyn Fn(ImageFormat) -> Tally,
+    pub estimate_images: &'a EstimateImages<'a>,
     pub exec: &'a dyn Exec,
     pub found: Found,
     pub is_for_one_file: bool,

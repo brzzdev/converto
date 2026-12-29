@@ -1,24 +1,34 @@
 use std::fs::File;
 use std::io;
 use std::os::fd::AsFd;
+use std::thread::{self, ScopedJoinHandle};
 
 use super::Flags;
+use super::estimating::Estimating;
 use super::page::{Page, WayBack};
 use super::questions::{Answer, Answered, Next, Question, Topic, next, reads_videos};
-use crate::exec::Interruption;
+use crate::estimate::Estimates;
+use crate::exec::{Interruption, Stop};
 use crate::offer::Offer;
 use crate::run::RunError;
 use crate::terminal::text::Paint;
 use crate::terminal::{Key, Keyboard, Press, Region, Size, pauses};
 
+/// Reading a key gives up often enough to stop quickly, which is too often to draw.
+const WAKES_PER_FRAME: usize = 5;
+
 /// Goes through the questions, with the answers so far above the current one.
 pub struct Asking<'a> {
     answered: Vec<Answered>,
+    /// How much the image formats save, once that has been measured.
+    estimated: Option<Estimating>,
     offer: &'a Offer<'a>,
     paint: Paint,
     region: Region,
     /// Standard error itself, which the standard library's own hides some failures of.
     screen: File,
+    /// Decides which images are tried for the estimates.
+    seed: u64,
 }
 
 struct Asked {
@@ -32,6 +42,8 @@ pub enum Ended {
     Interrupted,
 }
 
+type Measuring<'scope> = ScopedJoinHandle<'scope, Option<Estimates>>;
+
 enum Reply {
     Back,
     Chosen(usize),
@@ -39,13 +51,15 @@ enum Reply {
 }
 
 impl<'a> Asking<'a> {
-    pub fn new(offer: &'a Offer<'a>, paint: Paint) -> io::Result<Self> {
+    pub fn new(offer: &'a Offer<'a>, paint: Paint, seed: u64) -> io::Result<Self> {
         Ok(Self {
             answered: Vec::new(),
+            estimated: None,
             offer,
             paint,
             region: Region::default(),
             screen: io::stderr().as_fd().try_clone_to_owned()?.into(),
+            seed,
         })
     }
 
@@ -86,7 +100,7 @@ impl<'a> Asking<'a> {
                     continue;
                 }
                 Next::Answered(answered) => answered,
-                Next::Ask(question) => {
+                Next::Ask(mut question) => {
                     let keyboard = match &mut keyboard {
                         Some(keyboard) => keyboard,
                         none => none.insert(Keyboard::hold().map_err(RunError::Terminal)?),
@@ -96,19 +110,24 @@ impl<'a> Asking<'a> {
                     } else {
                         WayBack::Open
                     };
-                    let chosen =
-                        match self.ask(&question, chosen_before[topic], way_back, keyboard)? {
-                            Reply::Back => {
-                                if let Some(last) = asked.pop() {
-                                    self.answered.truncate(last.answers_before);
-                                    so_far = last.so_far;
-                                    topic = last.topic;
-                                }
-                                continue;
+                    let chosen_before = &mut chosen_before[topic];
+                    let chosen = match self.ask_and_measure(
+                        &mut question,
+                        *chosen_before,
+                        way_back,
+                        keyboard,
+                    )? {
+                        Reply::Back => {
+                            if let Some(last) = asked.pop() {
+                                self.answered.truncate(last.answers_before);
+                                so_far = last.so_far;
+                                topic = last.topic;
                             }
-                            Reply::Chosen(chosen) => chosen,
-                            Reply::Interrupted => return Ok(Ended::Interrupted),
-                        };
+                            continue;
+                        }
+                        Reply::Chosen(chosen) => chosen,
+                        Reply::Interrupted => return Ok(Ended::Interrupted),
+                    };
                     let Some(answer) = question.choices[chosen].answer else {
                         self.offer.exec.interrupt(Interruption::CtrlC);
                         return Ok(Ended::Interrupted);
@@ -118,7 +137,7 @@ impl<'a> Asking<'a> {
                         so_far,
                         topic,
                     });
-                    chosen_before[topic] = Some(answer);
+                    *chosen_before = Some(answer);
                     question.answered(answer)
                 }
             };
@@ -137,23 +156,62 @@ impl<'a> Asking<'a> {
         })
     }
 
-    fn ask(
+    /// Asks a question, while measuring how much the choices save if it's about image formats. The
+    /// measuring has ended by the time there's a reply, whatever it is.
+    fn ask_and_measure(
         &mut self,
-        question: &Question,
+        question: &mut Question,
         chosen_before: Option<Answer>,
         way_back: WayBack,
         keyboard: &mut Keyboard,
+    ) -> Result<Reply, RunError> {
+        let formats = question.image_formats();
+        let offer = self.offer;
+        let seed = self.seed;
+        let stop = Stop::default();
+        thread::scope(|scope| {
+            let measuring = (!formats.is_empty() && self.estimated.is_none())
+                .then(|| scope.spawn(|| (offer.estimate_images)(&formats, seed, &stop)));
+            let reply = self.ask(question, chosen_before, way_back, keyboard, measuring);
+            stop.cut_short();
+            reply
+        })
+    }
+
+    fn ask(
+        &mut self,
+        question: &mut Question,
+        chosen_before: Option<Answer>,
+        way_back: WayBack,
+        keyboard: &mut Keyboard,
+        mut measuring: Option<Measuring<'_>>,
     ) -> Result<Reply, RunError> {
         let mut choices = question.choices.iter();
         let mut highlighted = choices
             .position(|choice| choice.answer == chosen_before)
             .unwrap_or(0);
+        let has_estimates = !question.image_formats().is_empty();
         let mut drawn = None;
         keyboard.listen().map_err(RunError::Terminal)?;
+        let mut wakes = 0;
         loop {
+            wakes += 1;
+            if let Some(measured) = measuring.take_if(|measuring| measuring.is_finished()) {
+                let estimates = measured.join().expect("measuring doesn't panic");
+                self.estimated = Some(Estimating::Done(estimates));
+            }
+            let estimating = has_estimates.then(|| {
+                let estimated = self.estimated.clone();
+                estimated.unwrap_or(Estimating::Measuring {
+                    frame: wakes / WAKES_PER_FRAME,
+                })
+            });
             let size = Size::of(&self.screen);
-            let view = Some((highlighted, size, pauses()));
+            let view = Some((highlighted, size, pauses(), estimating));
             if drawn != view && keyboard.is_in_front() {
+                if let Some((.., Some(estimating))) = &view {
+                    question.show_estimates(estimating, self.offer.found.images);
+                }
                 let page = Page::new(size, self.paint);
                 let mut lines = self.answers(page);
                 lines.extend(page.question(question, highlighted, way_back));
@@ -203,7 +261,10 @@ impl<'a> Asking<'a> {
     fn answers(&self, page: Page) -> Vec<String> {
         let answered = self.answered.iter();
         let mut lines: Vec<_> = answered
-            .flat_map(|given| page.answer(given.subject, given.answer.name(), &given.notes))
+            .flat_map(|given| {
+                let saving = given.saving.as_deref();
+                page.answer(given.subject, given.answer.name(), saving, &given.notes)
+            })
             .collect();
         if !lines.is_empty() {
             lines.push(page.rail());

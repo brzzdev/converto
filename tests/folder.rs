@@ -26,6 +26,8 @@ mod conversation;
 #[cfg(target_os = "macos")]
 #[path = "support/disk.rs"]
 mod disk;
+#[path = "folder/estimate.rs"]
+mod estimate;
 #[path = "support/files.rs"]
 mod files;
 #[path = "folder/interruption.rs"]
