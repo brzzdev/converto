@@ -86,6 +86,15 @@ pub fn decode(exec: &impl Exec, result: &Path) -> Result<Option<Dimensions>, Too
     Ok(measure.dimensions())
 }
 
+/// Restores the JPEG that a file was repacked from.
+pub fn restore_jpeg(exec: &impl Exec, source: &Path, jpeg: &Path) -> Result<(), ToolFailure> {
+    let mut command = Command::new(Tool::Djxl.command());
+    command
+        .args([source, jpeg])
+        .args(["--output_format", "jpeg", THREADS, "--quiet"]);
+    run(exec, Tool::Djxl, command, &mut |_| {})
+}
+
 /// Decodes to an upright PNG, with its metadata.
 pub fn decode_to_png(exec: &impl Exec, source: &Path, png: &Path) -> Result<(), ToolFailure> {
     let mut command = Command::new(Tool::Djxl.command());

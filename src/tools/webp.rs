@@ -8,6 +8,9 @@ use crate::scan::{Dimensions, MetadataKind};
 
 pub const TOOLS: [Tool; 3] = [Tool::Cwebp, Tool::Dwebp, Tool::Webpmux];
 
+/// The most bits a channel that WebP can store.
+pub const MOST_BITS_PER_CHANNEL: u32 = 8;
+
 /// The most pixels a side that WebP can store.
 pub const LONGEST_SIDE: u32 = 16_383;
 

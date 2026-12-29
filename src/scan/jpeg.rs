@@ -1,16 +1,26 @@
 use std::io::{self, BufRead, ErrorKind, Read, Seek};
 
-use super::{Dimensions, Image, Ink, Orientation, exif};
+use super::{Dimensions, Extra, Features, Image, Ink, Orientation, exif, extra, mpf};
 
 pub const SIGNATURE: [u8; 3] = [0xFF, 0xD8, 0xFF];
 
 const APP1: u8 = 0xE1;
+const APP2: u8 = 0xE2;
 const END_OF_IMAGE: u8 = 0xD9;
+const GAIN_MAP_PREFIX: &[u8] = b"urn:iso:std:iso:ts:21496:-1\0";
+const INDEX_PREFIX: &[u8] = b"MPF\0";
 const START_OF_SCAN: u8 = 0xDA;
+const THERMAL_PREFIX: &[u8] = b"FLIR\0";
 const XMP_PREFIX: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
 
 pub fn read_header(reader: &mut (impl BufRead + Seek)) -> io::Result<Option<Image>> {
     none_if_cut_short(read_segments_before_scan(reader))
+}
+
+pub fn read_extra(reader: &mut (impl BufRead + Seek)) -> io::Result<Option<Extra>> {
+    let in_header = read_header(reader)?.and_then(|image| image.features().extra);
+    reader.rewind()?;
+    Ok(in_header.max(none_if_cut_short(find_extra_after_end(reader))?))
 }
 
 pub fn reaches_end_marker(reader: &mut (impl BufRead + Seek)) -> io::Result<bool> {
@@ -29,8 +39,59 @@ fn skip_to_end_marker(reader: &mut (impl BufRead + Seek)) -> io::Result<()> {
     Ok(())
 }
 
+fn find_extra_after_end(reader: &mut (impl BufRead + Seek)) -> io::Result<Option<Extra>> {
+    let mut thumbnails = Vec::new();
+    loop {
+        let marker = next_marker(reader)?;
+        if marker == END_OF_IMAGE {
+            break;
+        }
+        let length = segment_length(reader)?;
+        if marker != APP2 {
+            reader.seek_relative(length)?;
+            continue;
+        }
+        let start = reader.stream_position()? + INDEX_PREFIX.len() as u64;
+        let segment = read_segment(reader, length)?;
+        let listed = segment
+            .strip_prefix(INDEX_PREFIX)
+            .and_then(mpf::read_index)
+            .unwrap_or_default();
+        thumbnails.extend(
+            listed
+                .into_iter()
+                .filter(|picture| picture.is_thumbnail)
+                .map(|picture| start + picture.range.start..start + picture.range.end),
+        );
+    }
+
+    let end = reader.stream_position()?;
+    let mut contents = Vec::new();
+    reader.read_to_end(&mut contents)?;
+    Ok(extra::after_end(&contents, |offset| {
+        let position = end + offset as u64;
+        thumbnails.iter().any(|range| range.contains(&position))
+    }))
+}
+
+fn extra_in_segment(marker: u8, segment: &[u8]) -> Option<Extra> {
+    match marker {
+        APP1 if segment.starts_with(THERMAL_PREFIX) => Some(Extra::Picture),
+        APP1 => extra::in_xmp(segment.strip_prefix(XMP_PREFIX)?),
+        APP2 if segment.starts_with(GAIN_MAP_PREFIX) => Some(Extra::Picture),
+        APP2 => {
+            let listed = mpf::read_index(segment.strip_prefix(INDEX_PREFIX)?);
+            let has_picture =
+                listed.is_none_or(|listed| listed.iter().any(|picture| !picture.is_thumbnail));
+            has_picture.then_some(Extra::Picture)
+        }
+        _ => None,
+    }
+}
+
 fn read_segments_before_scan(reader: &mut (impl BufRead + Seek)) -> io::Result<Option<Image>> {
     let mut exif = None;
+    let mut extra = None;
     let mut frame = None;
     loop {
         let marker = next_marker(reader)?;
@@ -40,15 +101,16 @@ fn read_segments_before_scan(reader: &mut (impl BufRead + Seek)) -> io::Result<O
         let length = segment_length(reader)?;
         match marker {
             START_OF_SCAN => break,
-            APP1 => {
+            APP1 | APP2 => {
                 let segment = read_segment(reader, length)?;
+                extra = extra.max(extra_in_segment(marker, &segment));
                 if exif.is_none() && segment.starts_with(exif::PREFIX) {
                     exif = Some(segment);
                 }
             }
             // C4, C8, and CC share the frame headers' range but mean something else.
             0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => {
-                let [_precision, h1, h2, w1, w2, components] = read_array(reader)?;
+                let [bits, h1, h2, w1, w2, components] = read_array(reader)?;
                 reader.seek_relative(length - 6)?;
                 frame = Some((
                     Dimensions {
@@ -56,6 +118,7 @@ fn read_segments_before_scan(reader: &mut (impl BufRead + Seek)) -> io::Result<O
                         width: u16::from_be_bytes([w1, w2]).into(),
                     },
                     components,
+                    u32::from(bits),
                 ));
             }
             _ => reader.seek_relative(length)?,
@@ -65,15 +128,22 @@ fn read_segments_before_scan(reader: &mut (impl BufRead + Seek)) -> io::Result<O
     let orientation = exif.map_or(Orientation::UPRIGHT, |exif| {
         exif::orientation(&exif[exif::PREFIX.len()..])
     });
-    Ok(frame.map(|(stored, components)| Image::Jpeg {
-        dimensions: stored.displayed(orientation),
-        ink: if components == 4 {
-            Ink::Cmyk
-        } else {
-            Ink::GreyOrColour
-        },
-        orientation,
-    }))
+    Ok(
+        frame.map(|(stored, components, bits_per_channel)| Image::Jpeg {
+            dimensions: stored.displayed(orientation),
+            features: Features {
+                bits_per_channel,
+                extra,
+                ..Features::PLAIN
+            },
+            ink: if components == 4 {
+                Ink::Cmyk
+            } else {
+                Ink::GreyOrColour
+            },
+            orientation,
+        }),
+    )
 }
 
 fn find_xmp(reader: &mut (impl BufRead + Seek)) -> io::Result<Option<Vec<u8>>> {

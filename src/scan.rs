@@ -9,8 +9,10 @@ use thiserror::Error;
 
 mod closed;
 mod exif;
+mod extra;
 mod jpeg;
 mod jxl;
+mod mpf;
 mod png;
 #[cfg_attr(target_os = "linux", path = "scan/linux.rs")]
 #[cfg_attr(target_os = "macos", path = "scan/macos.rs")]
@@ -100,16 +102,19 @@ impl Unread {
 pub enum Image {
     Jpeg {
         dimensions: Dimensions,
+        features: Features,
         ink: Ink,
         orientation: Orientation,
     },
     JpegXl {
         compression: Compression,
         dimensions: Dimensions,
+        features: Features,
         motion: Motion,
     },
     Png {
         dimensions: Dimensions,
+        features: Features,
         motion: Motion,
         orientation: Orientation,
     },
@@ -132,6 +137,58 @@ impl Image {
             | Self::WebP { dimensions, .. } => *dimensions,
         }
     }
+
+    #[must_use]
+    pub const fn features(&self) -> Features {
+        match self {
+            Self::Jpeg { features, .. }
+            | Self::JpegXl { features, .. }
+            | Self::Png { features, .. } => *features,
+            Self::WebP { .. } => Features::PLAIN,
+        }
+    }
+}
+
+/// What a photo can hold that a conversion might lose.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Features {
+    pub bits_per_channel: u32,
+    pub extra: Option<Extra>,
+    pub range: Range,
+}
+
+impl Features {
+    pub const PLAIN: Self = Self {
+        bits_per_channel: 8,
+        extra: None,
+        range: Range::Standard,
+    };
+}
+
+/// Something stored in a photo as well as its main picture and thumbnails.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum Extra {
+    Picture,
+    Video,
+}
+
+/// The range of brightness that a picture's colours cover.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Range {
+    High,
+    Standard,
+}
+
+impl Range {
+    /// Goes by the numbers that H.273 gives to brightness curves, which PNG and JPEG XL share.
+    const fn of_curve(number: u32) -> Self {
+        const HLG: u32 = 18;
+        const PQ: u32 = 16;
+        match number {
+            HLG | PQ => Self::High,
+            _ => Self::Standard,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -139,6 +196,8 @@ pub enum Compression {
     Lossy,
     /// The header doesn't say that anything was lost, but can't rule it out.
     PossiblyLossless,
+    /// A whole JPEG file, which can be restored.
+    RepackedJpeg,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -316,6 +375,12 @@ pub fn scan(
 /// Whether opening a file would download it.
 pub fn is_only_in_cloud(path: &Path) -> io::Result<bool> {
     Ok(system::is_only_in_cloud(&fs::metadata(path)?))
+}
+
+/// Reads a whole JPEG for anything besides its main picture and thumbnails, because its header
+/// doesn't always say what comes after its end marker.
+pub fn jpeg_extra(path: &Path) -> io::Result<Option<Extra>> {
+    jpeg::read_extra(&mut BufReader::new(File::open(path)?))
 }
 
 pub fn jpeg_reaches_end_marker(path: &Path) -> io::Result<bool> {

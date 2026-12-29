@@ -32,25 +32,31 @@ pub fn reset_orientation(tiff: &mut [u8]) {
 
 fn orientation_value(tiff: &[u8]) -> Option<(ByteOrder, Range<usize>)> {
     let order = ByteOrder::of(tiff)?;
+    let [tag, kind] = ORIENTATION;
+    let entry = find_entry(tiff, tag)?;
+    let is_one_number =
+        order.read_u16(tiff, entry + 2) == Some(kind) && order.read_u32(tiff, entry + 4) == Some(1);
+    is_one_number.then_some((order, entry + 8..entry + 10))
+}
+
+/// Finds where a tag's entry starts in the first directory of a TIFF structure.
+pub fn find_entry(tiff: &[u8], tag: u16) -> Option<usize> {
+    let order = ByteOrder::of(tiff)?;
     let directory = usize::try_from(order.read_u32(tiff, 4)?).ok()?;
     let entries = usize::from(order.read_u16(tiff, directory)?);
     (0..entries)
         .map(|index| directory + 2 + index * ENTRY_LENGTH)
-        .find(|&entry| {
-            [order.read_u16(tiff, entry), order.read_u16(tiff, entry + 2)] == ORIENTATION.map(Some)
-                && order.read_u32(tiff, entry + 4) == Some(1)
-        })
-        .map(|entry| (order, entry + 8..entry + 10))
+        .find(|&entry| order.read_u16(tiff, entry) == Some(tag))
 }
 
 #[derive(Clone, Copy)]
-enum ByteOrder {
+pub enum ByteOrder {
     Big,
     Little,
 }
 
 impl ByteOrder {
-    fn of(tiff: &[u8]) -> Option<Self> {
+    pub fn of(tiff: &[u8]) -> Option<Self> {
         match tiff.get(..4)? {
             b"II*\0" => Some(Self::Little),
             b"MM\0*" => Some(Self::Big),
@@ -58,7 +64,7 @@ impl ByteOrder {
         }
     }
 
-    fn read_u16(self, tiff: &[u8], offset: usize) -> Option<u16> {
+    pub fn read_u16(self, tiff: &[u8], offset: usize) -> Option<u16> {
         let bytes = *tiff.get(offset..)?.first_chunk()?;
         Some(match self {
             Self::Big => u16::from_be_bytes(bytes),
@@ -66,7 +72,7 @@ impl ByteOrder {
         })
     }
 
-    fn read_u32(self, tiff: &[u8], offset: usize) -> Option<u32> {
+    pub fn read_u32(self, tiff: &[u8], offset: usize) -> Option<u32> {
         let bytes = *tiff.get(offset..)?.first_chunk()?;
         Some(match self {
             Self::Big => u32::from_be_bytes(bytes),

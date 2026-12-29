@@ -26,7 +26,16 @@ const MARKED: &str = "mandelbrot=size=320x240:start_scale=0.3,drawbox=0:0:64:48:
 const XMP: &[u8] = b"<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF \
     xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"/></x:xmpmeta>";
 
+/// How a PNG says that its colours are HDR, using the PQ curve.
+const PQ: &[u8] = &[9, 16, 0, 1];
+
 impl Folder {
+    /// Generates a picture with 16 bits a channel.
+    fn deep_png(&self, picture: &str, name: &str) -> PathBuf {
+        let args = ["-frames:v", "1", "-pix_fmt", "rgb48be"];
+        self.generate(picture, &args, name)
+    }
+
     fn names(&self) -> Vec<String> {
         let mut names: Vec<_> = fs::read_dir(self.0.path())
             .unwrap()
@@ -170,6 +179,47 @@ fn insert_png_chunk(png: &Path, kind: &[u8], contents: &[u8]) {
     let mut bytes = fs::read(png).unwrap();
     bytes.splice(END_OF_HEADER..END_OF_HEADER, chunk);
     fs::write(png, bytes).unwrap();
+}
+
+fn xmp_segment(properties: &str) -> Vec<u8> {
+    let xmp = str::from_utf8(XMP).unwrap().replace(
+        "/></x:xmpmeta>",
+        &format!("><rdf:Description {properties}</rdf:RDF></x:xmpmeta>"),
+    );
+    jpeg_segment(0xE1, &[b"http://ns.adobe.com/xap/1.0/\0", xmp.as_bytes()])
+}
+
+/// Adds a second picture to the end of a JPEG, listed in its index with one of the types that the
+/// MPF standard defines.
+fn add_listed_picture(jpeg: &Path, picture: &[u8], kind: u32) {
+    const LENGTH_OF_INDEX: usize = 78;
+    const START_OF_INDEX: usize = 10;
+
+    let entry = |kind: u32, length: usize, offset: usize| {
+        let [length, offset] = [length, offset].map(|number| u32::try_from(number).unwrap());
+        [kind, length, offset, 0].map(u32::to_be_bytes).concat()
+    };
+    let length = fs::read(jpeg).unwrap().len() + LENGTH_OF_INDEX;
+    let index = jpeg_segment(
+        0xE2,
+        &[
+            b"MPF\0MM\0*\0\0\0\x08\0\x02",
+            b"\xB0\x01\0\x04\0\0\0\x01\0\0\0\x02",
+            b"\xB0\x02\0\x07\0\0\0\x20\0\0\0\x26",
+            b"\0\0\0\0",
+            &entry(0x2003_0000, length, 0),
+            &entry(kind, picture.len(), length - START_OF_INDEX),
+        ],
+    );
+    assert_eq!(index.len(), LENGTH_OF_INDEX);
+    insert_after_start(jpeg, &index);
+    append(jpeg, picture);
+}
+
+fn append(path: &Path, contents: &[u8]) {
+    let mut bytes = fs::read(path).unwrap();
+    bytes.extend(contents);
+    fs::write(path, bytes).unwrap();
 }
 
 fn insert_after_start(jpeg: &Path, segment: &[u8]) {
@@ -480,6 +530,12 @@ fn files_that_suit_only_some_formats_are_skipped_for_the_others() {
     let gif = gif.to_str().unwrap();
     let wide = folder.generate("color=size=16384x8", &["-frames:v", "1"], "wide.png");
     let widest = folder.generate("color=size=16383x8", &["-frames:v", "1"], "widest.png");
+    let deep = folder.deep_png(DETAILED, "deep.png");
+    let hlg = folder.png(DETAILED, "hlg.png");
+    insert_png_chunk(&hlg, b"cICP", &[9, 18, 0, 1]);
+    let pq = folder.png(DETAILED, "pq.png");
+    insert_png_chunk(&pq, b"cICP", PQ);
+    let [deep, hlg, pq] = [&deep, &hlg, &pq].map(|path| path.to_str().unwrap());
     for (name, tool_name, args) in [
         (
             "animated.jxl",
@@ -487,9 +543,12 @@ fn files_that_suit_only_some_formats_are_skipped_for_the_others() {
             &["--quiet", "--container=0", gif][..],
         ),
         ("animated.webp", "gif2webp", &["-quiet", gif, "-o"]),
+        ("deep.jxl", "cjxl", &["--quiet", "-d", "0", deep]),
+        ("hlg.jxl", "cjxl", &["--quiet", "-d", "0", hlg]),
         ("lossless.jxl", "cjxl", &["--quiet", "-d", "0", png]),
         ("lossy.jxl", "cjxl", &["--quiet", "-d", "1", png]),
         ("lossy.webp", "cwebp", &["-quiet", png, "-o"]),
+        ("pq.jxl", "cjxl", &["--quiet", "-d", "0", pq]),
     ] {
         tool(tool_name, args, &folder.path(name));
     }
@@ -508,11 +567,17 @@ fn files_that_suit_only_some_formats_are_skipped_for_the_others() {
         ("animated.jxl", "webp", "animated"),
         ("animated.webp", "jxl", "animated"),
         ("animated.webp", "webp", "animated"),
+        ("deep.jxl", "webp", "more than the 8 bits"),
+        ("deep.png", "webp", "more than the 8 bits"),
+        ("hlg.jxl", "webp", "HDR"),
+        ("hlg.png", "webp", "HDR"),
         ("lossless.jxl", "jxl-lossless", "already a JPEG XL"),
         ("lossy.jxl", "jxl", "efficient lossy format"),
         ("lossy.jxl", "webp", "efficient lossy format"),
         ("lossy.webp", "jxl", "efficient lossy format"),
         ("lossy.webp", "webp", "efficient lossy format"),
+        ("pq.jxl", "webp", "HDR"),
+        ("pq.png", "webp", "HDR"),
         ("wide.png", "webp", "16,383 pixels"),
     ] {
         let output = converto_to(format, &folder.path(name));
@@ -528,6 +593,177 @@ fn files_that_suit_only_some_formats_are_skipped_for_the_others() {
         let summary = text(&output.stdout);
         assert!(!summary.contains("skipped"), "{format}: {summary}");
     }
+}
+
+#[test]
+fn jpeg_xl_keeps_hdr_and_colour_depth() {
+    const BITS_A_CHANNEL: usize = 24;
+
+    let folder = Folder::new();
+    let original = folder.deep_png(FLAT, "photo.png");
+    insert_png_chunk(&original, b"cICP", PQ);
+
+    for format in ["jxl", "jxl-lossless"] {
+        let output = converto_to(format, &original);
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+
+        let result = folder.path("photo (converted).jxl");
+        let decoded = folder.path("decoded.png");
+        tool("djxl", &["--quiet", result.to_str().unwrap()], &decoded);
+        let decoded = fs::read(decoded).unwrap();
+        let hdr = [b"cICP", PQ].concat();
+        assert_eq!(decoded[BITS_A_CHANNEL], 16, "{format}");
+        assert!(decoded.windows(8).any(|bytes| bytes == hdr), "{format}");
+        fs::remove_file(result).unwrap();
+    }
+}
+
+#[test]
+fn photos_with_another_picture_or_a_video_inside_are_skipped_for_every_format() {
+    const LARGE_THUMBNAIL: u32 = 0x01_0002;
+    const DISPARITY: u32 = 0x02_0002;
+    const UNDEFINED: u32 = 0;
+
+    let folder = Folder::new();
+    let small = folder.generate("color=size=16x16", &["-frames:v", "1"], "small.jpg");
+    let small = fs::read(small).unwrap();
+    let clip = "testsrc2=duration=1:rate=5:size=64x64";
+    let video = folder.generate(clip, &["-c:v", "mpeg4"], "clip.mp4");
+    let video = fs::read(video).unwrap();
+
+    let photo = |name: &str| folder.jpeg("2", name);
+    let with_xmp = |name: &str, properties: &str| {
+        insert_after_start(&photo(name), &xmp_segment(properties));
+    };
+    with_xmp("gain-map-by-version.jpg", "hdrgm:Version=\"1.0\"/>");
+    with_xmp(
+        "gain-map-in-a-list.jpg",
+        "><Container:Item Item:Semantic=\"Primary\"/>\
+         <Container:Item Item:Semantic=\"GainMap\"/></rdf:Description>",
+    );
+    with_xmp("depth-in-xmp.jpg", "GDepth:Mime=\"image/png\"/>");
+    insert_after_start(
+        &photo("gain-map-by-standard.jpg"),
+        &jpeg_segment(0xE2, &[b"urn:iso:std:iso:ts:21496:-1\0\0\0\0\0"]),
+    );
+    insert_after_start(
+        &photo("thermal.jpg"),
+        &jpeg_segment(0xE1, &[b"FLIR\0\x01\0\0pixels"]),
+    );
+    add_listed_picture(&photo("listed.jpg"), &small, UNDEFINED);
+    add_listed_picture(&photo("depth.jpg"), &small, DISPARITY);
+    append(&photo("unlisted.jpg"), &small);
+    append(&photo("depth-at-end.jpg"), b"DualShot_DepthMap_1pixels");
+    let beside_thumbnail = photo("beside-thumbnail.jpg");
+    add_listed_picture(&beside_thumbnail, &small, LARGE_THUMBNAIL);
+    append(&beside_thumbnail, &small);
+
+    with_xmp("motion-attribute.jpg", "GCamera:MotionPhoto=\"1\"/>");
+    with_xmp(
+        "motion-element.jpg",
+        "><Camera:MotionPhoto>1</Camera:MotionPhoto></rdf:Description>",
+    );
+    with_xmp("motion-older.jpg", "GCamera:MicroVideo=\"1\"/>");
+    append(&photo("motion-unmarked.jpg"), &video);
+    let names = folder.names();
+
+    for (name, reason) in [
+        ("beside-thumbnail.jpg", "another picture"),
+        ("depth-at-end.jpg", "another picture"),
+        ("depth-in-xmp.jpg", "another picture"),
+        ("depth.jpg", "another picture"),
+        ("gain-map-by-standard.jpg", "another picture"),
+        ("gain-map-by-version.jpg", "another picture"),
+        ("gain-map-in-a-list.jpg", "another picture"),
+        ("listed.jpg", "another picture"),
+        ("motion-attribute.jpg", "motion photo"),
+        ("motion-element.jpg", "motion photo"),
+        ("motion-older.jpg", "motion photo"),
+        ("motion-unmarked.jpg", "motion photo"),
+        ("thermal.jpg", "another picture"),
+        ("unlisted.jpg", "another picture"),
+    ] {
+        for format in ["jxl", "jxl-lossless", "webp"] {
+            let output = converto_to(format, &folder.path(name));
+            assert_eq!(output.status.code(), Some(0), "{output:?}");
+            let summary = text(&output.stdout);
+            assert!(summary.contains("skipped"), "{name} to {format}: {summary}");
+            assert!(summary.contains(reason), "{name} to {format}: {summary}");
+        }
+    }
+    assert_eq!(folder.names(), names);
+}
+
+#[test]
+fn photos_with_only_thumbnails_convert() {
+    const LARGE_THUMBNAIL: u32 = 0x01_0002;
+
+    let folder = Folder::new();
+    let small = folder.generate("color=size=16x16", &["-frames:v", "1"], "small.jpg");
+    let small = fs::read(small).unwrap();
+
+    let in_exif = folder.jpeg("2", "in-exif.jpg");
+    let length = u32::try_from(small.len()).unwrap().to_be_bytes();
+    let exif = [
+        b"Exif\0\0MM\0*\0\0\0\x08\0\0\0\0\0\x0E\0\x02\
+          \x02\x01\0\x04\0\0\0\x01\0\0\0\x2C\
+          \x02\x02\0\x04\0\0\0\x01",
+        &length[..],
+        b"\0\0\0\0",
+        &small,
+    ];
+    insert_after_start(&in_exif, &jpeg_segment(0xE1, &exif));
+    let at_end = folder.jpeg("2", "at-end.jpg");
+    add_listed_picture(&at_end, &small, LARGE_THUMBNAIL);
+    let still = folder.jpeg("2", "still.jpg");
+    insert_after_start(&still, &xmp_segment("GCamera:MotionPhoto=\"0\"/>"));
+
+    for original in [in_exif, at_end, still] {
+        let output = converto(&original);
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let summary = text(&output.stdout);
+        assert!(summary.contains("became"), "{summary}");
+    }
+}
+
+#[test]
+fn a_jpeg_xl_that_would_lose_another_picture_or_a_video_is_skipped() {
+    let folder = Folder::new();
+    let clip = "testsrc2=duration=1:rate=5:size=64x64";
+    let video = folder.generate(clip, &["-c:v", "mpeg4"], "clip.mp4");
+    let motion_photo = folder.jpeg("2", "motion.jpg");
+    append(&motion_photo, &fs::read(video).unwrap());
+    let header = "P7\nWIDTH 32\nHEIGHT 32\nDEPTH 4\nMAXVAL 255\n\
+                  TUPLTYPE RGB\nTUPLTYPE Depth\nENDHDR\n";
+    let depth = folder.path("depth.pam");
+    fs::write(&depth, [header.as_bytes(), &[7; 32 * 32 * 4]].concat()).unwrap();
+    let png = folder.png(DETAILED, "picture.png");
+    for (source, name) in [
+        (&motion_photo, "motion.jxl"),
+        (&depth, "depth.jxl"),
+        (&png, "gain-map.jxl"),
+    ] {
+        let source = source.to_str().unwrap();
+        let args = ["--quiet", "-d", "0", "--container=1", source];
+        tool("cjxl", &args, &folder.path(name));
+    }
+    append(&folder.path("gain-map.jxl"), b"\0\0\0\x0Cjhgmdata");
+    let names = folder.names();
+
+    for (name, reason) in [
+        ("depth.jxl", "another picture"),
+        ("gain-map.jxl", "another picture"),
+        ("motion.jxl", "motion photo"),
+    ] {
+        for format in ["jxl", "webp"] {
+            let output = converto_to(format, &folder.path(name));
+            assert_eq!(output.status.code(), Some(0), "{output:?}");
+            let summary = text(&output.stdout);
+            assert!(summary.contains("skipped"), "{name} to {format}: {summary}");
+            assert!(summary.contains(reason), "{name} to {format}: {summary}");
+        }
+    }
+    assert_eq!(folder.names(), names);
 }
 
 #[test]
