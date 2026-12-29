@@ -215,6 +215,7 @@ struct Colours {
     compression: Compression,
     described: Option<JxlColours>,
     features: Features,
+    has_premultiplied_opacity: bool,
     is_grey_with_transparency: bool,
 }
 
@@ -230,6 +231,7 @@ struct Description {
 
 struct ExtraChannel {
     bits: u32,
+    is_premultiplied: bool,
     kind: u32,
 }
 
@@ -274,6 +276,7 @@ impl<'a> Bits<'a> {
             compression: Compression::Lossy,
             described: Some(JxlColours::SRGB),
             features: Features::PLAIN,
+            has_premultiplied_opacity: false,
             is_grey_with_transparency: false,
         };
         let mut orientation = Orientation::UPRIGHT;
@@ -312,6 +315,7 @@ impl<'a> Bits<'a> {
             compression: colours.compression,
             dimensions: stored.displayed(orientation),
             features: colours.features,
+            has_premultiplied_opacity: colours.has_premultiplied_opacity,
             is_grey_with_transparency: colours.is_grey_with_transparency,
             motion,
         };
@@ -366,9 +370,15 @@ impl<'a> Bits<'a> {
         let _fits_16_bit_buffers = self.flag()?;
         let extra_channels = self.one_of([(0, 0), (1, 0), (2, 4), (1, 12)])?;
         let mut extra = None;
+        let mut has_premultiplied_opacity = false;
         let mut has_transparency = false;
         for index in 0..extra_channels {
-            let ExtraChannel { bits, kind } = self.extra_channel()?;
+            let ExtraChannel {
+                bits,
+                is_premultiplied,
+                kind,
+            } = self.extra_channel()?;
+            has_premultiplied_opacity |= is_premultiplied;
             has_transparency |= kind == ALPHA;
             // Other formats hold one alpha channel, no deeper than the colours.
             let is_usual_alpha = index == 0 && kind == ALPHA && bits <= bits_per_channel;
@@ -397,6 +407,7 @@ impl<'a> Bits<'a> {
                 loses_colours_as_webp,
                 range,
             },
+            has_premultiplied_opacity,
             is_grey_with_transparency: is_grey && has_transparency,
         })
     }
@@ -493,6 +504,7 @@ impl<'a> Bits<'a> {
         if all_default {
             return Some(ExtraChannel {
                 bits: 8,
+                is_premultiplied: false,
                 kind: ALPHA,
             });
         }
@@ -503,10 +515,9 @@ impl<'a> Bits<'a> {
         for _ in 0..name_length {
             self.number(8)?;
         }
+        let mut is_premultiplied = false;
         match kind {
-            ALPHA => {
-                self.flag()?;
-            }
+            ALPHA => is_premultiplied = self.flag()?,
             SPOT_COLOUR => {
                 for _ in 0..4 {
                     self.number(16)?;
@@ -517,6 +528,10 @@ impl<'a> Bits<'a> {
             }
             _ => {}
         }
-        Some(ExtraChannel { bits, kind })
+        Some(ExtraChannel {
+            bits,
+            is_premultiplied,
+            kind,
+        })
     }
 }
