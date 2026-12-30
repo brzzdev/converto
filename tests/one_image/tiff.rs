@@ -10,7 +10,7 @@ use converto::exec::{Ending, Exec, Installed};
 use converto::plan::{SkipReason, TiffReason};
 
 use super::iptc::{CAPTION, DC, RATING, XMP_BASIC, expected, iptc_block, properties};
-use super::{assert_skipped, converto_to, metadata, run_with, xmp};
+use super::{assert_skipped, converto_to, exif, metadata, run_with, xmp};
 use crate::files::{Folder, cut_short, text};
 use crate::tools::tool;
 
@@ -75,6 +75,7 @@ const SAMPLE_FORMAT: u16 = 339;
 const XMP_PACKET: u16 = 700;
 const MAP_SCALE: u16 = 33550;
 const IPTC: u16 = 33723;
+const PHOTOSHOP_RESOURCES: u16 = 34377;
 const EXIF: u16 = 34665;
 const PROFILE: u16 = 34675;
 const GPS: u16 = 34853;
@@ -357,6 +358,15 @@ fn assert_skipped_unchanged(folder: &Folder, name: &str, contents: &[u8], reason
     fs::remove_file(path).unwrap();
 }
 
+/// What makes macOS draw a picture without a profile as Adobe RGB.
+const ADOBE_RGB: &str = "xmlns:tiff=\"http://ns.adobe.com/tiff/1.0/\" \
+    xmlns:exifEX=\"http://cipa.jp/exif/1.0/\" exifEX:Gamma=\"563/256\">\
+    <tiff:WhitePoint><rdf:Seq><rdf:li>313/1000</rdf:li><rdf:li>329/1000</rdf:li></rdf:Seq>\
+    </tiff:WhitePoint><tiff:PrimaryChromaticities><rdf:Seq><rdf:li>64/100</rdf:li>\
+    <rdf:li>33/100</rdf:li><rdf:li>21/100</rdf:li><rdf:li>71/100</rdf:li>\
+    <rdf:li>15/100</rdf:li><rdf:li>6/100</rdf:li></rdf:Seq></tiff:PrimaryChromaticities>\
+    </rdf:Description>";
+
 #[test]
 fn tiffs_that_would_lose_something_or_may_not_decode_exactly_are_skipped_unchanged() {
     const DETAILS: &str = "details that converto can't be sure of keeping";
@@ -371,6 +381,10 @@ fn tiffs_that_would_lose_something_or_may_not_decode_exactly_are_skipped_unchang
         bytes
     };
     let [rgb, transparent] = [RGB, TRANSPARENT].map(generated);
+    let exif = exif(1);
+    let length = u32::try_from(exif.len()).unwrap().to_be_bytes();
+    // ImageMagick can leave a PSD's EXIF data only here.
+    let resources = [&b"8BIM\x04\x22\0\0"[..], &length, &exif].concat();
     let utf_16: Vec<_> = text(&xmp(RATING))
         .encode_utf16()
         .flat_map(u16::to_le_bytes)
@@ -382,6 +396,12 @@ fn tiffs_that_would_lose_something_or_may_not_decode_exactly_are_skipped_unchang
             &rgb,
             (CAMERA_DATA, ANYTHING, &b"Abc\0\x01\x02"[..]),
             DETAILS,
+        ),
+        (
+            "adobe-rgb.tif",
+            &rgb,
+            (XMP_PACKET, BYTES, &xmp(ADOBE_RGB)),
+            "its colours are described",
         ),
         (
             "cmyk.tif",
@@ -414,6 +434,12 @@ fn tiffs_that_would_lose_something_or_may_not_decode_exactly_are_skipped_unchang
             "layers",
         ),
         ("map.tif", &rgb, (MAP_SCALE, DOUBLE, &[0; 24]), DETAILS),
+        (
+            "photoshop.tif",
+            &rgb,
+            (PHOTOSHOP_RESOURCES, ANYTHING, &resources),
+            DETAILS,
+        ),
         (
             "premultiplied.tif",
             &transparent,

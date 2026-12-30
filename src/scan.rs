@@ -1308,8 +1308,12 @@ pub fn mov_lacks(path: &Path, detail: &str) -> io::Result<bool> {
 /// pictures is ignored or refused.
 #[must_use]
 pub fn describes_rgb(profile: &[u8]) -> bool {
-    const COLOURS: std::ops::Range<usize> = 16..20;
-    profile.get(COLOURS) == Some(b"RGB ")
+    colours_of(profile) == Some(b"RGB ")
+}
+
+/// Names the colours that a profile is for.
+fn colours_of(profile: &[u8]) -> Option<&[u8]> {
+    profile.get(16..20)
 }
 
 #[must_use]

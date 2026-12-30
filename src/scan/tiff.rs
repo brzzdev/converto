@@ -1,10 +1,10 @@
 use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::{Range, RangeInclusive};
 
-use super::exif::{ByteOrder, ENTRY_LENGTH};
+use super::exif::{self, ByteOrder, ENTRY_LENGTH};
 use super::{
-    Contents, Dimensions, Extra, Format, Image, MetadataWithIptc, Orientation, TiffProblem, extra,
-    icc, iptc, xmp,
+    Contents, Coordinates, Dimensions, Extra, Format, Image, MetadataWithIptc, Orientation,
+    TiffProblem, colours_of, extra, icc, iptc, xmp,
 };
 
 const SIGNATURES: [&[u8]; 4] = [b"II*\0", b"II+\0", b"MM\0*", b"MM\0+"];
@@ -24,11 +24,15 @@ const SAMPLES_PER_PIXEL: u16 = 277;
 const ROWS_PER_STRIP: u16 = 278;
 const STRIP_LENGTHS: u16 = 279;
 const PLANES: u16 = 284;
+const CURVES: u16 = 301;
 const PREDICTOR: u16 = 317;
+const WHITE: u16 = 318;
+const PRIMARIES: u16 = 319;
 const TILE_WIDTH: u16 = 322;
 const OTHER_PICTURES: u16 = 330;
 const EXTRA_SAMPLES: u16 = 338;
 const SAMPLE_FORMAT: u16 = 339;
+const BLACK_AND_WHITE: u16 = 532;
 const XMP: u16 = 700;
 const FIRST_PRIVATE_TAG: u16 = 0x8000;
 const IPTC: u16 = 33723;
@@ -68,12 +72,7 @@ const NOT_COPIED: [u16; 23] = [
     PROFILE,
 ];
 /// Those that change which colours the levels stand for, unless there's a profile.
-const CALIBRATION: [u16; 4] = [
-    301, // Curves
-    318, // White
-    319, // Primary colours
-    532, // Levels of black and white
-];
+const CALIBRATION: [u16; 4] = [CURVES, WHITE, PRIMARIES, BLACK_AND_WHITE];
 /// Those that mean the same in EXIF data.
 const COPIED: [u16; 28] = [
     269, // Name of the document
@@ -127,15 +126,24 @@ const GPS_TAGS: RangeInclusive<u16> = 0..=31;
 const INTEROPERABILITY_TAGS: [u16; 5] = [1, 2, 4096, 4097, 4098];
 /// Those of photo editors, printing, and maps that never come from a raw photo.
 const ORDINARY_PRIVATE_TAGS: [u16; 10] = [
-    33550, // GeoTIFF's scale
-    33922, // GeoTIFF's tie points
-    34264, // GeoTIFF's transformation
-    34735, // GeoTIFF's keys
-    34736, // GeoTIFF's numbers
-    34737, // GeoTIFF's text
-    LAYERS, 42112, // GDAL's metadata
-    42113, // GDAL's empty value
-    50341, // How to print it
+    33550,  // GeoTIFF's scale
+    33922,  // GeoTIFF's tie points
+    34264,  // GeoTIFF's transformation
+    34735,  // GeoTIFF's keys
+    34736,  // GeoTIFF's numbers
+    34737,  // GeoTIFF's text
+    LAYERS, // Photoshop's
+    42112,  // GDAL's metadata
+    42113,  // GDAL's empty value
+    50341,  // How to print it
+];
+
+/// The numbers of Photoshop's resources that can hold a detail instead of its own tag.
+const IN_RESOURCES: [([u8; 2], u16); 4] = [
+    ([0x04, 0x0F], PROFILE),
+    ([0x04, 0x22], EXIF),
+    ([0x04, 0x23], EXIF),
+    ([0x04, 0x24], XMP),
 ];
 
 pub fn is_signature(header: &[u8]) -> bool {
@@ -480,6 +488,11 @@ impl<'a, R: Read + Seek> Tiff<'a, R> {
         /// Opacity that the colours haven't been multiplied by.
         const OPACITY: u32 = 2;
 
+        let compression = self.number(COMPRESSION)?.unwrap_or(NONE);
+        let can_have_differences = compression == LZW || DEFLATE.contains(&compression);
+        let is_known = can_have_differences || [NONE, PACK_BITS].contains(&compression);
+        require(is_known, TiffProblem::Compression)?;
+
         let (colour_channels, profile_is_for) = match self.required_number(COLOURS)? {
             GREY_FROM_BLACK => (1, Some(b"GRAY")),
             // A profile could be for the levels either as they're stored or as they're shown.
@@ -507,10 +520,6 @@ impl<'a, R: Read + Seek> Tiff<'a, R> {
         require(bits.len() == channels as usize, TiffProblem::Unusual)?;
 
         require(!self.first.has(TILE_WIDTH), TiffProblem::Tiles)?;
-        let compression = self.number(COMPRESSION)?.unwrap_or(NONE);
-        let can_have_differences = compression == LZW || DEFLATE.contains(&compression);
-        let is_known = can_have_differences || [NONE, PACK_BITS].contains(&compression);
-        require(is_known, TiffProblem::Compression)?;
         let predictor = self.number(PREDICTOR)?.unwrap_or(UNCHANGED);
         let fill_order = self.number(FILL_ORDER)?.unwrap_or(HIGHEST_BIT_FIRST);
         let planes = self.number(PLANES)?.unwrap_or(CHANNELS_TOGETHER);
@@ -578,23 +587,54 @@ impl<'a, R: Read + Seek> Tiff<'a, R> {
     }
 
     fn check_colours(&mut self, profile_is_for: Option<&[u8; 4]>) -> Reading<()> {
-        const COLOURS_IN_PROFILE: std::ops::Range<usize> = 16..20;
         let Some(profile) = self.contents_of(PROFILE)? else {
-            let is_calibrated = CALIBRATION.iter().any(|&tag| self.first.has(tag));
-            return require(!is_calibrated, TiffProblem::ColourDetails);
+            let are_usual = self.are_colours_usual()?;
+            return require(are_usual, TiffProblem::ColourDetails);
         };
         if icc::is_damaged(&profile) {
             return Err(Extra::DamagedProfile.into());
         }
         let describes_pixels =
-            profile_is_for.is_some_and(|colours| profile.get(COLOURS_IN_PROFILE) == Some(colours));
+            profile_is_for.is_some_and(|colours| colours_of(&profile) == Some(colours));
         require(describes_pixels, TiffProblem::ColourDetails)
+    }
+
+    /// Whether a picture without a profile looks as it would with nothing to say what its colours are.
+    fn are_colours_usual(&mut self) -> Reading<bool> {
+        /// What macOS goes by if the XMP has them.
+        const IN_XMP: [&str; 3] = ["Gamma", "PrimaryChromaticities", "WhitePoint"];
+
+        let xmp = self.contents_of(XMP)?.unwrap_or_default();
+        let xmp = String::from_utf8_lossy(&xmp);
+        if IN_XMP.iter().any(|name| xmp.contains(name)) {
+            return Ok(false);
+        }
+        if !CALIBRATION.iter().any(|&tag| self.first.has(tag)) {
+            return Ok(true);
+        }
+        if self.first.has(CURVES) || self.first.has(BLACK_AND_WHITE) {
+            return Ok(false);
+        }
+        let exif = self.exif()?.unwrap_or_default();
+        Ok(match exif::calibration(&exif) {
+            exif::Calibration {
+                gamma: None,
+                primaries: Some(primaries),
+                white: Some(white),
+            } => Coordinates { primaries, white }.look_the_same_as(&Coordinates::SRGB),
+            _ => false,
+        })
     }
 
     /// Gives the rotation, if every detail can be kept.
     fn check_metadata(&mut self) -> Reading<Orientation> {
         let mut tags = self.first.entries.iter().map(|entry| entry.tag);
         require(tags.all(Directory::is_known), TiffProblem::Details)?;
+        let resources = self.contents_of(PHOTOSHOP_RESOURCES)?.unwrap_or_default();
+        let mut copies = IN_RESOURCES.iter();
+        let are_only_copies = copies
+            .all(|&(number, tag)| self.first.has(tag) || !iptc::has_resource(&resources, number));
+        require(are_only_copies, TiffProblem::Details)?;
         let MetadataWithIptc {
             xmp, xmp_with_iptc, ..
         } = self.metadata()?;
@@ -620,11 +660,9 @@ impl<'a, R: Read + Seek> Tiff<'a, R> {
     }
 
     fn metadata(&mut self) -> Reading<MetadataWithIptc> {
-        let xmp = self.contents_of(XMP)?.and_then(|mut xmp| {
-            let end = xmp.iter().rposition(|&byte| byte != 0)?;
-            xmp.truncate(end + 1);
-            Some(xmp)
-        });
+        let xmp = self.contents_of(XMP)?;
+        let xmp = xmp.map(|xmp| iptc::without_padding(&xmp).to_vec());
+        let xmp = xmp.filter(|xmp| !xmp.is_empty());
         // Anything else couldn't be checked, or have its rotation changed. UTF-16 can pass for UTF-8
         // with zeros in it.
         let is_utf_8 = |xmp: &Vec<u8>| str::from_utf8(xmp).is_ok() && !xmp.contains(&0);

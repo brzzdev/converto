@@ -1,6 +1,9 @@
 use super::Extra;
 use super::xmp::{self, Namespace, Packet, Property, Value, is_allowed};
 
+/// The usual kind of Photoshop's resources.
+const KIND: [u8; 4] = *b"8BIM";
+const IPTC: [u8; 2] = [0x04, 0x04];
 const CODED_CHARACTER_SET: [u8; 2] = [1, 90];
 const ESCAPE: u8 = 0x1B;
 /// Chooses ASCII, which IPTC starts out with anyway.
@@ -108,10 +111,10 @@ pub fn add_to_xmp(
     Ok((!properties.is_empty()).then(|| packet.with(&properties)))
 }
 
-/// Whether Photoshop's resources seem to have IPTC among them, readable or not.
-fn is_in(resources: &[u8]) -> bool {
-    const START: &[u8] = b"8BIM\x04\x04";
-    resources.windows(START.len()).any(|bytes| bytes == START)
+/// Whether Photoshop's resources seem to have one with this number among them, readable or not.
+pub fn has_resource(resources: &[u8], number: [u8; 2]) -> bool {
+    let start = [&KIND[..], &number].concat();
+    resources.windows(start.len()).any(|bytes| bytes == start)
 }
 
 #[derive(Clone, Copy)]
@@ -130,7 +133,7 @@ struct Iptc<'a> {
 impl<'a> Iptc<'a> {
     /// Gives nothing if there's IPTC that can't be read, or two blocks that differ.
     fn find(resources: &'a [u8], block: Option<&'a [u8]>) -> Option<Self> {
-        let mut blocks = if is_in(resources) {
+        let mut blocks = if has_resource(resources, IPTC) {
             read_blocks(resources)?
         } else {
             Vec::new()
@@ -229,8 +232,7 @@ impl<'a> Iptc<'a> {
 /// Finds every block of IPTC among Photoshop's resources, which each have a kind, a number, a name, and
 /// contents, padded to an even length.
 fn read_blocks(mut resources: &[u8]) -> Option<Vec<&[u8]>> {
-    const IPTC: [u8; 2] = [0x04, 0x04];
-    const KINDS: [[u8; 4]; 5] = [*b"8BIM", *b"AgHg", *b"DCSR", *b"MeSa", *b"PHUT"];
+    const KINDS: [[u8; 4]; 5] = [KIND, *b"AgHg", *b"DCSR", *b"MeSa", *b"PHUT"];
 
     let mut blocks = Vec::new();
     while !is_padding(resources) {
@@ -244,7 +246,7 @@ fn read_blocks(mut resources: &[u8]) -> Option<Vec<&[u8]>> {
         if !KINDS.contains(kind) {
             return None;
         }
-        if *kind == *b"8BIM" && *number == IPTC {
+        if *kind == KIND && *number == IPTC {
             blocks.push(contents);
         }
         resources = rest.get(length.next_multiple_of(2)..).unwrap_or_default();
@@ -256,7 +258,7 @@ fn is_padding(bytes: &[u8]) -> bool {
     bytes.iter().all(|&byte| byte == 0)
 }
 
-fn without_padding(bytes: &[u8]) -> &[u8] {
+pub fn without_padding(bytes: &[u8]) -> &[u8] {
     let last = bytes.iter().rposition(|&byte| byte != 0);
     &bytes[..last.map_or(0, |last| last + 1)]
 }
