@@ -284,6 +284,8 @@ pub enum BmpProblem {
 /// Why converto can't be sure of keeping all of a TIFF.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TiffProblem {
+    /// IPTC that says something its XMP doesn't, in a field that both have.
+    CaptionsDiffer,
     /// Channels that aren't known to be ordinary opacity.
     Channels,
     /// Colours described by numbers of its own, or by a profile for others.

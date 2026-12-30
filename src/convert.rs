@@ -100,6 +100,8 @@ pub enum OriginalPlace {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SideEffects {
     pub became_mkv: bool,
+    /// Whether a result is lossless only because nobody chose a format for it.
+    pub lossless_by_default: bool,
     pub lost_hidden_data: bool,
 }
 
@@ -226,6 +228,7 @@ fn encode_and_check(
     let is_gif_to_webp = conversion.is_gif_to_webp();
     let Conversion {
         format,
+        has_default_format,
         image,
         original,
         result: destination,
@@ -314,8 +317,15 @@ fn encode_and_check(
         encoded.file,
         opened,
         destination,
-        SideEffects::default(),
+        side_effects(has_default_format),
     )
+}
+
+fn side_effects(has_default_format: bool) -> SideEffects {
+    SideEffects {
+        lossless_by_default: has_default_format,
+        ..SideEffects::default()
+    }
 }
 
 /// Fails if an original has damage that the encoders can pass over without an error.

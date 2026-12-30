@@ -656,8 +656,8 @@ impl<'a, R: Read + Seek> Tiff<'a, R> {
         } = self.metadata()?;
         xmp_with_iptc?;
         let block = self.contents_of(IPTC)?;
-        let can_be_kept = iptc::can_all_be_in_xmp(&resources, block.as_deref(), xmp.as_deref())?;
-        require(can_be_kept, TiffProblem::Extra(Extra::IptcUnreadable))?;
+        let agrees = iptc::agrees_with_xmp(&resources, block.as_deref(), xmp.as_deref())?;
+        require(agrees, TiffProblem::CaptionsDiffer)?;
         if let Some(extra) = xmp.as_deref().and_then(extra::in_xmp) {
             return Err(extra.into());
         }

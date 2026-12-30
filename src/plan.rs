@@ -180,6 +180,8 @@ impl Accepted {
 pub struct Conversion {
     /// The format that was chosen, which isn't always the one it becomes.
     pub format: ImageFormat,
+    /// Whether nobody chose the format.
+    pub has_default_format: bool,
     pub image: Image,
     pub original: ScannedFile,
     pub result: PathBuf,
@@ -571,6 +573,10 @@ pub enum BmpReason {
 /// Why a TIFF is skipped, as the end of a sentence that has already said it's one.
 #[derive(Clone, Copy, Debug, Eq, Error, Ord, PartialEq, PartialOrd)]
 pub enum TiffReason {
+    #[error(
+        "whose captions or other details differ between IPTC and XMP, and only those in XMP would be kept"
+    )]
+    CaptionsDiffer,
     #[error("with extra channels, or opacity that converto can't be sure of keeping")]
     Channels,
     #[error("in CMYK or other colours that converto can't convert")]
@@ -708,6 +714,7 @@ impl From<BmpProblem> for SkipReason {
 impl From<TiffProblem> for SkipReason {
     fn from(problem: TiffProblem) -> Self {
         match problem {
+            TiffProblem::CaptionsDiffer => Self::Tiff(TiffReason::CaptionsDiffer),
             TiffProblem::Channels => Self::Tiff(TiffReason::Channels),
             TiffProblem::ColourDetails => Self::ColoursUnsupported,
             TiffProblem::Colours => Self::Tiff(TiffReason::Colours),
@@ -806,6 +813,7 @@ pub fn plan(
                     Ok(result) => {
                         plan.conversions.push(Conversion {
                             format,
+                            has_default_format: choices.uses_default_format(image.group()),
                             image,
                             original: file,
                             result,
@@ -1488,6 +1496,7 @@ mod tests {
             original.stamp.size = ORIGINAL;
             let conversion = Conversion {
                 format,
+                has_default_format: false,
                 image,
                 original,
                 result: PathBuf::new(),

@@ -3,7 +3,8 @@ use std::path::Path;
 
 use super::page::{Look, Page, RAIL_END};
 use super::summary::{
-    NOTHING, not_opened, nothing_found, write_not_opened, write_unreadable_folders,
+    LOSSLESS_BY_DEFAULT, NOTHING, not_opened, nothing_found, write_not_opened,
+    write_unreadable_folders,
 };
 use super::{
     describe_format, describe_found, describe_left_behind, describe_low_memory, describe_low_space,
@@ -102,6 +103,10 @@ pub fn conclude(
     if renamed > 0 {
         let renamed = files(renamed, "file");
         page.say_wrapped(0, None, &format!("{renamed} would be renamed."));
+    }
+    if listing.lossless_by_default {
+        let would = format!("TIFFs and BMPs would become {LOSSLESS_BY_DEFAULT}.");
+        page.say_wrapped(0, None, &would);
     }
     for (group, estimates) in ImageGroup::ALL.into_iter().zip(estimates) {
         if listing.images[group as usize].files > 0 {

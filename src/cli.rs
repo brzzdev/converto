@@ -167,6 +167,12 @@ impl Choices {
             ImageGroup::TiffsAndBmps => self.tiffs_and_bmps.unwrap_or(default),
         })
     }
+
+    /// Whether nobody chose the format of a group, which gets its default one.
+    #[must_use]
+    pub const fn uses_default_format(&self, group: ImageGroup) -> bool {
+        matches!(group, ImageGroup::TiffsAndBmps) && self.tiffs_and_bmps.is_none()
+    }
 }
 
 /// The choices made so far, by flags and then by answers.
