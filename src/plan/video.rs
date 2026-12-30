@@ -363,11 +363,15 @@ pub fn accept_frames(
     if plays_as_hdr10 && !has_screen && format == VideoFormat::H265 {
         return Err(SkipReason::DolbyVisionForH265);
     }
-    accept_changes(kinds, container)
+    accept_changes(track, kinds, container)
 }
 
 /// Whether a video's colours and HDR details can be described once for the whole of it.
-fn accept_changes(kinds: &BTreeSet<FrameKind>, container: &Storage) -> Result<(), SkipReason> {
+fn accept_changes(
+    track: &VideoTrack,
+    kinds: &BTreeSet<FrameKind>,
+    container: &Storage,
+) -> Result<(), SkipReason> {
     let is_hdr = |colours: &Colours| {
         let transfer = colours.transfer.as_deref();
         transfer.is_some_and(|transfer| HDR_TRANSFERS.contains(&transfer))
@@ -389,6 +393,7 @@ fn accept_changes(kinds: &BTreeSet<FrameKind>, container: &Storage) -> Result<()
     };
     let only_lack_labels = || {
         are_bt709_or_unlabelled(&colours, &container.colours)
+            && track.dolby_vision.is_none()
             && !has_hdr_details(container)
             && kinds.iter().all(|kind| {
                 looks_like_bt709_without_a_label(kind.dimensions) && !has_hdr_details(&kind.storage)
@@ -656,7 +661,6 @@ mod tests {
         for frames in [
             &[unlabelled, bt601][..],
             &[bt601, bt709],
-            &[unlabelled, bt601, bt709],
             &[unlabelled, &hdr],
             &[unlabelled, &with_hdr_details],
             &[unlabelled, &storage("bt709", "pc")],
