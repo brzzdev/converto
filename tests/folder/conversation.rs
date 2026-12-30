@@ -20,6 +20,7 @@ use super::set_mode;
 use crate::files::{DETAILED, Folder};
 use crate::one_image::tiff;
 use crate::screen::{CTRL_C, DOWN, ENTER, LEFT, Screen};
+use crate::tools::installed;
 use crate::videos::{CLIP, H264};
 
 const WIDE: u16 = 200;
@@ -170,7 +171,7 @@ fn a_tiff_or_bmp_without_a_chosen_format_never_stops_a_run_that_lacks_a_tool_for
     folder.bmp("Holiday/logo.bmp");
     let results = folder.path("Holiday (converted)");
     let flags = "--only images --images webp --originals keep --mode fast";
-    for (name, installed) in [
+    for (name, present) in [
         (
             "without ffmpeg",
             ["cjxl", "cwebp", "djxl", "dwebp", "webpmux"],
@@ -182,11 +183,8 @@ fn a_tiff_or_bmp_without_a_chosen_format_never_stops_a_run_that_lacks_a_tool_for
     ] {
         let tools = folder.path(name);
         fs::create_dir(&tools).unwrap();
-        for tool in installed {
-            let places = env::var_os("PATH").unwrap();
-            let mut places = env::split_paths(&places).map(|place| place.join(tool));
-            let installed = places.find(|place| place.is_file()).unwrap();
-            symlink(installed, tools.join(tool)).unwrap();
+        for tool in present {
+            symlink(installed(tool), tools.join(tool)).unwrap();
         }
         let command = || {
             let mut command = converto(&folder.path("Holiday"), flags);

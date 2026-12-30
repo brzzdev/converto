@@ -16,7 +16,7 @@ use converto::replace::SystemTrash;
 use converto::run::Event;
 
 use crate::files::{Folder, cut_short, text};
-use crate::tools::{report, tool};
+use crate::tools::{installed, report, tool};
 use crate::videos::{CLIP, H264};
 
 #[path = "one_video/tracks.rs"]
@@ -1235,13 +1235,6 @@ fn tools_without_ffmpeg(folder: &Folder) -> PathBuf {
         symlink(installed(name), tools.join(name)).unwrap();
     }
     tools
-}
-
-fn installed(name: &str) -> PathBuf {
-    env::split_paths(&env::var_os("PATH").unwrap())
-        .map(|folder| folder.join(name))
-        .find(|path| path.is_file())
-        .unwrap_or_else(|| panic!("{name} is not installed"))
 }
 
 fn write_script(path: &Path, script: &str) {

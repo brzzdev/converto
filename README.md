@@ -238,7 +238,7 @@ It then asks only the questions that matter for your files. Use the up and down 
 
 | Question | Option | Answers |
 | --- | --- | --- |
-| What to convert | `--only` | Both, `images`, or `videos`. There's no option for both, but converto doesn't ask if you give both `--images` and `--videos` |
+| What to convert | `--only` | Both, `images`, or `videos`. There's no option for both, but converto doesn't ask if you give `--videos` and either `--images` or `--tiffs-and-bmps` |
 | Files that are only in the cloud, on a Mac | `--cloud` | `leave` or `download`. converto doesn't remove the downloaded copies afterwards |
 | Format for photos | `--images` | `jxl`, `webp`, or `jxl-lossless`. See [Formats](#formats) |
 | Format for TIFFs and BMPs, which are asked about separately | `--tiffs-and-bmps` | `jxl-lossless`, `jxl`, or `webp`. See [TIFFs and BMPs](#tiffs-and-bmps) |
@@ -360,7 +360,7 @@ Otherwise, start in the folder you built converto in. If you downloaded it, use 
 
 ### Using it in a script
 
-In a script, nobody can answer questions, so `--images`, `--videos`, `--originals`, and `--mode` are required. With `--only`, leave out the option for the other kind. If some files are only in the cloud, `--cloud` is required too. A dry run doesn't need `--mode`. TIFFs and BMPs become JPEG XL lossless unless you add `--tiffs-and-bmps`, and files with the wrong extension keep their names unless you add `--misnamed rename`. For example:
+In a script, nobody can answer questions, so `--images`, `--videos`, `--originals`, and `--mode` are required. With `--only`, leave out the option for the other kind. If some files are only in the cloud, `--cloud` is required too, unless they're all TIFFs or BMPs and you leave out `--tiffs-and-bmps`. Those stay in the cloud. A dry run doesn't need `--mode`. TIFFs and BMPs become JPEG XL lossless unless you add `--tiffs-and-bmps`, and files with the wrong extension keep their names unless you add `--misnamed rename`. For example:
 
 ```sh
 converto ~/Pictures/Holiday --only images --images webp --originals keep --mode gentle

@@ -1024,5 +1024,15 @@ mod tests {
         );
         choices.cloud = Some(Cloud::Leave);
         assert!(choices.choose(&offer(found, &exec)).is_ok());
+
+        let scans = Found {
+            cloud_tiffs_and_bmps: SOME,
+            ..BOTH
+        };
+        choices.cloud = None;
+        let settled = choices.choose(&offer(scans, &exec)).unwrap().unwrap();
+        assert_eq!(settled.cloud, Some(Cloud::Leave));
+        choices.tiffs_and_bmps = Some(ImageFormat::JxlLossless);
+        assert!(choices.choose(&offer(scans, &exec)).is_err());
     }
 }

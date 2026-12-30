@@ -94,6 +94,7 @@ impl Description {
     }
 }
 
+#[derive(Clone)]
 pub struct AddedXmp {
     pub contents: Vec<u8>,
     /// Whether it replaces some that the original has.
@@ -290,7 +291,7 @@ impl Source {
         let copying = Copying::FromCurve(curve);
         let (copy, metadata) = copy_as_rgb(exec, decodable, copying, work_folder)?;
         Ok(Self {
-            added_xmp: None,
+            added_xmp: self.added_xmp.clone(),
             colour_space: Some(jxl::colour_space_with_srgb_curve(&coordinates)),
             converted: Some(Converted {
                 coordinates,

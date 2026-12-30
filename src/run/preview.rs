@@ -269,21 +269,17 @@ fn settle<'a, E: Exec>(exec: &'a E, prepared: Prepared<'a, E>) -> Preview<'a, E>
 /// Gives each group's estimator the images that would be converted, unless it has them already.
 fn settle_estimators<'a, E: Exec>(
     exec: &'a E,
-    estimators: Estimators<'a, E>,
+    mut estimators: Estimators<'a, E>,
     conversions: &[Conversion],
 ) -> Estimators<'a, E> {
-    let mut groups = ImageGroup::ALL.into_iter();
-    estimators.map(|estimator| {
-        let group = groups.next();
+    for (group, estimator) in ImageGroup::ALL.into_iter().zip(&mut estimators) {
         let images = conversions.iter();
-        let converted = candidates_among(images.filter(|image| Some(image.image.group()) == group));
+        let converted = candidates_among(images.filter(|image| image.image.group() == group));
         // Those that were tried while asking may include some that the chosen format leaves alone.
         let tried = estimator.candidates().iter().map(|image| &image.path);
-        let was_asked_about = converted.iter().map(|image| &image.path).eq(tried);
-        if was_asked_about {
-            estimator
-        } else {
-            Estimator::new(exec, images_at_once(cores()), converted)
+        if !converted.iter().map(|image| &image.path).eq(tried) {
+            *estimator = Estimator::new(exec, images_at_once(cores()), converted);
         }
-    })
+    }
+    estimators
 }

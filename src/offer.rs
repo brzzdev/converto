@@ -52,10 +52,17 @@ impl Choose for Choices {
 
     fn choose(&mut self, offer: &Offer) -> Result<Option<Choices>, RunError> {
         let cloud = offer.found.in_cloud();
-        if self.cloud.is_none() && cloud.files > 0 {
-            return Err(RunError::CloudNotChosen(cloud));
+        if self.cloud.is_some() || cloud.files == 0 {
+            return Ok(Some(*self));
         }
-        Ok(Some(*self))
+        // TIFFs and BMPs never stop a run that says nothing of them.
+        if self.tiffs_and_bmps.is_none() && offer.found.cloud_tiffs_and_bmps == cloud {
+            return Ok(Some(Self {
+                cloud: Some(Cloud::Leave),
+                ..*self
+            }));
+        }
+        Err(RunError::CloudNotChosen(cloud))
     }
 }
 
