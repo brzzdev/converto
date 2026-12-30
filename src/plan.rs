@@ -86,17 +86,17 @@ impl Namesakes {
         could_have_result: impl Fn(Kind) -> bool,
     ) {
         for kind in [Kind::Image, Kind::Video] {
-            if !could_have_result(kind) {
-                continue;
-            }
             for name in own_names(path) {
-                let namesakes = self.0.entry(name_beside(path, kind, &name));
-                namesakes.or_default().push((path.to_owned(), modified));
+                // Kept even if it's empty, so that others with the name are looked for.
+                let namesakes = self.0.entry(name_beside(path, kind, &name)).or_default();
+                if could_have_result(kind) {
+                    namesakes.push((path.to_owned(), modified));
+                }
             }
         }
     }
 
-    /// Whether a result of any of these originals could also be from a file at this path.
+    /// Whether any file that was added shares a name with one at this path.
     #[must_use]
     pub fn share_a_name_with(&self, path: &Path) -> bool {
         own_names(path).iter().any(|name| {
@@ -806,7 +806,11 @@ impl<List: FnMut(&Path) -> Vec<EarlierFile>> Names<'_, List> {
         }
         [Kind::Image, Kind::Video]
             .into_iter()
-            .filter(|&kind| choices.include(kind) && could_have_result_by_name(&file.path, kind))
+            .filter(|&kind| choices.include(kind))
+            // An edit can change its contents, but not its name.
+            .filter(|&kind| {
+                file.could_have_result(kind) || could_have_result_by_name(&file.path, kind)
+            })
             .find_map(|kind| {
                 let has_same_date = self.find_same_date(file, kind).is_some();
                 (!has_same_date).then(|| self.find_other_date(file, kind))?
