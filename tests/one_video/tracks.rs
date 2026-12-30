@@ -349,13 +349,18 @@ fn a_language_keeps_its_region_or_script_in_either_container() {
         &format!(
             "{CLIP} -i {} -map 0 -map 1 -map 1 -map 1 {H264} -write_crc32 0 \
              -metadata:s:s:0 language=chi----zh-Hant -metadata:s:s:1 language=chi----zh-Hans \
-             -metadata:s:s:2 language=fil----fil",
+             -metadata:s:s:2 language=fil----fil -metadata:s:s:0 LANGUAGX=chi",
             subtitles.display()
         ),
         &original,
     );
     label(&original, &chinese);
     label(&original, &[("fil", "fil")]);
+    // `ffmpeg` can't write a tag with this name, which it reads in place of the language.
+    let mut bytes = fs::read(&original).unwrap();
+    let end_of_name = starts(&bytes, b"UAGX")[0];
+    bytes[end_of_name..end_of_name + 4].copy_from_slice(b"UAGE");
+    fs::write(&original, bytes).unwrap();
     converto(&original);
     for (code, in_full) in chinese {
         let language = mkv_language(code, in_full);
@@ -383,6 +388,18 @@ fn a_language_keeps_its_region_or_script_in_either_container() {
     assert!(has(
         "clip (converted).mp4",
         b"\0\0\0\x12elng\0\0\0\0en_GB\0"
+    ));
+
+    // `ffmpeg` writes Apple's old code for traditional Chinese in a MOV.
+    let original = folder.path("old.mov");
+    generate(
+        &format!("{CLIP} {SOUND} {H264} -c:a aac -metadata:s:a:0 language=chi"),
+        &original,
+    );
+    converto(&original);
+    assert!(has(
+        "old (converted).mp4",
+        b"\0\0\0\x14elng\0\0\0\0zh-Hant\0"
     ));
 
     let original = folder.path("song.mp4");

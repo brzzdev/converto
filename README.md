@@ -85,7 +85,7 @@ From videos:
 - **The names of sound and subtitle tracks** in MP4 and MOV files, if converto uses version 7.1 of `ffmpeg`.
 - **A date before 1970**, if a MOV or MP4 becomes an MKV. `ffmpeg` can't tell those from newer dates that a few cameras store in an unusual way, so converto leaves out both kinds rather than risk a wrong one. An MP4 keeps them.
 - **The language and country that chapter names are labelled with**, in an MKV or WebM. The names themselves are kept.
-- **The region in a WMV's languages.** Brazilian Portuguese becomes just Portuguese, for example, and Chinese loses its label. Other videos keep theirs.
+- **The languages in an AVI, and the region of those in a WMV.** In a WMV, Brazilian Portuguese becomes just Portuguese, for example, and Chinese loses its label. Other videos keep theirs.
 - **Hidden data tracks**, such as a phone's motion readings or an action camera's GPS route. For these, the summary does say how many videos lost one.
 
 **Names can change.** `beach.jpg` becomes `beach.jxl`, for example. Anything that refers to the original by its name isn't updated and may stop finding it. That includes video projects, photo catalogues, links, and the `beach.jpg.xmp` files that some photo editors make.
