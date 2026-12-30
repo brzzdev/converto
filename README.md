@@ -122,7 +122,7 @@ A result also has to save enough space. It must take up at most 90% of the origi
 ## Installing
 
 > [!NOTE]
-> converto hasn't been released yet, so the Homebrew and download steps below don't work. For now, you have to [build it from source](#build-from-source). It's also new, so keep your originals until you've checked the results.
+> converto is new, so keep your originals until you've checked the results.
 
 You need one of these:
 
