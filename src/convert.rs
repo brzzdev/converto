@@ -13,9 +13,9 @@ use crate::exec::Exec;
 use crate::plan::{Conversion, SkipReason, TiffReason};
 use crate::replace::{self, Opened, Removal, ReplaceError, Trash, Unfinished, WorkFolder};
 use crate::scan::{
-    self, Compression, Contents, Dimensions, Image, JxlReading, LostMetadata, MetadataKind,
-    MetadataWithIptc, MisreadCurve, ProfileReading, ScannedFile, TiffProblem, UnclearRotation,
-    Unread,
+    self, BmpProblem, Compression, Contents, Dimensions, Format, Image, JxlReading, LostMetadata,
+    MetadataKind, MetadataWithIptc, MisreadCurve, ProfileReading, ScannedFile, TiffProblem,
+    UnclearRotation, Unread,
 };
 use crate::tools::download::NotDownloaded;
 use crate::tools::{self, ToolError, ToolFailure, gif, jxl, pam, webp};
@@ -100,8 +100,8 @@ pub enum OriginalPlace {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SideEffects {
     pub became_mkv: bool,
-    /// Whether a TIFF stayed lossless although the chosen format usually isn't.
-    pub is_lossless_tiff: bool,
+    /// The original's format, if a result is lossless because of it rather than the chosen format.
+    pub lossless_from: Option<Format>,
     pub lost_hidden_data: bool,
 }
 
@@ -134,6 +134,12 @@ pub enum Failure {
 impl From<LostMetadata> for Failure {
     fn from(LostMetadata: LostMetadata) -> Self {
         Self::Unsuitable(SkipReason::LostMetadata)
+    }
+}
+
+impl From<BmpProblem> for Failure {
+    fn from(problem: BmpProblem) -> Self {
+        Self::Unsuitable(problem.into())
     }
 }
 
@@ -270,7 +276,8 @@ fn encode_and_check(
     let original_is_complete = match image {
         Image::Jpeg { .. } => scan::jpeg_reaches_end_marker(&original.path)?,
         // Reading a GIF's header already takes reading to its end.
-        Image::Gif { .. }
+        Image::Bmp { .. }
+        | Image::Gif { .. }
         | Image::Heic { .. }
         | Image::JpegXl { .. }
         | Image::Png { .. }
@@ -315,7 +322,11 @@ fn encode_and_check(
 
 fn side_effects_of(image: Image, format: ImageFormat) -> SideEffects {
     SideEffects {
-        is_lossless_tiff: matches!(image, Image::Tiff { .. }) && format == ImageFormat::Jxl,
+        lossless_from: match (format, image) {
+            (ImageFormat::Jxl, Image::Bmp { .. }) => Some(Format::Bmp),
+            (ImageFormat::Jxl, Image::Tiff { .. }) => Some(Format::Tiff),
+            _ => None,
+        },
         ..SideEffects::default()
     }
 }
@@ -451,7 +462,8 @@ fn read_jpeg_or_tiff(
             )
         }
         Image::Tiff { .. } => return Ok(Ok(Some(scan::tiff_metadata(original)??))),
-        Image::Gif { .. }
+        Image::Bmp { .. }
+        | Image::Gif { .. }
         | Image::Heic { .. }
         | Image::JpegXl { .. }
         | Image::Png { .. }

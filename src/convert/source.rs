@@ -6,14 +6,15 @@ use super::{Decoded, Failure};
 use crate::check::{FailedCheck, Likeness};
 use crate::cli::ImageFormat;
 use crate::exec::Exec;
-use crate::plan::{Conversion, SkipReason, TiffReason};
+use crate::plan::{BmpReason, Conversion, SkipReason, TiffReason};
 use crate::replace::{Unfinished, WorkFolder};
 use crate::scan::{
     self, Contents, Coordinates, Extra, Image, ImageColours, JpegColours, JxlColours, JxlCurve,
     JxlReading, MetadataKind, MetadataWithIptc, MisreadCurve, Orientation, PngMetadata,
 };
-use crate::tools::pam::{self, Comparison, Converter, ExactComparison, Measure};
-use crate::tools::{Tool, ToolFailure, ffmpeg, heif, jxl, webp};
+use crate::tools::ffmpeg::{self, Still};
+use crate::tools::pam::{self, Comparison, Converter, ExactComparison, Measure, Picture};
+use crate::tools::{Tool, ToolFailure, heif, jxl, webp};
 
 /// What an encoder reads: the original, or a copy in a form that the encoder understands.
 pub struct Source {
@@ -81,7 +82,7 @@ impl Description {
                 reading => reading == JxlReading::DependsOnProfile,
             },
             // Only a lossy result would change how they're described.
-            Image::Tiff { .. } => false,
+            Image::Bmp { .. } | Image::Tiff { .. } => false,
         };
         Ok(if has_profile {
             Self::Profile
@@ -139,6 +140,9 @@ impl Source {
         let (copy, mut metadata) = match (conversion.format, conversion.image) {
             // `gif2webp` finds the metadata by itself.
             _ if conversion.is_gif_to_webp() => (None, Vec::new()),
+            (_, Image::Bmp { has_opacity, .. }) => {
+                prepare_bmp(exec, original, has_opacity, work_folder)?
+            }
             (_, Image::Gif { .. }) => {
                 let metadata = scan::gif_metadata(original)?;
                 (None, without_grey_profile(metadata))
@@ -182,7 +186,9 @@ impl Source {
                 let mut metadata = found_with_iptc;
                 let profile = scan::tiff_profile(original)??;
                 metadata.extend(profile.map(|profile| (MetadataKind::ColourProfile, profile)));
-                (Some(decode_tiff(exec, original, work_folder)?), metadata)
+                let picture = pam::read_tiff(original)?;
+                let copy = decode_checked(exec, Still::Tiff, original, picture, work_folder)?;
+                (Some(copy), metadata)
             }
             // An exact repack keeps a JPEG's metadata by itself.
             (ImageFormat::JxlLossless, Image::Jpeg { .. }) => (jpeg_with_profile, Vec::new()),
@@ -416,14 +422,15 @@ fn has_orientation(encoded: &Path, expected: Orientation) -> io::Result<bool> {
     ))
 }
 
-/// Reads the pixels that a lossless JPEG XL should have, if its original is a PNG, TIFF, or WebP. They
-/// come from the original itself, so that nothing lost in making a copy goes unnoticed.
+/// Reads the pixels that a lossless JPEG XL should have, if its original is a BMP, PNG, TIFF, or WebP.
+/// They come from the original itself, so that nothing lost in making a copy goes unnoticed.
 pub fn expected_pixels(
     exec: &impl Exec,
     image: Image,
     original: &Path,
 ) -> Result<Option<ExactComparison>, Failure> {
     let (picture, orientation, curve) = match image {
+        Image::Bmp { .. } => (pam::read_bmp(original)??, Orientation::UPRIGHT, None),
         Image::Png {
             jxl_reading,
             orientation,
@@ -544,33 +551,48 @@ fn prepare_jpeg_xl(
     Ok((Some(png), metadata))
 }
 
-/// Copies the pixels that `ffmpeg` finds, unless another decoder finds others.
-fn decode_tiff(
+fn prepare_bmp(
     exec: &impl Exec,
     original: &Path,
+    has_opacity: bool,
+    work_folder: &WorkFolder,
+) -> Result<Prepared, Failure> {
+    let picture = pam::read_bmp(original)??;
+    let still = Still::Bmp { has_opacity };
+    let copy = decode_checked(exec, still, original, picture, work_folder)?;
+    Ok((Some(copy), list(scan::bmp_exif(original)??, None)))
+}
+
+/// Copies the pixels that `ffmpeg` finds, unless they differ from what another decoder found.
+fn decode_checked(
+    exec: &impl Exec,
+    still: Still,
+    original: &Path,
+    expected: Picture,
     work_folder: &WorkFolder,
 ) -> Result<Unfinished, Failure> {
-    const DIFFERS: Failure = Failure::Unsuitable(SkipReason::Tiff(TiffReason::Decodings));
-
-    let mut comparison =
-        ExactComparison::new(pam::read_tiff(original)?, Orientation::UPRIGHT, None);
+    let differs = match still {
+        Still::Bmp { .. } => SkipReason::Bmp(BmpReason::Decodings),
+        Still::Tiff => SkipReason::Tiff(TiffReason::Decodings),
+    };
+    let mut comparison = ExactComparison::new(expected, Orientation::UPRIGHT, None);
     let copy = work_folder.create_unfinished()?;
     let mut output = BufWriter::new(File::create(copy.path())?);
     let mut written = Ok(());
-    let decoded = ffmpeg::decode_tiff(exec, original, &mut |bytes| {
+    let decoded = ffmpeg::decode(exec, still, original, &mut |bytes| {
         comparison.add(bytes);
         if written.is_ok() {
             written = output.write_all(bytes);
         }
     });
     match decoded {
-        Err(ToolFailure::Failed { .. }) => return Err(DIFFERS),
+        Err(ToolFailure::Failed { .. }) => return Err(Failure::Unsuitable(differs)),
         ending => ending?,
     }
     written?;
     output.flush()?;
     if !comparison.is_same() {
-        return Err(DIFFERS);
+        return Err(Failure::Unsuitable(differs));
     }
     Ok(copy)
 }

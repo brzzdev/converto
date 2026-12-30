@@ -12,6 +12,7 @@ use thiserror::Error;
 use crate::exec::Watched;
 use crate::known_folder::{Identity, KnownFolder, goes_through_link};
 
+mod bmp;
 mod closed;
 mod container;
 mod exif;
@@ -40,6 +41,7 @@ mod walk;
 mod webp;
 mod xmp;
 
+pub use bmp::{Bmp, Channels, Rows, read as read_bmp};
 use closed::ClosedFolders;
 pub use exif::{is_exif, reset_orientation};
 pub use format::Format;
@@ -58,7 +60,7 @@ const IMAGE_EXTENSIONS: [&str; 16] = [
     "png", "tif", "tiff", "webp",
 ];
 /// Those among the images that converto can't convert.
-const UNSUPPORTED_EXTENSIONS: [&str; 2] = ["avif", "bmp"];
+const UNSUPPORTED_EXTENSIONS: [&str; 1] = ["avif"];
 const VIDEO_EXTENSIONS: [&str; 18] = [
     "3g2", "3gp", "asf", "avi", "flv", "m2ts", "m4v", "mkv", "mov", "mp4", "mpe", "mpeg", "mpg",
     "mts", "ts", "vob", "webm", "wmv",
@@ -125,10 +127,10 @@ impl ScannedFile {
         is_misnamed.then_some(format)
     }
 
-    /// Whether it's a TIFF, going by its extension alone.
+    /// Whether it's in a format, going by its extension alone.
     #[must_use]
-    pub fn seems_tiff(&self) -> bool {
-        Format::Tiff
+    pub fn seems(&self, format: Format) -> bool {
+        format
             .extensions()
             .iter()
             .any(|extension| self.has_extension(extension))
@@ -159,9 +161,10 @@ impl ScannedFile {
             | Contents::Unsupported
             | Contents::UnsupportedHeic
             | Contents::UnsupportedImage(_) => false,
-            Contents::Damaged | Contents::Image(_) | Contents::UnsuitableTiff { .. } => {
-                kind == Kind::Image
-            }
+            Contents::Damaged
+            | Contents::Image(_)
+            | Contents::UnsuitableBmp(_)
+            | Contents::UnsuitableTiff { .. } => kind == Kind::Image,
             Contents::Video(_) => kind == Kind::Video,
         };
         could_be && self.extension != Extension::Unfamiliar
@@ -197,6 +200,7 @@ pub enum Contents {
     Damaged,
     Image(Image),
     Unread(Unread),
+    UnsuitableBmp(BmpProblem),
     UnsuitableTiff {
         format: Format,
         problem: TiffProblem,
@@ -204,7 +208,7 @@ pub enum Contents {
     Unsupported,
     /// One that the tools would change, or leave part of out.
     UnsupportedHeic,
-    /// A raw photo that isn't stored as TIFF, a BMP, or an AVIF.
+    /// A raw photo that isn't stored as TIFF, or an AVIF.
     UnsupportedImage(Format),
     Video(Container),
 }
@@ -216,6 +220,7 @@ impl Contents {
             self,
             Self::AnimatedHeic
                 | Self::Image(_)
+                | Self::UnsuitableBmp(_)
                 | Self::UnsuitableTiff { .. }
                 | Self::UnsupportedHeic
                 | Self::UnsupportedImage(_)
@@ -227,6 +232,7 @@ impl Contents {
             Self::AnimatedHeic | Self::UnsupportedHeic => Format::Heif,
             Self::Damaged | Self::Unread(_) | Self::Unsupported => return None,
             Self::Image(image) => match image {
+                Image::Bmp { .. } => Format::Bmp,
                 Image::Gif { .. } => Format::Gif,
                 Image::Heic { .. } => Format::Heic,
                 Image::Jpeg { .. } => Format::Jpeg,
@@ -235,6 +241,7 @@ impl Contents {
                 Image::Tiff { .. } => Format::Tiff,
                 Image::WebP { .. } => Format::WebP,
             },
+            Self::UnsuitableBmp(_) => Format::Bmp,
             Self::UnsuitableTiff { format, .. } | Self::UnsupportedImage(format) => *format,
             Self::Video(container) => match container {
                 Container::Asf => Format::Asf,
@@ -248,6 +255,20 @@ impl Contents {
             },
         })
     }
+}
+
+/// Why converto can't be sure of keeping all of a BMP.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BmpProblem {
+    /// Colours described by numbers of its own, or by a profile.
+    ColourDetails,
+    Compression,
+    CutShort,
+    /// A fourth channel that differs between pixels, with nothing to say what it's for.
+    Opacity,
+    SixteenBits,
+    TooLarge,
+    Unusual,
 }
 
 /// Why converto can't be sure of keeping all of a TIFF.
@@ -326,6 +347,10 @@ pub enum Container {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Image {
+    Bmp {
+        dimensions: Dimensions,
+        has_opacity: bool,
+    },
     Gif {
         dimensions: Dimensions,
         motion: Motion,
@@ -381,7 +406,8 @@ impl Image {
     #[must_use]
     pub const fn dimensions(&self) -> Dimensions {
         match self {
-            Self::Gif { dimensions, .. }
+            Self::Bmp { dimensions, .. }
+            | Self::Gif { dimensions, .. }
             | Self::Heic { dimensions, .. }
             | Self::Jpeg { dimensions, .. }
             | Self::JpegXl { dimensions, .. }
@@ -391,11 +417,11 @@ impl Image {
         }
     }
 
-    /// How its stored pixels have to turn. Those of a GIF or HEIC count as upright.
+    /// How its stored pixels have to turn. Those of a BMP, GIF, or HEIC count as upright.
     #[must_use]
     pub const fn orientation(&self) -> Orientation {
         match self {
-            Self::Gif { .. } | Self::Heic { .. } => Orientation::UPRIGHT,
+            Self::Bmp { .. } | Self::Gif { .. } | Self::Heic { .. } => Orientation::UPRIGHT,
             Self::Jpeg { orientation, .. }
             | Self::JpegXl { orientation, .. }
             | Self::Png { orientation, .. }
@@ -432,7 +458,7 @@ impl Image {
                 extra: *extra,
                 ..Features::PLAIN
             },
-            Self::Gif { .. } => Features::PLAIN,
+            Self::Bmp { .. } | Self::Gif { .. } => Features::PLAIN,
         }
     }
 
@@ -868,6 +894,15 @@ impl Dimensions {
         self.height as u64 * self.width as u64
     }
 
+    /// Whether `ffmpeg` decodes a picture of this size.
+    fn fit_in_ffmpeg(self) -> bool {
+        const BESIDE: u64 = 128;
+        const FIRST_REFUSED: u64 = 1 << 28;
+        let [height, width] = [self.height, self.width].map(|side| u64::from(side) + BESIDE);
+        let product = height.checked_mul(width);
+        product.is_some_and(|product| product < FIRST_REFUSED)
+    }
+
     /// The size once stored pixels are turned upright.
     #[must_use]
     pub const fn displayed(self, orientation: Orientation) -> Self {
@@ -1110,6 +1145,10 @@ pub fn check_results(folders: &BTreeSet<PathBuf>, home: Option<&Path>) -> Result
     Ok(())
 }
 
+pub fn bmp_exif(path: &Path) -> io::Result<Result<Option<Vec<u8>>, BmpProblem>> {
+    bmp::read_exif(&mut File::open(path)?)
+}
+
 /// Gives nothing if the file isn't an undamaged GIF.
 pub fn gif_animation(path: &Path) -> io::Result<Option<Animation>> {
     gif::read_animation(&mut BufReader::new(File::open(path)?))
@@ -1241,6 +1280,10 @@ pub fn metadata_size(file: &mut (impl BufRead + Seek), original: &Image) -> io::
         sizes.sum()
     };
     match original {
+        Image::Bmp { .. } => {
+            let exif = bmp::read_exif(file)?.ok().flatten();
+            Ok(exif.map_or(0, |exif| exif.len() as u64))
+        }
         Image::Gif { .. } => gif::read_metadata(file).map(total),
         Image::Heic { .. } | Image::Png { .. } => png::metadata_size(file),
         Image::Jpeg { .. } => jpeg::metadata_size(file),
@@ -1405,7 +1448,9 @@ pub fn identify(path: &Path) -> io::Result<Contents> {
     let header = read_start(&mut reader)?;
     reader.rewind()?;
 
-    let image = if gif::is_signature(&header) {
+    let image = if bmp::is_signature(&header) {
+        return bmp::read_header(&mut reader);
+    } else if gif::is_signature(&header) {
         gif::read_header(&mut reader)?
     } else if header.starts_with(&jpeg::SIGNATURE) {
         jpeg::read_header(&mut reader)?

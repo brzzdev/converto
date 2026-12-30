@@ -8,9 +8,9 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::cli::{Choices, Cloud, ImageFormat, VideoFormat};
 use crate::scan::{
-    Compression, Container, Contents, Dimensions, Extension, Extra, Format, Image, ImageColours,
-    Ink, JpegColours, JxlReading, Kind, Motion, Orientation, RESULTS_SUFFIX, Range, ScannedFile,
-    TiffProblem, Unread, Video, could_have_result_by_name,
+    BmpProblem, Compression, Container, Contents, Dimensions, Extension, Extra, Format, Image,
+    ImageColours, Ink, JpegColours, JxlReading, Kind, Motion, Orientation, RESULTS_SUFFIX, Range,
+    ScannedFile, TiffProblem, Unread, Video, could_have_result_by_name,
 };
 use crate::tools::{jxl, webp};
 
@@ -381,6 +381,8 @@ pub enum SkipReason {
     AudioFormatChanges,
     #[error("a repair that may need it has to wait")]
     AwaitsRepair,
+    #[error("it's a BMP {0}")]
+    Bmp(BmpReason),
     #[error("it has closed captions inside its picture, which would be lost")]
     ClosedCaptions,
     #[error("it's a CMYK JPEG, which neither image encoder can read")]
@@ -527,7 +529,7 @@ pub enum SkipReason {
     Unsupported,
     #[error("converting it would change how it looks, or leave out some of its details")]
     UnsupportedHeic,
-    #[error("it's a raw photo, BMP, or AVIF, which converto can't convert")]
+    #[error("it's a raw photo or AVIF, which converto can't convert")]
     UnsupportedImage,
     #[error(
         "it has chapters that a copy can't keep, such as nested or hidden ones, several versions of them, or ones that play it in another order"
@@ -537,6 +539,29 @@ pub enum SkipReason {
     UnusualSpeakers,
     #[error("it's a video, and this run only converts images")]
     VideosLeftOut,
+}
+
+/// Why a BMP is skipped, as the end of a sentence that has already said it's one.
+#[derive(Clone, Copy, Debug, Eq, Error, Ord, PartialEq, PartialOrd)]
+pub enum BmpReason {
+    #[error(
+        "compressed in a way that converto can't be sure of decoding exactly, such as with run-length encoding"
+    )]
+    Compression,
+    #[error(
+        "that converto's two ways of decoding don't both read as the same picture, so it may be damaged"
+    )]
+    Decodings,
+    #[error("that converto can make into a JPEG XL, but not a WebP")]
+    ForWebP,
+    #[error("with a fourth channel that may be opacity, but doesn't say so")]
+    Opacity,
+    #[error("with 16 bits a pixel, which converto can't be sure of decoding exactly")]
+    SixteenBits,
+    #[error("with more pixels than ffmpeg can decode, which is about 268 million")]
+    TooLarge,
+    #[error("stored in a way that converto can't be sure of decoding exactly")]
+    Unusual,
 }
 
 /// Why a TIFF is skipped, as the end of a sentence that has already said it's one.
@@ -660,6 +685,20 @@ impl From<Unread> for SkipReason {
         match unread {
             Unread::OnlyInCloud => Self::OnlyInCloud,
             Unread::SeveralHardLinks => Self::SeveralHardLinks,
+        }
+    }
+}
+
+impl From<BmpProblem> for SkipReason {
+    fn from(problem: BmpProblem) -> Self {
+        match problem {
+            BmpProblem::ColourDetails => Self::ColoursUnsupported,
+            BmpProblem::Compression => Self::Bmp(BmpReason::Compression),
+            BmpProblem::CutShort => Self::Damaged,
+            BmpProblem::Opacity => Self::Bmp(BmpReason::Opacity),
+            BmpProblem::SixteenBits => Self::Bmp(BmpReason::SixteenBits),
+            BmpProblem::TooLarge => Self::Bmp(BmpReason::TooLarge),
+            BmpProblem::Unusual => Self::Bmp(BmpReason::Unusual),
         }
     }
 }
@@ -830,7 +869,7 @@ pub fn kind_to_download(file: &ScannedFile, choices: Choices) -> Option<Kind> {
         Extension::Common(kind)
             if file.is_only_in_cloud()
                 && !file.has_unsupported_extension()
-                && !is_tiff_for_webp(file, choices)
+                && reason_against_download(file, choices).is_none()
                 && choices.include(kind) =>
         {
             Some(kind)
@@ -839,9 +878,16 @@ pub fn kind_to_download(file: &ScannedFile, choices: Choices) -> Option<Kind> {
     }
 }
 
-/// Whether downloading a file would be for nothing, because it seems to be a TIFF.
-fn is_tiff_for_webp(file: &ScannedFile, choices: Choices) -> bool {
-    choices.images == Some(ImageFormat::Webp) && file.seems_tiff()
+/// Why downloading a file would be for nothing, going by its extension.
+fn reason_against_download(file: &ScannedFile, choices: Choices) -> Option<SkipReason> {
+    if choices.images != Some(ImageFormat::Webp) {
+        return None;
+    }
+    if file.seems(Format::Bmp) {
+        return Some(SkipReason::Bmp(BmpReason::ForWebP));
+    }
+    file.seems(Format::Tiff)
+        .then_some(SkipReason::Tiff(TiffReason::ForWebP))
 }
 
 /// Whether planning a file would read what video it holds.
@@ -867,6 +913,7 @@ fn is_considered(file: &ScannedFile, choices: Choices) -> bool {
             Contents::AnimatedHeic
             | Contents::Damaged
             | Contents::Image(_)
+            | Contents::UnsuitableBmp(_)
             | Contents::UnsuitableTiff { .. }
             | Contents::UnsupportedHeic
             | Contents::UnsupportedImage(_),
@@ -1122,12 +1169,13 @@ fn convertible_image(
                 Extension::Common(kind) if file.is_only_in_cloud() && !choices.include(kind) => {
                     SkipReason::left_out(kind)
                 }
-                _ if file.is_only_in_cloud() && is_tiff_for_webp(file, choices) => {
-                    SkipReason::Tiff(TiffReason::ForWebP)
+                _ if file.is_only_in_cloud() => {
+                    reason_against_download(file, choices).unwrap_or(unread.into())
                 }
                 _ => unread.into(),
             });
         }
+        Contents::UnsuitableBmp(problem) => Err(problem.into()),
         Contents::UnsuitableTiff { format, .. }
             if format != Format::Tiff && file.extension == Extension::Unfamiliar =>
         {
@@ -1203,10 +1251,11 @@ fn reason_to_skip(image: &Image, format: ImageFormat) -> Option<SkipReason> {
         return Some(SkipReason::ColoursUnsupported);
     }
     if becomes_webp(image, format) {
-        if let Image::Tiff { .. } = image {
-            return Some(SkipReason::Tiff(TiffReason::ForWebP));
-        }
-        return reason_against_webp(image);
+        return match image {
+            Image::Bmp { .. } => Some(SkipReason::Bmp(BmpReason::ForWebP)),
+            Image::Tiff { .. } => Some(SkipReason::Tiff(TiffReason::ForWebP)),
+            _ => reason_against_webp(image),
+        };
     }
     reason_against_jxl(image, format)
 }
@@ -1609,7 +1658,7 @@ mod tests {
                 file("b", IN_CLOUD, Extension::Missing),
                 file("c.txt", IN_CLOUD, Extension::Unfamiliar),
                 file("d.mp4", IN_CLOUD, Extension::Common(Kind::Video)),
-                file("scan.BMP", IN_CLOUD, Extension::Common(Kind::Image)),
+                file("scan.AVIF", IN_CLOUD, Extension::Common(Kind::Image)),
             ]
         };
         let left_alone = [(half().path, SkipReason::PossibleLivePhotoInCloud)].into();
@@ -1626,7 +1675,7 @@ mod tests {
 
         let downloading = plan_with(Some(Cloud::Download));
         assert_eq!(downloading.downloads, [photo()]);
-        let unsupported = ("/Holiday/scan.BMP".into(), SkipReason::Unsupported);
+        let unsupported = ("/Holiday/scan.AVIF".into(), SkipReason::Unsupported);
         assert_eq!(
             downloading.skipped,
             [left_half.clone(), unsupported.clone()]
@@ -1643,11 +1692,15 @@ mod tests {
             ]
         );
 
+        let bmp = || file("scan.BMP", IN_CLOUD, Extension::Common(Kind::Image));
         let tiff = || file("scan.TIF", IN_CLOUD, Extension::Common(Kind::Image));
-        let for_webp = SkipReason::Tiff(TiffReason::ForWebP);
+        let for_webp = vec![
+            (bmp().path, SkipReason::Bmp(BmpReason::ForWebP)),
+            (tiff().path, SkipReason::Tiff(TiffReason::ForWebP)),
+        ];
         for (format, downloads, skipped) in [
-            (ImageFormat::Jxl, vec![tiff()], vec![]),
-            (ImageFormat::Webp, vec![], vec![(tiff().path, for_webp)]),
+            (ImageFormat::Jxl, vec![bmp(), tiff()], vec![]),
+            (ImageFormat::Webp, vec![], for_webp),
         ] {
             let choices = Choices {
                 cloud: Some(Cloud::Download),
@@ -1655,7 +1708,7 @@ mod tests {
                 ..CHOICES
             };
             let plan = plan_simply(
-                vec![tiff()],
+                vec![bmp(), tiff()],
                 choices,
                 &destination,
                 &BTreeMap::new(),

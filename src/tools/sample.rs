@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use super::ffmpeg::Still;
 use super::pam::Cutter;
 pub use super::pam::Tiles;
 use super::{Tool, ToolFailure, conclude, ffmpeg, gif, heif, jxl, webp};
@@ -116,8 +117,15 @@ impl<E: Exec> Sampler<'_, E> {
                 jxl::decode_sample(self, pixels, on_pam)?;
                 Tool::Djxl
             }
+            Image::Bmp { has_opacity, .. } => {
+                let still = Still::Bmp {
+                    has_opacity: *has_opacity,
+                };
+                ffmpeg::decode_sample(self, still, pixels, on_pam)?;
+                Tool::Ffmpeg
+            }
             Image::Tiff { .. } => {
-                ffmpeg::decode_tiff_sample(self, pixels, on_pam)?;
+                ffmpeg::decode_sample(self, Still::Tiff, pixels, on_pam)?;
                 Tool::Ffmpeg
             }
             Image::WebP { .. } => {

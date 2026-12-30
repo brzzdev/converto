@@ -440,30 +440,48 @@ fn add_mp4_flags(command: &mut Command, video: &Video, format: VideoFormat) {
     command.args(["-f", "mp4"]);
 }
 
-/// Decodes the pixels as they're stored, whatever the rotation tag says.
-pub fn decode_tiff(
+/// A picture that `ffmpeg` decodes.
+#[derive(Clone, Copy)]
+pub enum Still {
+    Bmp { has_opacity: bool },
+    Tiff,
+}
+
+/// Decodes the pixels as they're stored, whatever a rotation tag says.
+pub fn decode(
     exec: &impl Exec,
-    tiff: &Path,
+    still: Still,
+    path: &Path,
     on_pam: &mut dyn FnMut(&[u8]),
 ) -> Result<(), ToolFailure> {
-    run_without_errors(exec, Tool::Ffmpeg, decoding_tiff_to_pam(tiff), on_pam)
+    run_without_errors(exec, Tool::Ffmpeg, decoding_to_pam(still, path), on_pam)
 }
 
-pub fn decode_tiff_sample(
+pub fn decode_sample(
     sampler: &Sampler<'_, impl Exec>,
-    tiff: Sample<'_>,
+    still: Still,
+    sample: Sample<'_>,
     on_pam: &mut dyn FnMut(&[u8]),
 ) -> Result<(), ToolFailure> {
-    let (name, input) = tiff.name_and_input();
-    sampler.run(Tool::Ffmpeg, decoding_tiff_to_pam(name), input, on_pam)
+    let (name, input) = sample.name_and_input();
+    sampler.run(Tool::Ffmpeg, decoding_to_pam(still, name), input, on_pam)
 }
 
-fn decoding_tiff_to_pam(tiff: &Path) -> Command {
+fn decoding_to_pam(still: Still, path: &Path) -> Command {
+    // Unless it's told, `ffmpeg` adds opacity to a BMP that has none.
+    let (demuxer, channels) = match still {
+        Still::Bmp { has_opacity: false } => ("bmp_pipe", Some("rgb24")),
+        Still::Bmp { has_opacity: true } => ("bmp_pipe", Some("rgba")),
+        Still::Tiff => ("tiff_pipe", None),
+    };
     let mut command = strict_command();
     command
-        .args(["-noautorotate", "-f", "tiff_pipe", "-i"])
-        .arg(tiff)
-        .args(["-c:v", "pam", "-f", "image2pipe", "-"]);
+        .args(["-noautorotate", "-f", demuxer, "-i"])
+        .arg(path);
+    if let Some(channels) = channels {
+        command.args(["-pix_fmt", channels]);
+    }
+    command.args(["-c:v", "pam", "-f", "image2pipe", "-"]);
     command
 }
 
