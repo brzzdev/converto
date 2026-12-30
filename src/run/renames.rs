@@ -260,29 +260,24 @@ impl Neighbours {
         }
         let written = file.path.file_name().unwrap_or_default();
         let photos = [written, new_name.file_name().unwrap_or_default()];
+        let names = photos.map(comparable);
         // Finder tags are in this file on some disks, and only macOS moves it with the other.
-        if cfg!(target_os = "linux") {
-            for photo in photos {
-                let mut attributes = OsString::from("._");
-                attributes.push(photo);
-                if fs::symlink_metadata(file.path.with_file_name(attributes)).is_ok() {
-                    return Ok(true);
-                }
-            }
+        let mut attributes = names.iter().map(|name| format!("._{name}"));
+        if cfg!(target_os = "linux") && attributes.any(|name| self.has(folder, name)) {
+            return Ok(true);
         }
 
-        let originals: Vec<_> = photos.into_iter().filter_map(unedited).collect();
+        let unedited: Vec<_> = photos.into_iter().filter_map(unedited).collect();
         let mut described = photos
             .into_iter()
-            .chain(originals.iter().map(OsString::as_os_str));
+            .chain(unedited.iter().map(OsString::as_os_str));
         if described.any(|photo| takeout_details(photo).any(|details| self.has(folder, details))) {
             return Ok(true);
         }
-        let names = photos.map(comparable);
-        let originals: Vec<_> = originals.iter().map(|name| comparable(name)).collect();
+        let unedited: Vec<_> = unedited.iter().map(|name| comparable(name)).collect();
         let (base, _) = split_extension(&names[0]);
-        let stem = without_suffix(base);
-        let (shortest, _) = split_extension(originals.first().unwrap_or(&names[0]));
+        let stem = stem_of(&names[0]);
+        let (shortest, _) = split_extension(unedited.first().unwrap_or(&names[0]));
         let start = without_suffix(split_number(shortest).map_or(shortest, |(title, _)| title));
         let alike = self.0[folder]
             .range((start.to_owned(), OsString::new())..)
@@ -292,7 +287,7 @@ impl Neighbours {
                 || other == base
                 || names.iter().any(|name| extends(other, name))
                 || split_extension(other).1 == ".JSON"
-                    && originals.iter().any(|name| extends(other, name));
+                    && unedited.iter().any(|name| extends(other, name));
             if goes_with
                 && written_other != written
                 // A disk can list a file in another case or form of Unicode than it was given in.
@@ -315,10 +310,9 @@ impl Neighbours {
 /// which Takeout cuts short, even partway through the extension.
 fn takeout_details(photo: &OsStr) -> impl Iterator<Item = String> {
     let photo: String = photo.to_string_lossy().nfc().collect();
-    let numbered = photo.rsplit_once('.').and_then(|(base, extension)| {
-        let (title, number) = split_number(base)?;
-        Some((format!("{title}.{extension}"), number.to_owned()))
-    });
+    let (base, extension) = split_extension(&photo);
+    let numbered = split_number(base)
+        .map(|(title, number)| (format!("{title}{extension}"), number.to_owned()));
     let names = [Some((photo, String::new())), numbered];
     names.into_iter().flatten().map(|(name, number)| {
         let cut: String = name.chars().take(TAKEOUT_NAME_LENGTH).collect();
@@ -361,7 +355,7 @@ fn split_extension(name: &str) -> (&str, &str) {
 
 /// Gives what a name has in common with that of the other half of a Live Photo.
 fn stem_of(name: &str) -> &str {
-    without_suffix(name.rsplit_once('.').map_or(name, |(base, _)| base))
+    without_suffix(split_extension(name).0)
 }
 
 /// Splits the number that a copy has from the rest of its name, as in `photo` and `(1)`.
