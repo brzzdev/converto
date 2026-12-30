@@ -372,7 +372,8 @@ pub fn read_details(reader: &mut (impl Read + Seek)) -> io::Result<Details> {
             if keyword == XMP_KEYWORD {
                 return Some(text.to_vec());
             }
-            decode_digits(text)
+            let (contents, has_more) = decode_digits(text)?;
+            (keyword == EXIF_KEYWORD || !has_more).then_some(contents)
         };
         let short = read_text(LONGEST_FOLLOWED_TEXT);
         if keyword != EXIF_KEYWORD {
@@ -463,8 +464,8 @@ fn decode_text<'a>(
 }
 
 /// The text is a name, how many bytes there are, and then each byte as two hexadecimal digits, on
-/// lines of any length.
-fn decode_digits(text: &[u8]) -> Option<Vec<u8>> {
+/// lines of any length. Also tells whether there are more digits than that.
+fn decode_digits(text: &[u8]) -> Option<(Vec<u8>, bool)> {
     let mut lines = text.strip_prefix(b"\n")?.splitn(3, |&byte| byte == b'\n');
     let (_name, length, digits) = (lines.next()?, lines.next()?, lines.next()?);
     let length: usize = str::from_utf8(length).ok()?.trim_start().parse().ok()?;
@@ -477,7 +478,8 @@ fn decode_digits(text: &[u8]) -> Option<Vec<u8>> {
         let (high, low): (u8, u8) = (digits.next()??, digits.next()??);
         contents.push(high << 4 | low);
     }
-    Some(contents)
+    let has_more = digits.any(|digit| digit.is_some());
+    Some((contents, has_more))
 }
 
 pub fn read_kinds(reader: &mut (impl Read + Seek)) -> io::Result<Vec<[u8; 4]>> {
