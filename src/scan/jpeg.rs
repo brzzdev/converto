@@ -2,7 +2,7 @@ use std::io::{self, BufRead, ErrorKind, Read, Seek};
 
 use super::{
     Coordinates, Dimensions, Extra, Features, Image, Ink, JpegColours, JpegMetadata, Orientation,
-    are_near, describes_rgb, exif, extra, iptc, mpf, xmp,
+    are_near, describes_rgb, exif, extra, icc, iptc, mpf, xmp,
 };
 
 mod damage;
@@ -20,13 +20,13 @@ const EXTENDED_XMP_PREFIX: &[u8] = b"http://ns.adobe.com/xmp/extension/\0";
 const GAIN_MAP_PREFIX: &[u8] = b"urn:iso:std:iso:ts:21496:-1\0";
 const INDEX_PREFIX: &[u8] = b"MPF\0";
 const PHOTOSHOP_PREFIX: &[u8] = b"Photoshop 3.0\0";
-/// Followed by the first part of a profile, which can take several segments.
-const PROFILE_PREFIX: &[u8] = b"ICC_PROFILE\0\x01";
+/// Followed by the number of a part of a profile, from 1, how many parts there are, and the part.
+const PROFILE_PREFIX: &[u8] = b"ICC_PROFILE\0";
 const START_OF_SCAN: u8 = 0xDA;
 const THERMAL_PREFIXES: [&[u8]; 2] = [b"FLIR\0", b"PARROT\0"];
 
 /// What the segments start with that hold metadata every result keeps.
-const KEPT_PREFIXES: [&[u8]; 3] = [exif::PREFIX, b"ICC_PROFILE\0", xmp::PREFIX];
+const KEPT_PREFIXES: [&[u8]; 3] = [exif::PREFIX, PROFILE_PREFIX, xmp::PREFIX];
 
 /// How every known use of APP3 starts, except thermal pictures, which have no mark of their own.
 const APP3_PREFIXES: [&[u8]; 6] = [
@@ -87,7 +87,7 @@ pub fn metadata_size(reader: &mut (impl BufRead + Seek)) -> io::Result<u64> {
 
 pub fn with_profile(mut jpeg: Vec<u8>, profile: &[u8]) -> Vec<u8> {
     const START_LENGTH: usize = 2;
-    const ONLY_PART: &[u8] = &[1];
+    const ONLY_PART: &[u8] = &[1, 1];
     let contents = [PROFILE_PREFIX, ONLY_PART, profile].concat();
     let length = u16::try_from(contents.len() + 2).expect("the profile fits in one segment");
     let segment = [&[0xFF, APP2], &length.to_be_bytes()[..], &contents].concat();
@@ -181,8 +181,6 @@ fn read_segments_before_scan(reader: &mut (impl BufRead + Seek)) -> io::Result<O
     let mut details = Details::default();
     let mut extra = None;
     let mut frame = None;
-    let mut has_grey_profile = false;
-    let mut has_profile = false;
     loop {
         let marker = next_marker(reader)?;
         if marker == END_OF_IMAGE {
@@ -195,10 +193,6 @@ fn read_segments_before_scan(reader: &mut (impl BufRead + Seek)) -> io::Result<O
                 let segment = read_segment(reader, length)?;
                 details.add(marker, &segment);
                 extra = extra.max(extra_in_segment(marker, &segment));
-                if let Some([_count, profile @ ..]) = segment.strip_prefix(PROFILE_PREFIX) {
-                    has_grey_profile = !describes_rgb(profile);
-                    has_profile = true;
-                }
             }
             // C4, C8, and CC share the frame headers' range but mean something else.
             0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => {
@@ -219,6 +213,9 @@ fn read_segments_before_scan(reader: &mut (impl BufRead + Seek)) -> io::Result<O
 
     let extra = extra.max(details.extended_metadata());
     let extra = extra.max(details.xmp_with_iptc().err());
+    let has_profile = !details.profile_parts.is_empty();
+    let is_damaged = has_profile && details.has_damaged_profile();
+    let extra = extra.max(is_damaged.then_some(Extra::DamagedProfile));
     let is_unclear = details.is_turned_by_xmp(0);
     let extra = extra.max(is_unclear.then_some(Extra::UnclearRotation));
     let orientation = details.orientation().unwrap_or(Orientation::UPRIGHT);
@@ -233,7 +230,7 @@ fn read_segments_before_scan(reader: &mut (impl BufRead + Seek)) -> io::Result<O
             features: Features {
                 bits_per_channel,
                 extra,
-                loses_colours_as_webp: has_grey_profile,
+                loses_colours_as_webp: has_profile && !describes_rgb(&details.profile),
                 ..Features::PLAIN
             },
             ink: if components == 4 {
@@ -257,6 +254,10 @@ struct Details {
     packets: Vec<Vec<u8>>,
     /// Joined, because one that's too long for a segment carries on in the next.
     photoshop_resources: Vec<u8>,
+    /// Its parts, joined in the order that they come in, as macOS joins them.
+    profile: Vec<u8>,
+    /// The number of each part, and how many parts it says there are.
+    profile_parts: Vec<[u8; 2]>,
 }
 
 impl Details {
@@ -279,6 +280,12 @@ impl Details {
                     if found.len() < 2 {
                         found.extend(contents.filter(is_new));
                     }
+                }
+            }
+            APP2 => {
+                if let Some([number, count, part @ ..]) = segment.strip_prefix(PROFILE_PREFIX) {
+                    self.profile.extend(part);
+                    self.profile_parts.push([*number, *count]);
                 }
             }
             APP13 => {
@@ -326,6 +333,13 @@ impl Details {
         } else {
             JpegColours::Other
         }
+    }
+
+    fn has_damaged_profile(&self) -> bool {
+        let are_in_order = (1..)
+            .zip(&self.profile_parts)
+            .all(|(place, part)| part.map(usize::from) == [place, self.profile_parts.len()]);
+        !are_in_order || icc::is_damaged(&self.profile)
     }
 
     fn has_in_xmp(&self, name: &str) -> bool {

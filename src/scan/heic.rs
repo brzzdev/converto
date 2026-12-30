@@ -3,7 +3,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 
 use super::{
     Contents, Dimensions, Extra, Features, Image, ImageColours, Orientation, Range, describes_rgb,
-    extra, read_box_header,
+    extra, icc, read_box_header,
 };
 
 /// Those of single photos, of animations, and of any picture stored the same way.
@@ -335,8 +335,8 @@ impl<'a> Meta<'a> {
             .any(|range| range & FULL_RANGE == 0)
     }
 
-    /// Whether a colour profile is for something other than the RGB pixels that `heif-dec` writes, or
-    /// is too large to keep.
+    /// Whether a colour profile is for something other than the RGB pixels that `heif-dec` writes, is
+    /// damaged, or is too large to keep.
     fn has_unusual_profile(&self, picture: &[u32]) -> bool {
         picture
             .iter()
@@ -345,7 +345,11 @@ impl<'a> Meta<'a> {
                 let kind = fields.array()?;
                 [*b"prof", *b"rICC"].contains(&kind).then_some(fields.0)
             })
-            .any(|profile| profile.len() as u64 > MOST_METADATA || !describes_rgb(profile))
+            .any(|profile| {
+                profile.len() as u64 > MOST_METADATA
+                    || !describes_rgb(profile)
+                    || icc::is_damaged(profile)
+            })
     }
 
     /// The main picture, followed by the tiles that it's made of.

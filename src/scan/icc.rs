@@ -1,6 +1,6 @@
-use std::ops::RangeInclusive;
+use std::ops::{Range, RangeInclusive};
 
-use super::{MisreadCurve, ProfileReading};
+use super::{MisreadCurve, ProfileReading, describes_rgb};
 
 const HEADER_LENGTH: usize = 128;
 /// What comes before the five numbers of a power curve with a straight part at the start.
@@ -46,6 +46,17 @@ pub fn adobe_rgb() -> Vec<u8> {
     tags.extend(primaries());
     tags.push((vec![*b"rTRC", *b"gTRC", *b"bTRC"], CURVE.to_vec()));
     write(&header, &tags).expect("its few tags are short")
+}
+
+/// Whether part of it is missing. macOS ignores a profile like that in most pictures, but `cjxl` doesn't,
+/// and macOS can't open a JPEG XL that keeps one.
+pub fn is_damaged(profile: &[u8]) -> bool {
+    let is_whole = || {
+        let length = usize::try_from(u32::from_be_bytes(*profile.first_chunk()?)).ok()?;
+        let mut tags = tag_ranges(profile)?;
+        Some(length <= profile.len() && tags.all(|(_, range)| range.end <= profile.len()))
+    };
+    !is_whole().unwrap_or(false)
 }
 
 /// Whether tables, rather than curves alone, turn its levels into colours. macOS draws a lossy JPEG XL
@@ -132,9 +143,19 @@ fn reading_of_curve(curve: &[u8], described: MisreadCurve) -> ProfileReading {
 
 /// Whether macOS opens a JPEG XL that keeps the profile. It opens a PNG with any of them.
 pub fn can_be_kept_in_jxl(profile: &[u8]) -> bool {
-    numbers(profile).is_none_or(|numbers| {
+    let has_known_numbers = numbers(profile).is_none_or(|numbers| {
         matches!(numbers, [1 | 5 | 9 | 11 | 12, 1 | 6 | 8 | 13..=16 | 18, ..])
-    })
+    });
+    let curves: &[_] = if describes_rgb(profile) {
+        &[*b"bTRC", *b"gTRC", *b"rTRC"]
+    } else {
+        &[*b"kTRC"]
+    };
+    let has_curves = has_tables(profile)
+        || curves
+            .iter()
+            .all(|name| tag(profile, *name).and_then(whole_curve).is_some());
+    has_known_numbers && has_curves && !is_damaged(profile)
 }
 
 /// Those that H.273 gives to primary colours and brightness curves, if the profile has them.
@@ -179,18 +200,21 @@ fn curves(profile: &[u8]) -> impl Iterator<Item = &[u8]> {
 /// Passes over a tag too short to say its own type, because macOS opens no picture whose profile has one.
 fn tag(profile: &[u8], name: [u8; 4]) -> Option<&[u8]> {
     const SHORTEST: usize = 8;
+    let (_, range) = tag_ranges(profile)?.find(|(found, _)| *found == name)?;
+    profile.get(range).filter(|tag| tag.len() >= SHORTEST)
+}
+
+/// The name of each tag, and where it says that it is. Gives nothing if the list of them is cut short.
+fn tag_ranges(profile: &[u8]) -> Option<impl Iterator<Item = ([u8; 4], Range<usize>)>> {
     let (count, table) = profile.get(HEADER_LENGTH..)?.split_first_chunk()?;
     let count = usize::try_from(u32::from_be_bytes(*count)).ok()?;
     let (entries, _) = table.as_chunks::<12>();
-    let entry = entries
-        .iter()
-        .take(count)
-        .find(|entry| entry[..4] == name)?;
-    let &[.., o1, o2, o3, o4, l1, l2, l3, l4] = entry;
-    let start = usize::try_from(u32::from_be_bytes([o1, o2, o3, o4])).ok()?;
-    let length = usize::try_from(u32::from_be_bytes([l1, l2, l3, l4])).ok()?;
-    let tag = profile.get(start..)?.get(..length)?;
-    (length >= SHORTEST).then_some(tag)
+    Some(entries.get(..count)?.iter().map(|entry| {
+        let &[n1, n2, n3, n4, o1, o2, o3, o4, l1, l2, l3, l4] = entry;
+        let start = u32::from_be_bytes([o1, o2, o3, o4]) as usize;
+        let length = u32::from_be_bytes([l1, l2, l3, l4]) as usize;
+        ([n1, n2, n3, n4], start..start.saturating_add(length))
+    }))
 }
 
 /// Gives nothing for a curve that's cut short, because macOS wouldn't open the picture.

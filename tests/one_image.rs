@@ -347,11 +347,6 @@ fn replace(path: &Path, old: &[u8], new: &[u8]) {
     fs::write(path, bytes).unwrap();
 }
 
-/// Holds only the part of an ICC profile that names the colours it describes.
-fn grey_profile_segment() -> Vec<u8> {
-    profile_segment(&[&[0; 16], &b"GRAY"[..], &[0; 108]].concat())
-}
-
 /// Holds an ICC profile as a JPEG does.
 pub fn profile_segment(profile: &[u8]) -> Vec<u8> {
     jpeg_segment(0xE2, &[b"ICC_PROFILE\0\x01\x01", profile])
@@ -1286,7 +1281,8 @@ fn photos_whose_colours_a_webp_would_lose_are_skipped() {
     let png = grey_png("grey.png");
     insert_png_chunk(&png, b"iCCP", b"grey\0\0");
     let jpeg = folder.jpeg("2", "grey.jpg");
-    insert_after_start(&jpeg, &grey_profile_segment());
+    let grey_profile = folder.profile("Gra_D65_Rel_709");
+    insert_after_start(&jpeg, &profile_segment(&grey_profile));
     let plain_grey = grey_png("plain grey.png");
     let plain = folder.png(DETAILED, "plain.png");
     for (name, picture, colours) in [
@@ -2344,6 +2340,72 @@ fn a_photo_whose_profile_macos_refuses_in_a_jpeg_xl_is_skipped() {
             assert_skipped(&folder, name, format, "macOS can't open");
         }
     }
+
+    let mut profile = folder.profile("RGB_D65_SRG_Rel_SRG");
+    leave_out_numbers(&mut profile);
+    let mut names = profile.windows(4);
+    let length_of_curve = names.position(|name| name == b"rTRC").unwrap() + 8;
+    profile[length_of_curve..][..4].copy_from_slice(&4_u32.to_be_bytes());
+    let jpeg = folder.jpeg("2", "without-curve.jpg");
+    insert_after_start(&jpeg, &profile_segment(&profile));
+    let name = "without-curve.jpg";
+    assert_skipped(&folder, name, "jxl-lossless", "macOS can't open");
+}
+
+#[test]
+fn a_photo_whose_profile_is_cut_short_is_skipped() {
+    const FORMATS: [&str; 3] = ["jxl", "jxl-lossless", "webp"];
+
+    let folder = Folder::new();
+    let whole = folder.profile("RGB_D65_DCI_Rel_SRG");
+    let cut = &whole[..whole.len() - 10];
+    let mut names = whole.windows(4);
+    let place_of_copyright = names.position(|name| name == b"cprt").unwrap() + 4;
+    let mut with_tag_past_end = whole.clone();
+    with_tag_past_end[place_of_copyright..][..4].copy_from_slice(&1_000_000_u32.to_be_bytes());
+    let (first, second) = whole.split_at(whole.len() / 2);
+    let part =
+        |number: u8, part: &[u8]| jpeg_segment(0xE2, &[b"ICC_PROFILE\0", &[number, 2], part]);
+    let jpeg = |name: &str, segments: &[u8]| {
+        let jpeg = folder.jpeg("2", name);
+        insert_after_start(&jpeg, segments);
+        jpeg
+    };
+
+    let cut_jpeg = jpeg("cut.jpg", &profile_segment(cut));
+    jpeg("half.jpg", &part(1, first));
+    jpeg("past-end.jpg", &profile_segment(&with_tag_past_end));
+    let args = ["-quiet", "-lossless", "-metadata", "icc"];
+    let args = [&args[..], &[cut_jpeg.to_str().unwrap(), "-o"]].concat();
+    tool("cwebp", &args, &folder.path("cut.webp"));
+    jpeg("twice.jpg", &profile_segment(&whole).repeat(2));
+    let whole_jpeg = jpeg("whole.jpg", &profile_segment(&whole));
+    let heic = folder.heic(&[], &[&whole_jpeg], "past-end.heic");
+    replace(&heic, &whole, &with_tag_past_end);
+    jpeg(
+        "spare-bytes.jpg",
+        &profile_segment(&[&whole[..], &[0; 50]].concat()),
+    );
+    jpeg("two-parts.jpg", &[part(1, first), part(2, second)].concat());
+
+    for format in FORMATS {
+        for name in ["cut.jpg", "half.jpg", "past-end.jpg", "twice.jpg"] {
+            assert_skipped(&folder, name, format, "damaged");
+        }
+        assert_skipped(
+            &folder,
+            "past-end.heic",
+            format,
+            "would change how it looks",
+        );
+    }
+    for format in ["jxl", "jxl-lossless"] {
+        assert_skipped(&folder, "cut.webp", format, "damaged");
+    }
+    for name in ["spare-bytes.jpg", "two-parts.jpg"] {
+        let output = converto(&folder.path(name));
+        assert!(text(&output.stdout).contains("became"), "{output:?}");
+    }
 }
 
 #[test]
@@ -3010,7 +3072,8 @@ fn a_heic_that_would_lose_something_or_is_cut_short_is_skipped() {
         b"urn:mpeg:hevc:2015:auxid:2",
     );
     let grey = folder.jpeg("2", "grey.jpg");
-    insert_after_start(&grey, &grey_profile_segment());
+    let grey_profile = folder.profile("Gra_D65_Rel_709");
+    insert_after_start(&grey, &profile_segment(&grey_profile));
     folder.heic(&[], &[&grey], "grey.heic");
     replace(&photo("undescribed.heic"), b"colr", b"free");
     let tiled = folder.heic(&["--cut-tiles=128"], &[&png], "tile-shown.heic");
