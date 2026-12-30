@@ -1,5 +1,6 @@
 use std::fmt::Write;
 use std::ops::Range;
+use std::slice;
 
 use roxmltree::{Document, Node};
 
@@ -56,12 +57,21 @@ pub enum Value {
     Unordered(Vec<String>),
 }
 
+impl Value {
+    pub fn texts(&self) -> &[String] {
+        match self {
+            Self::AnyLanguage(text) | Self::Text(text) => slice::from_ref(text),
+            Self::Ordered(texts) | Self::Unordered(texts) => texts,
+        }
+    }
+}
+
 /// The XMP of a picture, which properties can be added to without changing what's there.
 pub struct Packet<'a> {
     /// What every description has to say that it's about.
     about: String,
-    /// The namespace and name of every property.
-    names: Vec<(String, String)>,
+    /// The namespace, name, and texts of every property.
+    properties: Vec<(String, String, Vec<String>)>,
     /// Where the element that holds every description is.
     rdf: Range<usize>,
     text: &'a str,
@@ -78,7 +88,7 @@ impl<'a> Packet<'a> {
         let rdf = all_rdf.next().filter(|_| all_rdf.next().is_none())?;
 
         let mut about = "";
-        let mut names = Vec::new();
+        let mut properties = Vec::new();
         for description in rdf.children().filter(Node::is_element) {
             if !description.has_tag_name((RDF, "Description")) {
                 return None;
@@ -101,29 +111,39 @@ impl<'a> Packet<'a> {
             if ![about, ""].contains(&subject) {
                 return None;
             }
-            let attributes = description
-                .attributes()
-                .map(|attribute| (attribute.namespace(), attribute.name()));
+            let attributes = description.attributes().map(|attribute| {
+                let texts = vec![attribute.value().to_owned()];
+                (attribute.namespace(), attribute.name(), texts)
+            });
             let elements = description
                 .children()
                 .filter(Node::is_element)
-                .map(|property| (property.tag_name().namespace(), property.tag_name().name()));
-            names.extend(attributes.chain(elements).map(|(namespace, name)| {
-                (namespace.unwrap_or_default().to_owned(), name.to_owned())
+                .map(|property| {
+                    let name = property.tag_name();
+                    let texts = property.descendants().filter(Node::is_text);
+                    let texts = texts.filter_map(|node| node.text().map(str::to_owned));
+                    (name.namespace(), name.name(), texts.collect())
+                });
+            let found = attributes.chain(elements);
+            properties.extend(found.map(|(namespace, name, texts)| {
+                let namespace = namespace.unwrap_or_default();
+                (namespace.to_owned(), name.to_owned(), texts)
             }));
         }
         Some(Self {
             about: about.to_owned(),
-            names,
+            properties,
             rdf: rdf.range(),
             text,
         })
     }
 
-    pub fn has(&self, namespace: Namespace, name: &str) -> bool {
-        self.names
+    /// Gives every text of a property, or nothing if there's no such property.
+    pub fn texts(&self, namespace: Namespace, name: &str) -> Option<&[String]> {
+        self.properties
             .iter()
-            .any(|(uri, found)| uri == namespace.uri() && found == name)
+            .find(|(uri, found, _)| uri == namespace.uri() && found == name)
+            .map(|(.., texts)| &texts[..])
     }
 
     /// Copies the packet, with a description of its own for some properties that it doesn't have.

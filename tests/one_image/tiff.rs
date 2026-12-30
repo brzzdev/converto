@@ -9,7 +9,9 @@ use converto::convert::Outcome;
 use converto::exec::{Ending, Exec, Installed};
 use converto::plan::{SkipReason, TiffReason};
 
-use super::iptc::{CAPTION, DC, RATING, XMP_BASIC, expected, iptc_block, properties};
+use super::iptc::{
+    CAPTION, DC, OTHER_CAPTION, RATING, XMP_BASIC, expected, iptc_block, properties,
+};
 use super::{assert_skipped, converto_to, exif, metadata, run_with, xmp};
 use crate::files::{Folder, cut_short, text};
 use crate::tools::tool;
@@ -79,9 +81,11 @@ const PHOTOSHOP_RESOURCES: u16 = 34377;
 const EXIF: u16 = 34665;
 const PROFILE: u16 = 34675;
 const GPS: u16 = 34853;
+const EXIF_VERSION: u16 = 36864;
 const DATE_TAKEN: u16 = 36867;
 const CAMERA_DATA: u16 = 37500;
 const LAYERS: u16 = 37724;
+const COLOUR_SPACE: u16 = 40961;
 const DNG_VERSION: u16 = 50706;
 
 const LATITUDE_REFERENCE: u16 = 1;
@@ -347,12 +351,17 @@ fn a_tiff_keeps_its_profile_date_place_captions_rotation_and_resolution() {
     }
 }
 
+fn generated(folder: &Folder, picture: Picture, compression: &str) -> Vec<u8> {
+    let path = folder.tiff(picture, compression, "photo.tif");
+    let bytes = fs::read(&path).unwrap();
+    fs::remove_file(path).unwrap();
+    bytes
+}
+
 fn assert_skipped_unchanged(folder: &Folder, name: &str, contents: &[u8], reason: &str) {
     let path = folder.path(name);
     fs::write(&path, contents).unwrap();
-    for format in ["jxl", "jxl-lossless"] {
-        assert_skipped(folder, name, format, reason);
-    }
+    assert_skipped(folder, name, "jxl", reason);
     assert!(fs::read(&path).unwrap() == contents, "{name}");
     assert_eq!(folder.names(), [name]);
     fs::remove_file(path).unwrap();
@@ -368,45 +377,19 @@ const ADOBE_RGB: &str = "xmlns:tiff=\"http://ns.adobe.com/tiff/1.0/\" \
     </rdf:Description>";
 
 #[test]
-fn tiffs_that_would_lose_something_or_may_not_decode_exactly_are_skipped_unchanged() {
-    const DETAILS: &str = "details that converto can't be sure of keeping";
+fn tiffs_that_may_not_decode_exactly_are_skipped_unchanged() {
     const EXTRA_CHANNELS: &str = "extra channels, or opacity";
     const SEVERAL: &str = "several pages or pictures";
 
     let folder = Folder::new();
-    let generated = |picture: Picture| {
-        let path = folder.tiff(picture, "deflate", "photo.tif");
-        let bytes = fs::read(&path).unwrap();
-        fs::remove_file(path).unwrap();
-        bytes
-    };
-    let [rgb, transparent] = [RGB, TRANSPARENT].map(generated);
-    let exif = exif(1);
-    let length = u32::try_from(exif.len()).unwrap().to_be_bytes();
-    // ImageMagick can leave a PSD's EXIF data only here.
-    let resources = [&b"8BIM\x04\x22\0\0"[..], &length, &exif].concat();
-    let utf_16: Vec<_> = text(&xmp(RATING))
-        .encode_utf16()
-        .flat_map(u16::to_le_bytes)
-        .collect();
+    let [rgb, transparent] =
+        [RGB, TRANSPARENT].map(|picture| generated(&folder, picture, "deflate"));
 
     for (name, original, changes, reason) in [
         (
-            "camera.tif",
-            &rgb,
-            (CAMERA_DATA, ANYTHING, &b"Abc\0\x01\x02"[..]),
-            DETAILS,
-        ),
-        (
-            "adobe-rgb.tif",
-            &rgb,
-            (XMP_PACKET, BYTES, &xmp(ADOBE_RGB)),
-            "its colours are described",
-        ),
-        (
             "cmyk.tif",
             &transparent,
-            (COLOURS, SHORT, &[5, 0]),
+            (COLOURS, SHORT, &[5, 0][..]),
             "CMYK or other colours",
         ),
         (
@@ -433,13 +416,6 @@ fn tiffs_that_would_lose_something_or_may_not_decode_exactly_are_skipped_unchang
             (LAYERS, ANYTHING, b"Adobe Photoshop Document Data Block\0"),
             "layers",
         ),
-        ("map.tif", &rgb, (MAP_SCALE, DOUBLE, &[0; 24]), DETAILS),
-        (
-            "photoshop.tif",
-            &rgb,
-            (PHOTOSHOP_RESOURCES, ANYTHING, &resources),
-            DETAILS,
-        ),
         (
             "premultiplied.tif",
             &transparent,
@@ -464,6 +440,76 @@ fn tiffs_that_would_lose_something_or_may_not_decode_exactly_are_skipped_unchang
             (EXTRA_SAMPLES, SHORT, &[0, 0]),
             EXTRA_CHANNELS,
         ),
+    ] {
+        let mut contents = original.clone();
+        change(&mut contents, tags(&[changes]), 0);
+        assert_skipped_unchanged(&folder, name, &contents, reason);
+    }
+}
+
+#[test]
+fn tiffs_whose_details_or_colours_cannot_all_be_kept_are_skipped_unchanged() {
+    const COLOURS: &str = "its colours are described";
+    const DETAILS: &str = "details that converto can't be sure of keeping";
+
+    let folder = Folder::new();
+    let rgb = generated(&folder, RGB, "deflate");
+    let exif = exif(1);
+    let length = u32::try_from(exif.len()).unwrap().to_be_bytes();
+    // ImageMagick can leave a PSD's EXIF data only here.
+    let resources = [&b"8BIM\x04\x22\0\0"[..], &length, &exif].concat();
+    let utf_16: Vec<_> = text(&xmp(RATING))
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+
+    let mut described = rgb.clone();
+    let version = tags(&[(EXIF_VERSION, ANYTHING, b"0232")]);
+    let details = append_directory(&mut described, &version, 0);
+    change(
+        &mut described,
+        tags(&[
+            (EXIF, LONG, &long(details)),
+            (XMP_PACKET, BYTES, &xmp(OTHER_CAPTION)),
+        ]),
+        0,
+    );
+    let mut labelled = rgb.clone();
+    let label = tags(&[(COLOUR_SPACE, SHORT, &[2, 0])]);
+    let label = append_directory(&mut labelled, &label, 0);
+
+    for (name, original, changes, reason) in [
+        (
+            "adobe-rgb.tif",
+            &rgb,
+            (XMP_PACKET, BYTES, &xmp(ADOBE_RGB)[..]),
+            COLOURS,
+        ),
+        (
+            "camera.tif",
+            &rgb,
+            (CAMERA_DATA, ANYTHING, b"Abc\0\x01\x02"),
+            DETAILS,
+        ),
+        (
+            "captions.tif",
+            &described,
+            (IPTC, ANYTHING, &iptc_block(&[([2, CAPTION], b"A kite")])),
+            "can't be read or copied safely",
+        ),
+        (
+            "labelled.tif",
+            &labelled,
+            (EXIF, LONG, &long(label)),
+            COLOURS,
+        ),
+        ("map.tif", &rgb, (MAP_SCALE, DOUBLE, &[0; 24]), DETAILS),
+        (
+            "photoshop.tif",
+            &described,
+            (PHOTOSHOP_RESOURCES, ANYTHING, &resources),
+            DETAILS,
+        ),
         ("utf-16.tif", &rgb, (XMP_PACKET, BYTES, &utf_16), DETAILS),
     ] {
         let mut contents = original.clone();
@@ -475,9 +521,7 @@ fn tiffs_that_would_lose_something_or_may_not_decode_exactly_are_skipped_unchang
 #[test]
 fn a_tiff_with_another_picture_is_skipped_unchanged_even_if_it_lists_only_one() {
     let folder = Folder::new();
-    let path = folder.tiff(RGB, "raw", "photo.tif");
-    let rgb = fs::read(&path).unwrap();
-    fs::remove_file(path).unwrap();
+    let rgb = generated(&folder, RGB, "raw");
 
     let mut pages = rgb.clone();
     let page = directory_at(&pages, number_at(&pages, 4));

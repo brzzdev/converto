@@ -21,7 +21,7 @@ pub const XMP_BASIC: &str = "http://ns.adobe.com/xap/1.0/";
 /// XMP that holds nothing but a rating.
 pub const RATING: &str = "xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" xmp:Rating=\"3\"/>";
 
-const OTHER_CAPTION: &str = "xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\
+pub const OTHER_CAPTION: &str = "xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\
         <dc:description><rdf:Alt><rdf:li xml:lang=\"x-default\">Another</rdf:li></rdf:Alt>\
         </dc:description></rdf:Description>";
 

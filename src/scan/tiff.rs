@@ -23,6 +23,7 @@ const ORIENTATION: u16 = 274;
 const SAMPLES_PER_PIXEL: u16 = 277;
 const ROWS_PER_STRIP: u16 = 278;
 const STRIP_LENGTHS: u16 = 279;
+const HORIZONTAL_RESOLUTION: u16 = 282;
 const PLANES: u16 = 284;
 const CURVES: u16 = 301;
 const PREDICTOR: u16 = 317;
@@ -80,7 +81,7 @@ const COPIED: [u16; 28] = [
     MAKE,
     272, // Model
     ORIENTATION,
-    282,   // Horizontal resolution
+    HORIZONTAL_RESOLUTION,
     283,   // Vertical resolution
     285,   // Name of the page
     286,   // Horizontal place on the page
@@ -138,12 +139,14 @@ const ORDINARY_PRIVATE_TAGS: [u16; 10] = [
     50341,  // How to print it
 ];
 
-/// The numbers of Photoshop's resources that can hold a detail instead of its own tag.
-const IN_RESOURCES: [([u8; 2], u16); 4] = [
-    ([0x04, 0x0F], PROFILE),
-    ([0x04, 0x22], EXIF),
-    ([0x04, 0x23], EXIF),
-    ([0x04, 0x24], XMP),
+/// The numbers of Photoshop's resources that can hold details, each with the tag that apps go by
+/// instead if there is one.
+const DETAILS_IN_RESOURCES: [([u8; 2], Option<u16>); 5] = [
+    ([0x03, 0xED], Some(HORIZONTAL_RESOLUTION)),
+    ([0x04, 0x0F], Some(PROFILE)),
+    ([0x04, 0x22], None), // EXIF data
+    ([0x04, 0x23], None), // More EXIF data
+    ([0x04, 0x24], None), // XMP
 ];
 
 pub fn is_signature(header: &[u8]) -> bool {
@@ -602,11 +605,16 @@ impl<'a, R: Read + Seek> Tiff<'a, R> {
     /// Whether a picture without a profile looks as it would with nothing to say what its colours are.
     fn are_colours_usual(&mut self) -> Reading<bool> {
         /// What macOS goes by if the XMP has them.
-        const IN_XMP: [&str; 3] = ["Gamma", "PrimaryChromaticities", "WhitePoint"];
+        const IN_XMP: [&str; 3] = [":Gamma", ":PrimaryChromaticities", ":WhitePoint"];
+        const ADOBE_RGB: &str = "2";
 
         let xmp = self.contents_of(XMP)?.unwrap_or_default();
         let xmp = String::from_utf8_lossy(&xmp);
-        if IN_XMP.iter().any(|name| xmp.contains(name)) {
+        let exif = self.exif()?.unwrap_or_default();
+        if IN_XMP.iter().any(|name| xmp.contains(name))
+            || extra::values(&xmp, "exif:ColorSpace").any(|value| value == ADOBE_RGB)
+            || exif::says_adobe_rgb(&exif)
+        {
             return Ok(false);
         }
         if !CALIBRATION.iter().any(|&tag| self.first.has(tag)) {
@@ -615,7 +623,6 @@ impl<'a, R: Read + Seek> Tiff<'a, R> {
         if self.first.has(CURVES) || self.first.has(BLACK_AND_WHITE) {
             return Ok(false);
         }
-        let exif = self.exif()?.unwrap_or_default();
         Ok(match exif::calibration(&exif) {
             exif::Calibration {
                 gamma: None,
@@ -631,22 +638,27 @@ impl<'a, R: Read + Seek> Tiff<'a, R> {
         let mut tags = self.first.entries.iter().map(|entry| entry.tag);
         require(tags.all(Directory::is_known), TiffProblem::Details)?;
         let resources = self.contents_of(PHOTOSHOP_RESOURCES)?.unwrap_or_default();
-        let mut copies = IN_RESOURCES.iter();
-        let are_only_copies = copies
-            .all(|&(number, tag)| self.first.has(tag) || !iptc::has_resource(&resources, number));
-        require(are_only_copies, TiffProblem::Details)?;
+        let mut details = DETAILS_IN_RESOURCES.iter();
+        let has_other_details = details.any(|&(number, tag)| {
+            !tag.is_some_and(|tag| self.first.has(tag)) && iptc::has_resource(&resources, number)
+        });
+        require(!has_other_details, TiffProblem::Details)?;
         let MetadataWithIptc {
             xmp, xmp_with_iptc, ..
         } = self.metadata()?;
         xmp_with_iptc?;
+        if let Some(xmp) = &xmp {
+            let block = self.contents_of(IPTC)?;
+            let differs = iptc::differs_from_xmp(&resources, block.as_deref(), xmp)?;
+            require(!differs, TiffProblem::Extra(Extra::IptcUnreadable))?;
+        }
         if let Some(extra) = xmp.as_deref().and_then(extra::in_xmp) {
             return Err(extra.into());
         }
         // Like other apps, macOS follows the tag if there is one, and otherwise the XMP.
         let Some(tag) = self.first.find(ORIENTATION) else {
-            let is_turned = xmp.is_some_and(|xmp| {
-                xmp::orientation(&xmp).is_none_or(|orientation| orientation != Orientation::UPRIGHT)
-            });
+            let is_turned =
+                xmp.is_some_and(|xmp| xmp::orientation(&xmp) != Some(Orientation::UPRIGHT));
             if is_turned {
                 return Err(Extra::UnclearRotation.into());
             }

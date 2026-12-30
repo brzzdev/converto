@@ -75,7 +75,7 @@ A result keeps its original's modification date, its permissions where the disk 
 - **Content credentials**, a record of how a photo was made or edited.
 - **What Photoshop stores for its own use**, such as guides and paths.
 - **The print resolution (DPI)**, which matters most for scans, unless the photo's EXIF details include it. Most cameras put it there. A TIFF always keeps it.
-- **A few caption details.** converto copies captions, keywords, and credits from the older kind of label (IPTC) to the newer one (XMP), but not rarer ones, such as contact details and expiry dates. If a photo has both kinds and they differ, only the XMP one is kept.
+- **A few caption details.** converto copies captions, keywords, and credits from the older kind of label (IPTC) to the newer one (XMP), but not rarer ones, such as contact details and expiry dates. If a photo has both kinds and they differ, only the XMP one is kept, but a TIFF like that is skipped.
 
 A JPEG that becomes a JPEG XL lossless is the exception. It keeps all of these, and `djxl photo.jxl restored.jpg` gives you back exactly the same JPEG, as long as you don't convert the JPEG XL again. Use a new name, because `djxl` overwrites a file that's already there.
 

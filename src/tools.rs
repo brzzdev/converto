@@ -244,7 +244,7 @@ pub fn needed_after_download(images: &[ScannedFile], format: ImageFormat) -> Vec
     if any("gif") {
         tools.push(Tool::Gif2webp);
     }
-    if images.iter().any(ScannedFile::seems_tiff) {
+    if !becomes_webp && images.iter().any(ScannedFile::seems_tiff) {
         tools.push(Tool::Ffmpeg);
     }
     tools

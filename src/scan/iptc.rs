@@ -97,7 +97,7 @@ pub fn add_to_xmp(
     let packet = packet.ok_or(Extra::IptcUnreadable)?;
     let mut properties = Vec::new();
     for &(number, namespace, name, form) in fields {
-        if packet.has(namespace, name) {
+        if packet.texts(namespace, name).is_some() {
             continue;
         }
         if let Some(value) = iptc.value(number, form)? {
@@ -109,6 +109,33 @@ pub fn add_to_xmp(
         }
     }
     Ok((!properties.is_empty()).then(|| packet.with(&properties)))
+}
+
+/// Whether some IPTC says anything that the same field of the XMP leaves out.
+pub fn differs_from_xmp(resources: &[u8], block: Option<&[u8]>, xmp: &[u8]) -> Result<bool, Extra> {
+    /// The shortest limit that IPTC has for the length of a name. XMP can hold the rest of a longer one.
+    const SHORTEST_CUT: usize = 32;
+
+    let iptc = Iptc::find(resources, block).ok_or(Extra::IptcUnreadable)?;
+    let Some(packet) = Packet::read(xmp) else {
+        return Ok(false);
+    };
+    for &(number, namespace, name, form) in &FIELDS {
+        let Some(in_xmp) = packet.texts(namespace, name) else {
+            continue;
+        };
+        let in_iptc = iptc.value(number, form)?;
+        let mut in_iptc = in_iptc.iter().flat_map(Value::texts);
+        let is_in_xmp = |text: &String| {
+            let can_be_cut = text.len() >= SHORTEST_CUT || matches!(form, Form::DateAndTime { .. });
+            let (text, mut in_xmp) = (text.trim(), in_xmp.iter().map(|text| text.trim()));
+            in_xmp.any(|found| found == text || (can_be_cut && found.starts_with(text)))
+        };
+        if !in_iptc.all(is_in_xmp) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether Photoshop's resources seem to have one with this number among them, readable or not.
