@@ -215,22 +215,23 @@ fn read_segments_before_scan(reader: &mut (impl BufRead + Seek)) -> io::Result<O
     let extra = extra.max(details.xmp_with_iptc().err());
     let has_profile = !details.profile_parts.is_empty();
     let is_damaged = has_profile && details.has_damaged_profile();
+    let has_unusual_profile = has_profile && !describes_rgb(&details.profile);
     let extra = extra.max(is_damaged.then_some(Extra::DamagedProfile));
     let is_unclear = details.is_turned_by_xmp(0);
     let extra = extra.max(is_unclear.then_some(Extra::UnclearRotation));
     let orientation = details.orientation().unwrap_or(Orientation::UPRIGHT);
     Ok(
         frame.map(|(stored, components, bits_per_channel)| Image::Jpeg {
-            colours: if has_profile || components != 3 {
-                JpegColours::AsUsual
-            } else {
-                details.colours()
+            colours: match components {
+                3 if has_unusual_profile => JpegColours::Other,
+                3 if !has_profile => details.colours(),
+                _ => JpegColours::AsUsual,
             },
             dimensions: stored.displayed(orientation),
             features: Features {
                 bits_per_channel,
                 extra,
-                loses_colours_as_webp: has_profile && !describes_rgb(&details.profile),
+                loses_colours_as_webp: has_unusual_profile,
                 ..Features::PLAIN
             },
             ink: if components == 4 {
