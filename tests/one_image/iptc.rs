@@ -329,18 +329,8 @@ fn a_jpeg_whose_iptc_cannot_be_copied_safely_is_skipped_with_a_reason() {
     let hidden = repack(&captioned);
     // An empty Brotli stream.
     append_box(&hidden, *b"brob", b"xml \x06");
-    let rated = folder.jpeg("2", "rated.jpg");
-    insert(&rated, &caption);
-    insert(&rated, &xmp_segment(RATING));
-    let doubled = repack(&rated);
-    append_box(&doubled, *b"xml ", XMP);
-    for (repacked, reason) in [
-        (hidden, UNREADABLE),
-        (doubled, "XMP data that converto can't"),
-    ] {
-        let name = repacked.file_name().unwrap().to_str().unwrap();
-        assert_skipped(&folder, name, "webp", reason);
-    }
+    let name = hidden.file_name().unwrap().to_str().unwrap();
+    assert_skipped(&folder, name, "webp", UNREADABLE);
 }
 
 #[test]

@@ -2714,6 +2714,10 @@ fn metadata_held_twice_or_as_long_text_is_kept_or_the_photo_is_skipped() {
             "long.png",
             vec![exif_compressed_text_chunk(&exif_as_text(&long))],
         ),
+        (
+            "prefixed.png",
+            vec![own_chunk(&[b"Exif\0\0", &exif_data[..]].concat())],
+        ),
         ("same.png", vec![text, own_chunk(&exif_data)]),
         ("too-long.png", vec![exif_compressed_text_chunk(&too_long)]),
     ] {
@@ -2749,6 +2753,7 @@ fn metadata_held_twice_or_as_long_text_is_kept_or_the_photo_is_skipped() {
         ("app1.png", "webp"),
         // Any WebP would be larger than this PNG, because it can't compress EXIF data.
         ("long.png", "jxl"),
+        ("prefixed.png", "jxl"),
         ("same.png", "jxl"),
         ("same.png", "webp"),
     ] {

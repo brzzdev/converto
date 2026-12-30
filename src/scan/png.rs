@@ -329,7 +329,7 @@ pub struct Details {
     pub metadata: PngMetadata,
 }
 
-/// Where EXIF data is, with what macOS follows first last.
+/// Where EXIF data is. macOS prefers the later ones here.
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 enum ExifPlace {
     Unfollowed,
@@ -341,7 +341,6 @@ pub fn read_details(reader: &mut (impl Read + Seek)) -> io::Result<Result<Detail
     let mut decompressed = Vec::new();
     let mut exif = None;
     let mut in_xmp = Vec::new();
-    let mut is_text_followed = false;
     let mut reached_pixels = false;
     let mut xmp = None;
     reader.seek(SeekFrom::Start(SIGNATURE.len() as u64))?;
@@ -365,15 +364,16 @@ pub fn read_details(reader: &mut (impl Read + Seek)) -> io::Result<Result<Detail
         }
 
         if kind == *b"eXIf" {
-            if reached_pixels {
-                exif::reset_orientation(&mut chunk);
+            // macOS passes over one that starts as it would in a JPEG.
+            let (place, mut tiff) = match chunk.strip_prefix(exif::PREFIX) {
+                Some(tiff) => (ExifPlace::Unfollowed, tiff.to_vec()),
+                None => (ExifPlace::OwnChunk, chunk),
+            };
+            if reached_pixels || place == ExifPlace::Unfollowed {
+                exif::reset_orientation(&mut tiff);
             }
-            // macOS passes over one that doesn't start with its byte order.
-            if [&b"II"[..], b"MM"]
-                .iter()
-                .any(|order| chunk.starts_with(order))
-            {
-                let Ok(()) = add_exif(&mut exif, ExifPlace::OwnChunk, chunk) else {
+            if tiff.starts_with(b"II") || tiff.starts_with(b"MM") {
+                let Ok(()) = add_exif(&mut exif, place, tiff) else {
                     return Ok(Err(LostMetadata));
                 };
             }
@@ -391,11 +391,10 @@ pub fn read_details(reader: &mut (impl Read + Seek)) -> io::Result<Result<Detail
             if keyword == XMP_KEYWORD {
                 return Some(text.to_vec());
             }
-            let (contents, has_more) = decode_digits(text)?;
-            // macOS reads EXIF data only up to the length that's given too.
-            (keyword == EXIF_KEYWORD || !has_more).then_some(contents)
+            decode_digits(text)
         };
         let short = read_text(LONGEST_FOLLOWED_TEXT);
+        let is_text_followed = matches!(exif, Some((ExifPlace::FollowedText, _)));
         let can_be_followed = short.is_some() && !is_app1 && !is_text_followed && !reached_pixels;
         let Some(contents) = short.or_else(|| read_text(LONGEST_KEPT_TEXT)) else {
             return Ok(Err(LostMetadata));
@@ -423,7 +422,6 @@ pub fn read_details(reader: &mut (impl Read + Seek)) -> io::Result<Result<Detail
             .unwrap_or(&contents)
             .to_vec();
         let place = if can_be_followed && exif::has_orientation(&tiff) {
-            is_text_followed = true;
             ExifPlace::FollowedText
         } else if exif::is_exif(&tiff) {
             exif::reset_orientation(&mut tiff);
@@ -520,8 +518,8 @@ fn decode_text<'a>(
 }
 
 /// The text is a name, how many bytes there are, and then each byte as two hexadecimal digits, on
-/// lines of any length. Also tells whether there are more digits than that.
-fn decode_digits(text: &[u8]) -> Option<(Vec<u8>, bool)> {
+/// lines of any length. Gives nothing if there are more digits than that.
+fn decode_digits(text: &[u8]) -> Option<Vec<u8>> {
     let mut lines = text.strip_prefix(b"\n")?.splitn(3, |&byte| byte == b'\n');
     let (_name, length, digits) = (lines.next()?, lines.next()?, lines.next()?);
     let length: usize = str::from_utf8(length).ok()?.trim_start().parse().ok()?;
@@ -535,7 +533,7 @@ fn decode_digits(text: &[u8]) -> Option<(Vec<u8>, bool)> {
         contents.push(high << 4 | low);
     }
     let has_more = digits.any(|digit| digit.is_some());
-    Some((contents, has_more))
+    (!has_more).then_some(contents)
 }
 
 pub fn read_kinds(reader: &mut (impl Read + Seek)) -> io::Result<Vec<[u8; 4]>> {
