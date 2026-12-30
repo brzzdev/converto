@@ -15,7 +15,7 @@ use rustix::io::Errno;
 use thiserror::Error;
 
 use crate::check::Checked;
-use crate::known_folder::{Identity, KnownFolder};
+use crate::known_folder::{Identity, KnownFolder, goes_through_link};
 use crate::scan::{ScannedFile, Stamp, Unread, is_only_in_cloud};
 #[cfg(target_os = "macos")]
 use acl::Acl;
@@ -629,7 +629,7 @@ impl Opened {
     }
 
     /// Whether it's the very file that was found by a scan.
-    pub fn is(&self, scanned: &ScannedFile) -> io::Result<bool> {
+    pub fn is_still(&self, scanned: &ScannedFile) -> io::Result<bool> {
         scanned.is_still(&self.file.metadata()?)
     }
 
@@ -639,9 +639,10 @@ impl Opened {
         Ok(self.is_unchanged()? && State::of(&self.file)? == self.state)
     }
 
-    /// Whether no other program has edited, moved, replaced, or deleted it.
+    /// Whether no other program has edited, moved, replaced, or deleted it, or put a link in the
+    /// place of a folder above it.
     pub fn is_unchanged(&self) -> io::Result<bool> {
-        self.seems_unchanged_at(&self.path)
+        Ok(!goes_through_link(&self.path) && self.seems_unchanged_at(&self.path)?)
     }
 
     /// Finds the checksum of its contents, wherever it is now.
@@ -668,7 +669,7 @@ impl Opened {
     /// Whether it's in its place with the contents that a checksum was found for.
     fn is_known_whole(&self, checksum: u64) -> bool {
         self.checksum().is_ok_and(|found| found == checksum)
-            && matches!(self.is_unchanged(), Ok(true))
+            && matches!(self.seems_unchanged_at(&self.path), Ok(true))
     }
 
     /// Fails if it's no longer fit to be moved, whatever was true before it was converted.

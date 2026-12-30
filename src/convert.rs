@@ -287,7 +287,7 @@ fn open_original(original: &ScannedFile) -> Result<Result<Opened, Unread>, Failu
         return Ok(Err(unread));
     }
     let opened = Opened::new(&original.path)?;
-    if !opened.is(original)? {
+    if !opened.is_still(original)? {
         return Err(FailedCheck::OriginalChanged.into());
     }
     Ok(Ok(opened))

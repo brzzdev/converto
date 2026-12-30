@@ -925,12 +925,13 @@ fn checked(result: &Path) -> Checked {
 #[test]
 fn an_original_about_to_be_deleted_stays_if_its_result_will_not_go_in_or_it_was_edited() {
     let folder = Folder::new();
-    let original = folder.path("photo.jpg");
+    let root = fs::canonicalize(folder.0.path()).unwrap();
+    let original = root.join("photo.jpg");
 
     for (last_version, destination) in [("original", "gone/photo.jxl"), ("edit", "photo.jxl")] {
         fs::write(&original, "original").unwrap();
         let opened = Opened::new(&original).unwrap();
-        let work_folder = WorkFolder::open(folder.0.path(), folder.0.path()).unwrap();
+        let work_folder = WorkFolder::open(&root, &root).unwrap();
         let unfinished = work_folder.create_unfinished().unwrap();
         fs::write(unfinished.path(), "result").unwrap();
         let checked = checked(unfinished.path());
@@ -945,7 +946,7 @@ fn an_original_about_to_be_deleted_stays_if_its_result_will_not_go_in_or_it_was_
             unfinished,
             opened,
             original_checksum,
-            &folder.path(destination),
+            &root.join(destination),
         );
         drop(work_folder);
 
@@ -1176,6 +1177,33 @@ fn a_photo_or_video_goes_to_the_trash_unless_it_is_replaced_or_linked_to_as_it_i
 
     assert_eq!(names(&folder.path("Trash")), ["photo.png", "video.mov"]);
     assert_eq!(names(&folder.path("Holiday")), ["photo.jxl", "video.mp4"]);
+}
+
+#[test]
+fn an_original_stays_if_a_link_takes_the_place_of_its_folder_as_it_is_converted() {
+    let h264: Vec<_> = H264.split(' ').collect();
+
+    for name in ["photo.png", "video.mov"] {
+        let folder = Folder::new();
+        let trash = StandIn::new(folder.path("Trash"), |_| {});
+        folder.png(DETAILED, "Holiday/June/photo.png");
+        folder.generate(CLIP, &h264, "Holiday/June/video.mov");
+        let june = folder.path("Holiday/June");
+        let library = folder.path("Photos.photoslibrary");
+        let replace = MeanwhileOnce::new(|| {
+            fs::rename(&june, &library).unwrap();
+            symlink(&library, &june).unwrap();
+        });
+
+        let summary = summary(run_with(&replace, &trash, &june.join(name)).unwrap());
+
+        assert!(
+            summary.contains("it changed while it was being converted"),
+            "{summary}"
+        );
+        assert_eq!(names(&folder.path("Trash")), [""; 0], "{name}");
+        assert_eq!(names(&library), ["photo.png", "video.mov"], "{name}");
+    }
 }
 
 #[test]
@@ -1866,7 +1894,7 @@ fn runs_that_trash_files_with_the_same_name_at_once_overwrite_none_in_the_trash(
     let name =
         "trash::runs_that_trash_files_with_the_same_name_at_once_overwrite_none_in_the_trash";
     if let Some(originals) = env::var_os(ORIGINALS_IN) {
-        for folder in fs::read_dir(originals).unwrap() {
+        for folder in fs::read_dir(fs::canonicalize(originals).unwrap()).unwrap() {
             let photo = folder.unwrap().path().join("photo.png");
             let photo = Opened::new(&photo).unwrap();
             SystemTrash::new(Arc::default(), None, None)

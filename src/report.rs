@@ -100,8 +100,9 @@ pub fn summarise(
 
     let failed = ended
         .iter()
-        .filter(|(_, outcome)| matches!(outcome, Outcome::Failed(_)));
-    let failed = failed.count() + not_repaired;
+        .filter(|(_, outcome)| matches!(outcome, Outcome::Failed(_)))
+        .count()
+        + not_repaired;
     let has_results = ended
         .iter()
         .any(|(_, outcome)| matches!(outcome, Outcome::Converted { .. }));

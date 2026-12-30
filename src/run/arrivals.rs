@@ -106,8 +106,12 @@ impl<'a, E: Exec> Arrivals<'a, E> {
     }
 
     fn plan(&self, scanned: &ScannedFile) -> Result<Planned, Outcome> {
-        let file = ScannedFile::read_again(scanned.path.clone()).map_err(failed)?;
-        // Another can have taken its place while it was downloaded.
+        // Another can have taken its place while it was downloaded, or can come and go from now on.
+        let file = ScannedFile {
+            identity: scanned.identity,
+            stamp: scanned.stamp,
+            ..ScannedFile::read_again(scanned.path.clone()).map_err(failed)?
+        };
         if !scanned.is_unchanged().map_err(failed)? {
             return Err(failed(FailedCheck::OriginalChanged));
         }
