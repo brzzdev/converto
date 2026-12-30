@@ -7,7 +7,7 @@ use crate::check::FailedCheck;
 use crate::cli::{Choices, Cloud};
 use crate::convert::{Failure, Outcome, Stage};
 use crate::exec::Exec;
-use crate::plan::{Conversion, Destination, SkipReason, Taken, VideoConversion};
+use crate::plan::{Conversion, Destination, Namesakes, SkipReason, Taken, VideoConversion};
 use crate::scan::{Contents, Kind, ScannedFile};
 use crate::space::Space;
 use crate::tools::download::download;
@@ -17,6 +17,7 @@ pub struct Arrivals<'a, E> {
     choices: Choices,
     destination: &'a Destination,
     pub exec: &'a E,
+    namesakes: &'a Namesakes,
     /// On the disk that files download to, which can be another than the results go on.
     room: Space<'a>,
     taken: Mutex<Taken>,
@@ -49,6 +50,7 @@ impl<'a, E: Exec> Arrivals<'a, E> {
         tools: &'a Toolbox<'a, E>,
         choices: Choices,
         destination: &'a Destination,
+        namesakes: &'a Namesakes,
         taken: Taken,
     ) -> Self {
         Self {
@@ -59,6 +61,7 @@ impl<'a, E: Exec> Arrivals<'a, E> {
             },
             destination,
             exec: tools.exec,
+            namesakes,
             room: Space::new(destination.originals()),
             taken: Mutex::new(taken),
             tools,
@@ -110,7 +113,7 @@ impl<'a, E: Exec> Arrivals<'a, E> {
             _ => Kind::Image,
         };
         let files = [file];
-        let planner = Planner::new(self.tools, &files, 1);
+        let planner = Planner::new(self.tools, &files, 1, self.namesakes);
         let mut taken = self.taken.lock().expect("planning doesn't panic");
         let mut plan =
             plan_with_tools(&planner, self.choices, self.destination, &taken).map_err(failed)?;
@@ -173,7 +176,8 @@ mod tests {
         let exec = Installed::default();
         let tools = Toolbox::new(&exec);
         let space = Space::new(folder);
-        let arrivals = Arrivals::new(&tools, CHOICES, &destination, Taken::default());
+        let namesakes = Namesakes::default();
+        let arrivals = Arrivals::new(&tools, CHOICES, &destination, &namesakes, Taken::default());
         let bring = |&(name, contents): &(&str, &[u8])| {
             let path = folder.join(name);
             fs::write(&path, contents).unwrap();

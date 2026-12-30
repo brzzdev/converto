@@ -3,7 +3,7 @@ use std::fs::{self, File, FileTimes, Permissions};
 use std::io;
 use std::ops::ControlFlow;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, chown, symlink};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
@@ -201,11 +201,81 @@ fn running_again_skips_what_has_a_result_in_any_format_and_leaves_both_files_alo
     let summary = text(&output.stdout);
     assert!(summary.contains("1 already converted\n"), "{summary}");
     assert!(
-        summary.contains("1 with a result already there that has a different modification date\n"),
+        summary.starts_with("Skipped, but its result may be out of date\n  beach.png\n"),
+        "{summary}"
+    );
+    assert!(
+        summary.contains("1 with a result that may be out of date, listed above\n"),
         "{summary}"
     );
     assert_eq!(tree(&results), ["2024/sunset.webp", "beach.jxl"]);
     assert_eq!(fs::read(results.join("beach.jxl")).unwrap(), result);
+}
+
+#[test]
+fn photos_with_the_same_name_and_date_never_count_as_converted_because_of_one_result() {
+    const TOO_DEEP_FOR_WEBP: [&str; 6] = ["-frames:v", "1", "-c:v", "png", "-pix_fmt", "rgb48be"];
+    let folder = Folder::new();
+    let photos = ["Holiday/IMG_1.PNG", "Holiday/IMG_1.jpg"].map(|name| folder.path(name));
+    folder.generate(DETAILED, &TOO_DEEP_FOR_WEBP, "Holiday/IMG_1.PNG");
+    folder.jpeg("2", "Holiday/IMG_1.jpg");
+    for photo in &photos {
+        date(photo);
+    }
+    let holiday = folder.path("Holiday");
+    let results = folder.path("Holiday (converted)");
+
+    run_with(&Installed::default(), &holiday, WEBP).unwrap();
+    assert_eq!(tree(&results), ["IMG_1.jpg.webp"]);
+    for _ in 0..2 {
+        run_with(&Installed::default(), &holiday, CHOICES).unwrap();
+        assert_eq!(tree(&results), ["IMG_1.PNG.jxl", "IMG_1.jpg.webp"]);
+    }
+
+    let singles = folder.path("Singles");
+    fs::create_dir(&singles).unwrap();
+    for (first, second) in [(&photos[0], &photos[1]), (&photos[1], &photos[0])] {
+        let [first, second] = [first, second].map(|photo| {
+            let single = singles.join(photo.file_name().unwrap());
+            (photo, single)
+        });
+        let add = |(photo, single): &(&PathBuf, PathBuf)| {
+            fs::copy(photo, single).unwrap();
+            date(single);
+        };
+        add(&first);
+        run_with(&Installed::default(), &first.1, CHOICES).unwrap();
+        add(&second);
+        let before = tree(&singles);
+
+        let assert_unclear = |single: &Path| {
+            let output = Command::new(env!("CARGO_BIN_EXE_converto"))
+                .arg(single)
+                .args(CHOICES.split(' '))
+                .output()
+                .unwrap();
+            let summary = text(&output.stdout);
+            assert!(
+                summary.contains("could be from this file or another"),
+                "{summary}"
+            );
+        };
+        assert_unclear(&first.1);
+        assert_unclear(&second.1);
+        // One that can't be opened may be the one that was converted.
+        set_mode(&first.1, 0o000);
+        assert_unclear(&second.1);
+        assert_eq!(tree(&singles), before);
+        fs::remove_dir_all(&singles).unwrap();
+        fs::create_dir(&singles).unwrap();
+    }
+}
+
+/// Gives a file the date that every file here with a namesake has.
+fn date(path: &Path) {
+    let day = SystemTime::UNIX_EPOCH + Duration::from_hours(24);
+    let file = File::options().write(true).open(path).unwrap();
+    file.set_modified(day).unwrap();
 }
 
 #[test]
@@ -602,6 +672,9 @@ fn both_halves_of_a_live_photo_are_left_alone_whatever_the_run_converts() {
     fs::rename(trip.join("IMG_4.png"), trip.join("IMG_4")).unwrap();
     live_photo(&folder, "Trip/IMG_9.png", "Trip/IMG_9.mov", identifier);
     fs::rename(trip.join("IMG_9.mov"), trip.join("IMG_9")).unwrap();
+    live_photo_video(&folder, "Trip/IMG_10.mov", identifier);
+    fs::rename(trip.join("IMG_10.mov"), trip.join("IMG_10.qt")).unwrap();
+    folder.png(DETAILED, "Trip/IMG_10.png");
     let names = tree(&trip);
 
     for target in [
@@ -612,6 +685,7 @@ fn both_halves_of_a_live_photo_are_left_alone_whatever_the_run_converts() {
         &trip.join("IMG_6.MP4"),
         &trip.join("IMG_7.jpg"),
         &trip.join("IMG_9.png"),
+        &trip.join("IMG_10.png"),
     ] {
         for formats in [
             "--only images --images jxl",

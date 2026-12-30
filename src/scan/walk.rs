@@ -10,7 +10,7 @@ use super::{Contents, Extension, Kind, ScannedFile, Subfolders, Unread, read_fil
 use crate::threads::map_together;
 
 /// More make macOS slower, because they wait for each other.
-const READS_AT_ONCE: usize = 4;
+pub const READS_AT_ONCE: usize = 4;
 pub const RESULTS_SUFFIX: &str = " (converted)";
 /// Stands in for the name of the disk at `/`, which has none.
 const UNNAMED_DISK: &str = "Disk";

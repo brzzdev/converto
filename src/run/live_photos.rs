@@ -14,6 +14,8 @@ use crate::tools::live_photo::{CONTENT_IDENTIFIER, is_half};
 
 /// What `icloudpd`, which downloads from iCloud Photos, adds to the name of a HEIC's video.
 const ICLOUDPD_SUFFIX: &str = "_HEVC";
+/// The other extension of a MOV, which converto doesn't convert.
+const QUICKTIME: &str = "qt";
 
 /// Photos and videos in one folder with the same name. A file that could be either is in both.
 #[derive(Default)]
@@ -107,32 +109,35 @@ fn find_pairs(listed: &[PathBuf], files: &[&ScannedFile]) -> Vec<Namesakes> {
         .iter()
         .filter(|path| short_names.contains(&short_name(path)));
     let paths: HashSet<_> = scanned.keys().copied().chain(namesakes).collect();
-    let (movies, others): (Vec<_>, Vec<_>) = paths
-        .into_iter()
-        .partition(|path| is_movie(path, scanned.get(path).copied()));
-    let unknown: Vec<_> = others
+    let paths = paths.into_iter().map(|path| {
+        let scanned = scanned.get(path).copied();
+        (path, scanned.or_else(|| look_inside(path)))
+    });
+    let (movies, others): (Vec<_>, Vec<_>) =
+        paths.partition(|(path, contents)| is_movie(path, *contents));
+    let unknown = others
         .iter()
-        .copied()
-        .filter(|path| is_unknown(path, scanned.get(path).copied()))
-        .collect();
+        .filter(|(path, contents)| is_unknown(path, *contents));
 
     let mut names: HashMap<_, Namesakes> = HashMap::new();
-    for movie in movies.into_iter().chain(unknown) {
+    for (movie, _) in movies.iter().chain(unknown) {
         let name = name(movie);
         let name_of_photo = name.strip_suffix(ICLOUDPD_SUFFIX).map(str::to_owned);
         for name in name_of_photo.into_iter().chain([name]) {
-            names.entry(name).or_default().movies.insert(movie.clone());
+            names
+                .entry(name)
+                .or_default()
+                .movies
+                .insert((*movie).clone());
         }
     }
-    for path in others {
+    for &(path, contents) in &others {
         let Some(namesakes) = names.get_mut(&name(path)) else {
             continue;
         };
         let is_photo = Extension::of(path) == Extension::Common(Kind::Image)
-            || scanned
-                .get(path)
-                .map_or_else(|| is_picture(path), Contents::is_picture)
-            || is_unknown(path, scanned.get(path).copied());
+            || contents.is_some_and(|contents| contents.is_picture())
+            || is_unknown(path, contents);
         if is_photo {
             namesakes.photos.insert(path.clone());
         }
@@ -177,36 +182,33 @@ fn list(folder: &Path, is_wanted: impl Fn(&Path) -> bool) -> io::Result<Vec<Path
     Ok(files)
 }
 
-/// Goes by the contents of a file whose extension doesn't tell, but not if that would download it.
-fn is_picture(path: &Path) -> bool {
-    is_readable(path) && scan::is_picture(path).unwrap_or_default()
+/// Finds what a file holds, but doesn't open it if that would download it. Gives nothing if it
+/// can't be read.
+fn look_inside(path: &Path) -> Option<Contents> {
+    match Unread::check(path).ok()? {
+        Some(Unread::OnlyInCloud) => Some(Contents::Unread(Unread::OnlyInCloud)),
+        Some(Unread::SeveralHardLinks) | None => scan::identify(path).ok(),
+    }
 }
 
-fn is_readable(path: &Path) -> bool {
-    matches!(
-        Unread::check(path),
-        Ok(None | Some(Unread::SeveralHardLinks))
-    )
-}
-
-fn is_movie(path: &Path, scanned: Option<Contents>) -> bool {
-    match scanned {
+/// Goes by the contents of a file if they're known, whatever its extension says.
+fn is_movie(path: &Path, contents: Option<Contents>) -> bool {
+    match contents {
         Some(Contents::Video(_)) => true,
         Some(contents) if contents.is_picture() => false,
-        None if Extension::of(path) == Extension::Missing => {
-            is_readable(path) && matches!(scan::identify(path), Ok(Contents::Video(_)))
+        _ => {
+            Extension::of(path) == Extension::Common(Kind::Video)
+                || path
+                    .extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case(QUICKTIME))
         }
-        _ => Extension::of(path) == Extension::Common(Kind::Video),
     }
 }
 
 /// Whether nothing tells what a file is, because it has no extension and is only in the cloud.
-fn is_unknown(path: &Path, scanned: Option<Contents>) -> bool {
-    let is_only_in_cloud = || match scanned {
-        Some(contents) => contents == Contents::Unread(Unread::OnlyInCloud),
-        None => matches!(Unread::check(path), Ok(Some(Unread::OnlyInCloud))),
-    };
-    Extension::of(path) == Extension::Missing && is_only_in_cloud()
+fn is_unknown(path: &Path, contents: Option<Contents>) -> bool {
+    Extension::of(path) == Extension::Missing
+        && contents == Some(Contents::Unread(Unread::OnlyInCloud))
 }
 
 /// Goes by whether either half has the identifier that Apple gives to both.
@@ -285,6 +287,7 @@ mod tests {
             (("IMG_1.dat", photo), ("IMG_1.MOV", IN_CLOUD), true),
             (("IMG_1", IN_CLOUD), ("IMG_1.MOV", video), true),
             (("IMG_1", IN_CLOUD), ("IMG_1.HEIC", photo), true),
+            (("IMG_1.HEIC", photo), ("IMG_1.qt", IN_CLOUD), true),
             (("IMG_1.AAE", IN_CLOUD), ("IMG_1.MOV", video), false),
             (("IMG_1", IN_CLOUD), ("IMG_2.MOV", video), false),
         ] {

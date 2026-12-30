@@ -12,22 +12,23 @@ use crate::known_folder::KnownFolder;
 use crate::measure::Estimator;
 use crate::memory::{LowMemory, Memory};
 use crate::offer::{Choose, Found, LowSpace, Offer, Purpose, Tally};
-use crate::plan::{Destination, EarlierFile, Plan, SkipReason, Taken};
+use crate::plan::{Destination, EarlierFile, Namesakes, Plan, SkipReason, Taken};
 use crate::replace::{
     Claim, Removal, Repair, ReplaceError, Trash, WaitingRepair, WorkFolder, WorkFolderError,
     check_replaceable, check_results_can_go_in, has_work_folder, repair_left_in,
 };
 use crate::report;
 use crate::scan::{
-    Extension, Kind, Location, ScanError, Scanned, ScannedFile, ScannedFolder, Target,
-    UnreadableFile, UnreadableFolder, check_results,
+    Extension, Kind, Location, READS_AT_ONCE, ScanError, Scanned, ScannedFile, ScannedFolder,
+    Target, UnreadableFile, UnreadableFolder, check_results,
 };
 use crate::space::{Disk, Space};
-use crate::threads::{cores, work_together};
+use crate::threads::{cores, map_together, work_together};
 use crate::tools::ToolError;
 
 mod arrivals;
 mod live_photos;
+mod namesakes;
 mod planner;
 mod preview;
 mod prospects;
@@ -219,6 +220,7 @@ pub fn run(
         folder,
         mut location,
         low_memory,
+        namesakes,
         mut plan,
         unreadable_files,
         ..
@@ -253,7 +255,7 @@ pub fn run(
     send(planned);
     found.into_iter().for_each(send);
     let shared = Shared::new(memory, destination.folder());
-    let arrivals = Arrivals::new(&tools, choices, &destination, taken);
+    let arrivals = Arrivals::new(&tools, choices, &destination, &namesakes, taken);
     convert_all(
         &arrivals,
         &location,
@@ -460,6 +462,7 @@ struct Prepared<'a, E> {
     folder: Option<FoundFolder>,
     location: Location,
     low_memory: Option<LowMemory>,
+    namesakes: Namesakes,
     plan: Plan,
     unreadable_files: Vec<UnreadableFile>,
 }
@@ -499,7 +502,9 @@ fn prepare<'a, E: Exec>(
         results,
     };
     let known_results = find_results(known_results, flags.originals, &places.results);
-    let planner = Planner::new(tools, &files, cores()).around(&waiting_repairs);
+    let namesakes = namesakes::find(&files);
+    let planner = Planner::new(tools, &files, cores(), &namesakes);
+    let planner = planner.around(&waiting_repairs);
     let terms = Terms {
         keeping: check_keeping(flags.originals, &files, &places, home),
         memory,
@@ -536,6 +541,7 @@ fn prepare<'a, E: Exec>(
         folder,
         location,
         low_memory,
+        namesakes,
         plan,
         unreadable_files: unreadable_files.unwrap_or_default(),
     }))
@@ -926,14 +932,12 @@ fn files_in(folder: &Path) -> Vec<EarlierFile> {
     let Ok(entries) = fs::read_dir(folder) else {
         return Vec::new();
     };
-    entries
-        .flatten()
-        .filter_map(|entry| {
-            let metadata = entry.metadata().ok()?;
-            (!metadata.is_dir()).then_some(EarlierFile {
-                modified: metadata.modified().ok()?,
-                name: entry.file_name(),
-            })
+    let files = map_together(entries.flatten().collect(), READS_AT_ONCE, |entry| {
+        let metadata = entry.metadata().ok()?;
+        (!metadata.is_dir()).then_some(EarlierFile {
+            modified: metadata.modified().ok()?,
+            name: entry.file_name(),
         })
-        .collect()
+    });
+    files.into_iter().flatten().collect()
 }

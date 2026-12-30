@@ -2020,7 +2020,7 @@ fn a_lossless_grey_jpeg_xl_with_transparency_becomes_a_lossy_one_with_colours() 
     let output = converto(&original);
 
     assert_eq!(output.status.code(), Some(0), "{output:?}");
-    let result = folder.path("photo (converted).jxl");
+    let result = folder.path("photo.jxl (converted).jxl");
     let described = read(Command::new("jxlinfo").arg(result));
     assert!(described.contains("RGB+Alpha"), "{described} {output:?}");
 }
@@ -3283,7 +3283,8 @@ fn a_file_that_takes_the_results_name_is_not_overwritten() {
     assert_eq!(fs::read(&taken).unwrap(), b"someone else's");
 
     let output = converto(&original);
-    assert!(text(&output.stdout).contains("already there"));
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(folder.path("photo.png (converted).jxl").exists());
     assert_eq!(fs::read(&taken).unwrap(), b"someone else's");
 }
 
