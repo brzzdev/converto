@@ -922,19 +922,29 @@ fn a_file_with_several_videos_in_it_is_skipped() {
         fs::write(&video, fs::read(&video).unwrap().repeat(2)).unwrap();
     }
 
-    let mut streamed = fs::read(folder.clip(H264, "streamed.avi")).unwrap();
-    let frames = streamed.windows(4).position(|name| name == b"movi");
-    for length in [4, frames.unwrap() - 4] {
-        streamed[length..length + 4].fill(0xFF);
+    let avi = fs::read(folder.clip(H264, "clip.avi")).unwrap();
+    let frames = avi.windows(4).position(|name| name == b"movi").unwrap();
+    // What's there instead of a length if a recording was streamed, or never finished.
+    for (name, unknown) in [("streamed", 0xFF), ("unfinished", 0)] {
+        let mut avi = avi.clone();
+        for length in [4, frames - 4] {
+            avi[length..length + 4].fill(unknown);
+        }
+        fs::write(folder.path(&format!("Clips/{name}.avi")), avi.repeat(2)).unwrap();
     }
-    fs::write(folder.path("Clips/streamed.avi"), streamed.repeat(2)).unwrap();
 
-    let mut mixed = fs::read(folder.clip(H264, "first.mp4")).unwrap();
+    let mp4 = fs::read(folder.clip(H264, "clip.mp4")).unwrap();
     let mpeg = "-c:v mpeg2video -maxrate 9M -bufsize 1835k -threads 1";
-    mixed.extend(fs::read(folder.clip(mpeg, "second.mpg")).unwrap());
-    fs::write(folder.path("Clips/mixed.mp4"), mixed).unwrap();
+    let mpeg = fs::read(folder.clip(mpeg, "clip.mpg")).unwrap();
+    // One whose length could be the name of a box in an MP4.
+    let mut long_avi = avi;
+    long_avi[4..8].copy_from_slice(b"0123");
+    for (name, second) in [("avi", long_avi), ("mpg", mpeg)] {
+        let mixed = [&mp4[..], &second].concat();
+        fs::write(folder.path(&format!("Clips/{name}.mp4")), mixed).unwrap();
+    }
 
-    let reason = "9 with several videos in one file, where ffmpeg can miss some";
+    let reason = "11 with several videos in one file, where ffmpeg can miss some";
     assert_skipped(&folder, &[reason]);
 }
 
