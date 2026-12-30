@@ -108,6 +108,7 @@ converto also leaves a file alone if converting it would lose something that mat
 - **Photos that hold more than one picture**, such as brightness data for HDR screens or depth data from portrait mode. Many photos from recent phones do.
 - **Motion photos**, which have a short video hidden inside, as some Android phones save.
 - **Photos that converto can't be sure of getting right**, because of unusual colours, details that disagree about which way up they go, captions with accents that it can't read safely, or captions and other details that are split up, stored twice with differences, or extremely long.
+- **Photos with some unusual colour profiles, unless you choose WebP.** Most are for printers. macOS can't open a JPEG XL that keeps one.
 - **TIFFs that aren't one ordinary picture.** converto skips those with several pages or pictures, layers, tiles, a JPEG inside, CMYK or other print colours, floating-point colours, or any extra channel except ordinary transparency in a colour picture. It also skips those with more than about 268 million pixels, and those with details that it can't be sure of keeping, such as places on a map (GeoTIFF) and the private data of most cameras. It skips colour ones with a printer's profile, or a profile with lookup tables, because macOS can't open some of their JPEG XLs.
 - **Every TIFF, if you choose WebP.**
 - **Animated pictures** other than GIFs, and **HDR photos** if you choose WebP.

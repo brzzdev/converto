@@ -43,6 +43,9 @@ const MARKED: &str = "mandelbrot=size=320x240:start_scale=0.3,drawbox=0:0:64:48:
 const XMP: &[u8] = b"<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF \
     xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"/></x:xmpmeta>";
 
+/// Where an ICC profile says what it's for.
+const CLASS: ops::Range<usize> = 12..16;
+
 /// The type that the MPF standard gives to a thumbnail the size of a screen.
 const LARGE_THUMBNAIL: u32 = 0x01_0002;
 
@@ -2032,9 +2035,8 @@ fn a_jpeg_with_other_colours_in_its_metadata_is_skipped() {
     assert!(text(&output.stdout).contains("became"), "{output:?}");
 }
 
-/// macOS draws a lossy JPEG XL that keeps a profile like that in other colours.
-#[test]
-fn a_photo_whose_profile_is_made_of_tables_never_becomes_a_lossy_jpeg_xl() {
+/// Puts a small table in a profile, under each new name in place of the tag with the old one.
+fn with_table(mut profile: Vec<u8>, names: &[(&[u8; 4], &[u8; 4])]) -> Vec<u8> {
     const START_OF_TABLE: &[u8] = b"mft2\0\0\0\0\x03\x03\x02\0";
     const IDENTITY: [u32; 9] = [0x1_0000, 0, 0, 0, 0x1_0000, 0, 0, 0, 0x1_0000];
     const ENTRIES: &[u8] = &[0, 3, 0, 2];
@@ -2048,9 +2050,6 @@ fn a_photo_whose_profile_is_made_of_tables_never_becomes_a_lossy_jpeg_xl() {
         [0x1250, 0x07C2, 0x5B68],
     ];
 
-    let folder = Folder::new();
-    let mut profile = folder.profile("RGB_D65_SRG_Rel_SRG");
-    leave_out_numbers(&mut profile);
     let corners = (0..8).flat_map(|corner| {
         let lit = move |primary: &usize| corner >> (2 - primary) & 1 == 1;
         [0, 1, 2].map(|part| {
@@ -2070,22 +2069,51 @@ fn a_photo_whose_profile_is_made_of_tables_never_becomes_a_lossy_jpeg_xl() {
         LINES,
     ]
     .concat();
-    let mut names = profile.windows(4);
-    let copyright = names.position(|name| name == b"cprt").unwrap();
     let place = [profile.len(), table.len()].map(|number| u32::try_from(number).unwrap());
-    let entry = [b"A2B0", place.map(u32::to_be_bytes).as_flattened()].concat();
-    profile[copyright..][..entry.len()].copy_from_slice(&entry);
+    for (old, new) in names {
+        let entry = [&new[..], place.map(u32::to_be_bytes).as_flattened()].concat();
+        let mut names = profile.windows(4);
+        let start = names.position(|name| name == *old).unwrap();
+        profile[start..][..entry.len()].copy_from_slice(&entry);
+    }
     profile.extend(table);
+    // `libpng` refuses any other length.
+    profile.resize(profile.len().next_multiple_of(4), 0);
     let length = u32::try_from(profile.len()).unwrap().to_be_bytes();
     profile[..4].copy_from_slice(&length);
-    let jpeg = folder.jpeg("2", "photo.jpg");
-    insert_after_start(&jpeg, &profile_segment(&profile));
+    profile
+}
 
-    assert_eq!(converto(&jpeg).status.code(), Some(0));
+/// macOS draws a lossy JPEG XL that keeps a profile like that in other colours.
+#[test]
+fn a_photo_whose_profile_is_made_of_tables_never_becomes_a_lossy_jpeg_xl() {
+    let folder = Folder::new();
+    let mut profile = folder.profile("RGB_D65_SRG_Rel_SRG");
+    leave_out_numbers(&mut profile);
+    let mut scanner = profile.clone();
+    scanner[CLASS].copy_from_slice(b"scnr");
 
-    let result = folder.path("photo (converted).jxl");
-    let described = read(Command::new("jxlinfo").arg(&result));
-    assert!(described.contains("lossless"), "{described}");
+    for (name, profile) in [
+        (
+            "curves too",
+            with_table(profile.clone(), &[(b"cprt", b"A2B0")]),
+        ),
+        ("scanner", with_table(scanner, &[(b"rTRC", b"A2B0")])),
+        (
+            "screen",
+            with_table(profile, &[(b"rTRC", b"A2B0"), (b"gTRC", b"B2A0")]),
+        ),
+    ] {
+        let jpeg = folder.jpeg("2", &format!("{name}.jpg"));
+        insert_after_start(&jpeg, &profile_segment(&profile));
+
+        let output = converto(&jpeg);
+        assert_eq!(output.status.code(), Some(0), "{name}: {output:?}");
+
+        let result = folder.path(&format!("{name} (converted).jxl"));
+        let described = read(Command::new("jxlinfo").arg(&result));
+        assert!(described.contains("lossless"), "{name}: {described}");
+    }
 }
 
 /// Only the colours of a JPEG XL whose primary colours have no name are drawn in the same way.
@@ -2116,8 +2144,6 @@ fn a_png_with_a_profile_whose_dark_levels_macos_lightens_keeps_its_gamma() {
 /// macOS shows nothing of a grey JPEG XL with transparency.
 #[test]
 fn a_grey_png_with_transparency_becomes_a_jpeg_xl_with_colours() {
-    /// Where an ICC profile says what it's for.
-    const CLASS: ops::Range<usize> = 12..16;
     /// As an ICC profile holds it.
     const CURVE_OF_GAMMA_OF_HALF: &[u8] = b"para\0\0\0\0\0\0\0\0\0\x02\0\0";
     const QUARTER_TURN: u8 = 6;
@@ -2365,6 +2391,33 @@ fn a_photo_whose_profile_macos_refuses_in_a_jpeg_xl_is_skipped() {
     insert_after_start(&jpeg, &profile_segment(&profile));
     let name = "without-curve.jpg";
     assert_skipped(&folder, name, "jxl-lossless", "macOS may not open");
+}
+
+#[test]
+fn a_photo_with_a_printers_profile_is_skipped_unless_it_becomes_a_webp() {
+    const REASON: &str = "macOS may not open";
+
+    let folder = Folder::new();
+    let mut profile = folder.profile("RGB_D65_SRG_Rel_SRG");
+    leave_out_numbers(&mut profile);
+    profile[CLASS].copy_from_slice(b"prtr");
+    let tables = [(b"rTRC", b"A2B0"), (b"gTRC", b"B2A0"), (b"bTRC", b"gamt")];
+    let with_tables = with_table(profile.clone(), &tables);
+    for (name, profile) in [("curves", &profile), ("tables", &with_tables)] {
+        let jpeg = folder.jpeg("2", &format!("{name}.jpg"));
+        insert_after_start(&jpeg, &profile_segment(profile));
+        let png = folder.png(DETAILED, &format!("{name}.png"));
+        insert_png_chunk(&png, b"iCCP", &png_profile(profile));
+    }
+
+    for name in ["curves.jpg", "curves.png", "tables.jpg", "tables.png"] {
+        assert_skipped(&folder, name, "jxl-lossless", REASON);
+    }
+    for name in ["tables.jpg", "tables.png"] {
+        assert_skipped(&folder, name, "jxl", REASON);
+    }
+    let output = converto_to("webp", &folder.path("tables.png"));
+    assert!(text(&output.stdout).contains("became"), "{output:?}");
 }
 
 #[test]
