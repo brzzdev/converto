@@ -109,7 +109,7 @@ fn add_misnamed(folder: &Folder) {
         "live.mov",
         "numbered(1).jpeg.xmp",
         "plain.jpeg(2).json",
-        "raw.dng(1).json",
+        "raw.dng.supplemental-metadata(1).json",
         "schnee-auf-der-straße-hinter-dem-bauernhof.jpe(1).json",
         "snow-on-the-hills-behind-the-old-farmhouse.jpe.json",
         "sunset-over-the-harbour-on-our-last-evening.dn.json",
