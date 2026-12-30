@@ -109,15 +109,18 @@ impl Source {
         work_folder: &WorkFolder,
     ) -> Result<Self, Failure> {
         let original = &conversion.original.path;
-        let (in_jpeg, xmp_with_iptc) = jpeg_metadata.map_or((Vec::new(), None), |found| {
-            let exif = found.exif.map(|exif| (MetadataKind::Exif, exif));
-            let xmp = found.xmp.map(|xmp| (MetadataKind::Xmp, xmp));
-            let metadata = exif.into_iter().chain(xmp).collect();
-            (metadata, found.xmp_with_iptc.ok().flatten())
-        });
-        let mut added_xmp = xmp_with_iptc.map(|contents| AddedXmp {
-            contents,
-            replaces_original: in_jpeg.iter().any(|(kind, _)| *kind == MetadataKind::Xmp),
+        let (in_jpeg, mut added_xmp) = jpeg_metadata.map_or((Vec::new(), None), |found| {
+            let replaces_original = found.xmp.is_some();
+            // An exact repack has to keep the JPEG's own.
+            let can_be_added = !replaces_original || conversion.format != ImageFormat::JxlLossless;
+            let xmp_with_iptc = found.xmp_with_iptc.ok().flatten();
+            let added_xmp = xmp_with_iptc
+                .filter(|_| can_be_added)
+                .map(|contents| AddedXmp {
+                    contents,
+                    replaces_original,
+                });
+            (list(found.exif, found.xmp), added_xmp)
         });
         let mut colour_space = None;
         let mut converted = None;
@@ -164,7 +167,6 @@ impl Source {
             (ImageFormat::JxlLossless, Image::Jpeg { .. }) => (None, Vec::new()),
         };
 
-        metadata.retain(|(_, contents)| !contents.is_empty());
         // No result needs the rotation. An app that follows it in a JPEG XL would turn a picture that
         // `djxl` or macOS has already turned.
         for (kind, contents) in &mut metadata {
@@ -445,14 +447,18 @@ fn add(metadata: &mut Metadata, added: impl IntoIterator<Item = (MetadataKind, V
     }
 }
 
+fn list(exif: Option<Vec<u8>>, xmp: Option<Vec<u8>>) -> Metadata {
+    let exif = exif.map(|exif| (MetadataKind::Exif, exif));
+    let xmp = xmp.map(|xmp| (MetadataKind::Xmp, xmp));
+    exif.into_iter().chain(xmp).collect()
+}
+
 /// Finds what an encoder could pass over. `cwebp` from before 1.6 reads EXIF data only from text
 /// chunks, `cjxl` can choose another chunk than macOS does, and both leave out some XMP that's long or
 /// laid out in an unusual way.
 fn metadata_in_png(png: &Path) -> Result<Metadata, Failure> {
     let PngMetadata { exif, xmp } = scan::png_metadata(png)?;
-    let exif = exif.map(|exif| (MetadataKind::Exif, exif));
-    let xmp = xmp?.map(|xmp| (MetadataKind::Xmp, xmp));
-    Ok(exif.into_iter().chain(xmp).collect())
+    Ok(list(exif, xmp?))
 }
 
 /// A copy for the encoder, if it needs one, and the metadata to go with it.

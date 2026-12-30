@@ -108,7 +108,6 @@ pub enum Failure {
     Tool(#[from] ToolFailure),
     #[error(transparent)]
     ToolUnusable(#[from] ToolError),
-    /// Becomes [`Outcome::Skipped`].
     #[error(transparent)]
     Unsuitable(SkipReason),
 }

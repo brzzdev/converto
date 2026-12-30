@@ -259,8 +259,9 @@ impl Details {
                     (XMP_PREFIX, &mut self.packets),
                 ] {
                     let contents = segment.strip_prefix(prefix).map(<[u8]>::to_vec);
+                    let is_new = |new: &Vec<u8>| !new.is_empty() && !found.contains(new);
                     if found.len() < 2 {
-                        found.extend(contents.filter(|contents| !found.contains(contents)));
+                        found.extend(contents.filter(is_new));
                     }
                 }
             }

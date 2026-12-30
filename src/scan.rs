@@ -44,6 +44,7 @@ pub use video::{
     Text, Timeline, Video, VideoTrack,
 };
 pub use walk::{READS_AT_ONCE, RESULTS_SUFFIX, ScannedFolder, UnreadableFile, UnreadableFolder};
+pub use xmp::reset_orientation as reset_xmp_orientation;
 
 /// Those of sound in a container that can also hold video.
 const AUDIO_EXTENSIONS: [&str; 6] = ["m4a", "m4b", "m4r", "mka", "weba", "wma"];
@@ -801,7 +802,7 @@ pub enum MetadataKind {
     Xmp,
 }
 
-/// What an encoder could pass over in a JPEG.
+/// The EXIF data and first packet of XMP in a JPEG, wherever they are.
 pub struct JpegMetadata {
     pub exif: Option<Vec<u8>>,
     pub xmp: Option<Vec<u8>>,
@@ -810,7 +811,7 @@ pub struct JpegMetadata {
     pub xmp_with_iptc: Result<Option<Vec<u8>>, Extra>,
 }
 
-/// What an encoder could pass over in a PNG.
+/// The EXIF data and XMP in a PNG, whatever chunks they're in.
 pub struct PngMetadata {
     pub exif: Option<Vec<u8>>,
     pub xmp: Result<Option<Vec<u8>>, LostXmp>,
@@ -1095,11 +1096,6 @@ pub fn png_metadata(path: &Path) -> io::Result<PngMetadata> {
 /// Changes every rotation in a WebP to say that the picture is upright.
 pub fn reset_webp_orientation(path: &Path) -> io::Result<Result<(), UnclearRotation>> {
     webp::reset_orientation(&mut File::options().read(true).write(true).open(path)?)
-}
-
-/// Changes every rotation in some XMP to say that the picture is upright.
-pub fn reset_xmp_orientation(xmp: &mut [u8]) -> Result<(), UnclearRotation> {
-    xmp::reset_orientation(xmp)
 }
 
 /// How many bytes hold metadata that every result keeps, in an original or in the PNG that a HEIC was
