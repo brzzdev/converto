@@ -363,6 +363,23 @@ fn a_tiff_keeps_its_profile_date_place_captions_rotation_and_resolution() {
     }
 }
 
+#[test]
+fn a_grey_tiff_keeps_a_printers_profile() {
+    let folder = Folder::new();
+    let original = folder.tiff(GREY, "deflate", "scan.tif");
+    let mut profile = folder.profile("Gra_D65_Rel_g0.5");
+    profile[12..16].copy_from_slice(b"prtr");
+    let mut contents = fs::read(&original).unwrap();
+    change(&mut contents, tags(&[(PROFILE, ANYTHING, &profile)]), 0);
+    fs::write(&original, contents).unwrap();
+
+    let output = converto_to("jxl", &original);
+
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let result = folder.path("scan (converted).jxl");
+    assert!(metadata(&result, "icc") == profile);
+}
+
 fn generated(folder: &Folder, picture: Picture, compression: &str) -> Vec<u8> {
     let path = folder.tiff(picture, compression, "photo.tif");
     let bytes = fs::read(&path).unwrap();
@@ -466,7 +483,7 @@ fn tiffs_whose_details_or_colours_cannot_all_be_kept_are_skipped_unchanged() {
     const PROFILES: &str = "macOS may not open";
 
     let folder = Folder::new();
-    let rgb = generated(&folder, RGB, "deflate");
+    let [grey, rgb] = [GREY, RGB].map(|picture| generated(&folder, picture, "deflate"));
     let exif = exif(1);
     let length = u32::try_from(exif.len()).unwrap().to_be_bytes();
     // ImageMagick can leave a PSD's EXIF data only here.
@@ -481,6 +498,9 @@ fn tiffs_whose_details_or_colours_cannot_all_be_kept_are_skipped_unchanged() {
     printers[12..16].copy_from_slice(b"prtr");
     let place = with_table.windows(4).position(|name| name == b"cprt");
     with_table[place.unwrap()..][..4].copy_from_slice(b"gamt");
+    let mut without_curve = folder.profile("Gra_D65_Rel_g0.5");
+    let place = without_curve.windows(4).position(|name| name == b"kTRC");
+    without_curve[place.unwrap()..][..4].copy_from_slice(b"A2B0");
     let mut described = rgb.clone();
     let version = tags(&[(EXIF_VERSION, ANYTHING, b"0232")]);
     let details = append_directory(&mut described, &version, 0);
@@ -501,6 +521,12 @@ fn tiffs_whose_details_or_colours_cannot_all_be_kept_are_skipped_unchanged() {
             &rgb,
             (CAMERA_DATA, ANYTHING, b"Abc\0\x01\x02"),
             DETAILS,
+        ),
+        (
+            "grey-table.tif",
+            &grey,
+            (PROFILE, ANYTHING, &without_curve),
+            PROFILES,
         ),
         (
             "labelled.tif",

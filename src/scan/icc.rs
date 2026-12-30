@@ -67,15 +67,17 @@ pub fn has_tables(profile: &[u8]) -> bool {
         .any(|name| tag(profile, *name).is_some())
 }
 
-/// Whether it's a printer's or unusual in another way, or has tables. macOS can't open a JPEG XL that
+/// Whether it's unusual, or is for RGB and has tables or is a printer's. macOS can't open a JPEG XL that
 /// keeps some of those.
 pub fn is_risky_in_jxl(profile: &[u8]) -> bool {
     const TABLES: [&[u8]; 5] = [b"A2B", b"B2A", b"B2D", b"D2B", b"gamt"];
     /// What it's for, the colours that it describes, and those that it turns them into.
-    const USUAL_KINDS: [&[u8]; 6] = [
+    const USUAL_KINDS: [&[u8]; 8] = [
         b"mntrGRAYLab ",
         b"mntrGRAYXYZ ",
         b"mntrRGB XYZ ",
+        b"prtrGRAYLab ",
+        b"prtrGRAYXYZ ",
         b"scnrGRAYLab ",
         b"scnrGRAYXYZ ",
         b"scnrRGB XYZ ",
@@ -87,7 +89,12 @@ pub fn is_risky_in_jxl(profile: &[u8]) -> bool {
             .iter()
             .any(|kind| profile[12..].starts_with(kind));
     let is_table = |name: [u8; 4]| TABLES.iter().any(|table| name.starts_with(table));
-    !is_usual || tag_ranges(profile).is_none_or(|mut tags| tags.any(|(name, _)| is_table(name)))
+    let is_known_to_open = if describes_rgb(profile) {
+        tag_ranges(profile).is_some_and(|mut tags| !tags.any(|(name, _)| is_table(name)))
+    } else {
+        tag(profile, *b"kTRC").and_then(whole_curve).is_some()
+    };
+    !is_usual || !is_known_to_open
 }
 
 /// Gives a profile that shows equal red, green, and blue as this one shows the same level of grey, or
