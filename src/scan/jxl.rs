@@ -333,7 +333,8 @@ impl<'a> Bits<'a> {
         let mut motion = Motion::Still;
 
         let all_default = self.flag()?;
-        if !all_default && self.flag()? {
+        let has_more_fields = !all_default && self.flag()?;
+        if has_more_fields {
             orientation = Orientation::from_tag(self.number(3)? + 1)?;
             let has_intrinsic_size = self.flag()?;
             if has_intrinsic_size {
@@ -353,6 +354,11 @@ impl<'a> Bits<'a> {
             colours.described = None;
         } else if !all_default {
             colours = self.colours()?;
+            let is_bright = has_more_fields && self.is_brighter_than_usual()?;
+            // The profile itself is compressed, but `cjxl` raises the brightness of one with an HDR curve.
+            if colours.described == Some(JxlColours::Profile) && is_bright {
+                colours.features.range = Range::High;
+            }
         }
         if boxes.restoration.is_some() {
             colours.compression = Compression::RepackedJpeg;
@@ -468,6 +474,13 @@ impl<'a> Bits<'a> {
             has_premultiplied_opacity,
             is_grey_with_transparency: is_grey && has_transparency,
         })
+    }
+
+    /// Whether white is brighter than 255 nits, which a file gives as a half-precision number.
+    fn is_brighter_than_usual(&mut self) -> Option<bool> {
+        const USUAL: u32 = 0x5BF8;
+        let all_default = self.flag()?;
+        Some(!all_default && self.number(16)? > USUAL)
     }
 
     fn bit_depth(&mut self) -> Option<u32> {

@@ -220,6 +220,12 @@ fn has_known_conversion(profile: &[u8]) -> bool {
     }
 }
 
+/// The number that H.273 gives to its brightness curve, if the profile has it.
+pub fn curve_number(profile: &[u8]) -> Option<u32> {
+    let curve = numbers(profile)?.get(1)?;
+    Some(u32::from(*curve))
+}
+
 /// Those that H.273 gives to primary colours and brightness curves, if the profile has them.
 fn numbers(profile: &[u8]) -> Option<&[u8]> {
     tag(profile, *b"cicp").map(|tag| &tag[8..])

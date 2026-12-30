@@ -445,7 +445,12 @@ impl<'a> Meta<'a> {
                         colours = ImageColours::numbered(primaries, curve);
                     }
                 }
-                b"prof" | b"rICC" => colours = ImageColours::Profile,
+                b"prof" | b"rICC" => {
+                    if Range::of_profile(fields.0) == Range::High {
+                        range = Range::High;
+                    }
+                    colours = ImageColours::Profile;
+                }
                 _ => {}
             }
         }
