@@ -27,6 +27,7 @@ use crate::threads::{cores, map_together, work_together};
 use crate::tools::ToolError;
 
 mod arrivals;
+mod linked_videos;
 mod live_photos;
 mod namesakes;
 mod planner;

@@ -165,8 +165,10 @@ pub fn accept(
         Description::DifferentPixelShapes => return Err(SkipReason::PictureShapeChanges),
         Description::Edited => return Err(SkipReason::Edited),
         Description::Encrypted => return Err(SkipReason::Encrypted),
+        Description::Linked => return Err(SkipReason::Linked),
         Description::Ordinary => {}
         Description::SeveralVideos => return Err(SkipReason::SeveralVideos),
+        Description::UnusualChapters => return Err(SkipReason::UnusualChapters),
     }
     let track = match &video.video_tracks[..] {
         [] => return Err(SkipReason::NoVideoTrack),
@@ -179,6 +181,12 @@ pub fn accept(
     }
     if video.has_cut_chapters {
         return Err(SkipReason::HiddenByEdit);
+    }
+    // `ffprobe` leaves out the region, and the whole language if it's Chinese.
+    let mut found = BTreeSet::new();
+    let mut codes = video.audio_tracks.iter().map(|track| &track.language.code);
+    if container == Container::Asf && !codes.all(|code| found.insert(code)) {
+        return Err(SkipReason::SimilarLanguages);
     }
     let result = choose_container(video, container)?;
     let loses_speakers = |track: &AudioTrack| {

@@ -166,7 +166,7 @@ fn without_suffix(name: &str) -> &str {
     name.strip_suffix(ICLOUDPD_SUFFIX).unwrap_or(name)
 }
 
-fn list(folder: &Path, is_wanted: impl Fn(&Path) -> bool) -> io::Result<Vec<PathBuf>> {
+pub(super) fn list(folder: &Path, is_wanted: impl Fn(&Path) -> bool) -> io::Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     for entry in fs::read_dir(folder)? {
         let entry = entry?;
@@ -184,7 +184,7 @@ fn list(folder: &Path, is_wanted: impl Fn(&Path) -> bool) -> io::Result<Vec<Path
 
 /// Finds what a file holds, but doesn't open it if that would download it. Gives nothing if it
 /// can't be read.
-fn look_inside(path: &Path) -> Option<Contents> {
+pub(super) fn look_inside(path: &Path) -> Option<Contents> {
     match Unread::check(path).ok()? {
         Some(Unread::OnlyInCloud) => Some(Contents::Unread(Unread::OnlyInCloud)),
         Some(Unread::SeveralHardLinks) | None => scan::identify(path).ok(),

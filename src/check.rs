@@ -235,6 +235,8 @@ pub enum FailedCheck {
     Incomplete,
     #[error("the result is missing the caption or other details from the original's IPTC")]
     Iptc,
+    #[error("the result's tracks aren't in the same languages")]
+    Languages,
     #[error("it changed while it was being converted")]
     OriginalChanged,
     #[error("it's damaged: the end of the picture is missing")]

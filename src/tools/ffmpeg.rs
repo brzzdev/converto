@@ -1,3 +1,4 @@
+use std::fmt::Display;
 use std::ops::ControlFlow;
 use std::path::Path;
 use std::process::Command;
@@ -13,6 +14,7 @@ use crate::cli::VideoFormat;
 use crate::exec::Exec;
 use crate::memory::{Encoder, MemoryUse};
 use crate::plan::video::ResultContainer;
+use crate::scan::matroska::join_language;
 use crate::scan::{AudioTrack, Colours, Container, CoverArt, Video};
 
 pub const TOOLS: [Tool; 2] = [Tool::Ffmpeg, Tool::Ffprobe];
@@ -267,12 +269,15 @@ pub fn encode(
         command.args(["-metadata", &no_date, "-metadata:s", &no_date]);
     }
     // The names of tracks are only written if they're given as titles.
-    let pictures = video.video_tracks.iter().map(|track| &track.name);
-    let sounds = video.audio_tracks.iter().map(|track| &track.name);
-    let subtitles = video.subtitle_tracks.iter().map(|track| &track.name);
-    add_names(&mut command, "v", pictures);
-    add_names(&mut command, "a", sounds);
-    add_names(&mut command, "s", subtitles);
+    let pictures = video.video_tracks.iter().map(|track| track.name.as_ref());
+    let sounds = video.audio_tracks.iter().map(|track| track.name.as_ref());
+    let subtitles = video
+        .subtitle_tracks
+        .iter()
+        .map(|track| track.name.as_ref());
+    add_tags(&mut command, "title", "v", pictures);
+    add_tags(&mut command, "title", "a", sounds);
+    add_tags(&mut command, "title", "s", subtitles);
     match result_container {
         ResultContainer::Mkv => add_mkv_flags(&mut command, video, cover_art),
         ResultContainer::Mp4 => add_mp4_flags(&mut command, video, encoder.format),
@@ -366,16 +371,17 @@ fn read_packets(
     })
 }
 
-fn add_names<'a>(
+fn add_tags(
     command: &mut Command,
+    tag: &str,
     kind: &str,
-    names: impl Iterator<Item = &'a Option<String>>,
+    values: impl Iterator<Item = Option<impl Display>>,
 ) {
-    for (position, name) in names.enumerate() {
-        if let Some(name) = name {
+    for (position, value) in values.enumerate() {
+        if let Some(value) = value {
             command.args([
                 format!("-metadata:s:{kind}:{position}"),
-                format!("title={name}"),
+                format!("{tag}={value}"),
             ]);
         }
     }
@@ -385,6 +391,12 @@ fn add_mkv_flags(command: &mut Command, video: &Video, cover_art: &[&Path]) {
     for index in &video.attachments {
         command.args(["-map", &format!("0:{index}")]);
     }
+    let pictures = video.video_tracks.iter().map(|track| &track.language);
+    let sounds = video.audio_tracks.iter().map(|track| &track.language);
+    let subtitles = video.subtitle_tracks.iter().map(|track| &track.language);
+    add_tags(command, "language", "v", pictures.map(join_language));
+    add_tags(command, "language", "a", sounds.map(join_language));
+    add_tags(command, "language", "s", subtitles.map(join_language));
     // Copied like any other track, cover art would become an ordinary video.
     for (position, (cover, file)) in video.cover_art.iter().zip(cover_art).enumerate() {
         let position = video.attachments.len() + position;

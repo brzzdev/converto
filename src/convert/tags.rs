@@ -3,8 +3,8 @@ use std::fs::File;
 use std::io::{self, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
-use crate::scan::Container;
 use crate::scan::mp4::{self, Mp4Box};
+use crate::scan::{Container, Language, Video};
 
 /// Boxes of a movie's user data that hold nothing, or whose tags get to the result in other ways.
 const LEFT_BEHIND_BY_MOVIES: [&[u8; 4]; 15] = [
@@ -59,14 +59,15 @@ const SUBTITLES: [u8; 4] = *b"sbtl";
 /// A tag's name, and its value as Apple's software stores it.
 type AppleTag = (Vec<u8>, Vec<u8>);
 
-/// Adds what `ffmpeg` can't write to an MP4 it made, such as where a phone was and the boxes that
-/// cameras describe themselves in.
+/// Adds what `ffmpeg` can't write to an MP4 it made, such as where a phone was, the boxes that
+/// cameras describe themselves in, and languages in full.
 pub fn add_details(
     original: &Path,
     container: Container,
     result: &Path,
-    tags: &BTreeMap<String, String>,
+    video: &Video,
 ) -> io::Result<()> {
+    let tags = &video.tags;
     let mut result = File::options().read(true).write(true).open(result)?;
     let length = result.seek(SeekFrom::End(0))?;
     let unexpected = |file| {
@@ -86,11 +87,20 @@ pub fn add_details(
                 .ok_or_else(|| unexpected("original"))?;
             keep_headers(&mut result, movie, &mut original, original_movie)?;
             (
-                with_details(&mut result, movie, &mut original, original_movie)?,
+                with_details(
+                    &mut result,
+                    movie,
+                    &mut original,
+                    original_movie,
+                    &mut video.languages(),
+                )?,
                 read_apple_tags(&mut original, original_movie)?,
             )
         }
-        _ => (mp4::read_contents(&mut result, movie)?, Vec::new()),
+        _ => (
+            with_languages(&mut result, movie, &mut video.languages())?,
+            Vec::new(),
+        ),
     };
     let apple_tags = apple_tags(original_apple_tags, tags)?;
     if !apple_tags.is_empty() {
@@ -170,12 +180,42 @@ fn matching_tracks(
     Ok(matching)
 }
 
+/// Reads what's in the box of a movie, with the language of each track in full.
+fn with_languages<'a>(
+    result: &mut File,
+    parent: Mp4Box,
+    languages: &mut impl Iterator<Item = &'a Language>,
+) -> io::Result<Vec<u8>> {
+    let mut contents = Vec::new();
+    for child in mp4::boxes_in(result, parent)? {
+        let child_contents = match &child.kind {
+            b"mdia" | b"trak" => with_languages(result, child, languages)?,
+            _ => mp4::read_contents(result, child)?,
+        };
+        contents.extend(mp4_box(child.kind, &[&child_contents])?);
+    }
+    if parent.kind == *b"mdia" {
+        contents.extend(language_box(languages.next())?);
+    }
+    Ok(contents)
+}
+
+/// Writes a track's language in full, if it's known.
+fn language_box(language: Option<&Language>) -> io::Result<Vec<u8>> {
+    let in_full = language.and_then(|language| language.in_full.as_ref());
+    in_full.map_or_else(
+        || Ok(Vec::new()),
+        |in_full| mp4_box(*b"elng", &[&[0; 4], in_full.as_bytes(), &[0]]),
+    )
+}
+
 /// Reads what's in the box of a movie or track, with whatever only the original's has.
-fn with_details(
+fn with_details<'a>(
     result: &mut File,
     parent: Mp4Box,
     original: &mut BufReader<File>,
     original_parent: Mp4Box,
+    languages: &mut impl Iterator<Item = &'a Language>,
 ) -> io::Result<Vec<u8>> {
     let is_track = original_parent.kind == *b"trak";
     let left_behind = if is_track {
@@ -193,14 +233,11 @@ fn with_details(
             continue;
         }
         let mut child_contents = match tracks.iter().find(|track| track.result == child) {
-            Some(track) => with_details(result, child, original, track.original)?,
+            Some(track) => with_details(result, child, original, track.original, languages)?,
             None => mp4::read_contents(result, child)?,
         };
         if child.kind == *b"mdia" {
-            // The language in full, such as `pt-BR`.
-            for language in mp4::at_path(original, original_parent, &[b"mdia", b"elng"])? {
-                child_contents.extend(copy(original, language)?);
-            }
+            child_contents.extend(language_box(languages.next())?);
         }
         contents.extend(mp4_box(child.kind, &[&child_contents])?);
     }

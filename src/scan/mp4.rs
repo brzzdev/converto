@@ -3,7 +3,7 @@ use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
 use std::ops::Range;
 
 use super::container::identify;
-use super::{Description, EditTimes};
+use super::{Description, EditTimes, Language, Video};
 
 const HEADER_LENGTH: u64 = 8;
 /// The most that a file can take to describe its tracks. A whole day of video needs less.
@@ -87,8 +87,87 @@ pub fn is_cut_short(file: &mut (impl Read + Seek)) -> io::Result<bool> {
     Ok(last.is_some_and(|last| last.kind == *b"mdat" && last.end > length))
 }
 
+pub fn describe_video(video: &mut Video, file: &mut (impl Read + Seek)) -> io::Result<()> {
+    video.description = read_description(file)?;
+    if video.description == Description::Damaged {
+        return Ok(());
+    }
+    let languages = read_languages(file)?;
+    let audio_tracks = video.audio_tracks.iter_mut();
+    let subtitle_tracks = video.subtitle_tracks.iter_mut();
+    let video_tracks = video.video_tracks.iter_mut();
+    for (number, language) in audio_tracks
+        .map(|track| (track.number, &mut track.language))
+        .chain(subtitle_tracks.map(|track| (track.number, &mut track.language)))
+        .chain(video_tracks.map(|track| (track.number, &mut track.language)))
+    {
+        if let Some(in_full) = number.and_then(|number| languages.get(&number)) {
+            language.in_full = Some(in_full.clone());
+        }
+    }
+    Ok(())
+}
+
+/// Finds the language of each track that has one in full, by the track's number.
+fn read_languages(file: &mut (impl Read + Seek)) -> io::Result<BTreeMap<u32, String>> {
+    const VERSION_LENGTH: usize = 4;
+    /// Apple's old codes for languages that `ffprobe` doesn't give, or not in full.
+    const MACINTOSH: [(u16, &str); 23] = [
+        (19, "zh-Hant"),
+        (33, "zh-Hans"),
+        (34, "nl-BE"),
+        (49, "az-Cyrl"),
+        (50, "az-Arab"),
+        (57, "mn-Mong"),
+        (58, "mn-Cyrl"),
+        (83, "ms-Latn"),
+        (84, "ms-Arab"),
+        (138, "jv-Latn"),
+        (139, "su-Latn"),
+        (140, "gl"),
+        (141, "af"),
+        (142, "br"),
+        (143, "iu"),
+        (144, "gd"),
+        (145, "gv"),
+        (146, "ga-Latg"),
+        (147, "to"),
+        (148, "grc"),
+        (149, "kl"),
+        (150, "az-Latn"),
+        (151, "nn"),
+    ];
+
+    let mut languages = BTreeMap::new();
+    for movie in all_of(b"moov", boxes(file)?) {
+        for track in at_path(file, movie, &[b"trak"])? {
+            let Some(number) = track_id(file, track)? else {
+                continue;
+            };
+            let number = u32::from_be_bytes(number);
+            for header in at_path(file, track, &[b"mdia", b"mdhd"])? {
+                let contents = read_contents(file, header)?;
+                let start = if contents.first() == Some(&1) { 32 } else { 20 };
+                let code = contents.get(start..).and_then(<[u8]>::first_chunk);
+                let code = code.map(|code| u16::from_be_bytes(*code));
+                if let Some((_, language)) = MACINTOSH.iter().find(|(old, _)| code == Some(*old)) {
+                    languages.insert(number, (*language).to_owned());
+                }
+            }
+            for language in at_path(file, track, &[b"mdia", b"elng"])? {
+                let contents = read_contents(file, language)?;
+                let label = contents.get(VERSION_LENGTH..).unwrap_or_default();
+                if let Some(language) = Language::read_in_full(label) {
+                    languages.insert(number, language);
+                }
+            }
+        }
+    }
+    Ok(languages)
+}
+
 /// Finds out whether a file describes its tracks in a way that a result can keep.
-pub fn read_description(file: &mut (impl Read + Seek)) -> io::Result<Description> {
+fn read_description(file: &mut (impl Read + Seek)) -> io::Result<Description> {
     match describe(file) {
         Err(error) if error.kind() == ErrorKind::InvalidData => Ok(Description::Damaged),
         described => described,

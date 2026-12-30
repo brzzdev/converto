@@ -431,6 +431,10 @@ pub enum SkipReason {
     IptcEncoding,
     #[error("its IPTC caption or other details can't be read or copied safely")]
     IptcUnreadable,
+    #[error(
+        "another MKV is played together with it, as an episode is with its opening, and wouldn't find a result"
+    )]
+    Linked,
     #[error("it's half of a Live Photo, whose two files belong together")]
     LivePhoto,
     #[error("it has EXIF or XMP data that converto can't keep in this format")]
@@ -480,6 +484,10 @@ pub enum SkipReason {
     #[error("it's several videos joined into one file, and ffmpeg can miss all but the first")]
     SeveralVideos,
     #[error(
+        "its sound tracks may be in the same language, and a copy wouldn't say if they're for different regions"
+    )]
+    SimilarLanguages,
+    #[error(
         "its picture is transparent, stereo, 360°, or special in another way that would be lost"
     )]
     SpecialPicture,
@@ -511,6 +519,10 @@ pub enum SkipReason {
     Unsupported,
     #[error("converting it would change how it looks, or leave out some of its details")]
     UnsupportedHeic,
+    #[error(
+        "it has chapters that a copy can't keep, such as nested or hidden ones, several versions of them, or ones that play it in another order"
+    )]
+    UnusualChapters,
     #[error("its audio is for an unusual set of speakers, which a copy wouldn't say")]
     UnusualSpeakers,
     #[error("it's a video, and this run only converts images")]

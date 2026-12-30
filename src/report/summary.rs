@@ -573,9 +573,7 @@ const fn describe_skipped(reason: SkipReason) -> &'static str {
         SkipReason::ColoursIgnored => "with colours described in a way that macOS ignores",
         SkipReason::ColoursUnknown => "with no mention of what the colours are",
         SkipReason::ColoursUnsupported => "with colours that the chosen format can't describe",
-        SkipReason::CompressedDescription => {
-            "with compressed track details, which can't be checked for edits"
-        }
+        SkipReason::CompressedDescription => "with compressed track details that could hide edits",
         SkipReason::CoverArtFormat => "with cover art in a format that can't be copied",
         SkipReason::CurveForLosslessJxl => "with brightness macOS misreads in lossless JPEG XL",
         SkipReason::Damaged => "damaged",
@@ -603,6 +601,7 @@ const fn describe_skipped(reason: SkipReason) -> &'static str {
         SkipReason::IptcUnreadable => {
             "with an IPTC caption or other details that can't be read or copied safely"
         }
+        SkipReason::Linked => "played together with another MKV, such as an opening",
         SkipReason::LivePhoto => "in a Live Photo, whose two files belong together",
         SkipReason::LostMetadata => "with EXIF or XMP data that converto can't keep in this format",
         SkipReason::MissingExtension => "with no extension",
@@ -622,9 +621,7 @@ const fn describe_skipped(reason: SkipReason) -> &'static str {
         SkipReason::PossibleLivePhotoInCloud => {
             "that may be in a Live Photo, part of which is only in the cloud"
         }
-        SkipReason::PossibleLivePhotoUnread => {
-            "that may be in a Live Photo, which couldn't be checked"
-        }
+        SkipReason::PossibleLivePhotoUnread => "that may be in a Live Photo, but can't be checked",
         SkipReason::PossibleLivePhotoWithoutFfprobe => {
             "that may be in a Live Photo, which only `ffprobe` can tell"
         }
@@ -635,6 +632,7 @@ const fn describe_skipped(reason: SkipReason) -> &'static str {
         SkipReason::SeveralHardLinks => "with several hard links, so no space would be freed",
         SkipReason::SeveralVideoTracks => "with several video tracks",
         SkipReason::SeveralVideos => "with several videos in one file, where ffmpeg can miss some",
+        SkipReason::SimilarLanguages => "with sound tracks that may be in the same language",
         SkipReason::SpecialPicture => {
             "with a transparent, stereo, 360°, or other special picture that would be lost"
         }
@@ -654,6 +652,7 @@ const fn describe_skipped(reason: SkipReason) -> &'static str {
         SkipReason::UnrestorableJpeg => "with a JPEG inside that can't be restored",
         SkipReason::Unsupported => "in an unsupported format",
         SkipReason::UnsupportedHeic => "that would look different, or lose some details",
+        SkipReason::UnusualChapters => "with chapters that can't be copied, such as nested ones",
         SkipReason::UnusualSpeakers => "with audio for an unusual set of speakers",
         SkipReason::VideosLeftOut => "left out of this run, which only converts images",
     }
