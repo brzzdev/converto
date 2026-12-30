@@ -1993,7 +1993,7 @@ fn a_jpeg_with_adobe_rgb_only_in_its_exif_data_keeps_its_colours() {
 }
 
 #[test]
-fn a_jpeg_with_other_colours_in_its_exif_data_or_xmp_is_skipped() {
+fn a_jpeg_with_other_colours_in_its_metadata_is_skipped() {
     const IN_XMP: &str = "xmlns:tiff=\"http://ns.adobe.com/tiff/1.0/\" \
         xmlns:exifEX=\"http://cipa.jp/exif/1.0/\" exifEX:Gamma=\"22/10\">\
         <tiff:WhitePoint><rdf:Seq><rdf:li>313/1000</rdf:li><rdf:li>329/1000</rdf:li></rdf:Seq>\
@@ -2005,9 +2005,11 @@ fn a_jpeg_with_other_colours_in_its_exif_data_or_xmp_is_skipped() {
     let folder = Folder::new();
     let display_p3 = exif_segment(&exif_with_colours([68, 32, 26, 69, 15, 6], 22));
     let gamma_of_1_8 = exif_segment(&exif_with_colours([64, 33, 30, 60, 15, 6], 18));
+    let grey_profile = profile_segment(&folder.profile("Gra_D65_Rel_709"));
     for (name, segment) in [
         ("display-p3.jpg", display_p3),
         ("gamma.jpg", gamma_of_1_8),
+        ("grey-profile.jpg", grey_profile),
         ("xmp.jpg", xmp_segment(IN_XMP)),
     ] {
         insert_after_start(&folder.jpeg("2", name), &segment);
@@ -2015,6 +2017,17 @@ fn a_jpeg_with_other_colours_in_its_exif_data_or_xmp_is_skipped() {
             assert_skipped(&folder, name, format, "the chosen format can't store");
         }
     }
+
+    let args = ["-frames:v", "1", "-pix_fmt", "gray"];
+    let png = folder.generate(DETAILED, &args, "grey.png");
+    let [jxl, grey] = ["grey.jxl", "grey.jpg"].map(|name| folder.path(name));
+    let args = ["--quiet", "-x", "color_space=Gra_D65_Rel_709"];
+    let args = [&args[..], &[png.to_str().unwrap()]].concat();
+    tool("cjxl", &args, &jxl);
+    // `djxl` gives it a grey profile.
+    tool("djxl", &["--quiet", jxl.to_str().unwrap()], &grey);
+    let output = converto(&grey);
+    assert!(text(&output.stdout).contains("became"), "{output:?}");
 }
 
 /// macOS draws a lossy JPEG XL that keeps a profile like that in other colours.

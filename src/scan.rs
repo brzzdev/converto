@@ -372,7 +372,8 @@ pub enum JpegColours {
     AdobeRgb,
     /// The EXIF data and XMP change nothing.
     AsUsual,
-    /// Any others, and those that the XMP has a part in.
+    /// Any others, those that the XMP has a part in, and those of a profile that isn't for RGB, which
+    /// macOS ignores but `cjxl` follows.
     Other,
 }
 
