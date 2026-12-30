@@ -632,7 +632,9 @@ fn make_choices<'a, E: Exec>(
         (None, _) => vec![Originals::Keep],
     };
     let destinations = ways.into_iter().map(|way| places.destination(way));
-    let prospects = Prospects::find(planner, flags, destinations.collect());
+    let prospects = Prospects::find(planner, flags, destinations.collect(), |group| {
+        choose.image_formats(group)
+    });
     let estimators = ImageGroup::ALL.map(|group| {
         let images = prospects.candidates(group);
         Estimator::new(planner.exec, images_at_once(cores()), images)
@@ -749,25 +751,13 @@ fn plan_with_tools<E: Exec>(
         planner.check_video_readers()?;
     }
     let plan = planner.plan(choices, destination, taken);
-    let downloads = plan.downloads.iter().cloned();
-    let (cloud_videos, cloud_images): (Vec<_>, Vec<_>) = downloads.partition(is_named_as_video);
     if let Some(format) = choices.videos
-        && !(plan.video_conversions.is_empty() && cloud_videos.is_empty())
+        && (!plan.video_conversions.is_empty() || plan.downloads.iter().any(is_named_as_video))
     {
         planner.check_video_tools(format)?;
     }
     for group in ImageGroup::ALL {
-        if let Some(format) = choices.image_format(group) {
-            let conversions = plan.conversions.iter();
-            let conversions = conversions.filter(|conversion| conversion.image.group() == group);
-            let downloads = cloud_images.iter();
-            let downloads = downloads.filter(|image| image.likely_group() == group);
-            planner.check_image_tools(
-                &conversions.collect::<Vec<_>>(),
-                &downloads.collect::<Vec<_>>(),
-                format,
-            )?;
-        }
+        planner.check_group_tools(&plan, choices, group)?;
     }
     Ok(plan)
 }

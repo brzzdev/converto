@@ -459,6 +459,10 @@ pub enum SkipReason {
     NoHeicDecoder,
     #[error("there isn't enough free space to convert it")]
     NoRoom,
+    #[error(
+        "converting a TIFF or BMP takes `cjxl`, `djxl`, and `ffmpeg`, and one of those is missing, too old, or broken"
+    )]
+    NoTools,
     #[error("it has no video track")]
     NoVideoTrack,
     #[error(
@@ -554,10 +558,6 @@ pub enum BmpReason {
         "that converto's two ways of decoding don't both read as the same picture, so it may be damaged"
     )]
     Decodings,
-    #[error(
-        "that takes `cjxl`, `djxl`, and `ffmpeg` to convert, and one of those is missing, too old, or broken"
-    )]
-    NoTools,
     #[error("with a fourth channel that may be opacity, or may mean nothing")]
     Opacity,
     #[error("with 16 bits a pixel, which converto can't be sure of decoding exactly")]
@@ -591,10 +591,6 @@ pub enum TiffReason {
     Layers,
     #[error("whose colours aren't stored as whole numbers of 8 or 16 bits")]
     Levels,
-    #[error(
-        "that takes `cjxl`, `djxl`, and `ffmpeg` to convert, and one of those is missing, too old, or broken"
-    )]
-    NoTools,
     #[error("with several pages or pictures, and all but one would be lost")]
     Pictures,
     #[error("stored in tiles, which ffmpeg can decode wrongly")]

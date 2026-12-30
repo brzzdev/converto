@@ -169,32 +169,43 @@ fn a_tiff_or_bmp_without_a_chosen_format_never_stops_a_run_that_lacks_a_tool_for
     folder.tiff(tiff::RGB, "raw", "Holiday/scan.tif");
     folder.bmp("Holiday/logo.bmp");
     let results = folder.path("Holiday (converted)");
-    let tools = folder.path("tools");
-    fs::create_dir(&tools).unwrap();
-    for tool in ["cjxl", "cwebp", "djxl", "dwebp", "webpmux"] {
-        let places = env::var_os("PATH").unwrap();
-        let mut places = env::split_paths(&places).map(|place| place.join(tool));
-        let installed = places.find(|place| place.is_file()).unwrap();
-        symlink(installed, tools.join(tool)).unwrap();
-    }
     let flags = "--only images --images webp --originals keep --mode fast";
-    let command = || {
-        let mut command = converto(&folder.path("Holiday"), flags);
-        command.env("PATH", &tools);
-        command
-    };
+    for (name, installed) in [
+        (
+            "without ffmpeg",
+            ["cjxl", "cwebp", "djxl", "dwebp", "webpmux"],
+        ),
+        (
+            "without cjxl",
+            ["cwebp", "djxl", "dwebp", "ffmpeg", "webpmux"],
+        ),
+    ] {
+        let tools = folder.path(name);
+        fs::create_dir(&tools).unwrap();
+        for tool in installed {
+            let places = env::var_os("PATH").unwrap();
+            let mut places = env::split_paths(&places).map(|place| place.join(tool));
+            let installed = places.find(|place| place.is_file()).unwrap();
+            symlink(installed, tools.join(tool)).unwrap();
+        }
+        let command = || {
+            let mut command = converto(&folder.path("Holiday"), flags);
+            command.env("PATH", &tools);
+            command
+        };
 
-    let output = command().output().unwrap();
-    assert!(output.status.success(), "{output:?}");
-    assert!(results.join("beach.webp").exists());
-    fs::remove_dir_all(&results).unwrap();
+        let output = command().output().unwrap();
+        assert!(output.status.success(), "{name}: {output:?}");
+        assert!(results.join("beach.webp").exists(), "{name}");
+        fs::remove_dir_all(&results).unwrap();
 
-    let mut screen = Screen::start(command(), WIDE);
-    assert!(screen.end().success(), "{}", screen.text());
-    let text = screen.text();
-    assert!(text.contains("1 in BMP, for which"), "{text}");
-    assert!(text.contains("1 in TIFF, for which"), "{text}");
-    assert!(results.join("beach.webp").exists());
+        let mut screen = Screen::start(command(), WIDE);
+        assert!(screen.end().success(), "{name}: {}", screen.text());
+        let text = screen.text();
+        assert!(text.contains("2 in TIFF or BMP, with"), "{name}: {text}");
+        assert!(results.join("beach.webp").exists(), "{name}");
+        fs::remove_dir_all(&results).unwrap();
+    }
 }
 
 #[test]

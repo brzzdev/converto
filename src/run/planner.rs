@@ -3,17 +3,17 @@ use std::hash::Hash;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
-use super::{files_in, linked_videos, live_photos};
+use super::{files_in, is_named_as_video, linked_videos, live_photos};
 use crate::cli::{Choices, ImageFormat, VideoFormat};
 use crate::exec::Exec;
 use crate::plan::{
-    Around, BmpReason, Conversion, Destination, Namesakes, Plan, SkipReason, Taken, TiffReason,
-    kind_to_download, plan, would_read_video,
+    Around, Conversion, Destination, Namesakes, Plan, SkipReason, Taken, kind_to_download, plan,
+    would_read_video,
 };
 use crate::replace::WaitingRepair;
 use crate::scan::{
-    Container, Contents, Description, Format, Image, ImageGroup, Kind, READS_AT_ONCE, ScannedFile,
-    Unread, Video, describe_video, has_misread_date, kind_of_result,
+    Container, Contents, Description, Image, ImageGroup, Kind, READS_AT_ONCE, ScannedFile, Unread,
+    Video, describe_video, has_misread_date, kind_of_result,
 };
 use crate::threads::{map_together, work_together};
 use crate::tools::ffmpeg::CREATION_TIME;
@@ -184,11 +184,7 @@ impl<'e, 'f, E: Exec> Planner<'e, 'f, E> {
                 .collect();
             // A problem with the tool itself is no reason to skip a file.
             let decodes_heics = heics.is_empty() || self.tools.decodes_heic().unwrap_or(true);
-            let without_tools = if choices.tiffs_and_bmps.is_none() {
-                self.tiffs_without_tools(&plan, choices)
-            } else {
-                Vec::new()
-            };
+            let without_tools = self.tiffs_and_bmps_without_tools(&plan, choices);
             if decodes_heics && without_tools.is_empty() {
                 return plan;
             }
@@ -201,40 +197,23 @@ impl<'e, 'f, E: Exec> Planner<'e, 'f, E> {
         }
     }
 
-    /// The TIFFs and BMPs in a plan, if a tool that they need is missing.
-    fn tiffs_without_tools(&self, plan: &Plan, choices: Choices) -> Vec<(PathBuf, SkipReason)> {
+    /// The TIFFs and BMPs in a plan, if nobody chose a format for them and a tool that they need is
+    /// missing.
+    fn tiffs_and_bmps_without_tools(
+        &self,
+        plan: &Plan,
+        choices: Choices,
+    ) -> Vec<(PathBuf, SkipReason)> {
         const GROUP: ImageGroup = ImageGroup::TiffsAndBmps;
-        let conversions = plan.conversions.iter();
-        let conversions: Vec<_> = conversions
-            .filter(|conversion| conversion.image.group() == GROUP)
-            .collect();
-        let downloads = plan.downloads.iter();
-        let downloads: Vec<_> = downloads
-            .filter(|file| file.likely_group() == GROUP)
-            .collect();
-        let format = choices.image_format(GROUP);
-        if format.is_none_or(|format| {
-            self.check_image_tools(&conversions, &downloads, format)
-                .is_ok()
-        }) {
+        if choices.tiffs_and_bmps.is_some() || self.check_group_tools(plan, choices, GROUP).is_ok()
+        {
             return Vec::new();
         }
+        let conversions = conversions_in(plan, GROUP);
         conversions
-            .into_iter()
-            .map(|to| (&to.original, matches!(to.image, Image::Bmp { .. })))
-            .chain(
-                downloads
-                    .into_iter()
-                    .map(|file| (file, file.seems(Format::Bmp))),
-            )
-            .map(|(file, is_bmp)| {
-                let reason = if is_bmp {
-                    SkipReason::Bmp(BmpReason::NoTools)
-                } else {
-                    SkipReason::Tiff(TiffReason::NoTools)
-                };
-                (file.path.clone(), reason)
-            })
+            .map(|conversion| &conversion.original)
+            .chain(downloads_in(plan, GROUP))
+            .map(|file| (file.path.clone(), SkipReason::NoTools))
             .collect()
     }
 
@@ -254,6 +233,14 @@ impl<'e, 'f, E: Exec> Planner<'e, 'f, E> {
             .into_iter()
             .filter_map(|file| known[&file].map(|kind| (file, kind)))
             .collect()
+    }
+
+    /// Whether there are images of a group, or files that could be.
+    pub fn may_have(&self, group: ImageGroup) -> bool {
+        self.files.iter().any(|file| match &file.contents {
+            Contents::Image(image) => image.group() == group,
+            _ => file.likely_group() == group,
+        })
     }
 
     /// The files that a run would read as videos.
@@ -312,6 +299,21 @@ impl<'e, 'f, E: Exec> Planner<'e, 'f, E> {
         known.expect("nothing panics while holding it")
     }
 
+    /// Checks what a plan takes for the images of a group.
+    pub fn check_group_tools(
+        &self,
+        plan: &Plan,
+        choices: Choices,
+        group: ImageGroup,
+    ) -> Result<(), ToolError> {
+        let Some(format) = choices.image_format(group) else {
+            return Ok(());
+        };
+        let conversions: Vec<_> = conversions_in(plan, group).collect();
+        let downloads: Vec<_> = downloads_in(plan, group).collect();
+        self.check_image_tools(&conversions, &downloads, format)
+    }
+
     /// Checks every tool that some images need, and that some more would need to become a format once
     /// they're downloaded.
     pub fn check_image_tools(
@@ -352,6 +354,19 @@ fn read_video(exec: &impl Exec, container: Container, path: &Path) -> Option<Vid
         video.tags.remove(CREATION_TIME);
     }
     Some(video)
+}
+
+fn conversions_in(plan: &Plan, group: ImageGroup) -> impl Iterator<Item = &Conversion> {
+    let conversions = plan.conversions.iter();
+    conversions.filter(move |conversion| conversion.image.group() == group)
+}
+
+fn downloads_in(plan: &Plan, group: ImageGroup) -> impl Iterator<Item = &ScannedFile> {
+    let images = plan
+        .downloads
+        .iter()
+        .filter(|file| !is_named_as_video(file));
+    images.filter(move |image| image.likely_group() == group)
 }
 
 fn is_heic(conversion: &Conversion) -> bool {

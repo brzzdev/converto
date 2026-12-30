@@ -711,6 +711,7 @@ const fn describe_skipped(reason: SkipReason) -> &'static str {
         SkipReason::NamesTaken => "with no free name for a result",
         SkipReason::NoHeicDecoder => "in HEIC, which the installed `heif-dec` can't decode",
         SkipReason::NoRoom => "too large for the free space, listed above",
+        SkipReason::NoTools => "in TIFF or BMP, with `cjxl`, `djxl`, or `ffmpeg` missing or old",
         SkipReason::NoVideoTrack => "with no video track",
         SkipReason::OddSizeForH265 => {
             "with an odd width or height, which H.265 can't store but recent versions of AV1's \
@@ -766,7 +767,6 @@ const fn describe_skipped_bmp(reason: BmpReason) -> &'static str {
     match reason {
         BmpReason::Compression => "in BMP, compressed in a way that may not decode exactly",
         BmpReason::Decodings => "in BMP, which two decoders didn't both read the same way",
-        BmpReason::NoTools => "in BMP, for which `cjxl`, `djxl`, or `ffmpeg` is missing or too old",
         BmpReason::Opacity => "in BMP, with a fourth channel that may be opacity",
         BmpReason::SixteenBits => "in BMP, with 16 bits a pixel that may not decode exactly",
         BmpReason::TooLarge => "in BMP, with more pixels than ffmpeg can decode",
@@ -783,9 +783,6 @@ const fn describe_skipped_tiff(reason: TiffReason) -> &'static str {
         TiffReason::Details => "in TIFF, with details that converto may not be able to keep",
         TiffReason::Layers => "in TIFF, with layers that would be lost",
         TiffReason::Levels => "in TIFF, with colours that aren't whole numbers of 8 or 16 bits",
-        TiffReason::NoTools => {
-            "in TIFF, for which `cjxl`, `djxl`, or `ffmpeg` is missing or too old"
-        }
         TiffReason::Pictures => "in TIFF, with several pages or pictures",
         TiffReason::Tiles => "in TIFF, stored in tiles that ffmpeg can decode wrongly",
         TiffReason::TooLarge => "in TIFF, with more pixels than ffmpeg can decode",

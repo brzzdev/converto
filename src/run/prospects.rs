@@ -8,7 +8,7 @@ use crate::exec::Exec;
 use crate::measure::Candidate;
 use crate::offer::{Found, Tally};
 use crate::plan::{Conversion, Destination, Taken, VideoConversion};
-use crate::scan::{ImageGroup, Kind, ScannedFile};
+use crate::scan::{ImageGroup, ScannedFile};
 use crate::threads::map_together;
 use crate::tools::ToolError;
 
@@ -65,16 +65,18 @@ impl<'a, E: Exec> Prospects<'a, E> {
         planner: &'a Planner<'a, 'a, E>,
         flags: Flags,
         destinations: Vec<Destination>,
+        image_formats: impl Fn(ImageGroup) -> Vec<ImageFormat>,
     ) -> Self {
-        let formats = |group| match flags.image_format(group) {
-            _ if !flags.include(Kind::Image) => Vec::new(),
-            Some(chosen) => vec![chosen],
-            None => ImageFormat::ALL.to_vec(),
-        };
-        let tiff_formats = formats(ImageGroup::TiffsAndBmps);
+        let [formats, formats_for_tiffs_and_bmps] = ImageGroup::ALL.map(|group| {
+            let mut formats = image_formats(group);
+            if !planner.may_have(group) {
+                formats.truncate(1);
+            }
+            formats
+        });
         let mut ways = Vec::new();
-        for images in formats(ImageGroup::Others) {
-            for &tiffs_and_bmps in &tiff_formats {
+        for images in formats {
+            for &tiffs_and_bmps in &formats_for_tiffs_and_bmps {
                 let to_way = |destination| (images, tiffs_and_bmps, destination);
                 ways.extend(destinations.iter().map(to_way));
             }
@@ -110,18 +112,18 @@ impl<'a, E: Exec> Prospects<'a, E> {
             videos: RefCell::default(),
         };
         if flags.tiffs_and_bmps.is_none() {
-            prospects.leave_out_tiffs_without_tools();
+            prospects.leave_out_tiffs_and_bmps_without_tools();
         }
         prospects
     }
 
-    /// Leaves out TIFFs and BMPs if none of their formats can be offered, because a run without a
-    /// choice for them skips them then.
-    fn leave_out_tiffs_without_tools(&mut self) {
+    /// Leaves out TIFFs and BMPs if a tool that their default format needs is missing, because a run
+    /// without a choice for them skips them then.
+    fn leave_out_tiffs_and_bmps_without_tools(&mut self) {
         const GROUP: ImageGroup = ImageGroup::TiffsAndBmps;
+        let [default, ..] = ImageFormat::offered_for(GROUP);
         let cloud = self.flags.cloud.or(Some(Cloud::Download));
-        let mut formats = ImageFormat::ALL.into_iter();
-        if formats.any(|format| self.check_image_tools(GROUP, format, cloud).is_ok()) {
+        if self.check_image_tools(GROUP, default, cloud).is_ok() {
             return;
         }
         self.images.retain(|to| to.image.group() != GROUP);
@@ -141,13 +143,12 @@ impl<'a, E: Exec> Prospects<'a, E> {
 
     /// Counts every video, because telling which of them would be converted takes tools.
     pub fn found(&self) -> Found {
-        let [images, tiffs_and_bmps] =
-            [ImageGroup::Others, ImageGroup::TiffsAndBmps].map(|group| {
-                let conversions = self.conversions(group);
-                count(&sizes(conversions.map(|conversion| &conversion.original)))
-            });
-        let [cloud_images, cloud_tiffs_and_bmps] = [ImageGroup::Others, ImageGroup::TiffsAndBmps]
-            .map(|group| count(&sizes(self.group_in_cloud(group))));
+        let [images, tiffs_and_bmps] = ImageGroup::ALL.map(|group| {
+            let conversions = self.conversions(group);
+            count(&sizes(conversions.map(|conversion| &conversion.original)))
+        });
+        let [cloud_images, cloud_tiffs_and_bmps] =
+            ImageGroup::ALL.map(|group| count(&sizes(self.group_in_cloud(group))));
         let choices = self.flags.settle();
         let videos = self
             .destinations

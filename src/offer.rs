@@ -14,6 +14,16 @@ pub trait Choose {
     /// The choices that are made already.
     fn flags(&self) -> Flags;
 
+    /// The formats that it could still choose for the images of a group.
+    fn image_formats(&self, group: ImageGroup) -> Vec<ImageFormat> {
+        let flags = self.flags();
+        match flags.image_format(group) {
+            _ if !flags.include(Kind::Image) => Vec::new(),
+            Some(chosen) => vec![chosen],
+            None => ImageFormat::ALL.to_vec(),
+        }
+    }
+
     /// Called before anything else, if an earlier run left something. Checking it can take a while.
     fn show_repairing(&mut self) {}
 
@@ -36,6 +46,10 @@ impl Choose for Choices {
         (*self).into()
     }
 
+    fn image_formats(&self, group: ImageGroup) -> Vec<ImageFormat> {
+        self.image_format(group).into_iter().collect()
+    }
+
     fn choose(&mut self, offer: &Offer) -> Result<Option<Choices>, RunError> {
         let cloud = offer.found.in_cloud();
         if self.cloud.is_none() && cloud.files > 0 {
@@ -48,6 +62,10 @@ impl Choose for Choices {
 impl<T: Choose + ?Sized> Choose for Box<T> {
     fn flags(&self) -> Flags {
         (**self).flags()
+    }
+
+    fn image_formats(&self, group: ImageGroup) -> Vec<ImageFormat> {
+        (**self).image_formats(group)
     }
 
     fn show_repairing(&mut self) {

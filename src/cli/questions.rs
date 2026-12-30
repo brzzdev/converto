@@ -242,11 +242,11 @@ pub fn next(topic: Topic, so_far: Flags, offer: &Offer) -> Result<Next, RunError
         Topic::Mode | Topic::Originals if !converts_something(so_far, offer) => Ok(Next::LeaveOut),
         Topic::Cloud => Ok(cloud(so_far, offer)),
         Topic::Images => {
-            let images = images(ImageGroup::Others, so_far, offer)?;
+            let next = images(ImageGroup::Others, so_far, offer)?;
             // Done now, so that no missing tool or long wait comes after an image question.
-            self::images(ImageGroup::TiffsAndBmps, so_far, offer)?;
+            images(ImageGroup::TiffsAndBmps, so_far, offer)?;
             videos(so_far, offer)?;
-            Ok(images)
+            Ok(next)
         }
         Topic::Kinds => Ok(kinds(so_far, offer)),
         Topic::Misnamed => misnamed(so_far, offer),
