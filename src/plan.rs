@@ -409,8 +409,6 @@ pub enum SkipReason {
     Edited,
     #[error("it's encrypted")]
     Encrypted,
-    #[error("it has more XMP metadata than converto can keep in this format")]
-    ExtendedXmp,
     #[error(
         "it holds more than its main picture, such as an HDR gain map or a depth map, which would be lost"
     )]
@@ -435,6 +433,8 @@ pub enum SkipReason {
     IptcUnreadable,
     #[error("it's half of a Live Photo, whose two files belong together")]
     LivePhoto,
+    #[error("it has EXIF or XMP data that converto can't keep in this format")]
+    LostMetadata,
     #[error("it has no extension")]
     MissingExtension,
     #[error("it's a motion photo, and its video would be lost")]
@@ -491,9 +491,7 @@ pub enum SkipReason {
     TooLargeForWebP,
     #[error("its colours are more precise than converto can keep")]
     TooPrecise,
-    #[error(
-        "its EXIF and XMP metadata don't give it the same rotation, so apps could show it different ways up"
-    )]
+    #[error("its metadata isn't clear about its rotation, so apps could show it different ways up")]
     UnclearRotation,
     #[error("the installed ffmpeg can't decode it")]
     UndecodableVideo,
@@ -521,10 +519,11 @@ impl SkipReason {
     pub const fn for_extra(extra: Extra, format: ImageFormat) -> Option<Self> {
         match (extra, format) {
             (
-                Extra::ExtendedXmp | Extra::IptcEncoding | Extra::IptcUnreadable,
+                Extra::ExtendedMetadata | Extra::IptcEncoding | Extra::IptcUnreadable,
                 ImageFormat::JxlLossless,
             ) => None,
-            (Extra::ExtendedXmp, ImageFormat::Jxl | ImageFormat::Webp) => Some(Self::ExtendedXmp),
+            (Extra::ExtendedMetadata, ImageFormat::Jxl | ImageFormat::Webp)
+            | (Extra::LostXmp, _) => Some(Self::LostMetadata),
             (Extra::IptcEncoding, ImageFormat::Jxl | ImageFormat::Webp) => Some(Self::IptcEncoding),
             (Extra::IptcUnreadable, ImageFormat::Jxl | ImageFormat::Webp) => {
                 Some(Self::IptcUnreadable)

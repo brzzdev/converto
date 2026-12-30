@@ -2,7 +2,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 
 use super::{
     AnimatedWebp, Animation, Compression, Dimensions, Extra, Image, MetadataKind, Motion,
-    Orientation, exif, read_array, xmp,
+    Orientation, UnclearRotation, exif, read_array, xmp,
 };
 
 const LOSSLESS_SIGNATURE: u8 = 0x2F;
@@ -148,25 +148,27 @@ pub fn read_metadata(reader: &mut (impl Read + Seek)) -> io::Result<Vec<(Metadat
     Ok(found)
 }
 
-pub fn reset_orientation(file: &mut (impl Read + Seek + Write)) -> io::Result<()> {
-    let mut is_in_exif = false;
-    let mut chunks = read_chunks(file)?;
-    chunks.retain(|chunk| [*b"EXIF", *b"XMP "].contains(&chunk.kind));
-    chunks.sort_by_key(|chunk| chunk.kind);
-    for chunk in chunks {
+pub fn reset_orientation(
+    file: &mut (impl Read + Seek + Write),
+) -> io::Result<Result<(), UnclearRotation>> {
+    for chunk in read_chunks(file)? {
+        if ![*b"EXIF", *b"XMP "].contains(&chunk.kind) {
+            continue;
+        }
         let mut contents = chunk.read(file)?;
         if chunk.kind == *b"EXIF" {
             let tiff = contents.len() - without_prefix(&contents).len();
-            let tiff = &mut contents[tiff..];
-            exif::reset_orientation(tiff);
-            is_in_exif |= exif::has_orientation(tiff);
-        } else if !is_in_exif {
-            xmp::reset_orientation(&mut contents);
+            exif::reset_orientation(&mut contents[tiff..]);
+        } else {
+            let reset = xmp::reset_orientation(&mut contents);
+            if reset.is_err() {
+                return Ok(reset);
+            }
         }
         file.seek(SeekFrom::Start(chunk.start))?;
         file.write_all(&contents)?;
     }
-    Ok(())
+    Ok(Ok(()))
 }
 
 fn without_prefix(exif: &[u8]) -> &[u8] {

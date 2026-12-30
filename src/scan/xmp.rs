@@ -3,7 +3,7 @@ use std::ops::Range;
 
 use roxmltree::{Document, Node};
 
-use super::{Orientation, extra};
+use super::{Orientation, UnclearRotation, extra};
 
 pub const EMPTY: &[u8] = b"<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\
     <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"/></x:xmpmeta>";
@@ -170,7 +170,7 @@ pub fn orientation(xmp: &[u8]) -> Option<Orientation> {
 }
 
 /// Changes every rotation to say that the picture is upright.
-pub fn reset_orientation(xmp: &mut [u8]) {
+pub fn reset_orientation(xmp: &mut [u8]) -> Result<(), UnclearRotation> {
     for end in ORIENTATION.len()..xmp.len() {
         let (before, after) = xmp.split_at_mut(end);
         if !before.ends_with(ORIENTATION.as_bytes()) {
@@ -181,6 +181,10 @@ pub fn reset_orientation(xmp: &mut [u8]) {
         {
             *tag = b'1';
         }
+    }
+    match orientation(xmp) {
+        Some(Orientation::UPRIGHT) => Ok(()),
+        _ => Err(UnclearRotation),
     }
 }
 

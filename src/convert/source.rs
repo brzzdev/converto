@@ -9,8 +9,8 @@ use crate::exec::Exec;
 use crate::plan::Conversion;
 use crate::replace::{Unfinished, WorkFolder};
 use crate::scan::{
-    self, Contents, Coordinates, Extra, Image, ImageColours, JpegXmp, JxlColours, JxlCurve,
-    JxlReading, MetadataKind, MisreadCurve, Orientation,
+    self, Contents, Coordinates, Extra, Image, ImageColours, JpegMetadata, JxlColours, JxlCurve,
+    JxlReading, MetadataKind, MisreadCurve, Orientation, PngMetadata,
 };
 use crate::tools::pam::{self, Comparison, Converter, ExactComparison, Measure};
 use crate::tools::{Tool, ToolFailure, heif, jxl, webp};
@@ -105,15 +105,22 @@ impl Source {
     pub fn prepare(
         exec: &impl Exec,
         conversion: &Conversion,
-        xmp: Option<JpegXmp>,
+        jpeg_metadata: Option<JpegMetadata>,
         work_folder: &WorkFolder,
     ) -> Result<Self, Failure> {
         let original = &conversion.original.path;
-        let (original_xmp, with_iptc) =
-            xmp.map_or((None, None), |xmp| (xmp.original, xmp.with_iptc.ok()));
-        let added_xmp = with_iptc.flatten().map(|contents| AddedXmp {
-            contents,
-            replaces_original: original_xmp.is_some(),
+        let (in_jpeg, mut added_xmp) = jpeg_metadata.map_or((Vec::new(), None), |found| {
+            let replaces_original = found.xmp.is_some();
+            // An exact repack has to keep the JPEG's own.
+            let can_be_added = !replaces_original || conversion.format != ImageFormat::JxlLossless;
+            let xmp_with_iptc = found.xmp_with_iptc.ok().flatten();
+            let added_xmp = xmp_with_iptc
+                .filter(|_| can_be_added)
+                .map(|contents| AddedXmp {
+                    contents,
+                    replaces_original,
+                });
+            (list(found.exif, found.xmp), added_xmp)
         });
         let mut colour_space = None;
         let mut converted = None;
@@ -124,62 +131,27 @@ impl Source {
                 let metadata = scan::gif_metadata(original)?;
                 (None, without_grey_profile(metadata))
             }
-            (
-                format,
-                Image::Heic {
-                    colours: described,
-                    has_exif,
-                    has_xmp,
-                    ..
-                },
-            ) => {
-                if let ImageColours::Numbered { curve, primaries } = described {
+            (_, Image::Heic { colours, .. }) => {
+                if let ImageColours::Numbered { curve, primaries } = colours {
                     colour_space = jxl::colour_space(primaries, curve);
                 }
-                let png = work_folder.create_unfinished_png()?;
-                heif::decode_to_png(exec, original, png.path())?;
-                let chunks = scan::png_chunks(png.path())?;
-                let exif = scan::png_exif(png.path())?.filter(|exif| scan::is_exif(exif));
-                // It succeeds even if it refused some of these, or didn't understand them.
-                for (is_lost, name) in [
-                    (chunks.last() != Some(b"IEND"), "some pixels"),
-                    (
-                        described == ImageColours::Profile && !chunks.contains(b"iCCP"),
-                        "the colour profile",
-                    ),
-                    (has_exif && exif.is_none(), "the EXIF data"),
-                    (has_xmp && !chunks.contains(b"iTXt"), "the XMP"),
-                ] {
-                    if is_lost {
-                        return Err(ToolFailure::Failed {
-                            errors: format!("it left out {name}"),
-                            tool: Tool::HeifDec,
-                        }
-                        .into());
-                    }
-                }
-                let exif = exif.filter(|_| format == ImageFormat::Webp);
-                let exif = exif.map(|exif| (MetadataKind::Exif, exif));
-                (Some(png), exif.into_iter().collect())
+                prepare_heic(exec, conversion, work_folder)?
             }
             (_, Image::JpegXl { .. }) => prepare_jpeg_xl(exec, conversion, work_folder)?,
-            (
-                ImageFormat::Webp,
-                Image::Jpeg { orientation, .. } | Image::WebP { orientation, .. },
-            ) => turn_upright(exec, original, orientation, work_folder)?,
-            (ImageFormat::Webp, Image::Png { orientation, .. }) => {
+            (ImageFormat::Webp, Image::Jpeg { orientation, .. }) => {
                 let (copy, mut metadata) = turn_upright(exec, original, orientation, work_folder)?;
-                // `cwebp` from before 1.6 passes over EXIF data that isn't in a text chunk.
-                if let Some(exif) = scan::png_exif(original)? {
-                    metadata.retain(|(kind, _)| *kind != MetadataKind::Exif);
-                    metadata.push((MetadataKind::Exif, exif));
-                }
+                add(&mut metadata, in_jpeg);
                 (copy, metadata)
             }
-            (ImageFormat::Jxl, Image::Jpeg { .. }) => {
-                let xmp = original_xmp.map(|xmp| (MetadataKind::Xmp, xmp));
-                (None, xmp.into_iter().collect())
+            (ImageFormat::Webp, Image::Png { orientation, .. }) => {
+                let (copy, mut metadata) = turn_upright(exec, original, orientation, work_folder)?;
+                add(&mut metadata, metadata_in_png(original)?);
+                (copy, metadata)
             }
+            (ImageFormat::Webp, Image::WebP { orientation, .. }) => {
+                turn_upright(exec, original, orientation, work_folder)?
+            }
+            (ImageFormat::Jxl, Image::Jpeg { .. }) => (None, in_jpeg),
             (ImageFormat::Jxl | ImageFormat::JxlLossless, Image::WebP { .. }) => {
                 let png = work_folder.create_unfinished()?;
                 webp::decode_to_png(exec, original, png.path())?;
@@ -195,9 +167,16 @@ impl Source {
             (ImageFormat::JxlLossless, Image::Jpeg { .. }) => (None, Vec::new()),
         };
 
-        if let Some(AddedXmp { contents, .. }) = &added_xmp {
-            metadata.retain(|(kind, _)| *kind != MetadataKind::Xmp);
-            metadata.push((MetadataKind::Xmp, contents.clone()));
+        // No result needs the rotation. An app that follows it in a JPEG XL would turn a picture that
+        // `djxl` or macOS has already turned.
+        for (kind, contents) in &mut metadata {
+            if *kind == MetadataKind::Xmp {
+                scan::reset_xmp_orientation(contents)?;
+            }
+        }
+        if let Some(AddedXmp { contents, .. }) = &mut added_xmp {
+            scan::reset_xmp_orientation(contents)?;
+            add(&mut metadata, [(MetadataKind::Xmp, contents.clone())]);
         }
 
         Ok(Self {
@@ -460,8 +439,60 @@ fn without_grey_profile(mut metadata: Metadata) -> Metadata {
 
 type Metadata = Vec<(MetadataKind, Vec<u8>)>;
 
+/// Adds metadata in place of any of the same kinds.
+fn add(metadata: &mut Metadata, added: impl IntoIterator<Item = (MetadataKind, Vec<u8>)>) {
+    for (kind, contents) in added {
+        metadata.retain(|(found, _)| *found != kind);
+        metadata.push((kind, contents));
+    }
+}
+
+fn list(exif: Option<Vec<u8>>, xmp: Option<Vec<u8>>) -> Metadata {
+    let exif = exif.map(|exif| (MetadataKind::Exif, exif));
+    let xmp = xmp.map(|xmp| (MetadataKind::Xmp, xmp));
+    exif.into_iter().chain(xmp).collect()
+}
+
+/// Finds what an encoder could pass over. `cwebp` from before 1.6 reads EXIF data only from text
+/// chunks, `cjxl` can choose another chunk than macOS does, and both leave out some XMP that's long or
+/// laid out in an unusual way.
+fn metadata_in_png(png: &Path) -> Result<Metadata, Failure> {
+    let PngMetadata { exif, xmp } = scan::png_metadata(png)?;
+    Ok(list(exif, xmp?))
+}
+
 /// A copy for the encoder, if it needs one, and the metadata to go with it.
 type Prepared = (Option<Unfinished>, Metadata);
+
+fn prepare_heic(
+    exec: &impl Exec,
+    conversion: &Conversion,
+    work_folder: &WorkFolder,
+) -> Result<Prepared, Failure> {
+    let png = work_folder.create_unfinished_png()?;
+    heif::decode_to_png(exec, &conversion.original.path, png.path())?;
+    let chunks = scan::png_chunks(png.path())?;
+    let metadata = metadata_in_png(png.path())?;
+    let found_exif = metadata
+        .iter()
+        .any(|(kind, contents)| *kind == MetadataKind::Exif && scan::is_exif(contents));
+    // It succeeds even if it refused some of these, or didn't understand them.
+    let lost = match conversion.image {
+        _ if chunks.last() != Some(b"IEND") => "some pixels",
+        Image::Heic {
+            colours: ImageColours::Profile,
+            ..
+        } if !chunks.contains(b"iCCP") => "the colour profile",
+        Image::Heic { has_exif: true, .. } if !found_exif => "the EXIF data",
+        Image::Heic { has_xmp: true, .. } if !chunks.contains(b"iTXt") => "the XMP",
+        _ => return Ok((Some(png), metadata)),
+    };
+    Err(ToolFailure::Failed {
+        errors: format!("it left out {lost}"),
+        tool: Tool::HeifDec,
+    }
+    .into())
+}
 
 /// `cjxl` reads JPEG XL itself, but before 0.12 it can turn a rotated picture twice.
 fn prepare_jpeg_xl(
@@ -471,18 +502,20 @@ fn prepare_jpeg_xl(
 ) -> Result<Prepared, Failure> {
     let png = work_folder.create_unfinished()?;
     jxl::decode_to_png(exec, &conversion.original.path, png.path())?;
+    let metadata = metadata_in_png(png.path())?;
     if conversion.is_unseen_unless_rgb() {
+        let metadata = write_each(metadata, work_folder)?;
         let decodable = encode_for_djxl(
             exec,
             png.path(),
             None,
-            [],
+            metadata.iter().map(|(kind, file)| (*kind, file.path())),
             Orientation::UPRIGHT,
             work_folder,
         )?;
         return copy_as_rgb(exec, decodable.path(), Copying::WithProfile, work_folder);
     }
-    Ok((Some(png), Vec::new()))
+    Ok((Some(png), metadata))
 }
 
 /// Names a PNG's colours, if its pixels go into a copy that doesn't describe them.
@@ -512,9 +545,7 @@ fn prepare_png(
         .map(|png| write(&png, work_folder))
         .transpose()?;
     let original = copy.as_ref().map_or(&**original, Unfinished::path);
-    // `cjxl` can follow another of the chunks that have it.
-    let exif = scan::png_exif(original)?;
-    let metadata = Vec::from_iter(exif.map(|exif| (MetadataKind::Exif, exif)));
+    let metadata = metadata_in_png(original)?;
     let copying = match reading {
         JxlReading::Misread { curve, .. } => Copying::FromCurve(curve),
         JxlReading::DependsOnProfile

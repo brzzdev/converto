@@ -6,7 +6,7 @@ use converto::check::FailedCheck;
 use converto::convert::{Failure, Outcome};
 
 use super::{
-    DamagedAfterEncoding, XMP, append, assert_skipped, converto_to, insert_at, jpeg_segment,
+    DamagedAfterEncoding, XMP, append, assert_skipped, converto_to, exif, insert_at, jpeg_segment,
     metadata, run_with, xmp_segment,
 };
 use crate::files::Folder;
@@ -15,6 +15,7 @@ use crate::tools::tool;
 const DC: &str = "http://purl.org/dc/elements/1.1/";
 const IPTC_CORE: &str = "http://iptc.org/std/Iptc4xmpCore/1.0/xmlns/";
 const PHOTOSHOP: &str = "http://ns.adobe.com/photoshop/1.0/";
+const TIFF: &str = "http://ns.adobe.com/tiff/1.0/";
 const XMP_BASIC: &str = "http://ns.adobe.com/xap/1.0/";
 
 /// XMP that holds nothing but a rating.
@@ -162,9 +163,12 @@ fn details_that_a_jpeg_has_only_as_iptc_are_added_to_its_xmp_even_inside_a_jpeg_
     let rated = folder.jpeg("2", "rated.jpg");
     let caption = "Zoë’s kite".as_bytes();
     insert(&rated, &iptc_segment(&[IS_UTF_8, ([2, CAPTION], caption)]));
-    insert(&rated, &xmp_segment(RATING));
+    let turned = format!("xmlns:tiff=\"{TIFF}\" tiff:Orientation=\"6\" {RATING}");
+    insert(&rated, &xmp_segment(&turned));
+    insert(&rated, &jpeg_segment(0xE1, &[b"Exif\0\0", &exif(6)]));
     let from_rated = expected(&[
         (DC, "description", &["Zoë’s kite"]),
+        (TIFF, "Orientation", &["1"]),
         (XMP_BASIC, "Rating", &["3"]),
     ]);
 
@@ -177,6 +181,11 @@ fn details_that_a_jpeg_has_only_as_iptc_are_added_to_its_xmp_even_inside_a_jpeg_
         (DC, "description", &["Another"]),
         (PHOTOSHOP, "City", &["Whitby"]),
     ]);
+
+    let late = folder.jpeg("2", "late.jpg");
+    let end = fs::read(&late).unwrap().len() - 2;
+    insert_at(end, &late, &iptc_segment(&[([2, CITY], b"Whitby")]));
+    insert_at(end, &late, &xmp_segment(OTHER_CAPTION));
 
     // Its XMP isn't in the JPEG inside.
     let packet = [
@@ -199,7 +208,8 @@ fn details_that_a_jpeg_has_only_as_iptc_are_added_to_its_xmp_even_inside_a_jpeg_
         (described, from_described),
         (bare, from_bare),
         (rated, from_rated),
-        (captioned, from_captioned),
+        (captioned, from_captioned.clone()),
+        (late, from_captioned),
     ] {
         for format in ["jxl", "webp"] {
             let output = converto_to(format, &original);
@@ -332,16 +342,6 @@ fn a_jpeg_whose_iptc_cannot_be_copied_safely_is_skipped_with_a_reason() {
     for repacked in [hidden, doubled] {
         let name = repacked.file_name().unwrap().to_str().unwrap();
         assert_skipped(&folder, name, "webp", UNREADABLE);
-    }
-
-    for (name, details) in [
-        ("late-iptc.jpg", caption.clone()),
-        ("late.jpg", [xmp_segment(OTHER_CAPTION), caption].concat()),
-    ] {
-        let original = folder.jpeg("2", name);
-        let end = fs::read(&original).unwrap().len() - 2;
-        insert_at(end, &original, &details);
-        assert_skipped(&folder, name, "jxl", UNREADABLE);
     }
 }
 

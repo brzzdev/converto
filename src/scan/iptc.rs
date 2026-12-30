@@ -105,7 +105,7 @@ pub fn add_to_xmp(resources: &[u8], packets: &[Vec<u8>]) -> Result<Option<Vec<u8
 }
 
 /// Whether a JPEG's resources seem to have IPTC among them, readable or not.
-pub fn is_in(resources: &[u8]) -> bool {
+fn is_in(resources: &[u8]) -> bool {
     const START: &[u8] = b"8BIM\x04\x04";
     resources.windows(START.len()).any(|bytes| bytes == START)
 }

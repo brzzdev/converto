@@ -44,6 +44,7 @@ pub use video::{
     Text, Timeline, Video, VideoTrack,
 };
 pub use walk::{READS_AT_ONCE, RESULTS_SUFFIX, ScannedFolder, UnreadableFile, UnreadableFolder};
+pub use xmp::reset_orientation as reset_xmp_orientation;
 
 /// Those of sound in a container that can also hold video.
 const AUDIO_EXTENSIONS: [&str; 6] = ["m4a", "m4b", "m4r", "mka", "weba", "wma"];
@@ -618,14 +619,15 @@ impl Features {
 /// more last.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Extra {
-    /// The XMP that doesn't fit in a JPEG's main packet.
-    ExtendedXmp,
+    /// EXIF data or XMP in a JPEG that isn't in the first segment of its kind.
+    ExtendedMetadata,
     /// IPTC text that isn't known to be ASCII or UTF-8, and isn't in the XMP.
     IptcEncoding,
     /// IPTC that can't be read, or can't be added to the XMP.
     IptcUnreadable,
+    LostXmp,
     Picture,
-    /// XMP that apps can turn the picture by, in another way than its EXIF data says.
+    /// Metadata that only some apps would turn the picture by.
     UnclearRotation,
     Video,
 }
@@ -800,13 +802,28 @@ pub enum MetadataKind {
     Xmp,
 }
 
-/// A JPEG's XMP, before and after its IPTC is added.
-pub struct JpegXmp {
-    pub original: Option<Vec<u8>>,
-    /// The same with the fields that only the JPEG's IPTC has, if there are any, or what stops them
-    /// from being added.
-    pub with_iptc: Result<Option<Vec<u8>>, Extra>,
+/// The EXIF data and first packet of XMP in a JPEG, wherever they are.
+pub struct JpegMetadata {
+    pub exif: Option<Vec<u8>>,
+    pub xmp: Option<Vec<u8>>,
+    /// The same XMP with the fields that only the JPEG's IPTC has, if there are any, or what stops
+    /// them from being added.
+    pub xmp_with_iptc: Result<Option<Vec<u8>>, Extra>,
 }
+
+/// The EXIF data and XMP in a PNG, whatever chunks they're in.
+pub struct PngMetadata {
+    pub exif: Option<Vec<u8>>,
+    pub xmp: Result<Option<Vec<u8>>, LostXmp>,
+}
+
+/// XMP in a PNG that's too long, can't be read, or differs from that in another chunk.
+#[derive(Clone, Copy, Debug)]
+pub struct LostXmp;
+
+/// XMP that could still turn a picture that's upright.
+#[derive(Clone, Copy, Debug)]
+pub struct UnclearRotation;
 
 /// What changes when a file is written to.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1041,15 +1058,14 @@ pub fn jpeg_reaches_end_marker(path: &Path) -> io::Result<bool> {
     jpeg::reaches_end_marker(&mut BufReader::new(File::open(path)?))
 }
 
-pub fn jpeg_xmp(path: &Path) -> io::Result<JpegXmp> {
-    jpeg::read_xmp(&mut BufReader::new(File::open(path)?), Vec::new())
+pub fn jpeg_metadata(path: &Path) -> io::Result<JpegMetadata> {
+    jpeg::read_metadata(&mut BufReader::new(File::open(path)?), Vec::new())
 }
 
-/// Reads the XMP of a JPEG XL, and what it becomes with the IPTC of the JPEG that was restored from
-/// it.
-pub fn repacked_jpeg_xmp(jpeg: &Path, jxl: &Path) -> io::Result<JpegXmp> {
+/// Reads the metadata of the JPEG that was restored from a JPEG XL, but the XMP of the JPEG XL itself.
+pub fn repacked_jpeg_metadata(jpeg: &Path, jxl: &Path) -> io::Result<JpegMetadata> {
     let packets = jxl::read_xmp(&mut BufReader::new(File::open(jxl)?))?;
-    jpeg::read_xmp(&mut BufReader::new(File::open(jpeg)?), packets)
+    jpeg::read_metadata(&mut BufReader::new(File::open(jpeg)?), packets)
 }
 
 /// Reads how a JPEG XL describes its colours. Gives nothing if converto doesn't know.
@@ -1073,13 +1089,12 @@ pub fn jxl_with_xmp(path: &Path, xmp: &[u8]) -> io::Result<Option<Vec<u8>>> {
     Ok(jxl::with_xmp(fs::read(path)?, xmp))
 }
 
-pub fn png_exif(path: &Path) -> io::Result<Option<Vec<u8>>> {
-    png::read_details(&mut BufReader::new(File::open(path)?)).map(|details| details.exif)
+pub fn png_metadata(path: &Path) -> io::Result<PngMetadata> {
+    png::read_details(&mut BufReader::new(File::open(path)?)).map(|details| details.metadata)
 }
 
-/// Changes the rotation that apps follow in a WebP, if there is one, to say that the picture is
-/// upright.
-pub fn reset_webp_orientation(path: &Path) -> io::Result<()> {
+/// Changes every rotation in a WebP to say that the picture is upright.
+pub fn reset_webp_orientation(path: &Path) -> io::Result<Result<(), UnclearRotation>> {
     webp::reset_orientation(&mut File::options().read(true).write(true).open(path)?)
 }
 
