@@ -748,6 +748,7 @@ fn unsupported_images_are_named_for_what_they_are_and_wrong_extensions_are_repor
         summary.ends_with(
             "
   ✓      3  converted
+            2 TIFFs and BMPs became JPEG XL lossless, which keeps every pixel, because `--tiffs-and-bmps` wasn't given
   ○     24  skipped
             14 in raw or AVIF, which converto can't convert
             3 in TIFF, with extra channels or unusual opacity

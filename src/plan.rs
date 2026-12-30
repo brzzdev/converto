@@ -178,7 +178,7 @@ impl Accepted {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Conversion {
-    /// The format that was chosen, which isn't always the one it becomes.
+    /// Not always the one it becomes.
     pub format: ImageFormat,
     pub image: Image,
     pub is_format_unchosen: bool,
