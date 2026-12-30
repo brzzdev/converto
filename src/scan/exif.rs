@@ -7,6 +7,8 @@ pub const ENTRY_LENGTH: usize = 12;
 pub const EXIF: u16 = 0x8769;
 /// The tag that says where the directory about sharing files between devices is.
 pub const INTEROPERABILITY: u16 = 0xA005;
+/// The type of a value that's one 32-bit number over another.
+const FRACTION: u16 = 5;
 /// The orientation tag, stored as one 16-bit number.
 const ORIENTATION: [u16; 2] = [0x0112, 3];
 
@@ -138,7 +140,6 @@ fn read_fractions<const N: usize>(
     directory: usize,
     tag: u16,
 ) -> Option<[u32; N]> {
-    const FRACTION: u16 = 5;
     const FRACTION_LENGTH: usize = 8;
     const WHOLE: u64 = 100_000;
 
@@ -155,6 +156,41 @@ fn read_fractions<const N: usize>(
         *number = u32::try_from(rounded).unwrap_or(u32::MAX);
     }
     numbers.iter().any(|&number| number > 0).then_some(numbers)
+}
+
+/// Makes EXIF data that holds only a resolution, which is given in pixels per metre, across and down.
+pub fn with_resolution(per_metre: [u32; 2]) -> Vec<u8> {
+    const ENTRIES: [(u16, u16); 3] = [
+        (0x011A, FRACTION), // Horizontal resolution
+        (0x011B, FRACTION), // Vertical resolution
+        (0x0128, SHORT),    // Unit of the resolution
+    ];
+    const SHORT: u16 = 3;
+    const INCH: u32 = 2;
+    const START: u32 = 8;
+    /// After the directory's count, its entries, and where the next one would be.
+    const FRACTIONS: u32 = START + 2 + 3 * 12 + 4;
+    /// An inch is 127/5000 of a metre.
+    const INCHES_IN_METRES: [u32; 2] = [127, 5000];
+
+    let order = ByteOrder::Little;
+    let mut exif = b"II*\0".to_vec();
+    exif.extend(order.u32_bytes(START));
+    exif.extend(order.u16_bytes(3));
+    let values = [FRACTIONS, FRACTIONS + 8, INCH];
+    for ((tag, kind), value) in ENTRIES.into_iter().zip(values) {
+        exif.extend(order.u16_bytes(tag));
+        exif.extend(order.u16_bytes(kind));
+        exif.extend(order.u32_bytes(1));
+        exif.extend(order.u32_bytes(value));
+    }
+    exif.extend(order.u32_bytes(0));
+    let [above, below] = INCHES_IN_METRES;
+    for per_metre in per_metre {
+        exif.extend(order.u32_bytes(per_metre * above));
+        exif.extend(order.u32_bytes(below));
+    }
+    exif
 }
 
 /// Whether this starts as EXIF data should.

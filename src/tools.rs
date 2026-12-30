@@ -9,7 +9,7 @@ use thiserror::Error;
 use crate::cli::ImageFormat;
 use crate::exec::{Ending, Exec};
 use crate::plan::Conversion;
-use crate::scan::{Dimensions, Image, ScannedFile};
+use crate::scan::{Dimensions, Format, Image, ScannedFile};
 
 pub mod download;
 pub mod ffmpeg;
@@ -118,7 +118,7 @@ impl Tool {
             | Self::HeifDec
             | Self::Webpmux => "",
             Self::Ffmpeg => {
-                " Or leave videos out with `--only images`, and TIFFs with `--images webp`."
+                " Or leave videos out with `--only images`, and BMPs and TIFFs with `--images webp`."
             }
             Self::Ffprobe => " Or leave videos out with `--only images`.",
         }
@@ -220,7 +220,7 @@ pub fn needed(conversions: &[Conversion]) -> Vec<Tool> {
     if any(Conversion::is_gif_to_webp) {
         tools.push(Tool::Gif2webp);
     }
-    if any(|to| matches!(to.image, Image::Tiff { .. })) {
+    if any(|to| matches!(to.image, Image::Bmp { .. } | Image::Tiff { .. })) {
         tools.push(Tool::Ffmpeg);
     }
     tools
@@ -244,7 +244,8 @@ pub fn needed_after_download(images: &[ScannedFile], format: ImageFormat) -> Vec
     if any("gif") {
         tools.push(Tool::Gif2webp);
     }
-    if !becomes_webp && images.iter().any(ScannedFile::seems_tiff) {
+    let mut names = images.iter();
+    if !becomes_webp && names.any(|image| image.seems(Format::Bmp) || image.seems(Format::Tiff)) {
         tools.push(Tool::Ffmpeg);
     }
     tools

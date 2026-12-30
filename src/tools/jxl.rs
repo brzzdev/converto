@@ -50,7 +50,9 @@ impl Encoding {
         match (image, format) {
             (Image::Jpeg { .. }, ImageFormat::JxlLossless) => &[Self::ExactRepack],
             (Image::Jpeg { .. }, _) => &[Self::ExactRepack, Self::LossyFromJpeg],
-            (Image::Tiff { .. }, _) | (_, ImageFormat::JxlLossless) => &[Self::Lossless],
+            (Image::Bmp { .. } | Image::Tiff { .. }, _) | (_, ImageFormat::JxlLossless) => {
+                &[Self::Lossless]
+            }
             _ => &[Self::Lossy, Self::Lossless],
         }
     }

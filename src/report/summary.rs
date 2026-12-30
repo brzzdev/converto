@@ -8,7 +8,7 @@ use super::page::{Look, Mark, NARROWEST_FOR_TWO_SIDES, Page};
 use super::{bytes, describe_format, file_name, files, grouped, kinds, length_of_time, name_in};
 use crate::convert::{Failure, OriginalPlace, Outcome};
 use crate::exec::Interruption;
-use crate::plan::{SkipReason, TiffReason};
+use crate::plan::{BmpReason, SkipReason, TiffReason};
 use crate::replace::{Displaced, ReplaceError};
 use crate::run::{FoundFolder, NameKept};
 use crate::scan::{Format, UnreadableFolder};
@@ -125,8 +125,9 @@ impl FinishedRun {
                     file_name(result),
                     bytes(*result_size),
                 )];
-                if side_effects.is_lossless_tiff {
-                    sentences.push(format!("Like every TIFF, it became {EVERY_PIXEL}."));
+                if let Some(format) = side_effects.lossless_from {
+                    let format = describe_lossless(format, 1);
+                    sentences.push(format!("Like every {format}, it became {EVERY_PIXEL}."));
                 }
                 if side_effects.lost_hidden_data {
                     sentences.push(format!("It lost {HIDDEN_DATA}."));
@@ -202,7 +203,8 @@ struct FolderSummary<'a> {
     folder: &'a FoundFolder,
     /// Those whose reason to be skipped is one that the user can do something about.
     listed: BTreeMap<SkipReason, Vec<PathBuf>>,
-    lossless_tiffs: usize,
+    /// How many results are lossless only because of each format that their originals had.
+    lossless: BTreeMap<Format, usize>,
     lost_folder: Option<&'a Path>,
     lost_hidden_data: usize,
     /// How many of the files left as they were have each extension that's wrong for what they really
@@ -248,7 +250,7 @@ impl<'a> FolderSummary<'a> {
             failed: Vec::new(),
             folder,
             listed: BTreeMap::new(),
-            lossless_tiffs: 0,
+            lossless: BTreeMap::new(),
             lost_folder,
             lost_hidden_data: 0,
             misnamed: BTreeMap::new(),
@@ -282,7 +284,9 @@ impl<'a> FolderSummary<'a> {
                     ..
                 } => {
                     summary.became_mkv += usize::from(side_effects.became_mkv);
-                    summary.lossless_tiffs += usize::from(side_effects.is_lossless_tiff);
+                    if let Some(format) = side_effects.lossless_from {
+                        *summary.lossless.entry(format).or_default() += 1;
+                    }
                     summary.lost_hidden_data += usize::from(side_effects.lost_hidden_data);
                     let converted = summary.converted.get_or_insert(Converted {
                         files: 0,
@@ -418,9 +422,10 @@ impl<'a> FolderSummary<'a> {
         }
         page.leave_a_line();
         write_count(page, (Style::Green, "✓"), self.converted(), "converted");
-        let tiffs = one_or_many(self.lossless_tiffs, "TIFF", "TIFFs");
-        let became = format!("{tiffs} became {EVERY_PIXEL}");
-        write_detail(page, self.lossless_tiffs, &became);
+        for (&format, &count) in &self.lossless {
+            let originals = describe_lossless(format, count);
+            write_detail(page, count, &format!("{originals} became {EVERY_PIXEL}"));
+        }
         let videos = one_or_many(self.lost_hidden_data, "video", "videos");
         let lost = format!("{videos} lost {HIDDEN_DATA}");
         write_detail(page, self.lost_hidden_data, &lost);
@@ -680,6 +685,7 @@ const fn describe_skipped(reason: SkipReason) -> &'static str {
         SkipReason::AudioFormat => "with audio in a format that can't be copied",
         SkipReason::AudioFormatChanges => "with audio that changes its format partway",
         SkipReason::AwaitsRepair => "that may be needed by a repair, which has to wait",
+        SkipReason::Bmp(reason) => describe_skipped_bmp(reason),
         SkipReason::ClosedCaptions => "with closed captions in the picture, which would be lost",
         SkipReason::Cmyk => "in CMYK, which neither image encoder can read",
         SkipReason::ColoursDiffer => "with colours or HDR details that change partway, or disagree",
@@ -708,9 +714,7 @@ const fn describe_skipped(reason: SkipReason) -> &'static str {
         }
         SkipReason::ImagesLeftOut => "left out of this run, which only converts videos",
         SkipReason::Interlaced => "interlaced",
-        SkipReason::IptcEncoding => {
-            "with an IPTC caption or other details whose accents or symbols could be garbled"
-        }
+        SkipReason::IptcEncoding => "with IPTC details whose accents or symbols may be garbled",
         SkipReason::IptcUnreadable => {
             "with an IPTC caption or other details that can't be read or copied safely"
         }
@@ -766,10 +770,22 @@ const fn describe_skipped(reason: SkipReason) -> &'static str {
         SkipReason::UnrestorableJpeg => "with a JPEG inside that can't be restored",
         SkipReason::Unsupported => "in an unsupported format",
         SkipReason::UnsupportedHeic => "that would look different, or lose some details",
-        SkipReason::UnsupportedImage => "in raw, BMP, or AVIF, which converto can't convert",
+        SkipReason::UnsupportedImage => "in raw or AVIF, which converto can't convert",
         SkipReason::UnusualChapters => "with chapters that can't be copied, such as nested ones",
         SkipReason::UnusualSpeakers => "with audio for an unusual set of speakers",
         SkipReason::VideosLeftOut => "left out of this run, which only converts images",
+    }
+}
+
+const fn describe_skipped_bmp(reason: BmpReason) -> &'static str {
+    match reason {
+        BmpReason::Compression => "in BMP, compressed in a way that may not decode exactly",
+        BmpReason::Decodings => "in BMP, which two decoders didn't both read the same way",
+        BmpReason::ForWebP => "in BMP, which converto can make into JPEG XL, but not WebP",
+        BmpReason::Opacity => "in BMP, with a fourth channel that may be opacity",
+        BmpReason::SixteenBits => "in BMP, with 16 bits a pixel that may not decode exactly",
+        BmpReason::TooLarge => "in BMP, with more pixels than ffmpeg can decode",
+        BmpReason::Unusual => "in BMP, stored in a way that may not decode exactly",
     }
 }
 
@@ -787,6 +803,13 @@ const fn describe_skipped_tiff(reason: TiffReason) -> &'static str {
         TiffReason::Tiles => "in TIFF, stored in tiles that ffmpeg can decode wrongly",
         TiffReason::TooLarge => "in TIFF, with more pixels than ffmpeg can decode",
         TiffReason::Unusual => "in TIFF, stored in a way that may not decode exactly",
+    }
+}
+
+const fn describe_lossless(format: Format, count: usize) -> &'static str {
+    match format {
+        Format::Bmp => one_or_many(count, "BMP", "BMPs"),
+        _ => one_or_many(count, "TIFF", "TIFFs"),
     }
 }
 

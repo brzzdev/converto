@@ -28,6 +28,8 @@ use crate::missing::Without;
 use crate::tools::output_of;
 use crate::tools::{read, report, tool};
 
+#[path = "one_image/bmp.rs"]
+mod bmp;
 #[path = "one_image/iptc.rs"]
 pub mod iptc;
 #[path = "one_image/tiff.rs"]
@@ -3768,6 +3770,7 @@ fn a_missing_tool_that_the_format_or_the_original_needs_stops_the_run() {
     let jxl = folder.path("photo.jxl");
     tool("cjxl", &["--quiet", "-d", "0", "-e", "1", name], &jxl);
     let heic = folder.heic(&[], &[&png], "photo.heic");
+    let bmp = folder.bmp("photo.bmp");
     let tiff = folder.tiff(tiff::RGB, "deflate", "photo.tif");
     let names = folder.names();
 
@@ -3781,6 +3784,7 @@ fn a_missing_tool_that_the_format_or_the_original_needs_stops_the_run() {
         (&png, "webp", "cwebp"),
         (&png, "webp", "webpmux"),
         (&still_gif, "webp", "gif2webp"),
+        (&bmp, "jxl", "ffmpeg"),
         (&tiff, "jxl", "ffmpeg"),
         (&webp, "jxl", "dwebp"),
     ] {

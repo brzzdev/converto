@@ -7,7 +7,7 @@ use std::process::Command;
 
 use converto::convert::Outcome;
 use converto::exec::{Ending, Exec, Installed};
-use converto::plan::{SkipReason, TiffReason};
+use converto::plan::{BmpReason, SkipReason, TiffReason};
 
 use super::iptc::{
     CAPTION, DC, OTHER_CAPTION, PHOTOSHOP, RATING, expected, iptc_block, properties,
@@ -66,9 +66,9 @@ const MAKE: u16 = 271;
 const MODEL: u16 = 272;
 const ORIENTATION: u16 = 274;
 const STRIP_LENGTHS: u16 = 279;
-const HORIZONTAL_RESOLUTION: u16 = 282;
-const VERTICAL_RESOLUTION: u16 = 283;
-const RESOLUTION_UNIT: u16 = 296;
+pub const HORIZONTAL_RESOLUTION: u16 = 282;
+pub const VERTICAL_RESOLUTION: u16 = 283;
+pub const RESOLUTION_UNIT: u16 = 296;
 const SOFTWARE: u16 = 305;
 const TILE_WIDTH: u16 = 322;
 const SMALLER_PICTURES: u16 = 330;
@@ -92,7 +92,7 @@ const LATITUDE_REFERENCE: u16 = 1;
 const LATITUDE: u16 = 2;
 
 /// What a directory holds: the type and contents of each tag.
-type Tags = BTreeMap<u16, (u16, Vec<u8>)>;
+pub type Tags = BTreeMap<u16, (u16, Vec<u8>)>;
 
 impl Folder {
     pub fn tiff(&self, picture: Picture, compression: &str, name: &str) -> PathBuf {
@@ -146,11 +146,11 @@ fn in_order_of(tiff: &[u8], kind: u16, contents: &[u8]) -> Vec<u8> {
     contents
 }
 
-fn number(contents: &[u8]) -> usize {
+pub fn number(contents: &[u8]) -> usize {
     u32::from_le_bytes(contents.try_into().unwrap()) as usize
 }
 
-fn number_at(tiff: &[u8], place: usize) -> usize {
+pub fn number_at(tiff: &[u8], place: usize) -> usize {
     number(&in_order_of(tiff, LONG, &tiff[place..][..4]))
 }
 
@@ -159,7 +159,7 @@ fn long(number: usize) -> [u8; 4] {
 }
 
 /// Reads one directory of a TIFF, or of EXIF data that's stored in the same way.
-fn directory_at(tiff: &[u8], start: usize) -> Tags {
+pub fn directory_at(tiff: &[u8], start: usize) -> Tags {
     let short_at = |place: usize| {
         let bytes = in_order_of(tiff, SHORT, &tiff[place..][..2]);
         u16::from_le_bytes(bytes.try_into().unwrap())
@@ -248,7 +248,7 @@ fn as_pam(folder: &Folder, picture: Picture) -> Vec<u8> {
     pixels
 }
 
-fn pixels_of(pam: &Path) -> Vec<u8> {
+pub fn pixels_of(pam: &Path) -> Vec<u8> {
     const END_OF_HEADER: &[u8] = b"ENDHDR\n";
     let bytes = fs::read(pam).unwrap();
     let mut start = bytes.windows(END_OF_HEADER.len());
@@ -387,7 +387,7 @@ fn generated(folder: &Folder, picture: Picture, compression: &str) -> Vec<u8> {
     bytes
 }
 
-fn assert_skipped_unchanged(folder: &Folder, name: &str, contents: &[u8], reason: &str) {
+pub fn assert_skipped_unchanged(folder: &Folder, name: &str, contents: &[u8], reason: &str) {
     let path = folder.path(name);
     fs::write(&path, contents).unwrap();
     assert_skipped(folder, name, "jxl", reason);
@@ -657,7 +657,9 @@ impl Exec for Misreading {
         command: Command,
         on_output: &mut dyn FnMut(&[u8]) -> ControlFlow<()>,
     ) -> io::Result<Ending> {
-        let is_decoding = command.get_args().any(|arg| arg == "tiff_pipe");
+        let is_decoding = command
+            .get_args()
+            .any(|arg| arg == "bmp_pipe" || arg == "tiff_pipe");
         if !is_decoding {
             return Installed::default().run(command, on_output);
         }
@@ -673,16 +675,21 @@ impl Exec for Misreading {
 }
 
 #[test]
-fn a_tiff_whose_two_decoders_disagree_is_skipped() {
+fn a_bmp_or_tiff_whose_two_decoders_disagree_is_skipped() {
     let folder = Folder::new();
-    let original = folder.tiff(RGB, "deflate", "scan.tif");
+    let bmp = folder.bmp("scan.bmp");
+    let tiff = folder.tiff(RGB, "deflate", "scan.tif");
 
-    let outcome = run_with(&Misreading, &original).unwrap();
+    for (original, reason) in [
+        (bmp, SkipReason::Bmp(BmpReason::Decodings)),
+        (tiff, SkipReason::Tiff(TiffReason::Decodings)),
+    ] {
+        let outcome = run_with(&Misreading, &original).unwrap();
 
-    let reason = SkipReason::Tiff(TiffReason::Decodings);
-    assert!(
-        matches!(outcome, Outcome::Skipped(found) if found == reason),
-        "{outcome:?}"
-    );
-    assert_eq!(folder.names(), ["scan.tif"]);
+        assert!(
+            matches!(outcome, Outcome::Skipped(found) if found == reason),
+            "{outcome:?}"
+        );
+    }
+    assert_eq!(folder.names(), ["scan.bmp", "scan.tif"]);
 }

@@ -3,9 +3,11 @@ use std::io::{self, BufRead, ErrorKind, Write};
 use crate::random::Random;
 use crate::scan::{Dimensions, MisreadCurve, Orientation};
 
+mod bmp;
 mod exact;
 mod tiff;
 
+pub use bmp::read_bmp;
 pub use exact::{ExactComparison, check_png, read_png};
 pub use tiff::read_tiff;
 

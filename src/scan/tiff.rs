@@ -442,7 +442,7 @@ impl<'a, R: Read + Seek> Tiff<'a, R> {
         self.check_that_it_is_the_only_one()?;
         let pixels = self.pixels()?;
         let stored = self.stored_dimensions()?;
-        require(is_small_enough(stored), TiffProblem::TooLarge)?;
+        require(stored.fit_in_ffmpeg(), TiffProblem::TooLarge)?;
         let stored_length = self.check_strips(stored, &pixels)?;
         self.check_colours(pixels.profile_is_for)?;
         let orientation = self.check_metadata()?;
@@ -807,12 +807,4 @@ enum CopiedContents {
 /// from the start of the whole file, and that of a raw photo can hold the photo itself.
 fn can_be_moved(camera_data: &[u8]) -> bool {
     camera_data.starts_with(b"Apple iOS\0")
-}
-
-/// Whether `ffmpeg` decodes a picture of this size.
-fn is_small_enough(Dimensions { height, width }: Dimensions) -> bool {
-    const BESIDE: u64 = 128;
-    const FIRST_REFUSED: u64 = 1 << 28;
-    let product = (u64::from(width) + BESIDE).checked_mul(u64::from(height) + BESIDE);
-    product.is_some_and(|product| product < FIRST_REFUSED)
 }

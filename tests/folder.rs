@@ -707,7 +707,7 @@ fn unsupported_images_are_named_for_what_they_are_and_wrong_extensions_are_repor
         "it's a TIFF with several pages or pictures, and all but one would be lost";
     const VIDEOS: &str = "--only videos --videos h265 --originals keep --mode fast";
     const OTHER_COLOURS: &str = "it's a TIFF in CMYK or other colours that converto can't convert";
-    const RAW: &str = "it's a raw photo, BMP, or AVIF, which converto can't convert";
+    const RAW: &str = "it's a raw photo or AVIF, which converto can't convert";
 
     let folder = Folder::new();
     add_unsupported_images(&folder);
@@ -747,13 +747,15 @@ fn unsupported_images_are_named_for_what_they_are_and_wrong_extensions_are_repor
     assert!(
         summary.ends_with(
             "
-  ✓      1  converted
-  ○     26  skipped
-            17 in raw, BMP, or AVIF, which converto can't convert
+  ✓      3  converted
+            2 BMPs became JPEG XL lossless, which keeps every pixel
+  ○     24  skipped
+            14 in raw or AVIF, which converto can't convert
             3 in TIFF, with extra channels or unusual opacity
             3 in TIFF, in CMYK or other colours converto can't convert
             1 damaged
             1 in TIFF, with several pages or pictures
+            1 with an unfamiliar extension
             1 in an unsupported format
 
   2 files named .jpeg are really .dng.
@@ -763,7 +765,6 @@ fn unsupported_images_are_named_for_what_they_are_and_wrong_extensions_are_repor
   1 file named .mp4 is really .cr3.
   1 file named .png is really .avif.
   1 file named .tif is really .dng.
-  1 file named .webp is really .bmp.
 "
         ),
         "{summary}"

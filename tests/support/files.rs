@@ -59,6 +59,21 @@ impl Folder {
         )
     }
 
+    /// With 24 bits a pixel.
+    pub fn bmp(&self, name: &str) -> PathBuf {
+        let args = [
+            "-frames:v",
+            "1",
+            "-c:v",
+            "bmp",
+            "-pix_fmt",
+            "bgr24",
+            "-f",
+            "image2",
+        ];
+        self.generate(FLAT, &args, name)
+    }
+
     pub fn jpeg(&self, quality: &str, name: &str) -> PathBuf {
         let args = [
             "-frames:v",
