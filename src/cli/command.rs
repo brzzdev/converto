@@ -29,6 +29,7 @@ pub fn command(target: &Path, flags: Flags, found: &Found) -> String {
     let videos = videos.filter(|_| flags.videos.is_some() || needs(Kind::Video));
     add(&mut command, "videos", videos);
     add(&mut command, "originals", flags.originals);
+    add(&mut command, "misnamed", flags.misnamed);
     add(&mut command, "mode", flags.mode);
     command
 }

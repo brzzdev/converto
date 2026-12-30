@@ -1016,15 +1016,34 @@ impl<'a> Placement<'a> {
     }
 }
 
+/// Gives a file another name in the folder it's in, if it's still the one that was scanned. Fails if
+/// anything already has that name, or if its disk couldn't tell.
+pub fn rename(file: &ScannedFile, to: &Path) -> io::Result<()> {
+    let opened = Opened::new(&file.path)?;
+    if !opened.is_still(file)? {
+        return Err(io::Error::other("it changed after it was read"));
+    }
+    opened.check_movable()?;
+    rename_and_check(&file.path, to, rename_exclusively).map_err(|error| {
+        if is_unsupported(&error) {
+            ErrorKind::Unsupported.into()
+        } else {
+            error
+        }
+    })
+}
+
 fn rename_without_overwriting(from: &Path, to: &Path) -> io::Result<()> {
-    let exclusively =
-        |from: &Path, to: &Path| Ok(renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE)?);
-    match rename_and_check(from, to, exclusively) {
+    match rename_and_check(from, to, rename_exclusively) {
         Err(error) if is_unsupported(&error) => {
             rename_over_placeholder(from, to, |from, to| fs::rename(from, to))
         }
         other => other,
     }
+}
+
+fn rename_exclusively(from: &Path, to: &Path) -> io::Result<()> {
+    Ok(renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE)?)
 }
 
 /// Finds a file that was moved after all, because a network disk can report a failure when only its

@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -154,15 +155,20 @@ fn find_pairs(listed: &[PathBuf], files: &[&ScannedFile]) -> Vec<Namesakes> {
 
 /// Gives a name without its extension, in one case and form of Unicode.
 fn name(path: &Path) -> String {
-    let name = path.file_stem().unwrap_or_default().to_string_lossy();
+    comparable(path.file_stem().unwrap_or_default())
+}
+
+/// Gives a name in one case and form of Unicode.
+pub(super) fn comparable(name: &OsStr) -> String {
+    let name = name.to_string_lossy();
     if name.is_ascii() {
         return name.to_ascii_uppercase();
     }
-    // Unlike lowercase, uppercase is the same for every form of a letter, such as a Greek sigma.
-    name.to_uppercase().nfc().collect()
+    // Only both changes give the same for every form of a letter, such as a Greek sigma or a German ẞ.
+    name.to_lowercase().to_uppercase().nfc().collect()
 }
 
-fn without_suffix(name: &str) -> &str {
+pub(super) fn without_suffix(name: &str) -> &str {
     name.strip_suffix(ICLOUDPD_SUFFIX).unwrap_or(name)
 }
 

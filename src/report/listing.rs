@@ -67,7 +67,18 @@ fn describe_fate(listing: &Listing, path: &Path, fate: &Fate) -> String {
         Fate::Leave => ("leave", format!(", because {}", SkipReason::OnlyInCloud)),
         Fate::Skip(reason) => ("skip", format!(", because {reason}")),
     };
-    format!("would {what:8}  {}{really}{why}", name(path))
+    let renamed = match (fate, listing.renames.get(path)) {
+        (Fate::Skip(_), Some(Ok(renamed))) => {
+            format!(". It would be renamed to “{}”", file_name(renamed))
+        }
+        (Fate::Skip(_), Some(Err(reason))) => format!(". It would keep its name, because {reason}"),
+        (Fate::Become(_), Some(Ok(renamed))) => format!(
+            ". If its result isn't kept, it would be renamed to “{}”",
+            file_name(renamed)
+        ),
+        _ => String::new(),
+    };
+    format!("would {what:8}  {}{really}{why}{renamed}", name(path))
 }
 
 /// Writes what the list adds up to, with an estimate if any images would be converted.
@@ -82,6 +93,15 @@ pub fn conclude(
         write_unreadable_folders(&mut page, folder);
     }
     page.say_at(NOTHING, Some(Style::Bold), &count(listing));
+    let skipped = listing.files.iter();
+    let skipped = skipped.filter(|(_, fate)| matches!(fate, Fate::Skip(_)));
+    let renamed = skipped
+        .filter(|(path, _)| matches!(listing.renames.get(path), Some(Ok(_))))
+        .count();
+    if renamed > 0 {
+        let renamed = files(renamed, "file");
+        page.say_wrapped(0, None, &format!("{renamed} would be renamed."));
+    }
     if listing.images.files > 0 {
         page.say_wrapped(0, None, &describe_saving(listing, estimates));
     }

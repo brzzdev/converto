@@ -4,12 +4,13 @@ use std::path::{Path, PathBuf};
 use super::arrivals::space_needed;
 use super::planner::Toolbox;
 use super::prospects::{candidates_among, count_candidates};
+use super::renames::{NameKept, preview_renames};
 use super::{
     FoundFolder, Prepared, RunError, Setting, cores, find_after_repairs, find_removing,
     find_results, find_work_folder_places, images_at_once, may_need_repairs, prepare, target_file,
     unless_lost,
 };
-use crate::cli::Choices;
+use crate::cli::{Choices, Misnamed};
 use crate::convert::Failure;
 use crate::estimate::Estimates;
 use crate::exec::{Exec, Stop};
@@ -40,6 +41,9 @@ pub struct Listing {
     pub images: Tally,
     /// What each file with the wrong extension really is, whatever would become of it.
     pub misnamed: BTreeMap<PathBuf, Format>,
+    /// The name that each of those would get if it isn't converted, or why it would keep its own.
+    /// Empty if they're to be left as they are.
+    pub renames: BTreeMap<PathBuf, Result<PathBuf, NameKept>>,
     /// How many videos would be converted.
     pub videos: usize,
 }
@@ -177,6 +181,11 @@ fn settle<'a, E: Exec>(exec: &'a E, prepared: Prepared<'a, E>) -> Preview<'a, E>
             Fate::Skip(SkipReason::NoRoom)
         }
     };
+    let renames = if choices.misnamed == Misnamed::Rename {
+        preview_renames(&plan, &misnamed).collect()
+    } else {
+        BTreeMap::new()
+    };
     let Plan {
         mut conversions,
         downloads,
@@ -240,7 +249,11 @@ fn settle<'a, E: Exec>(exec: &'a E, prepared: Prepared<'a, E>) -> Preview<'a, E>
             files,
             folder,
             images: count_candidates(estimator.candidates()),
-            misnamed,
+            misnamed: misnamed
+                .into_iter()
+                .filter_map(|file| file.misnamed_format().map(|format| (file.path, format)))
+                .collect(),
+            renames,
             videos: video_conversions.len(),
         },
         location,

@@ -162,7 +162,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::cli::{ImageFormat, Mode, Originals};
+    use crate::cli::{ImageFormat, Misnamed, Mode, Originals};
     use crate::exec::{Ending, Installed};
     use crate::scan::{Subfolders, Unread};
 
@@ -173,6 +173,7 @@ mod tests {
     const CHOICES: Choices = Choices {
         cloud: Some(Cloud::Download),
         images: Some(ImageFormat::Jxl),
+        misnamed: Misnamed::Leave,
         mode: Mode::Fast,
         originals: Originals::Keep,
         subfolders: Subfolders::Included,

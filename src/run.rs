@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 use std::sync::{Mutex, RwLock};
@@ -6,13 +5,13 @@ use std::{fs, io, mem, thread};
 
 use thiserror::Error;
 
-use crate::cli::{Choices, Cloud, Originals, VideoFormat};
+use crate::cli::{Choices, Cloud, Flags, Misnamed, Originals, VideoFormat};
 use crate::convert::{Failure, Outcome, PatchSearches, Stage, convert, convert_video};
 use crate::exec::{Exec, Interruption, Watched};
 use crate::known_folder::KnownFolder;
 use crate::measure::Estimator;
 use crate::memory::{LowMemory, Memory};
-use crate::offer::{Choose, Found, LowSpace, Offer, Purpose, Tally};
+use crate::offer::{Choose, Found, LowSpace, Offer, Purpose, Renamable, Tally};
 use crate::plan::{Destination, EarlierFile, Namesakes, Plan, SkipReason, Taken};
 use crate::replace::{
     Claim, Removal, Repair, ReplaceError, Trash, WaitingRepair, WorkFolder, WorkFolderError,
@@ -20,8 +19,8 @@ use crate::replace::{
 };
 use crate::report;
 use crate::scan::{
-    Extension, Format, Kind, Location, READS_AT_ONCE, ScanError, Scanned, ScannedFile,
-    ScannedFolder, Target, UnreadableFile, UnreadableFolder, check_results,
+    Extension, Kind, Location, READS_AT_ONCE, ScanError, Scanned, ScannedFile, ScannedFolder,
+    Target, UnreadableFile, UnreadableFolder, check_results,
 };
 use crate::space::{Disk, Space};
 use crate::threads::{cores, map_together, work_together};
@@ -34,11 +33,14 @@ mod namesakes;
 mod planner;
 mod preview;
 mod prospects;
+mod renames;
 
 use arrivals::{Arrivals, Planned};
 use planner::{Planner, Toolbox};
 pub use preview::{Fate, Listing, Notice, Preview, preview};
 use prospects::{Places, Prospects, largest};
+pub use renames::NameKept;
+use renames::{Renames, renamable};
 
 const THREADS_PER_IMAGE: usize = 2;
 
@@ -60,10 +62,7 @@ pub enum Event {
     MemoryIsLow(LowMemory),
     /// Sent before a file ends, if its extension is for another format than it's really in. It may
     /// still be converted.
-    Misnamed {
-        format: Format,
-        path: PathBuf,
-    },
+    Misnamed(ScannedFile),
     /// Sent once a run is ready to convert, which it isn't if there's nothing to.
     Planned {
         /// The kinds with files that are only in the cloud, whose turns come after the others.
@@ -75,6 +74,12 @@ pub enum Event {
     Progressed {
         path: PathBuf,
         stage: Stage,
+    },
+    /// Sent after every file has ended, for each with the wrong extension that wasn't converted, if
+    /// those are to be renamed.
+    Renamed {
+        path: PathBuf,
+        renamed: Result<PathBuf, NameKept>,
     },
     /// Sent before anything else, as each repair is made.
     Repaired(Repair),
@@ -179,8 +184,10 @@ pub fn run(
     mut choose: impl Choose,
     events: &Sender<Event>,
 ) -> Result<(), RunError> {
-    // Nobody is listening only if reporting has already failed.
+    let renames = Renames::default();
     let send = |event| {
+        renames.follow(&event);
+        // Nobody is listening only if reporting has already failed.
         let _ = events.send(event);
     };
     let flags = choose.flags();
@@ -239,16 +246,17 @@ pub fn run(
     let skipped = mem::take(&mut plan.skipped);
     let (images, videos) = turns(plan);
     let planned = describe_batches(&images, &videos, &unreadable_files);
-    let mut found: Vec<_> = folder.map(Event::FolderScanned).into_iter().collect();
-    let misnamed = misnamed.into_iter();
-    found.extend(misnamed.map(|(path, format)| Event::Misnamed { format, path }));
-    found.extend(unreadable_files.into_iter().flat_map(fail_unread));
-    found.extend(skipped.into_iter().map(|(path, reason)| Event::Ended {
-        outcome: Outcome::Skipped(reason),
-        path,
-    }));
+    let found = folder.map(Event::FolderScanned).into_iter();
+    let found = found
+        .chain(misnamed.into_iter().map(Event::Misnamed))
+        .chain(unreadable_files.into_iter().flat_map(fail_unread))
+        .chain(skipped.into_iter().map(skip));
     if !has_conversions {
-        found.into_iter().for_each(send);
+        found.for_each(send);
+        if choices.misnamed == Misnamed::Rename && !renames.is_empty() {
+            exec.begin_changes();
+            finish(exec, choices, &renames, taken, location, send);
+        }
         return Ok(());
     }
 
@@ -264,9 +272,9 @@ pub fn run(
     }
     low_memory.map(Event::MemoryIsLow).map(send);
     send(planned);
-    found.into_iter().for_each(send);
+    found.for_each(send);
     let shared = Shared::new(memory, destination.folder());
-    let arrivals = Arrivals::new(&tools, choices, &destination, &namesakes, taken);
+    let arrivals = Arrivals::new(&tools, choices, &destination, &namesakes, taken.clone());
     convert_all(
         &arrivals,
         &location,
@@ -276,11 +284,25 @@ pub fn run(
         &work_folder,
         send,
     );
+    finish(exec, choices, &renames, taken, location, send);
+    Ok(())
+}
+
+fn finish(
+    exec: &impl Exec,
+    choices: Choices,
+    renames: &Renames,
+    taken: Taken,
+    location: Location,
+    send: impl Fn(Event) + Copy,
+) {
+    if choices.misnamed == Misnamed::Rename {
+        renames.make(exec, &location, taken, send);
+    }
     send(Event::Finished(location));
     if let Some(interruption) = exec.interruption() {
         send(Event::Interrupted(interruption));
     }
-    Ok(())
 }
 
 /// What files share while they're converted.
@@ -339,9 +361,8 @@ fn convert_all<E: Exec, T: Trash>(
             send(Event::Progressed { path, stage });
         };
         let look = |file: &ScannedFile| {
-            if let Some(format) = file.misnamed_format() {
-                let path = file.path.clone();
-                send(Event::Misnamed { format, path });
+            if file.misnamed_format().is_some() {
+                send(Event::Misnamed(file.clone()));
             }
         };
         let is_here = !turn.is_download();
@@ -481,8 +502,8 @@ struct Prepared<'a, E> {
     folder: Option<FoundFolder>,
     location: Location,
     low_memory: Option<LowMemory>,
-    /// What each file with the wrong extension really is, whatever becomes of it.
-    misnamed: BTreeMap<PathBuf, Format>,
+    /// Every file with the wrong extension, whatever becomes of it.
+    misnamed: Vec<ScannedFile>,
     namesakes: Namesakes,
     plan: Plan,
     unreadable_files: Vec<UnreadableFile>,
@@ -526,9 +547,12 @@ fn prepare<'a, E: Exec>(
     let namesakes = namesakes::find(&files);
     let planner = Planner::new(tools, &files, cores(), &namesakes);
     let planner = planner.around(&waiting_repairs);
+    let misnamed = files.iter().filter(|file| file.misnamed_format().is_some());
+    let misnamed: Vec<_> = misnamed.cloned().collect();
     let terms = Terms {
         keeping: check_keeping(flags.originals, &files, &places, home),
         memory,
+        misnamed: &misnamed,
         purpose,
         removing,
     };
@@ -562,10 +586,7 @@ fn prepare<'a, E: Exec>(
         folder,
         location,
         low_memory,
-        misnamed: files
-            .iter()
-            .filter_map(|file| Some((file.path.clone(), file.misnamed_format()?)))
-            .collect(),
+        misnamed,
         namesakes,
         plan,
         unreadable_files: unreadable_files.unwrap_or_default(),
@@ -573,17 +594,18 @@ fn prepare<'a, E: Exec>(
 }
 
 /// What the choices depend on, apart from the files.
-struct Terms {
+struct Terms<'a> {
     /// Whether originals can be kept.
     keeping: Result<(), RunError>,
     memory: Memory,
+    misnamed: &'a [ScannedFile],
     purpose: Purpose,
     /// How originals can give up their places. Not looked into if originals are kept anyway.
     removing: Option<Result<Originals, WorkFolderError>>,
 }
 
-/// Shows what was found and makes the choices that are left, if there may be something to convert.
-/// Gives nothing if the run was interrupted.
+/// Shows what was found and makes the choices that are left, if there may be something to convert or
+/// rename. Gives nothing if the run was interrupted.
 fn make_choices<'a, E: Exec>(
     choose: &mut impl Choose,
     planner: &Planner<'a, '_, E>,
@@ -595,6 +617,7 @@ fn make_choices<'a, E: Exec>(
     let Terms {
         keeping,
         memory,
+        misnamed,
         purpose,
         removing,
     } = terms;
@@ -613,7 +636,8 @@ fn make_choices<'a, E: Exec>(
         prospects.candidates(),
     );
     let found = prospects.found();
-    if found.is_empty() {
+    let count_misnamed = |flags| count_misnamed(planner, places, misnamed, flags);
+    if found.is_empty() && (flags.misnamed.is_some() || count_misnamed(flags)?.files == 0) {
         return Ok(Some((flags.settle(), estimator)));
     }
     let downloads = match flags.cloud {
@@ -621,12 +645,15 @@ fn make_choices<'a, E: Exec>(
         Some(Cloud::Leave) | None => 0,
     };
     let low_space = low_space(found.bytes() + downloads, places);
-    on_found(found, low_space);
+    if !found.is_empty() {
+        on_found(found, low_space);
+    }
 
     let choices = choose.choose(&Offer {
         check_image_tools: &|format, cloud| prospects.check_image_tools(format, cloud),
         check_video_tools: &|format| planner.check_video_tools(format),
         count_images: &|format| prospects.count_images(format),
+        count_misnamed: &count_misnamed,
         estimate_images: &|formats, seed, stop| estimator.estimate(formats, seed, stop),
         exec: planner.exec,
         find_low_memory: &|format| {
@@ -634,7 +661,11 @@ fn make_choices<'a, E: Exec>(
         },
         found,
         is_for_one_file: places.is_for_one_file,
-        keeping: if can_remove { keeping } else { Ok(keeping?) },
+        keeping: if can_remove || found.is_empty() {
+            keeping
+        } else {
+            Ok(keeping?)
+        },
         low_space,
         purpose,
         read_videos: &|formats| prospects.read_videos(formats),
@@ -643,6 +674,21 @@ fn make_choices<'a, E: Exec>(
         target: &location.path,
     })?;
     Ok(choices.map(|choices| (choices, estimator)))
+}
+
+fn count_misnamed<E: Exec>(
+    planner: &Planner<E>,
+    places: &Places,
+    misnamed: &[ScannedFile],
+    flags: Flags,
+) -> Result<Renamable, ToolError> {
+    if misnamed.is_empty() {
+        return Ok(Renamable::default());
+    }
+    let choices = flags.settle();
+    let destination = places.destination(choices.originals);
+    let plan = plan_with_tools(planner, choices, &destination, &Taken::default())?;
+    Ok(renamable(&plan, misnamed))
 }
 
 const fn can_keep(chosen: Option<Originals>) -> bool {
@@ -845,6 +891,11 @@ fn unless_lost<T, E: Into<RunError>>(
         Some(Watched::Target) => Err(RunError::Lost(location.path.clone())),
         Some(lost) => Err(RunError::Lost(location.folder_of(lost).to_owned())),
     }
+}
+
+fn skip((path, reason): (PathBuf, SkipReason)) -> Event {
+    let outcome = Outcome::Skipped(reason);
+    Event::Ended { outcome, path }
 }
 
 fn fail_unread(file: UnreadableFile) -> [Event; 2] {

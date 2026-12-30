@@ -23,7 +23,7 @@ _converto() {
 
     case "${cmd}" in
         converto)
-            opts="-h -V --cloud --dry-run --images --mode --no-subfolders --only --originals --videos --help --version"
+            opts="-h -V --cloud --dry-run --images --misnamed --mode --no-subfolders --only --originals --videos --help --version"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 1 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -35,6 +35,10 @@ _converto() {
                     ;;
                 --images)
                     COMPREPLY=($(compgen -W "jxl jxl-lossless webp" -- "${cur}"))
+                    return 0
+                    ;;
+                --misnamed)
+                    COMPREPLY=($(compgen -W "leave rename" -- "${cur}"))
                     return 0
                     ;;
                 --mode)

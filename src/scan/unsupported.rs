@@ -22,16 +22,19 @@ const CR3_WRITER: &[u8] = b"CNCVCanonCR3";
 
 /// Names what starts as a BMP, an AVIF, or a raw photo that isn't stored as TIFF.
 pub fn identify(header: &[u8]) -> Option<Format> {
-    let mut raw = RAW_SIGNATURES.into_iter();
-    if let Some((_, format)) = raw.find(|(signature, _)| header.starts_with(signature)) {
-        return Some(format);
+    // Some of these are only letters, which text can start with too.
+    if header.contains(&0) {
+        let mut raw = RAW_SIGNATURES.into_iter();
+        if let Some((_, format)) = raw.find(|(signature, _)| header.starts_with(signature)) {
+            return Some(format);
+        }
     }
-    let brands = brands(header);
+    let mut brands = brands(header);
     if is_bmp(header) {
         Some(Format::Bmp)
-    } else if brands.iter().any(|brand| AVIF_BRANDS.contains(&brand)) {
+    } else if brands.clone().any(|brand| AVIF_BRANDS.contains(&&brand)) {
         Some(Format::Avif)
-    } else if brands.contains(&CANON_BRAND)
+    } else if brands.any(|brand| brand == CANON_BRAND)
         && header
             .windows(CR3_WRITER.len())
             .any(|bytes| bytes == CR3_WRITER)

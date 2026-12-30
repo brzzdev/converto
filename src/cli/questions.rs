@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use super::estimating::{Estimating, Shown};
-use super::{Cloud, Flags, ImageFormat, Mode, Only, Originals, VideoFormat};
+use super::{Cloud, Flags, ImageFormat, Misnamed, Mode, Only, Originals, VideoFormat};
 use crate::offer::{Offer, Purpose, Tally};
 use crate::report::{bytes, describe_in_cloud, describe_low_memory, files};
 use crate::run::RunError;
@@ -17,16 +17,18 @@ pub enum Topic {
     Images,
     Videos,
     Originals,
+    Misnamed,
     Mode,
 }
 
 impl Topic {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Kinds,
         Self::Cloud,
         Self::Images,
         Self::Videos,
         Self::Originals,
+        Self::Misnamed,
         Self::Mode,
     ];
 }
@@ -37,6 +39,7 @@ pub enum Answer {
     Images(ImageFormat),
     /// Both kinds, unless it's only one.
     Kinds(Option<Only>),
+    Misnamed(Misnamed),
     Mode(Mode),
     Originals(Originals),
     Videos(VideoFormat),
@@ -61,6 +64,10 @@ impl Answer {
                 ..flags
             },
             Self::Kinds(only) => Flags { only, ..flags },
+            Self::Misnamed(misnamed) => Flags {
+                misnamed: Some(misnamed),
+                ..flags
+            },
             Self::Mode(mode) => Flags {
                 mode: Some(mode),
                 ..flags
@@ -87,6 +94,8 @@ impl Answer {
             Self::Kinds(None) => "Images and videos",
             Self::Kinds(Some(Only::Images)) => "Only images",
             Self::Kinds(Some(Only::Videos)) => "Only videos",
+            Self::Misnamed(Misnamed::Leave) => "Leave",
+            Self::Misnamed(Misnamed::Rename) => "Rename",
             Self::Mode(Mode::Fast) => "Fast",
             Self::Mode(Mode::Gentle) => "Gentle",
             Self::Originals(Originals::Delete) => "Delete permanently",
@@ -230,6 +239,7 @@ pub fn next(topic: Topic, so_far: Flags, offer: &Offer) -> Result<Next, RunError
             Ok(images)
         }
         Topic::Kinds => Ok(kinds(so_far, offer)),
+        Topic::Misnamed => misnamed(so_far, offer),
         Topic::Mode => Ok(mode(so_far, offer)),
         Topic::Originals => Ok(originals(so_far, offer)),
         Topic::Videos => videos(so_far, offer),
@@ -590,6 +600,56 @@ const fn once_checked(offer: &Offer) -> &'static str {
     }
 }
 
+fn misnamed(so_far: Flags, offer: &Offer) -> Result<Next, RunError> {
+    const SUBJECT: &str = "Wrong extensions";
+    let renamable = (offer.count_misnamed)(so_far)?;
+    if renamable.files == 0 {
+        return Ok(Next::LeaveOut);
+    }
+    if let Some(misnamed) = so_far.misnamed {
+        return Ok(given(SUBJECT, Answer::Misnamed(misnamed)));
+    }
+    let (them, names) = if renamable.files == 1 {
+        ("it", "name")
+    } else {
+        ("them", "names")
+    };
+    let which = match (renamable.may_be_converted, renamable.files) {
+        (false, _) => them,
+        (true, 1) => "it if it isn't converted",
+        (true, _) => "any that aren't converted",
+    };
+    let choice = |misnamed, verb, detail| Choice {
+        label: format!("{verb} {them}"),
+        ..Choice::new(Answer::Misnamed(misnamed), detail)
+    };
+    Ok(Next::Ask(Question {
+        about_estimates: None,
+        choices: vec![
+            choice(
+                Misnamed::Leave,
+                "Leave",
+                format!("The {names} won't change"),
+            ),
+            choice(
+                Misnamed::Rename,
+                "Rename",
+                format!(
+                    "Photo catalogues, edits, and links that use the old {names} may stop finding \
+                     {them}"
+                ),
+            ),
+        ],
+        downloads: 0,
+        notes: Vec::new(),
+        subject: SUBJECT,
+        title: format!(
+            "{} with the wrong extension can be renamed. Rename {which}?",
+            files(renamable.files, "file")
+        ),
+    }))
+}
+
 fn mode(so_far: Flags, offer: &Offer) -> Next {
     const SUBJECT: &str = "Mode";
     if let Some(mode) = so_far.mode {
@@ -628,7 +688,7 @@ mod tests {
     use super::*;
     use crate::exec::Installed;
     use crate::memory::LowMemory;
-    use crate::offer::{Choose, Found, Tally};
+    use crate::offer::{Choose, Found, Renamable, Tally};
     use crate::replace::WorkFolderError;
     use crate::scan::Subfolders;
     use crate::tools::Tool;
@@ -636,6 +696,7 @@ mod tests {
     const NONE: Flags = Flags {
         cloud: None,
         images: None,
+        misnamed: None,
         mode: None,
         only: None,
         originals: None,
@@ -658,6 +719,7 @@ mod tests {
             check_image_tools: &|_, _| Ok(()),
             check_video_tools: &|_| Ok(()),
             count_images: &|_| SOME,
+            count_misnamed: &|_| Ok(Renamable::default()),
             estimate_images: &|_, _, _| None,
             exec,
             find_low_memory: &|_| None,

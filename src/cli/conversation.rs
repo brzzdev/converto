@@ -59,7 +59,12 @@ impl Choose for Conversation {
         self.print_repairs();
         let page = self.start();
         let mark = self.paint.paint(Style::Green, "◇");
-        let mut lines = page.node(&mark, &describe_found(&offer.found), None);
+        let found = if offer.found.is_empty() {
+            "Found nothing to convert".to_owned()
+        } else {
+            describe_found(&offer.found)
+        };
+        let mut lines = page.node(&mark, &found, None);
         lines.push(page.rail());
         if let Some(low) = &offer.low_space {
             let mark = self.paint.paint(Style::Yellow, "▲");

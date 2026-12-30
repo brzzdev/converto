@@ -3,6 +3,8 @@ leave\t''"
 complete -c converto -l images -d 'The format images become' -r -f -a "jxl\t''
 jxl-lossless\t''
 webp\t''"
+complete -c converto -l misnamed -d 'Leave files with the wrong extension as they are, or rename those that aren\'t converted' -r -f -a "leave\t''
+rename\t''"
 complete -c converto -l mode -d 'How the run shares the computer with other work' -r -f -a "fast\t''
 gentle\t''"
 complete -c converto -l only -d 'Convert only images or only videos' -r -f -a "images\t''

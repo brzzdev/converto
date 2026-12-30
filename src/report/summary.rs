@@ -10,7 +10,7 @@ use crate::convert::{Failure, OriginalPlace, Outcome};
 use crate::exec::Interruption;
 use crate::plan::{SkipReason, TiffReason};
 use crate::replace::{Displaced, ReplaceError};
-use crate::run::FoundFolder;
+use crate::run::{FoundFolder, NameKept};
 use crate::scan::{Format, UnreadableFolder};
 use crate::terminal::text::{Style, printable, width};
 
@@ -38,6 +38,9 @@ pub struct FinishedRun {
     pub lost_folder: Option<PathBuf>,
     /// What each file with the wrong extension really was, whatever became of it.
     pub misnamed: BTreeMap<PathBuf, Format>,
+    /// The new name of each of those that wasn't converted, or why it kept its own. Empty if they
+    /// were to be left as they were.
+    pub renames: BTreeMap<PathBuf, Result<PathBuf, NameKept>>,
     /// Nothing if it didn't get as far as converting.
     pub time_taken: Option<Duration>,
     pub trash_risk: TrashRisk,
@@ -78,6 +81,7 @@ impl FinishedRun {
                 self.trash_risk,
                 self.lost_folder.as_deref(),
                 &self.misnamed,
+                self.renames,
             );
             summary.write(&mut page, self.interruption, self.time_taken);
         } else if let Some((path, outcome)) = self.ended.first() {
@@ -96,7 +100,7 @@ impl FinishedRun {
         let is_unfinished = matches!(
             outcome,
             Outcome::NotReached | Outcome::Failed(Failure::NotReplaced(ReplaceError::Displaced(_)))
-        );
+        ) || matches!(self.renames.get(path), Some(Err(NameKept::NotReached)));
         let reason = match outcome {
             Outcome::Converted {
                 original_place,
@@ -166,7 +170,16 @@ impl FinishedRun {
             && let Some(format) = self.misnamed.get(path)
         {
             let format = describe_format(*format, 1);
-            sentences.push(format!("Despite its name, it's really {format}."));
+            sentences.push(match self.renames.get(path) {
+                None => format!("Despite its name, it's really {format}."),
+                Some(Ok(renamed)) => format!(
+                    "Despite its name, it was really {format}, so it's now called “{}”.",
+                    file_name(renamed)
+                ),
+                Some(Err(reason)) => format!(
+                    "Despite its name, it's really {format}. It wasn't renamed, because {reason}."
+                ),
+            });
         }
         if let Some(cause) = cut_short {
             write_stopped(page, cause, path);
@@ -192,9 +205,13 @@ struct FolderSummary<'a> {
     lossless_tiffs: usize,
     lost_folder: Option<&'a Path>,
     lost_hidden_data: usize,
-    /// How many of the files left alone have each extension that's wrong for what they really are.
+    /// How many of the files left as they were have each extension that's wrong for what they really
+    /// are.
     misnamed: BTreeMap<(String, Format), usize>,
+    names_kept: Vec<(PathBuf, NameKept)>,
     not_reached: usize,
+    /// The files with a new name, each with that name.
+    renamed: BTreeMap<PathBuf, PathBuf>,
     /// Includes those that are listed.
     skipped: BTreeMap<SkipReason, usize>,
     trash_risk: TrashRisk,
@@ -220,6 +237,7 @@ impl<'a> FolderSummary<'a> {
         trash_risk: TrashRisk,
         lost_folder: Option<&'a Path>,
         misnamed: &BTreeMap<PathBuf, Format>,
+        mut renames: BTreeMap<PathBuf, Result<PathBuf, NameKept>>,
     ) -> Self {
         ended.sort_by(|(one, _), (other, _)| one.cmp(other));
         let mut summary = Self {
@@ -234,7 +252,9 @@ impl<'a> FolderSummary<'a> {
             lost_folder,
             lost_hidden_data: 0,
             misnamed: BTreeMap::new(),
+            names_kept: Vec::new(),
             not_reached: 0,
+            renamed: BTreeMap::new(),
             skipped: BTreeMap::new(),
             trash_risk,
         };
@@ -242,9 +262,16 @@ impl<'a> FolderSummary<'a> {
             if outcome.reports_misnamed()
                 && let Some(&format) = misnamed.get(&path)
             {
-                let extension = path.extension().unwrap_or_default();
-                let extension = extension.to_string_lossy().to_lowercase();
-                *summary.misnamed.entry((extension, format)).or_default() += 1;
+                let name = renames.remove(&path);
+                if let Some(Ok(name)) = name {
+                    summary.renamed.insert(path.clone(), name);
+                } else {
+                    let count = summary.misnamed.entry((extension_of(&path), format));
+                    *count.or_default() += 1;
+                    if let Some(Err(reason)) = name {
+                        summary.names_kept.push((path.clone(), reason));
+                    }
+                }
             }
             match outcome {
                 Outcome::Converted {
@@ -301,13 +328,16 @@ impl<'a> FolderSummary<'a> {
         time_taken: Option<Duration>,
     ) {
         self.write_lists(page);
-        let is_unfinished = self.not_reached + self.displaced.len() > 0;
+        let mut names_kept = self.names_kept.iter();
+        let is_unfinished = self.not_reached + self.displaced.len() > 0
+            || names_kept.any(|(_, reason)| matches!(reason, NameKept::NotReached));
         let cut_short = interruption.filter(|_| is_unfinished);
         if let Some(cause) = cut_short {
             write_stopped(page, cause, self.lost_folder.unwrap_or(&self.folder.path));
         }
         self.write_saving(page, time_taken);
         self.write_counts(page);
+        self.write_renamed(page);
         self.write_misnamed(page);
         // “This folder” would mean the last one named, which can be the one for results.
         let folder = match self.lost_folder {
@@ -355,6 +385,10 @@ impl<'a> FolderSummary<'a> {
             let title = title_of_skipped(reason, paths.len()).unwrap_or_default();
             write_list(page, Some(Style::Yellow), title, rows);
         }
+
+        let title = "Not renamed, though the extension is wrong";
+        let rows = self.explain(&self.names_kept);
+        write_list(page, Some(Style::Yellow), title, rows);
 
         write_unreadable_folders(page, self.folder);
     }
@@ -414,6 +448,31 @@ impl<'a> FolderSummary<'a> {
         write_not_opened(page, self.folder);
     }
 
+    fn write_renamed(&self, page: &mut Page) {
+        let mut changes: BTreeMap<_, usize> = BTreeMap::new();
+        for (old, new) in &self.renamed {
+            let change = format!("from .{} to .{}", extension_of(old), extension_of(new));
+            *changes.entry(change).or_default() += 1;
+        }
+        let changes: Vec<_> = changes.into_iter().collect();
+        let what = match changes.as_slice() {
+            [] => return,
+            [(change, _)] => format!(" {change}"),
+            _ => {
+                let changes = changes.iter();
+                let changes: Vec<_> = changes
+                    .map(|(change, count)| format!("{} {change}", grouped(*count)))
+                    .collect();
+                format!(": {}", changes.join(", "))
+            }
+        };
+        let renamed = self.renamed.len();
+        let were = one_or_many(renamed, "was", "were");
+        page.leave_a_line();
+        let line = format!("{} {were} renamed{what}.", files(renamed, "file"));
+        page.say_wrapped(0, None, &line);
+    }
+
     fn write_misnamed(&self, page: &mut Page) {
         if self.misnamed.is_empty() {
             return;
@@ -455,7 +514,11 @@ impl<'a> FolderSummary<'a> {
     }
 
     fn name(&self, path: &Path) -> String {
-        name_in(&self.folder.path, path).to_string()
+        let name = name_in(&self.folder.path, path);
+        match self.renamed.get(path) {
+            Some(renamed) => format!("{name} (now “{}”)", file_name(renamed)),
+            None => name.to_string(),
+        }
     }
 }
 
@@ -531,6 +594,11 @@ impl Converted {
         };
         text.to_owned()
     }
+}
+
+fn extension_of(path: &Path) -> String {
+    let extension = path.extension().unwrap_or_default();
+    extension.to_string_lossy().to_lowercase()
 }
 
 fn write_stopped(page: &mut Page, cause: Interruption, lost: &Path) {
@@ -839,7 +907,7 @@ mod tests {
     use std::io::ErrorKind;
 
     use super::*;
-    use crate::cli::{Choices, ImageFormat, Mode, Originals};
+    use crate::cli::{Choices, ImageFormat, Misnamed, Mode, Originals};
     use crate::convert::SideEffects;
     use crate::exec::Watched;
     use crate::scan::Subfolders;
@@ -879,6 +947,7 @@ mod tests {
                 choices: Choices {
                     cloud: None,
                     images: Some(ImageFormat::Jxl),
+                    misnamed: Misnamed::Leave,
                     mode: Mode::Fast,
                     originals: Originals::Trash,
                     subfolders: Subfolders::Included,
@@ -893,6 +962,7 @@ mod tests {
             interruption: None,
             lost_folder: None,
             misnamed: BTreeMap::new(),
+            renames: BTreeMap::new(),
             time_taken: Some(Duration::from_mins(123)),
             trash_risk: TrashRisk::default(),
         }
@@ -945,6 +1015,10 @@ mod tests {
             error: ErrorKind::PermissionDenied.into(),
             path: "/Holiday/private".into(),
         });
+        let large = Path::new("/Holiday/large.png");
+        run.misnamed.insert(large.to_owned(), Format::Jpeg);
+        let renamed = Ok(large.with_extension("jpg"));
+        run.renames.insert(large.to_owned(), renamed);
         run
     }
 
@@ -955,7 +1029,7 @@ mod tests {
             "\
 ◇  Left as they were, because the results weren't enough smaller
 │  June/a photo of the harbour.png                 the same size
-│  large.png                                       only 8% smaller
+│  large.png (now “large.jpg”)                     only 8% smaller
 │
 ◇  Failed, and left as it was
 │  broken.png
@@ -990,6 +1064,8 @@ mod tests {
 │            1 belongs to an app, a disc, or a camcorder
 │            2 Git repositories
 │            1 couldn't be read, listed above
+│
+│  1 file was renamed from .png to .jpg.
 └"
         );
     }
@@ -1003,7 +1079,7 @@ mod tests {
 │  results weren't enough smaller
 │  June/a photo of the harbour.png
 │    the same size
-│  large.png
+│  large.png (now “large.jpg”)
 │    only 8% smaller
 │
 ◇  Failed, and left as it was
@@ -1059,6 +1135,9 @@ mod tests {
 │            2 Git repositories
 │            1 couldn't be read,
 │            listed above
+│
+│  1 file was renamed from .png to
+│  .jpg.
 └"
         );
     }
@@ -1196,6 +1275,7 @@ Stopped early, because converto was asked to quit
                 lost_folder: (interruption == Some(Interruption::Lost(Watched::Target)))
                     .then(|| "/Holiday".into()),
                 misnamed: BTreeMap::new(),
+                renames: BTreeMap::new(),
                 time_taken: Some(Duration::from_secs(12)),
                 trash_risk,
             };

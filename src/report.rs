@@ -10,7 +10,7 @@ use crate::exec::{Interruption, Watched};
 use crate::memory::LowMemory;
 use crate::offer::{Found, LowSpace, Tally};
 use crate::replace::{InTrash, LeftBehind, Repair, WaitingRepair, WaitsFor};
-use crate::run::{Event, FoundFolder};
+use crate::run::{Event, FoundFolder, NameKept};
 use crate::scan::{Format, Kind, Location};
 use crate::terminal::Clock;
 use crate::terminal::text::printable;
@@ -29,7 +29,7 @@ use summary::{FinishedRun, TrashRisk};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Totals {
-    /// Includes any file that couldn't be repaired after a crash.
+    /// Includes any file that couldn't be repaired after a crash, or renamed because of an error.
     pub failed: usize,
     /// Whether the target or the folder for its results is gone, even if every file had ended by then.
     pub has_lost_folder: bool,
@@ -53,6 +53,7 @@ pub fn summarise(
     let mut location: Option<Location> = None;
     let mut misnamed = BTreeMap::new();
     let mut not_repaired = 0;
+    let mut renames = BTreeMap::new();
     let mut trash_risk = TrashRisk::default();
     let mut clock = None;
     let mut notice = |text: &str| {
@@ -77,9 +78,12 @@ pub fn summarise(
             Event::Finished(known) => location = Some(known),
             Event::FolderScanned(found) => folder = Some(found),
             Event::Interrupted(cause) => interruption = Some(cause),
-            Event::Misnamed { format, path } => drop(misnamed.insert(path, format)),
+            Event::Misnamed(file) => {
+                misnamed.extend(file.misnamed_format().map(|format| (file.path, format)));
+            }
             Event::Planned { .. } => clock = Some(Clock::start()),
             Event::Progressed { .. } | Event::Started { .. } => {}
+            Event::Renamed { path, renamed } => drop(renames.insert(path, renamed)),
             Event::Repaired(repair) => {
                 not_repaired += usize::from(!repair.is_made());
                 match repair.in_trash() {
@@ -105,6 +109,10 @@ pub fn summarise(
         .iter()
         .filter(|(_, outcome)| matches!(outcome, Outcome::Failed(_)))
         .count()
+        + renames
+            .values()
+            .filter(|renamed| matches!(renamed, Err(NameKept::NotRenamed(_))))
+            .count()
         + not_repaired;
     let has_results = ended
         .iter()
@@ -130,6 +138,7 @@ pub fn summarise(
         interruption,
         lost_folder,
         misnamed,
+        renames,
         time_taken,
         trash_risk,
     };
@@ -427,6 +436,8 @@ fn describe_format(format: Format, count: usize) -> String {
         return format!(".{extension}");
     }
     let (one, many) = match format {
+        Format::Asf => ("a WMV or another ASF", "WMVs or other ASFs"),
+        Format::Heif => ("a HEIC or another HEIF", "HEICs or other HEIFs"),
         Format::Mp4 => ("an MP4, MOV, or 3GP", "MP4s, MOVs, or 3GPs"),
         Format::MpegTs => ("an MPEG transport stream", "MPEG transport streams"),
         Format::RawOrTiff => ("a TIFF or raw photo", "TIFFs or raw photos"),

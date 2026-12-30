@@ -84,6 +84,10 @@ _Avoid_: Cancelled
 The early end of a **Run**, caused by the user, the system, a crash, or the loss of its **Target** or the folder its **Results** go to. A **Failed** **Original** doesn't interrupt a **Run**.
 _Avoid_: Abort, cancellation
 
+**Misnamed**:
+Having an extension that's common for images or videos, but wrong for what the file really is. A **Run** can rename such a file if it isn't **Converted**, but only if the user agreed to that.
+_Avoid_: Mislabelled, wrong type
+
 **Work folder**:
 The hidden folder where a **Run** builds each **Result** before it goes into place, and where an **Original** waits to be deleted until its **Result** is there.
 _Avoid_: Temporary folder, cache
