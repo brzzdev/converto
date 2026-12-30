@@ -1,10 +1,10 @@
 use std::io::{self, Read, Seek, SeekFrom};
-use std::ops::{Range, RangeInclusive};
+use std::ops::{self, RangeInclusive};
 
 use super::exif::{self, ByteOrder, ENTRY_LENGTH, EXIF, INTEROPERABILITY};
 use super::{
     Contents, Coordinates, Dimensions, Extra, Features, Format, Image, MetadataWithIptc,
-    Orientation, TiffProblem, colours_of, describes_rgb, extra, icc, iptc, xmp,
+    Orientation, Range, TiffProblem, colours_of, describes_rgb, extra, icc, iptc, xmp,
 };
 
 const SIGNATURES: [&[u8]; 4] = [b"II*\0", b"II+\0", b"MM\0*", b"MM\0+"];
@@ -325,7 +325,7 @@ struct Tiff<'a, R> {
     length: u64,
     order: ByteOrder,
     /// Every part of the file that has been read, or holds the picture.
-    used: Vec<Range<u64>>,
+    used: Vec<ops::Range<u64>>,
 }
 
 impl<'a, R: Read + Seek> Tiff<'a, R> {
@@ -454,6 +454,9 @@ impl<'a, R: Read + Seek> Tiff<'a, R> {
                 loses_colours_as_webp: profile
                     .as_deref()
                     .is_some_and(|profile| !describes_rgb(profile)),
+                range: profile
+                    .as_deref()
+                    .map_or(Range::Standard, Range::of_profile),
                 ..Features::PLAIN
             },
             has_risky_profile: profile.as_deref().is_some_and(icc::is_risky_in_jxl),

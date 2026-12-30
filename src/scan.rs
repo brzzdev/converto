@@ -363,6 +363,7 @@ pub enum Image {
     },
     Gif {
         dimensions: Dimensions,
+        features: Features,
         motion: Motion,
     },
     Heic {
@@ -407,7 +408,7 @@ pub enum Image {
     WebP {
         compression: Compression,
         dimensions: Dimensions,
-        extra: Option<Extra>,
+        features: Features,
         motion: Motion,
         orientation: Orientation,
     },
@@ -469,16 +470,14 @@ impl Image {
     #[must_use]
     pub const fn features(&self) -> Features {
         match self {
-            Self::Heic { features, .. }
+            Self::Bmp { .. } => Features::PLAIN,
+            Self::Gif { features, .. }
+            | Self::Heic { features, .. }
             | Self::Jpeg { features, .. }
             | Self::JpegXl { features, .. }
             | Self::Png { features, .. }
-            | Self::Tiff { features, .. } => *features,
-            Self::WebP { extra, .. } => Features {
-                extra: *extra,
-                ..Features::PLAIN
-            },
-            Self::Bmp { .. } | Self::Gif { .. } => Features::PLAIN,
+            | Self::Tiff { features, .. }
+            | Self::WebP { features, .. } => *features,
         }
     }
 
@@ -801,11 +800,11 @@ pub enum Extra {
     Video,
 }
 
-/// The range of brightness that a picture's colours cover.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// The range of brightness that a picture's colours cover, with the wider one last.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Range {
-    High,
     Standard,
+    High,
 }
 
 impl Range {
@@ -817,6 +816,10 @@ impl Range {
             HLG | PQ => Self::High,
             _ => Self::Standard,
         }
+    }
+
+    fn of_profile(profile: &[u8]) -> Self {
+        icc::curve_number(profile).map_or(Self::Standard, Self::of_curve)
     }
 }
 

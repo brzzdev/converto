@@ -1,8 +1,8 @@
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
 use super::{
-    AnimatedWebp, Animation, Compression, Dimensions, Extra, Image, MetadataKind, Motion,
-    Orientation, UnclearRotation, exif, icc, read_array, xmp,
+    AnimatedWebp, Animation, Compression, Dimensions, Extra, Features, Image, MetadataKind, Motion,
+    Orientation, Range, UnclearRotation, exif, icc, read_array, xmp,
 };
 
 const LOSSLESS_SIGNATURE: u8 = 0x2F;
@@ -55,16 +55,16 @@ pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>>
         let tiff = without_prefix(&contents);
         orientation = exif::has_orientation(tiff).then(|| exif::orientation(tiff));
     }
-    let mut extra = None;
-    if let Some(chunk) = find(b"ICCP")
-        && icc::is_damaged(&chunk.read(reader)?)
-    {
-        extra = Some(Extra::DamagedProfile);
+    let mut features = Features::PLAIN;
+    if let Some(chunk) = find(b"ICCP") {
+        let profile = chunk.read(reader)?;
+        features.range = Range::of_profile(&profile);
+        features.extra = icc::is_damaged(&profile).then_some(Extra::DamagedProfile);
     }
     if orientation.is_none() {
         for chunk in chunks.iter().filter(|chunk| chunk.kind == *b"XMP ") {
             if xmp::orientation(&chunk.read(reader)?) != Some(Orientation::UPRIGHT) {
-                extra = Some(Extra::UnclearRotation);
+                features.extra = Some(Extra::UnclearRotation);
             }
         }
     }
@@ -72,7 +72,7 @@ pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>>
     Ok(Some(Image::WebP {
         compression,
         dimensions: stored.displayed(orientation),
-        extra,
+        features,
         motion,
         orientation,
     }))

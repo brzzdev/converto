@@ -36,6 +36,9 @@ const LONGEST_FOLLOWED_TEXT: u32 = 8_000_000;
 /// The most to read of EXIF data or XMP, because a small chunk could expand to fill the memory.
 const LONGEST_KEPT_TEXT: u32 = 32_000_000;
 
+/// More than any profile takes, because a small chunk could expand to fill the memory.
+const LONGEST_PROFILE: u64 = 32_000_000;
+
 const SRGB_GAMMA: u32 = 45_455;
 const XMP_KEYWORD: &[u8] = b"XML:com.adobe.xmp\0";
 
@@ -57,20 +60,28 @@ struct Colours {
     /// Each is the white point, then the red, green, and blue ones.
     coordinates: Vec<[u8; 32]>,
     gammas: Vec<u32>,
-    has_profile: bool,
     is_srgb: bool,
     /// Those that H.273 gives to primary colours and brightness curves.
     numbers: Vec<[u8; 2]>,
+    /// As much of the first one as can be read.
+    profile: Option<Vec<u8>>,
 }
 
 impl Colours {
+    fn range(&self) -> Range {
+        let curves = self.numbers.iter().map(|&[_, curve]| curve.into());
+        let of_profile = self.profile.as_deref().map(Range::of_profile);
+        let ranges = curves.map(Range::of_curve).chain(of_profile);
+        ranges.max().unwrap_or(Range::Standard)
+    }
+
     fn change_in_webp(&self, is_grey: bool) -> bool {
         const SRGB_NUMBERS: [u8; 2] = [BT_709, 13];
         // `cwebp` applies a gamma even if a profile or numbers replace it.
         let applies_gamma =
             !self.is_srgb && !self.gammas.iter().all(|&gamma| is_gamma_of_srgb(gamma));
         // macOS writes numbers beside a profile, and they describe the same colours.
-        if self.has_profile {
+        if self.profile.is_some() {
             return is_grey || applies_gamma;
         }
         if !self.numbers.is_empty() {
@@ -176,7 +187,7 @@ impl Colours {
             12 => ([68_000, 32_000, 26_500, 69_000, 15_000, 6_000], D65),
             _ => return false,
         };
-        !self.has_profile
+        self.profile.is_none()
             && !self.is_srgb
             && self.gammas == [gamma]
             && self.coordinates.first().map(split_points) == Some(Coordinates { primaries, white })
@@ -190,7 +201,7 @@ impl Colours {
         const NAMED_AS_DIGITAL_CINEMA: RangeInclusive<u32> = 38_362..=38_561;
         const READ_AS_SRGB: RangeInclusive<u32> = 45_445..=45_464;
 
-        if self.has_profile {
+        if self.profile.is_some() {
             return JxlReading::DependsOnProfile;
         }
         if self.is_srgb || self.gammas.is_empty() {
@@ -238,7 +249,7 @@ impl Colours {
     fn is_standard_without_numbers(&self, reading: JxlReading) -> bool {
         let has_standard_curve =
             self.is_srgb || self.gammas.is_empty() || reading == JxlReading::OfSrgb;
-        has_standard_curve && !self.has_profile
+        has_standard_curve && self.profile.is_none()
     }
 
     fn has_unusual_coordinates(&self) -> bool {
@@ -517,6 +528,22 @@ fn decode_text<'a>(
     Some(text)
 }
 
+/// In its chunk, a profile comes after its name and how it's compressed.
+fn read_profile(reader: &mut impl Read, length: u32) -> io::Result<Vec<u8>> {
+    let mut chunk = Vec::new();
+    reader.take(length.into()).read_to_end(&mut chunk)?;
+    let mut parts = chunk.splitn(2, |&byte| byte == b'\0');
+    let _name = parts.next();
+    let mut profile = Vec::new();
+    if let Some([_method, compressed @ ..]) = parts.next() {
+        // Damage leaves whatever comes before it.
+        let _ = ZlibDecoder::new(compressed)
+            .take(LONGEST_PROFILE)
+            .read_to_end(&mut profile);
+    }
+    Ok(profile)
+}
+
 /// The text is a name, how many bytes there are, and then each byte as two hexadecimal digits, on
 /// lines of any length. Gives nothing if there are more digits than that.
 fn decode_digits(text: &[u8]) -> Option<Vec<u8>> {
@@ -608,7 +635,6 @@ pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>>
                 };
                 read = 2;
                 colours.numbers.push([primaries, curve]);
-                features.range = Range::of_curve(curve.into());
             }
             // One that comes before the pixels says that they're a frame themselves.
             b"fcTL" if reached_pixels => motion = Motion::Animated,
@@ -617,7 +643,11 @@ pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>>
                 colours.gammas.extend(gamma);
                 read = 4;
             }
-            b"iCCP" => colours.has_profile = true,
+            b"iCCP" => {
+                let profile = read_profile(reader, length)?;
+                colours.profile.get_or_insert(profile);
+                read = length.into();
+            }
             b"sRGB" if !reached_pixels => colours.is_srgb = true,
             b"tRNS" if !reached_pixels => channels.have_transparency = true,
             b"eXIf" | b"iTXt" | b"tEXt" | b"zTXt" => has_details = true,
@@ -641,6 +671,7 @@ pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>>
             Err(LostMetadata) => Some(Extra::LostMetadata),
         };
     }
+    features.range = colours.range();
     features.loses_colours_as_webp = colours.change_in_webp(channels.are_grey);
     Ok(stored.map(|stored| Image::Png {
         dimensions: stored.displayed(orientation),

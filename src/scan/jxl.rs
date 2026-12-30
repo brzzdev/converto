@@ -333,7 +333,8 @@ impl<'a> Bits<'a> {
         let mut motion = Motion::Still;
 
         let all_default = self.flag()?;
-        if !all_default && self.flag()? {
+        let has_more_fields = !all_default && self.flag()?;
+        if has_more_fields {
             orientation = Orientation::from_tag(self.number(3)? + 1)?;
             let has_intrinsic_size = self.flag()?;
             if has_intrinsic_size {
@@ -353,6 +354,11 @@ impl<'a> Bits<'a> {
             colours.described = None;
         } else if !all_default {
             colours = self.colours()?;
+            let has_hdr_brightness = has_more_fields && self.has_hdr_brightness()?;
+            // The profile itself is compressed.
+            if colours.described == Some(JxlColours::Profile) && has_hdr_brightness {
+                colours.features.range = Range::High;
+            }
         }
         if boxes.restoration.is_some() {
             colours.compression = Compression::RepackedJpeg;
@@ -468,6 +474,16 @@ impl<'a> Bits<'a> {
             has_premultiplied_opacity,
             is_grey_with_transparency: is_grey && has_transparency,
         })
+    }
+
+    /// Whether the brightest level is what `cjxl` gives colours with an HDR curve.
+    fn has_hdr_brightness(&mut self) -> Option<bool> {
+        /// 10,000 nits, as a half-precision number.
+        const OF_PQ: u32 = 0x70E2;
+        /// 1,000 nits.
+        const OF_HLG: u32 = 0x63D0;
+        let all_default = self.flag()?;
+        Some(!all_default && [OF_HLG, OF_PQ].contains(&self.number(16)?))
     }
 
     fn bit_depth(&mut self) -> Option<u32> {

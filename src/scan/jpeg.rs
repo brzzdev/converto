@@ -2,7 +2,7 @@ use std::io::{self, BufRead, ErrorKind, Read, Seek};
 
 use super::{
     Coordinates, Dimensions, Extra, Features, Image, Ink, JpegColours, MetadataWithIptc,
-    Orientation, are_near, describes_rgb, exif, extra, icc, iptc, mpf, xmp,
+    Orientation, Range, are_near, describes_rgb, exif, extra, icc, iptc, mpf, xmp,
 };
 
 mod damage;
@@ -232,7 +232,7 @@ fn read_segments_before_scan(reader: &mut (impl BufRead + Seek)) -> io::Result<O
                 bits_per_channel,
                 extra,
                 loses_colours_as_webp: has_unusual_profile,
-                ..Features::PLAIN
+                range: Range::of_profile(&details.profile),
             },
             ink: if components == 4 {
                 Ink::Cmyk

@@ -10,7 +10,7 @@ use crate::plan::{BmpReason, Conversion, SkipReason, TiffReason};
 use crate::replace::{Unfinished, WorkFolder};
 use crate::scan::{
     self, Contents, Coordinates, Extra, Image, ImageColours, JpegColours, JxlColours, JxlCurve,
-    JxlReading, MetadataKind, MetadataWithIptc, MisreadCurve, Orientation, PngMetadata,
+    JxlReading, MetadataKind, MetadataWithIptc, MisreadCurve, Orientation, PngMetadata, Range,
 };
 use crate::tools::ffmpeg::{self, Still};
 use crate::tools::pam::{self, Comparison, Converter, ExactComparison, Measure, Picture};
@@ -536,6 +536,13 @@ fn prepare_jpeg_xl(
 ) -> Result<Prepared, Failure> {
     let png = work_folder.create_unfinished()?;
     jxl::decode_to_png(exec, &conversion.original.path, png.path())?;
+    // Its header doesn't always show that its profile is HDR.
+    if conversion.format == ImageFormat::Webp
+        && let Contents::Image(image) = scan::identify(png.path())?
+        && image.features().range == Range::High
+    {
+        return Err(Failure::Unsuitable(SkipReason::HdrForWebP));
+    }
     let metadata = metadata_in_png(png.path())?;
     if conversion.is_unseen_unless_rgb() {
         let metadata = write_each(metadata, work_folder)?;

@@ -1376,6 +1376,99 @@ fn photos_whose_colours_a_webp_would_lose_are_skipped() {
 }
 
 #[test]
+fn photos_that_say_they_are_hdr_only_in_a_profile_never_become_webps() {
+    const REASON: &str = "HDR, which a WebP can't store";
+
+    let folder = Folder::new();
+    let png = folder.png(DETAILED, "plain.png");
+    let [hlg, pq, wide] = ["202_Rel_HLG", "202_Rel_PeQ", "DCI_Rel_SRG"]
+        .map(|colours| folder.profile(&format!("RGB_D65_{colours}")));
+    for (name, profile) in [("hlg", &hlg), ("pq", &pq), ("wide", &wide)] {
+        let jpeg = folder.jpeg("2", &format!("{name}.jpg"));
+        insert_after_start(&jpeg, &profile_segment(profile));
+        let png = folder.png(DETAILED, &format!("{name}.png"));
+        insert_png_chunk(&png, b"iCCP", &png_profile(profile));
+    }
+    tiff::write_like(&folder, &png, &pq, "pq.tif");
+    folder.heic(&[], &[&folder.path("pq.jpg")], "pq.heic");
+    let gif = folder.generate(CLIP, &[], "pq.gif");
+    let blocks = pq.chunks(255).flat_map(|block| {
+        let length = u8::try_from(block.len()).unwrap();
+        [&[length], block].concat()
+    });
+    let profile = [
+        &b"\x21\xFF\x0BICCRGBG1012"[..],
+        &blocks.collect::<Vec<_>>(),
+        b"\0",
+    ]
+    .concat();
+    let mut bytes = fs::read(&gif).unwrap();
+    bytes.splice(bytes.len() - 1.., profile.into_iter().chain(*b";"));
+    fs::write(gif, bytes).unwrap();
+    let path = |name: &str| folder.path(name).to_str().unwrap().to_owned();
+    let (hlg, pq, wide) = (path("hlg.jpg"), path("pq.png"), path("wide.png"));
+    let bright = ["--quiet", "-d", "0", "--intensity_target=400", &wide];
+    let unlit = ["--quiet", "-d", "0", "--intensity_target=255", &pq];
+    for (name, tool_name, args) in [
+        ("lossless.jxl", "cjxl", &["--quiet", "-d", "0", &pq][..]),
+        (
+            "lossless.webp",
+            "cwebp",
+            &["-quiet", "-lossless", "-metadata", "icc", &pq, "-o"],
+        ),
+        (
+            "repacked.jxl",
+            "cjxl",
+            &["--quiet", "--lossless_jpeg=1", &hlg],
+        ),
+        ("unlit.jxl", "cjxl", &unlit),
+        ("wide.jxl", "cjxl", &bright),
+    ] {
+        tool(tool_name, args, &folder.path(name));
+    }
+
+    for (name, format) in [
+        ("hlg.jpg", "webp"),
+        ("hlg.png", "webp"),
+        ("lossless.jxl", "webp"),
+        ("lossless.webp", "webp"),
+        ("pq.gif", "jxl"),
+        ("pq.heic", "webp"),
+        ("pq.jpg", "webp"),
+        ("pq.png", "webp"),
+        ("pq.tif", "webp"),
+        ("repacked.jxl", "webp"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_converto"))
+            .arg(folder.path(name))
+            .args(CHOICES)
+            .args(["--images", format, "--tiffs-and-bmps", format, "--dry-run"])
+            .output()
+            .unwrap();
+        let summary = text(&output.stdout);
+        assert!(summary.contains(REASON), "{name}: {summary}");
+        assert_skipped(&folder, name, format, REASON);
+    }
+    // Its header says that it's no brighter than usual, so only a real run finds out.
+    assert_skipped(&folder, "unlit.jxl", "webp", REASON);
+
+    for (name, format) in [
+        ("hlg.jpg", "jxl"),
+        ("hlg.jpg", "jxl-lossless"),
+        ("pq.png", "jxl"),
+        ("pq.png", "jxl-lossless"),
+        ("wide.jpg", "webp"),
+        ("wide.jxl", "webp"),
+        ("wide.png", "webp"),
+    ] {
+        let output = converto_to(format, &folder.path(name));
+        assert!(text(&output.stdout).contains("became"), "{output:?}");
+        let extension = format.trim_end_matches("-lossless");
+        fs::remove_file(folder.path(&format!("{name} (converted).{extension}"))).unwrap();
+    }
+}
+
+#[test]
 fn jpeg_xl_keeps_hdr_and_colour_depth() {
     let folder = Folder::new();
     let png = folder.deep_png(FLAT, "photo.png");
