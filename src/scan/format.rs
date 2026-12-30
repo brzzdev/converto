@@ -1,6 +1,7 @@
 /// What a file is, going by its contents alone.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Format {
+    /// Most of these are WMVs, but only their codecs tell which.
     Asf,
     Avi,
     Avif,
@@ -39,7 +40,7 @@ impl Format {
     #[must_use]
     pub fn usual_extension(self) -> Option<&'static str> {
         match self {
-            Self::Mp4 | Self::MpegTs | Self::RawOrTiff => None,
+            Self::Asf | Self::Heif | Self::Mp4 | Self::MpegTs | Self::RawOrTiff => None,
             _ => self.extensions().first().copied(),
         }
     }

@@ -1419,7 +1419,7 @@ pub fn identify(path: &Path) -> io::Result<Contents> {
         return tiff::read_header(&mut reader);
     } else if let Some(format) = unsupported::identify(&header) {
         return Ok(Contents::UnsupportedImage(format));
-    } else if brands(&header).iter().any(|&brand| heic::is_brand(brand)) {
+    } else if brands(&header).any(heic::is_brand) {
         return heic::read_header(&mut reader);
     } else {
         let video = container::identify(&header).filter(|_| !has_audio_extension(path));
@@ -1428,17 +1428,17 @@ pub fn identify(path: &Path) -> io::Result<Contents> {
     Ok(image.map_or(Contents::Damaged, Contents::Image))
 }
 
-/// The brands in the box that starts a HEIC, an AVIF, or an MP4, with a version number among them.
-fn brands(header: &[u8]) -> &[[u8; 4]] {
+/// The brands in the box that starts a HEIC, an AVIF, or an MP4, without the version number
+/// that's after the first.
+fn brands(header: &[u8]) -> impl Iterator<Item = [u8; 4]> + Clone {
     let length = header
         .first_chunk()
         .filter(|_| header.get(4..8) == Some(b"ftyp"))
         .map_or(0, |length| u32::from_be_bytes(*length) as usize);
-    header
-        .get(8..length.min(header.len()))
-        .unwrap_or_default()
-        .as_chunks()
-        .0
+    let brands = header.get(8..length.min(header.len())).unwrap_or_default();
+    let (brands, _) = brands.as_chunks();
+    let compatible = brands.get(2..).unwrap_or_default();
+    brands.first().into_iter().chain(compatible).copied()
 }
 
 /// Reads the length and kind of the next box in a HEIC, where a length of 0 means that it

@@ -26,8 +26,8 @@ pub trait Choose {
     /// Called instead if it's only a preview, for each repair that a run would make.
     fn show_left_behind(&mut self, _: &LeftBehind) {}
 
-    /// Makes the rest of the choices. Called only if there's something to convert. Gives nothing if
-    /// the run was interrupted.
+    /// Makes the rest of the choices. Called only if there's something to convert or rename.
+    /// Gives nothing if the run was interrupted.
     fn choose(&mut self, offer: &Offer) -> Result<Option<Choices>, RunError>;
 }
 
@@ -84,6 +84,8 @@ pub struct Offer<'a> {
     pub check_video_tools: &'a dyn Fn(VideoFormat) -> Result<(), ToolError>,
     /// Counts the images that a format would convert, leaving out those that are only in the cloud.
     pub count_images: &'a dyn Fn(ImageFormat) -> Tally,
+    /// Counts the files with the wrong extension that the choices so far could rename.
+    pub count_misnamed: &'a dyn Fn(Flags) -> Result<Renamable, ToolError>,
     pub estimate_images: &'a EstimateImages<'a>,
     pub exec: &'a dyn Exec,
     /// Finds whether memory is low for the largest video that a format would convert, going by those
@@ -171,6 +173,15 @@ impl Tally {
             files: self.files + other.files,
         }
     }
+}
+
+/// Files with the wrong extension that a run could rename.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Renamable {
+    pub files: usize,
+    /// Whether the run tries to convert any of them, and then renames only those whose results it
+    /// doesn't keep.
+    pub may_be_converted: bool,
 }
 
 /// Less space is free than the originals take up.

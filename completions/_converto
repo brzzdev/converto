@@ -17,6 +17,7 @@ _converto() {
     _arguments "${_arguments_options[@]}" : \
 '--cloud=[Leave cloud-only files alone, or download them]:CLOUD:(download leave)' \
 '--images=[The format images become]:IMAGES:(jxl jxl-lossless webp)' \
+'--misnamed=[Leave files with the wrong extension as they are, or rename those that aren'\''t converted]:MISNAMED:(leave rename)' \
 '--mode=[How the run shares the computer with other work]:MODE:(fast gentle)' \
 '--only=[Convert only images or only videos]:ONLY:(images videos)' \
 '--originals=[What happens to originals once their results are ready]:ORIGINALS:(delete keep trash)' \

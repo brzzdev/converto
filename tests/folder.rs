@@ -33,6 +33,8 @@ pub mod estimate;
 pub mod interruption;
 #[path = "folder/progress.rs"]
 mod progress;
+#[path = "folder/renames.rs"]
+mod renames;
 #[path = "folder/space.rs"]
 mod space;
 
@@ -664,8 +666,8 @@ fn add_unsupported_images(folder: &Folder) {
         ("dng.dng", &dng),
         ("dng.jpeg", &dng),
         ("dng.tif", &dng),
-        ("fuji.jpg", b"FUJIFILMCCD-RAW 0201"),
-        ("fuji.raf", b"FUJIFILMCCD-RAW 0201"),
+        ("fuji.jpg", b"FUJIFILMCCD-RAW 0201FF000001\0"),
+        ("fuji.raf", b"FUJIFILMCCD-RAW 0201FF000001\0"),
         ("leaf.jpeg", &tiff_with(&[RGB, LEAF])),
         ("nikon.jpeg", &tiff_with(&[RGB, SMALLER_PICTURES])),
         ("nikon.nef", &tiff_with(&[RGB, SMALLER_PICTURES])),
@@ -677,13 +679,14 @@ fn add_unsupported_images(folder: &Folder) {
         ("right.heif", AVIF),
         ("scan.tif", &camera),
         ("web.png", AVIF),
-        // Neither is an image.
+        // None of these is an image.
         ("BMW.txt", b"BMW is a maker of cars and motorcycles"),
         (
             "canon-film.mp4",
             &canon_file("CanonCRM0001/02.09.00/00.00.00"),
         ),
         ("film.mp4", b"\0\0\0\x18ftypisom\0\0\0\0isommp42"),
+        ("game.ts", b"MMORPG.start();"),
         ("notes.jpg", b"not a picture"),
     ] {
         fs::write(folder.path("Holiday").join(name), contents).unwrap();

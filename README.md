@@ -45,6 +45,7 @@ converto ~/Pictures/Holiday --originals keep
 - **Nothing is overwritten.** If another file already has a result's name, converto uses a different name or leaves the original alone. Don't let other programs change files in the folder while converto is working on it.
 - **An original isn't moved or deleted until its result has passed every check.** A photo's result has to open in full, at the same size and the same way up. A video's has to have the same size and length, and all the sound and subtitles. When a JPEG, PNG, TIFF, or WebP becomes a JPEG XL lossless, converto also checks that nothing in the picture has changed. It decodes a TIFF in two separate ways first, and skips it if they don't match exactly.
 - **If there's any doubt, the original is left alone.** The summary at the end says why, and the other files carry on.
+- **A file that isn't converted isn't changed**, with one exception. If its extension is wrong, converto can [correct that](#wrong-extensions), but only if you tell it to.
 - **Stopping early is safe.** Press Ctrl+C at any time, and converto tidies up after itself. Files that it has already converted stay converted.
 - **After a crash, run converto on the same folder again before you empty the Trash.** Until then, the only copy of a file may be in the Trash, or in a hidden folder called `.converto`. Before it asks anything, converto finishes or undoes whatever was cut short, which can include deleting an original as you told the earlier run to. A dry run doesn't repair anything. If converto can't repair something, do what it says before you empty the Trash or delete that folder.
 
@@ -120,9 +121,28 @@ converto also leaves a file alone if converting it would lose something that mat
 - **WMVs with several sound tracks that may be in the same language**, because a copy couldn't say which region each is for.
 - **Videos with an odd size.** H.265 can't store a video with an odd width or height, so converto skips it. AV1 can, with SVT-AV1 3 or later. Homebrew has a recent enough version, but Debian 13 and Ubuntu 26.04 have 2.3.
 
-If a file that converto leaves alone has the wrong extension, the summary says what it really is, such as "10 files named .jpeg are really .dng", and `--dry-run` names each one. converto doesn't rename them. It can't always tell a TIFF from a raw photo, and says so when it isn't sure.
+If a file that converto leaves alone has the wrong extension, the summary says what it really is, such as "10 files named .jpeg are really .dng", and `--dry-run` names each one. converto can't always tell a TIFF from a raw photo, and says so when it isn't sure. It can also [correct the extension](#wrong-extensions).
 
 A result also has to save enough space. It must take up at most 90% of the original's size, or at most half if the original is already in an efficient format: H.265, AV1, VP9, or HEIC. Otherwise the original stays, and the summary lists it by name.
+
+### Wrong extensions
+
+Some files have the wrong extension, such as a raw photo in the DNG format that's named `photo.jpeg`. If converto finds any that it can correct, it asks whether to rename them. This is the only time that it changes a file it doesn't convert.
+
+- **Only the extension changes**, so `photo.jpeg` becomes `photo.dng`. What's inside the file, its dates, its permissions, and its Finder tags stay the same.
+- **Other apps may lose track of the file.** Photo catalogues, edits, and links that use the old name may stop finding it. That's why the highlighted answer is to leave the names alone.
+- **Files are renamed last**, after everything else is converted. If you stop converto partway, each file has either its old name or its new one.
+
+Even if you say yes, a file keeps its name if:
+
+- converto isn't sure what the extension should be. It never renames a WMV, for example, or a video that it can't read.
+- The disk can't rename a file without the risk of replacing another. On a Mac, that includes exFAT disks, such as many USB sticks and memory cards.
+- Another file already has the new name.
+- Another file has the same name with a different ending, such as the video of a Live Photo, or edits in `photo.xmp`, `photo.jpeg.xmp`, or `photo_01.jpeg.xmp`. The two may belong together.
+- Another file already goes with the new name, such as edits in `photo.dng.xmp`.
+- It's one that converto [leaves alone](#what-converto-leaves-alone) because of where it is, or it's only in the cloud.
+
+The summary says how many files were renamed. It also names those that weren't, and why.
 
 ## Installing
 
@@ -221,6 +241,7 @@ It then asks only the questions that matter for your files. Use the up and down 
 | Format for photos | `--images` | `jxl`, `webp`, or `jxl-lossless`. See [Formats](#formats) |
 | Format for videos | `--videos` | `h265` or `av1`. See [Formats](#formats) |
 | Originals | `--originals` | `trash`, `keep`, or `delete`. If the disk has no Trash, `keep` is highlighted. See [What happens to the originals](#what-happens-to-the-originals) |
+| Files with the [wrong extension](#wrong-extensions) | `--misnamed` | `leave` or `rename` |
 | Mode | `--mode` | `fast` or `gentle`. See [Fast and gentle](#fast-and-gentle) |
 
 Two more options are never asked about. `--no-subfolders` leaves out the folders inside the one you chose, and `--dry-run` lists what converto would try, without changing anything.
@@ -330,7 +351,7 @@ Otherwise, start in the folder you built converto in. If you downloaded it, use 
 
 ### Using it in a script
 
-In a script, nobody can answer questions, so `--images`, `--videos`, `--originals`, and `--mode` are required. With `--only`, leave out the option for the other kind. If some files are only in the cloud, `--cloud` is required too. A dry run doesn't need `--mode`. For example:
+In a script, nobody can answer questions, so `--images`, `--videos`, `--originals`, and `--mode` are required. With `--only`, leave out the option for the other kind. If some files are only in the cloud, `--cloud` is required too. A dry run doesn't need `--mode`. Files with the wrong extension keep their names unless you add `--misnamed rename`. For example:
 
 ```sh
 converto ~/Pictures/Holiday --only images --images webp --originals keep --mode gentle
@@ -343,7 +364,7 @@ converto ends with one of these exit codes:
 | 0 | It finished, and no file failed |
 | 1 | Something other than the command needs fixing, such as a missing tool or a disconnected disk. Some files may already be converted |
 | 2 | The command needs changing, and nothing was converted |
-| 3 | It finished, but some files failed |
+| 3 | It finished, but some files failed or couldn't be renamed because of an error |
 | 130, 129, or 143 | It was stopped by Ctrl+C, a closed terminal, or a request to quit |
 
 ## Licence

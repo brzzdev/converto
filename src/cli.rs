@@ -33,6 +33,10 @@ pub struct Cli {
     #[arg(long, value_enum)]
     images: Option<ImageFormat>,
 
+    /// Leave files with the wrong extension as they are, or rename those that aren't converted
+    #[arg(long, value_enum)]
+    misnamed: Option<Misnamed>,
+
     /// How the run shares the computer with other work
     #[arg(long, value_enum)]
     mode: Option<Mode>,
@@ -70,6 +74,14 @@ pub enum ImageFormat {
 impl ImageFormat {
     /// In the order they're offered.
     pub const OFFERED: [Self; 3] = [Self::Jxl, Self::Webp, Self::JxlLossless];
+}
+
+/// What happens to files that have the wrong extension and aren't converted.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
+pub enum Misnamed {
+    #[default]
+    Leave,
+    Rename,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
@@ -114,6 +126,7 @@ pub struct Choices {
     /// Nothing if it wasn't chosen, which is only fine if no file is only in the cloud.
     pub cloud: Option<Cloud>,
     pub images: Option<ImageFormat>,
+    pub misnamed: Misnamed,
     pub mode: Mode,
     pub originals: Originals,
     pub subfolders: Subfolders,
@@ -135,6 +148,7 @@ impl Choices {
 pub struct Flags {
     pub cloud: Option<Cloud>,
     pub images: Option<ImageFormat>,
+    pub misnamed: Option<Misnamed>,
     pub mode: Option<Mode>,
     pub only: Option<Only>,
     pub originals: Option<Originals>,
@@ -159,6 +173,7 @@ impl Flags {
         Choices {
             cloud: self.cloud,
             images: has_images.then(|| self.images.unwrap_or(ImageFormat::Jxl)),
+            misnamed: self.misnamed.unwrap_or_default(),
             mode: self.mode.unwrap_or_default(),
             originals: self.originals.unwrap_or(Originals::Keep),
             subfolders: self.subfolders,
@@ -172,6 +187,7 @@ impl From<Choices> for Flags {
         Self {
             cloud: choices.cloud,
             images: choices.images,
+            misnamed: Some(choices.misnamed),
             mode: Some(choices.mode),
             only: match (choices.images, choices.videos) {
                 (None, _) => Some(Only::Videos),
@@ -194,6 +210,7 @@ impl Cli {
         Ok(Flags {
             cloud: self.cloud,
             images: self.images,
+            misnamed: self.misnamed,
             mode: self.mode,
             only: self.only,
             originals: self.originals,
@@ -273,6 +290,7 @@ mod tests {
             Ok(Choices {
                 cloud: None,
                 images: Some(ImageFormat::Jxl),
+                misnamed: Misnamed::Leave,
                 mode: Mode::Fast,
                 originals: Originals::Keep,
                 subfolders: Subfolders::Included,
@@ -284,6 +302,7 @@ mod tests {
             Ok(Choices {
                 cloud: None,
                 images: None,
+                misnamed: Misnamed::Leave,
                 mode: Mode::Gentle,
                 originals: Originals::Trash,
                 subfolders: Subfolders::Included,

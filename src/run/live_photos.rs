@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -154,7 +155,12 @@ fn find_pairs(listed: &[PathBuf], files: &[&ScannedFile]) -> Vec<Namesakes> {
 
 /// Gives a name without its extension, in one case and form of Unicode.
 fn name(path: &Path) -> String {
-    let name = path.file_stem().unwrap_or_default().to_string_lossy();
+    comparable(path.file_stem().unwrap_or_default())
+}
+
+/// Gives a name in one case and form of Unicode.
+pub(super) fn comparable(name: &OsStr) -> String {
+    let name = name.to_string_lossy();
     if name.is_ascii() {
         return name.to_ascii_uppercase();
     }
@@ -162,7 +168,7 @@ fn name(path: &Path) -> String {
     name.to_uppercase().nfc().collect()
 }
 
-fn without_suffix(name: &str) -> &str {
+pub(super) fn without_suffix(name: &str) -> &str {
     name.strip_suffix(ICLOUDPD_SUFFIX).unwrap_or(name)
 }
 

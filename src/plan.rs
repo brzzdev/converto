@@ -48,18 +48,26 @@ type Name = (PathBuf, Kind, OsString);
 impl Taken {
     /// Keeps the name of a file from every result in the same folder, wherever results go.
     pub fn reserve(&mut self, file: &Path) {
-        let folder = file.parent().unwrap_or(file);
-        for name in [file.file_name(), file.file_stem()].into_iter().flatten() {
-            for kind in [Kind::Image, Kind::Video] {
-                let taken = (folder.to_owned(), kind, comparable(name));
-                self.0.insert(taken, file.to_owned());
-            }
-        }
+        let names = names_around(file).map(|name| (name, file.to_owned()));
+        self.0.extend(names);
+    }
+
+    /// Whether a file can have another name in its folder without taking one that's needed for
+    /// something else.
+    #[must_use]
+    pub fn can_rename(&self, file: &Path, name: &Path) -> bool {
+        names_around(name).all(|name| self.is_free_for(file, &name))
     }
 
     fn is_free_for(&self, original: &Path, name: &Name) -> bool {
         self.0.get(name).is_none_or(|other| other == original)
     }
+}
+
+/// Gives the names that would get in the way of a file: its own, and that without its extension.
+fn names_around(file: &Path) -> impl Iterator<Item = Name> {
+    let names = own_names(file).into_iter();
+    names.flat_map(|name| [Kind::Image, Kind::Video].map(|kind| name_beside(file, kind, &name)))
 }
 
 /// The originals that a result with each name could be from, whether or not a run would convert
@@ -107,10 +115,8 @@ impl Namesakes {
 
     /// The originals that share a name with a file, whatever kind of result they could have.
     fn of_any_kind(&self, path: &Path) -> impl Iterator<Item = &Path> {
-        let names = own_names(path).into_iter();
-        let keys = names
-            .flat_map(|name| [Kind::Image, Kind::Video].map(|kind| name_beside(path, kind, &name)));
-        keys.filter_map(|key| self.0.get(&key))
+        names_around(path)
+            .filter_map(|name| self.0.get(&name))
             .flatten()
             .map(|(path, _)| path.as_path())
     }
@@ -569,6 +575,40 @@ pub enum TiffReason {
 }
 
 impl SkipReason {
+    /// Whether a video is skipped for this only once it's known to have a video track.
+    #[must_use]
+    pub const fn shows_video_track(self) -> bool {
+        matches!(
+            self,
+            Self::ActiveFormat
+                | Self::AudioFormat
+                | Self::AudioFormatChanges
+                | Self::ClosedCaptions
+                | Self::ColoursDiffer
+                | Self::CoverArtFormat
+                | Self::DolbyVision
+                | Self::DolbyVisionForH265
+                | Self::DynamicHdr
+                | Self::HiddenByEdit
+                | Self::Interlaced
+                | Self::NamesTaken
+                | Self::NoRoom
+                | Self::OddSizeForH265
+                | Self::PictureShapeChanges
+                | Self::PictureSizeChanges
+                | Self::PixelFormat
+                | Self::SeveralVideoTracks
+                | Self::SimilarLanguages
+                | Self::SpecialPicture
+                | Self::SubtitleFormat
+                | Self::SubtitleLength
+                | Self::SubtitleTimes
+                | Self::UndecodableVideo
+                | Self::UnidentifiedTrack
+                | Self::UnusualSpeakers
+        )
+    }
+
     /// The reason to skip an original because of an extra, unless its result would keep it.
     #[must_use]
     pub const fn for_extra(extra: Extra, format: ImageFormat) -> Option<Self> {
@@ -1263,13 +1303,14 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::cli::{Mode, Originals};
+    use crate::cli::{Misnamed, Mode, Originals};
     use crate::known_folder::Identity;
     use crate::scan::{Features, Format, Orientation, Stamp, Subfolders};
 
     const CHOICES: Choices = Choices {
         cloud: None,
         images: Some(ImageFormat::Jxl),
+        misnamed: Misnamed::Leave,
         mode: Mode::Fast,
         originals: Originals::Keep,
         subfolders: Subfolders::Included,

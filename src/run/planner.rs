@@ -320,8 +320,9 @@ mod tests {
     use std::fs;
     use std::time::SystemTime;
 
+    use super::super::renames::preview_renames;
     use super::*;
-    use crate::cli::{Mode, Originals};
+    use crate::cli::{Misnamed, Mode, Originals};
     use crate::exec::Installed;
     use crate::known_folder::Identity;
     use crate::replace::{InTrash, WaitsFor};
@@ -345,6 +346,7 @@ mod tests {
         let choices = Choices {
             cloud: None,
             images: Some(ImageFormat::Jxl),
+            misnamed: Misnamed::Leave,
             mode: Mode::Fast,
             originals: Originals::Trash,
             subfolders: Subfolders::Included,
@@ -372,7 +374,7 @@ mod tests {
                 size: 1,
             },
         };
-        let places = ["photo.jpg", "photo.jxl"].map(|name| folder.join(name));
+        let places = ["photo.png", "photo.jxl"].map(|name| folder.join(name));
         let exec = Installed::default();
         let tools = Toolbox::new(&exec);
 
@@ -381,20 +383,20 @@ mod tests {
             (
                 &in_place,
                 Some(&places),
-                ["photo.jpg", "photo.png"],
-                [None, Some("photo.png.jxl")],
+                ["photo.png", "photo.jpg"],
+                [None, Some("photo.jpg.jxl")],
             ),
-            (&in_place, None, ["photo.jpg", "photo.png"], [None, None]),
+            (&in_place, None, ["photo.png", "photo.jpg"], [None, None]),
             (
                 &separate,
                 Some(&places),
-                ["Originals/other.png", "Originals/photo.png"],
-                [Some("other.jxl"), Some("photo.png.jxl")],
+                ["Originals/other.png", "Originals/photo.jpg"],
+                [Some("other.jxl"), Some("photo.jpg.jxl")],
             ),
             (
                 &separate,
                 None,
-                ["Originals/other.png", "Originals/photo.png"],
+                ["Originals/other.png", "Originals/photo.jpg"],
                 [None, None],
             ),
         ] {
@@ -417,6 +419,12 @@ mod tests {
             assert_eq!(files.each_ref().map(result), results, "{names:?}");
             let mut skipped = plan.skipped.iter();
             assert!(skipped.all(|(_, reason)| *reason == SkipReason::AwaitsRepair));
+
+            // In place, the second is a PNG that would be renamed to the first if it isn't converted.
+            if destination == &in_place {
+                let mut names = preview_renames(&plan, &files[1..]);
+                assert!(names.all(|(_, name)| name.is_err()));
+            }
         }
     }
 }
