@@ -1,7 +1,7 @@
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 
 use super::container::{FLV_SIGNATURE, identify};
-use super::{Container, read_start};
+use super::{Container, matroska, read_start};
 
 /// Whether another whole video follows the first. `ffmpeg` never gets to it, or goes by the first
 /// one's tracks. Leaves out MPEG, which is made to be joined.
@@ -60,26 +60,11 @@ fn part_length(header: &[u8], container: Container) -> Option<u64> {
             Some(TAG_HEADER_LENGTH + u64::from(length) + PREVIOUS_LENGTH)
         }
         Container::Matroska | Container::WebM => {
-            let name_length = number_length(header)?;
-            let after_name = header.get(name_length..)?;
-            let length = number_length(after_name)?;
-            let bytes = after_name.get(..length)?;
-            let value = bytes
-                .iter()
-                .fold(0, |value, &byte| value << 8 | u64::from(byte));
-            let unknown = (1 << (7 * length)) - 1;
-            let value = value & unknown;
-            let after_header = if value == unknown { 0 } else { value };
-            Some(u64::try_from(name_length + length).ok()? + after_header)
+            let mut rest = header;
+            let (_, size) = matroska::read_start(&mut rest).ok()?;
+            let before_contents = u64::try_from(header.len() - rest.len()).ok()?;
+            Some(before_contents.saturating_add(size.unwrap_or_default()))
         }
         Container::Mp4 | Container::MpegPs | Container::MpegTs => None,
     }
-}
-
-/// How many bytes a Matroska number takes up, from the zeros it starts with.
-fn number_length(header: &[u8]) -> Option<usize> {
-    let zeros = header.first()?.leading_zeros();
-    usize::try_from(zeros + 1)
-        .ok()
-        .filter(|&length| length <= 8)
 }

@@ -424,7 +424,7 @@ fn elements(bytes: &[u8], within: Range<usize>) -> io::Result<Vec<Element>> {
 }
 
 /// Reads an element's ID, and its size unless that's left open, as in a live recording.
-fn read_start(file: &mut impl Read) -> io::Result<(u32, Option<u64>)> {
+pub fn read_start(file: &mut impl Read) -> io::Result<(u32, Option<u64>)> {
     const LONGEST_ID: u32 = 4;
 
     let (id, _) = read_number(file, LONGEST_ID)?;
