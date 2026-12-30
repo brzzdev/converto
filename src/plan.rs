@@ -9,8 +9,8 @@ use unicode_normalization::UnicodeNormalization;
 use crate::cli::{Choices, Cloud, ImageFormat, VideoFormat};
 use crate::scan::{
     Compression, Container, Contents, Dimensions, Extension, Extra, Image, ImageColours, Ink,
-    JxlReading, Kind, Motion, Orientation, RESULTS_SUFFIX, Range, ScannedFile, Unread, Video,
-    could_have_result_by_name,
+    JpegColours, JxlReading, Kind, Motion, Orientation, RESULTS_SUFFIX, Range, ScannedFile, Unread,
+    Video, could_have_result_by_name,
 };
 use crate::tools::{jxl, webp};
 
@@ -1067,6 +1067,13 @@ fn reason_to_skip(image: &Image, format: ImageFormat) -> Option<SkipReason> {
     } = image
     {
         return Some(SkipReason::ColoursUnknown);
+    }
+    if let Image::Jpeg {
+        colours: JpegColours::Other,
+        ..
+    } = image
+    {
+        return Some(SkipReason::ColoursUnsupported);
     }
     if becomes_webp(image, format) {
         return reason_against_webp(image);

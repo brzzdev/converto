@@ -631,10 +631,13 @@ fn encode_as_jxl(
         Err(_) if encoding.may_be_refused() => return Ok(None),
         ending => ending?,
     }
+    if encoding == jxl::Encoding::ExactRepack && source.path() != source.original() {
+        restore_original(exec, source.original(), file.path(), work_folder)?;
+    }
     if let Some(xmp) = source.added_xmp()
         && encoding == jxl::Encoding::ExactRepack
     {
-        add_xmp_if_still_exact(exec, source.path(), xmp, file.path(), work_folder)?;
+        add_xmp_if_still_exact(exec, source.original(), xmp, file.path(), work_folder)?;
     }
     if !encoding.is_lossy() {
         return Ok(Some(Attempt {
@@ -646,8 +649,8 @@ fn encode_as_jxl(
     let (coordinates, curve) = match source.reading_of(file.path())? {
         Some(JxlReading::DependsOnProfile) => {
             let profile = source::read_profile(exec, file.path(), work_folder)?;
-            let is_black = scan::has_flat_start(&profile);
-            return Ok((!is_black).then(|| Attempt::from_source(file)));
+            let is_misread = scan::has_flat_start(&profile) || scan::has_tables(&profile);
+            return Ok((!is_misread).then(|| Attempt::from_source(file)));
         }
         Some(JxlReading::Misread { coordinates, curve }) => (coordinates, curve),
         Some(JxlReading::ReadProperly) => return Ok(Some(Attempt::from_source(file))),
@@ -685,6 +688,29 @@ fn encode_as_jxl(
         converted: Some(converted),
         ..Attempt::from_source(file)
     }))
+}
+
+/// Makes the exact repack of a JPEG's copy restore the JPEG itself.
+fn restore_original(
+    exec: &impl Exec,
+    jpeg: &Path,
+    repack: &Path,
+    work_folder: &WorkFolder,
+) -> Result<(), Failure> {
+    let other = work_folder.create_unfinished()?;
+    jxl::encode(
+        exec,
+        jxl::Encoding::ExactRepack,
+        jpeg,
+        None,
+        [],
+        jxl::MetadataStorage::Compressed,
+        other.path(),
+    )?;
+    if let Some(restoring) = scan::jxl_restoring_jpeg_of(repack, other.path())? {
+        fs::write(repack, restoring)?;
+    }
+    Ok(())
 }
 
 /// Adds XMP to an exact repack of a JPEG, unless the JPEG couldn't be restored from it any more.

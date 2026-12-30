@@ -1,4 +1,4 @@
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::iter;
 use std::ops;
 
@@ -14,6 +14,8 @@ const CONTAINER_SIGNATURE: [u8; 12] = *b"\0\0\0\x0CJXL \r\n\x87\n";
 const LONGEST_HEADER: u64 = 64 * 1024;
 
 const PART_NUMBER_LENGTH: u64 = 4;
+/// Of a box that isn't extremely long.
+const HEADER_LENGTH: usize = 8;
 
 /// Box lengths that mean something else.
 const TO_END_OF_FILE: u32 = 0;
@@ -128,7 +130,6 @@ pub fn has_spare_bytes_in_jpeg(reader: &mut (impl Read + Seek)) -> io::Result<bo
 /// Adds a box of XMP just after those that have to come first. Gives nothing if it isn't a container.
 pub fn with_xmp(mut file: Vec<u8>, xmp: &[u8]) -> Option<Vec<u8>> {
     const COME_FIRST: [&[u8; 4]; 3] = [b"JXL ", b"ftyp", b"jxll"];
-    const HEADER_LENGTH: usize = 8;
 
     if !file.starts_with(&CONTAINER_SIGNATURE) {
         return None;
@@ -144,6 +145,25 @@ pub fn with_xmp(mut file: Vec<u8>, xmp: &[u8]) -> Option<Vec<u8>> {
     let xmp = [&length.to_be_bytes(), &b"xml "[..], xmp].concat();
     file.splice(start..start, xmp);
     Some(file)
+}
+
+/// Replaces what says how to restore the JPEG that a file was repacked from with what another file says.
+/// Gives nothing if either doesn't say.
+pub fn with_restoration_of(mut file: Vec<u8>, other: &[u8]) -> io::Result<Option<Vec<u8>>> {
+    let find = |file: &[u8]| -> io::Result<_> {
+        let place = read_boxes(&mut Cursor::new(file))?.restoration;
+        Ok(place.and_then(|place| {
+            let start = usize::try_from(place.start)
+                .ok()?
+                .checked_sub(HEADER_LENGTH)?;
+            Some(start..usize::try_from(place.end).ok()?.min(file.len()))
+        }))
+    };
+    let (Some(replaced), Some(wanted)) = (find(&file)?, find(other)?) else {
+        return Ok(None);
+    };
+    file.splice(replaced, other[wanted].iter().copied());
+    Ok(Some(file))
 }
 
 /// What a container holds. A file can also be a codestream with no container around it.

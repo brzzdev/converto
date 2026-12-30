@@ -9,13 +9,53 @@ const OPTIONAL_TAGS: [[u8; 4]; 2] = [*b"chad", *b"cprt"];
 /// Without them, macOS ignores the profile in a PNG.
 const REQUIRED_TAGS: [[u8; 4]; 2] = [*b"desc", *b"wtpt"];
 
-/// Those of Adobe RGB (1998), as red, green, and blue. Any that add up to white leave grey alone, but
+/// Those of Adobe RGB (1998), as red, green, and blue. For grey, any that add up to white leave grey alone, but
 /// with sRGB's or Display P3's, `cjxl` would store a plain gamma so that macOS misreads it.
 const PRIMARIES: [([u8; 4], [i32; 3]); 3] = [
     (*b"rXYZ", [0x9C18, 0x4FA5, 0x04FC]),
     (*b"gXYZ", [0x348D, 0xA02C, 0x0F95]),
     (*b"bXYZ", [0x2631, 0x102F, 0xBE9C]),
 ];
+
+/// Makes a profile with the numbers of Adobe RGB (1998).
+pub fn adobe_rgb() -> Vec<u8> {
+    const COPYRIGHT: &[u8] = b"text\0\0\0\0No copyright, use freely\0";
+    /// A gamma of 2 and 51/256.
+    const CURVE: &[u8] = b"curv\0\0\0\0\0\0\0\x01\x02\x33";
+    const NAME: &[u8] = b"Compatible with Adobe RGB (1998)\0";
+    /// The name in other alphabets, of which there are none.
+    const OTHER_NAMES: [u8; 78] = [0; 78];
+    const WHITE: &[u8] = b"XYZ \0\0\0\0\0\0\xF3\x51\0\x01\0\0\0\x01\x16\xCC";
+
+    let mut header = [0; HEADER_LENGTH];
+    for (start, contents) in [
+        (8, &b"\x02\x10"[..]),
+        (20, b"XYZ "),
+        (36, b"acsp"),
+        // The white that every profile is measured against.
+        (68, b"\0\0\xF6\xD6\0\x01\0\0\0\0\xD3\x2D"),
+    ] {
+        header[start..start + contents.len()].copy_from_slice(contents);
+    }
+    // With the length of the name.
+    let description = [b"desc\0\0\0\0\0\0\0\x21", NAME, &OTHER_NAMES].concat();
+    let mut tags = vec![
+        (vec![*b"cprt"], COPYRIGHT.to_vec()),
+        (vec![*b"desc"], description),
+        (vec![*b"wtpt"], WHITE.to_vec()),
+    ];
+    tags.extend(primaries());
+    tags.push((vec![*b"rTRC", *b"gTRC", *b"bTRC"], CURVE.to_vec()));
+    write(&header, &tags).expect("its few tags are short")
+}
+
+/// Whether tables, rather than curves alone, turn its levels into colours. macOS draws a lossy JPEG XL
+/// that keeps a profile like that in other colours.
+pub fn has_tables(profile: &[u8]) -> bool {
+    [*b"A2B0", *b"A2B1", *b"A2B2"]
+        .iter()
+        .any(|name| tag(profile, *name).is_some())
+}
 
 /// Gives a profile that shows equal red, green, and blue as this one shows the same level of grey, or
 /// nothing if it isn't a sound profile that describes a device's grey with a curve alone.
@@ -34,11 +74,7 @@ pub fn grey_as_rgb(profile: &[u8]) -> Option<Vec<u8>> {
     for name in OPTIONAL_TAGS {
         tags.extend(tag(profile, name).map(|tag| (vec![name], tag.to_vec())));
     }
-    for (name, coordinates) in PRIMARIES {
-        let coordinates = coordinates.map(i32::to_be_bytes);
-        let tag = [b"XYZ \0\0\0\0", coordinates.as_flattened()].concat();
-        tags.push((vec![name], tag));
-    }
+    tags.extend(primaries());
     let curve = whole_curve(tag(profile, *b"kTRC")?)?;
     tags.push((vec![*b"rTRC", *b"gTRC", *b"bTRC"], with_offsets(curve)));
     write(header, &tags)
@@ -177,8 +213,19 @@ fn with_offsets(curve: &[u8]) -> Vec<u8> {
     }
 }
 
+fn primaries() -> impl Iterator<Item = Tag> {
+    PRIMARIES.into_iter().map(|(name, coordinates)| {
+        let coordinates = coordinates.map(i32::to_be_bytes);
+        let contents = [b"XYZ \0\0\0\0", coordinates.as_flattened()].concat();
+        (vec![name], contents)
+    })
+}
+
+/// The names of a tag, and its contents.
+type Tag = (Vec<[u8; 4]>, Vec<u8>);
+
 /// Writes each tag's contents once, whatever number of names it has.
-fn write(grey_header: &[u8], tags: &[(Vec<[u8; 4]>, Vec<u8>)]) -> Option<Vec<u8>> {
+fn write(header: &[u8], tags: &[Tag]) -> Option<Vec<u8>> {
     let number = |length: usize| Some(u32::try_from(length).ok()?.to_be_bytes());
     let count = tags.iter().map(|(names, _)| names.len()).sum();
     let mut table = number(count)?.to_vec();
@@ -194,7 +241,7 @@ fn write(grey_header: &[u8], tags: &[(Vec<[u8; 4]>, Vec<u8>)]) -> Option<Vec<u8>
         contents.resize(contents.len().next_multiple_of(4), 0);
     }
 
-    let mut profile = [grey_header, &table, &contents].concat();
+    let mut profile = [header, &table, &contents].concat();
     profile[..4].copy_from_slice(&number(start + contents.len())?);
     // macOS opens no picture whose RGB profile is a printer's.
     profile[12..20].copy_from_slice(b"mntrRGB ");

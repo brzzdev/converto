@@ -253,6 +253,7 @@ pub enum Image {
         has_xmp: bool,
     },
     Jpeg {
+        colours: JpegColours,
         dimensions: Dimensions,
         features: Features,
         ink: Ink,
@@ -362,6 +363,16 @@ impl Image {
             }
         )
     }
+}
+
+/// How macOS takes the colours of a JPEG from its EXIF data and XMP, which it doesn't do for any other
+/// format. A profile in the JPEG comes first.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum JpegColours {
+    AdobeRgb,
+    /// Those say nothing that would change them.
+    AsUsual,
+    Other,
 }
 
 /// How a file describes the colours that its pixels stand for.
@@ -525,16 +536,12 @@ impl JxlColours {
     /// Whether they're what `cjxl` makes of the Adobe RGB (1998) profile.
     #[must_use]
     pub fn are_adobe_rgb(&self) -> bool {
-        const COORDINATES: Coordinates = Coordinates {
-            primaries: [64_000, 33_000, 21_000, 71_000, 15_000, 6_000],
-            white: D65,
-        };
         /// The profile gives 563/256 instead of 2.2.
         const GAMMA: u32 = 45_471;
         matches!(
             self,
             Self::Described { coordinates: Some(coordinates), curve: JxlCurve::Gamma(GAMMA) }
-                if coordinates.look_the_same_as(&COORDINATES)
+                if coordinates.look_the_same_as(&Coordinates::ADOBE_RGB)
         )
     }
 }
@@ -547,6 +554,10 @@ pub struct Coordinates {
 }
 
 impl Coordinates {
+    pub const ADOBE_RGB: Self = Self {
+        primaries: [64_000, 33_000, 21_000, 71_000, 15_000, 6_000],
+        white: D65,
+    };
     pub const BT_2020: Self = Self {
         primaries: [70_800, 29_200, 17_000, 79_700, 13_100, 4_600],
         white: D65,
@@ -1069,6 +1080,11 @@ pub fn jpeg_reaches_end_marker(path: &Path) -> io::Result<bool> {
     jpeg::reaches_end_marker(&mut BufReader::new(File::open(path)?))
 }
 
+/// Reads a whole JPEG that has no profile, and adds that of Adobe RGB (1998).
+pub fn jpeg_with_adobe_rgb(path: &Path) -> io::Result<Vec<u8>> {
+    Ok(jpeg::with_profile(fs::read(path)?, &icc::adobe_rgb()))
+}
+
 pub fn jpeg_metadata(path: &Path) -> io::Result<JpegMetadata> {
     jpeg::read_metadata(&mut BufReader::new(File::open(path)?), Vec::new())
 }
@@ -1093,6 +1109,12 @@ pub fn jxl_metadata(path: &Path) -> io::Result<Vec<(MetadataKind, Vec<u8>)>> {
 pub fn jxl_plain_xmp(path: &Path) -> io::Result<Option<Vec<u8>>> {
     let packets = jxl::read_xmp(&mut BufReader::new(File::open(path)?))?;
     Ok(packets.into_iter().next().flatten())
+}
+
+/// Reads a whole exact repack, and makes it restore the JPEG of another repack with the same pixels. Gives
+/// nothing if either can't restore any.
+pub fn jxl_restoring_jpeg_of(repack: &Path, other: &Path) -> io::Result<Option<Vec<u8>>> {
+    jxl::with_restoration_of(fs::read(repack)?, &fs::read(other)?)
 }
 
 /// Reads a whole JPEG XL, and adds XMP to it. Gives nothing for one without a container.
@@ -1195,6 +1217,11 @@ pub fn profile_can_be_kept_in_jxl(profile: &[u8]) -> bool {
 #[must_use]
 pub fn has_flat_start(profile: &[u8]) -> bool {
     icc::has_flat_start(profile)
+}
+
+#[must_use]
+pub fn has_tables(profile: &[u8]) -> bool {
+    icc::has_tables(profile)
 }
 
 #[must_use]
