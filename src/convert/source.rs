@@ -6,14 +6,14 @@ use super::{Decoded, Failure};
 use crate::check::{FailedCheck, Likeness};
 use crate::cli::ImageFormat;
 use crate::exec::Exec;
-use crate::plan::Conversion;
+use crate::plan::{Conversion, SkipReason, TiffReason};
 use crate::replace::{Unfinished, WorkFolder};
 use crate::scan::{
-    self, Contents, Coordinates, Extra, Image, ImageColours, JpegColours, JpegMetadata, JxlColours,
-    JxlCurve, JxlReading, MetadataKind, MisreadCurve, Orientation, PngMetadata,
+    self, Contents, Coordinates, Extra, Image, ImageColours, JpegColours, JxlColours, JxlCurve,
+    JxlReading, MetadataKind, MetadataWithIptc, MisreadCurve, Orientation, PngMetadata,
 };
 use crate::tools::pam::{self, Comparison, Converter, ExactComparison, Measure};
-use crate::tools::{Tool, ToolFailure, heif, jxl, webp};
+use crate::tools::{Tool, ToolFailure, ffmpeg, heif, jxl, webp};
 
 /// What an encoder reads: the original, or a copy in a form that the encoder understands.
 pub struct Source {
@@ -80,6 +80,8 @@ impl Description {
                 }
                 reading => reading == JxlReading::DependsOnProfile,
             },
+            // Only a lossy result would change how they're described.
+            Image::Tiff { .. } => false,
         };
         Ok(if has_profile {
             Self::Profile
@@ -105,14 +107,16 @@ impl Source {
     pub fn prepare(
         exec: &impl Exec,
         conversion: &Conversion,
-        jpeg_metadata: Option<JpegMetadata>,
+        with_iptc: Option<MetadataWithIptc>,
         work_folder: &WorkFolder,
     ) -> Result<Self, Failure> {
         let original = &conversion.original.path;
-        let (in_jpeg, mut added_xmp) = jpeg_metadata.map_or((Vec::new(), None), |found| {
+        let (found_with_iptc, mut added_xmp) = with_iptc.map_or((Vec::new(), None), |found| {
             let replaces_original = found.xmp.is_some();
             // An exact repack has to keep the JPEG's own.
-            let can_be_added = !replaces_original || conversion.format != ImageFormat::JxlLossless;
+            let is_exact_repack = conversion.format == ImageFormat::JxlLossless
+                && matches!(conversion.image, Image::Jpeg { .. });
+            let can_be_added = !replaces_original || !is_exact_repack;
             let xmp_with_iptc = found.xmp_with_iptc.ok().flatten();
             let added_xmp = xmp_with_iptc
                 .filter(|_| can_be_added)
@@ -151,7 +155,7 @@ impl Source {
                     .as_ref()
                     .map_or(&**original, Unfinished::path);
                 let (copy, mut metadata) = turn_upright(exec, jpeg, orientation, work_folder)?;
-                add(&mut metadata, in_jpeg);
+                add(&mut metadata, found_with_iptc);
                 (copy.or(jpeg_with_profile), metadata)
             }
             (ImageFormat::Webp, Image::Png { orientation, .. }) => {
@@ -162,7 +166,7 @@ impl Source {
             (ImageFormat::Webp, Image::WebP { orientation, .. }) => {
                 turn_upright(exec, original, orientation, work_folder)?
             }
-            (ImageFormat::Jxl, Image::Jpeg { .. }) => (jpeg_with_profile, in_jpeg),
+            (ImageFormat::Jxl, Image::Jpeg { .. }) => (jpeg_with_profile, found_with_iptc),
             (ImageFormat::Jxl | ImageFormat::JxlLossless, Image::WebP { .. }) => {
                 let png = work_folder.create_unfinished()?;
                 webp::decode_to_png(exec, original, png.path())?;
@@ -173,6 +177,12 @@ impl Source {
                 converted = Converted::before(jxl_reading);
                 colour_space = colour_space_of_png(jxl_reading);
                 prepare_png(exec, conversion, jxl_reading, work_folder)?
+            }
+            (_, Image::Tiff { .. }) => {
+                let mut metadata = found_with_iptc;
+                let profile = scan::tiff_profile(original)??;
+                metadata.extend(profile.map(|profile| (MetadataKind::ColourProfile, profile)));
+                (Some(decode_tiff(exec, original, work_folder)?), metadata)
             }
             // An exact repack keeps a JPEG's metadata by itself.
             (ImageFormat::JxlLossless, Image::Jpeg { .. }) => (jpeg_with_profile, Vec::new()),
@@ -406,8 +416,8 @@ fn has_orientation(encoded: &Path, expected: Orientation) -> io::Result<bool> {
     ))
 }
 
-/// Reads the pixels that a lossless JPEG XL should have, if its original is a PNG or WebP. They come
-/// from the original itself, so that nothing lost in making a copy goes unnoticed.
+/// Reads the pixels that a lossless JPEG XL should have, if its original is a PNG, TIFF, or WebP. They
+/// come from the original itself, so that nothing lost in making a copy goes unnoticed.
 pub fn expected_pixels(
     exec: &impl Exec,
     image: Image,
@@ -425,6 +435,7 @@ pub fn expected_pixels(
             };
             (pam::read_png(original)?, orientation, curve)
         }
+        Image::Tiff { orientation, .. } => (pam::read_tiff(original)?, orientation, None),
         Image::WebP { orientation, .. } => {
             (webp::decode_picture(exec, original)?, orientation, None)
         }
@@ -531,6 +542,37 @@ fn prepare_jpeg_xl(
         return copy_as_rgb(exec, decodable.path(), Copying::WithProfile, work_folder);
     }
     Ok((Some(png), metadata))
+}
+
+/// Copies the pixels that `ffmpeg` finds, unless another decoder finds others.
+fn decode_tiff(
+    exec: &impl Exec,
+    original: &Path,
+    work_folder: &WorkFolder,
+) -> Result<Unfinished, Failure> {
+    const DIFFERS: Failure = Failure::Unsuitable(SkipReason::Tiff(TiffReason::Decodings));
+
+    let mut comparison =
+        ExactComparison::new(pam::read_tiff(original)?, Orientation::UPRIGHT, None);
+    let copy = work_folder.create_unfinished()?;
+    let mut output = BufWriter::new(File::create(copy.path())?);
+    let mut written = Ok(());
+    let decoded = ffmpeg::decode_tiff(exec, original, &mut |bytes| {
+        comparison.add(bytes);
+        if written.is_ok() {
+            written = output.write_all(bytes);
+        }
+    });
+    match decoded {
+        Err(ToolFailure::Failed { .. }) => return Err(DIFFERS),
+        ending => ending?,
+    }
+    written?;
+    output.flush()?;
+    if !comparison.is_same() {
+        return Err(DIFFERS);
+    }
+    Ok(copy)
 }
 
 /// Names a PNG's colours, if its pixels go into a copy that doesn't describe them.

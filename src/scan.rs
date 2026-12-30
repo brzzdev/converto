@@ -33,6 +33,7 @@ mod png;
 #[cfg_attr(target_os = "linux", path = "scan/linux.rs")]
 #[cfg_attr(target_os = "macos", path = "scan/macos.rs")]
 mod system;
+mod tiff;
 mod unsupported;
 mod video;
 mod walk;
@@ -57,7 +58,7 @@ const IMAGE_EXTENSIONS: [&str; 16] = [
     "png", "tif", "tiff", "webp",
 ];
 /// Those among the images that converto can't convert.
-const UNSUPPORTED_EXTENSIONS: [&str; 4] = ["avif", "bmp", "tif", "tiff"];
+const UNSUPPORTED_EXTENSIONS: [&str; 2] = ["avif", "bmp"];
 const VIDEO_EXTENSIONS: [&str; 18] = [
     "3g2", "3gp", "asf", "avi", "flv", "m2ts", "m4v", "mkv", "mov", "mp4", "mpe", "mpeg", "mpg",
     "mts", "ts", "vob", "webm", "wmv",
@@ -124,6 +125,15 @@ impl ScannedFile {
         is_misnamed.then_some(format)
     }
 
+    /// Whether it's a TIFF, going by its extension alone.
+    #[must_use]
+    pub fn seems_tiff(&self) -> bool {
+        Format::Tiff
+            .extensions()
+            .iter()
+            .any(|extension| self.has_extension(extension))
+    }
+
     /// Whether its extension is enough to tell that converto can't convert it.
     #[must_use]
     pub fn has_unsupported_extension(&self) -> bool {
@@ -149,7 +159,9 @@ impl ScannedFile {
             | Contents::Unsupported
             | Contents::UnsupportedHeic
             | Contents::UnsupportedImage(_) => false,
-            Contents::Damaged | Contents::Image(_) => kind == Kind::Image,
+            Contents::Damaged | Contents::Image(_) | Contents::UnsuitableTiff { .. } => {
+                kind == Kind::Image
+            }
             Contents::Video(_) => kind == Kind::Video,
         };
         could_be && self.extension != Extension::Unfamiliar
@@ -185,10 +197,14 @@ pub enum Contents {
     Damaged,
     Image(Image),
     Unread(Unread),
+    UnsuitableTiff {
+        format: Format,
+        problem: TiffProblem,
+    },
     Unsupported,
     /// One that the tools would change, or leave part of out.
     UnsupportedHeic,
-    /// A raw photo, TIFF, BMP, or AVIF.
+    /// A raw photo that isn't stored as TIFF, a BMP, or an AVIF.
     UnsupportedImage(Format),
     Video(Container),
 }
@@ -198,7 +214,11 @@ impl Contents {
     pub const fn is_picture(&self) -> bool {
         matches!(
             self,
-            Self::AnimatedHeic | Self::Image(_) | Self::UnsupportedHeic | Self::UnsupportedImage(_)
+            Self::AnimatedHeic
+                | Self::Image(_)
+                | Self::UnsuitableTiff { .. }
+                | Self::UnsupportedHeic
+                | Self::UnsupportedImage(_)
         )
     }
 
@@ -212,9 +232,10 @@ impl Contents {
                 Image::Jpeg { .. } => Format::Jpeg,
                 Image::JpegXl { .. } => Format::JpegXl,
                 Image::Png { .. } => Format::Png,
+                Image::Tiff { .. } => Format::Tiff,
                 Image::WebP { .. } => Format::WebP,
             },
-            Self::UnsupportedImage(format) => *format,
+            Self::UnsuitableTiff { format, .. } | Self::UnsupportedImage(format) => *format,
             Self::Video(container) => match container {
                 Container::Asf => Format::Asf,
                 Container::Avi => Format::Avi,
@@ -227,6 +248,32 @@ impl Contents {
             },
         })
     }
+}
+
+/// Why converto can't be sure of keeping all of a TIFF.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TiffProblem {
+    /// Channels that aren't known to be ordinary opacity.
+    Channels,
+    /// Colours described by numbers of its own, or by a profile for others.
+    ColourDetails,
+    /// Neither greyscale nor RGB.
+    Colours,
+    Compression,
+    CutShort,
+    /// Details that a result has no place for, or that make sense only where they are.
+    Details,
+    Extra(Extra),
+    Layers,
+    /// Floating point, or anything else but whole numbers of 8 or 16 bits.
+    Levels,
+    /// A colour profile that macOS may not open a JPEG XL with.
+    Profile,
+    RawPhoto,
+    SeveralPictures,
+    Tiles,
+    TooLarge,
+    Unusual,
 }
 
 /// Why a file was left unopened.
@@ -315,6 +362,11 @@ pub enum Image {
         motion: Motion,
         orientation: Orientation,
     },
+    Tiff {
+        bits_per_channel: u32,
+        dimensions: Dimensions,
+        orientation: Orientation,
+    },
     WebP {
         compression: Compression,
         dimensions: Dimensions,
@@ -334,6 +386,7 @@ impl Image {
             | Self::Jpeg { dimensions, .. }
             | Self::JpegXl { dimensions, .. }
             | Self::Png { dimensions, .. }
+            | Self::Tiff { dimensions, .. }
             | Self::WebP { dimensions, .. } => *dimensions,
         }
     }
@@ -346,6 +399,7 @@ impl Image {
             Self::Jpeg { orientation, .. }
             | Self::JpegXl { orientation, .. }
             | Self::Png { orientation, .. }
+            | Self::Tiff { orientation, .. }
             | Self::WebP { orientation, .. } => *orientation,
         }
     }
@@ -368,6 +422,12 @@ impl Image {
             | Self::Jpeg { features, .. }
             | Self::JpegXl { features, .. }
             | Self::Png { features, .. } => *features,
+            Self::Tiff {
+                bits_per_channel, ..
+            } => Features {
+                bits_per_channel: *bits_per_channel,
+                ..Features::PLAIN
+            },
             Self::WebP { extra, .. } => Features {
                 extra: *extra,
                 ..Features::PLAIN
@@ -865,11 +925,11 @@ pub enum MetadataKind {
     Xmp,
 }
 
-/// The EXIF data and first packet of XMP in a JPEG, wherever they are.
-pub struct JpegMetadata {
+/// The EXIF data and first packet of XMP in a JPEG or TIFF, wherever they are.
+pub struct MetadataWithIptc {
     pub exif: Option<Vec<u8>>,
     pub xmp: Option<Vec<u8>>,
-    /// The same XMP with the fields that only the JPEG's IPTC has, if there are any, or what stops
+    /// The same XMP with the fields that only the photo's IPTC has, if there are any, or what stops
     /// them from being added.
     pub xmp_with_iptc: Result<Option<Vec<u8>>, Extra>,
 }
@@ -1126,12 +1186,12 @@ pub fn jpeg_with_adobe_rgb(path: &Path) -> io::Result<Vec<u8>> {
     Ok(jpeg::with_profile(fs::read(path)?, &icc::adobe_rgb()))
 }
 
-pub fn jpeg_metadata(path: &Path) -> io::Result<JpegMetadata> {
+pub fn jpeg_metadata(path: &Path) -> io::Result<MetadataWithIptc> {
     jpeg::read_metadata(&mut BufReader::new(File::open(path)?), Vec::new())
 }
 
 /// Reads the metadata of the JPEG that was restored from a JPEG XL, but the XMP of the JPEG XL itself.
-pub fn repacked_jpeg_metadata(jpeg: &Path, jxl: &Path) -> io::Result<JpegMetadata> {
+pub fn repacked_jpeg_metadata(jpeg: &Path, jxl: &Path) -> io::Result<MetadataWithIptc> {
     let packets = jxl::read_xmp(&mut BufReader::new(File::open(jxl)?))?;
     jpeg::read_metadata(&mut BufReader::new(File::open(jpeg)?), packets)
 }
@@ -1185,6 +1245,7 @@ pub fn metadata_size(file: &mut (impl BufRead + Seek), original: &Image) -> io::
         Image::Heic { .. } | Image::Png { .. } => png::metadata_size(file),
         Image::Jpeg { .. } => jpeg::metadata_size(file),
         Image::JpegXl { .. } => jxl::metadata_size(file),
+        Image::Tiff { .. } => tiff::metadata_size(file),
         Image::WebP { .. } => webp::read_metadata(file).map(total),
     }
 }
@@ -1226,6 +1287,14 @@ pub fn png_for_jxl(path: &Path, image: Image) -> io::Result<Option<Vec<u8>>> {
     Ok(Some(png::without_chunks(&fs::read(path)?, unwanted)))
 }
 
+pub fn tiff_metadata(path: &Path) -> io::Result<Result<MetadataWithIptc, TiffProblem>> {
+    tiff::read_metadata(&mut BufReader::new(File::open(path)?))
+}
+
+pub fn tiff_profile(path: &Path) -> io::Result<Result<Option<Vec<u8>>, TiffProblem>> {
+    tiff::read_profile(&mut BufReader::new(File::open(path)?))
+}
+
 /// Whether a photo has the identifier that Apple gives to both halves of a Live Photo.
 pub fn names_live_photo(photo: &Path) -> io::Result<bool> {
     Ok(exif::names_live_photo(&fs::read(photo)?))
@@ -1241,8 +1310,12 @@ pub fn mov_lacks(path: &Path, detail: &str) -> io::Result<bool> {
 /// pictures is ignored or refused.
 #[must_use]
 pub fn describes_rgb(profile: &[u8]) -> bool {
-    const COLOURS: std::ops::Range<usize> = 16..20;
-    profile.get(COLOURS) == Some(b"RGB ")
+    colours_of(profile) == Some(b"RGB ")
+}
+
+/// Names the colours that a profile is for.
+fn colours_of(profile: &[u8]) -> Option<&[u8]> {
+    profile.get(16..20)
 }
 
 #[must_use]
@@ -1342,7 +1415,9 @@ pub fn identify(path: &Path) -> io::Result<Contents> {
         png::read_header(&mut reader)?
     } else if webp::is_signature(&header) {
         webp::read_header(&mut reader)?
-    } else if let Some(format) = unsupported::identify(&header, &mut reader)? {
+    } else if tiff::is_signature(&header) {
+        return tiff::read_header(&mut reader);
+    } else if let Some(format) = unsupported::identify(&header) {
         return Ok(Contents::UnsupportedImage(format));
     } else if brands(&header).iter().any(|&brand| heic::is_brand(brand)) {
         return heic::read_header(&mut reader);

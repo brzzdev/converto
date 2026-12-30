@@ -12,30 +12,35 @@ use super::{
 use crate::files::Folder;
 use crate::tools::tool;
 
-const DC: &str = "http://purl.org/dc/elements/1.1/";
+pub const DC: &str = "http://purl.org/dc/elements/1.1/";
 const IPTC_CORE: &str = "http://iptc.org/std/Iptc4xmpCore/1.0/xmlns/";
-const PHOTOSHOP: &str = "http://ns.adobe.com/photoshop/1.0/";
+pub const PHOTOSHOP: &str = "http://ns.adobe.com/photoshop/1.0/";
 const TIFF: &str = "http://ns.adobe.com/tiff/1.0/";
-const XMP_BASIC: &str = "http://ns.adobe.com/xap/1.0/";
+pub const XMP_BASIC: &str = "http://ns.adobe.com/xap/1.0/";
 
 /// XMP that holds nothing but a rating.
-const RATING: &str = "xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" xmp:Rating=\"3\"/>";
+pub const RATING: &str = "xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" xmp:Rating=\"3\"/>";
 
-const OTHER_CAPTION: &str = "xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\
+pub const OTHER_CAPTION: &str = "xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\
         <dc:description><rdf:Alt><rdf:li xml:lang=\"x-default\">Another</rdf:li></rdf:Alt>\
         </dc:description></rdf:Description>";
 
-const CAPTION: u8 = 120;
+pub const CAPTION: u8 = 120;
 pub const CITY: u8 = 90;
 
 const IS_UTF_8: ([u8; 2], &[u8]) = ([1, 90], b"\x1B%G");
 
-pub fn iptc_segment(fields: &[([u8; 2], &[u8])]) -> Vec<u8> {
+pub fn iptc_block(fields: &[([u8; 2], &[u8])]) -> Vec<u8> {
     let mut block = Vec::new();
     for ([record, number], value) in fields {
         let length = u16::try_from(value.len()).unwrap().to_be_bytes();
         block.extend([&[0x1C, *record, *number], &length[..], value].concat());
     }
+    block
+}
+
+pub fn iptc_segment(fields: &[([u8; 2], &[u8])]) -> Vec<u8> {
+    let block = iptc_block(fields);
     let length = u32::try_from(block.len()).unwrap().to_be_bytes();
     let padding = &[0][..block.len() % 2];
     let caption_digest = b"8BIM\x04\x25\0\0\0\0\0\x100123456789ABCDEF";
@@ -54,7 +59,7 @@ pub fn iptc_segment(fields: &[([u8; 2], &[u8])]) -> Vec<u8> {
 }
 
 /// The values of every property in some XMP, by namespace and name.
-fn properties(xmp: &[u8]) -> BTreeMap<(String, String), Vec<String>> {
+pub fn properties(xmp: &[u8]) -> BTreeMap<(String, String), Vec<String>> {
     const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
     let document = roxmltree::Document::parse(str::from_utf8(xmp).unwrap()).unwrap();
     let mut properties = BTreeMap::new();
@@ -80,7 +85,7 @@ fn properties(xmp: &[u8]) -> BTreeMap<(String, String), Vec<String>> {
     properties
 }
 
-fn expected(properties: &[(&str, &str, &[&str])]) -> BTreeMap<(String, String), Vec<String>> {
+pub fn expected(properties: &[(&str, &str, &[&str])]) -> BTreeMap<(String, String), Vec<String>> {
     properties
         .iter()
         .map(|(namespace, name, values)| {

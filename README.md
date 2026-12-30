@@ -16,7 +16,7 @@ Below, an **original** is your file as it was, and a **result** is the new file 
 
 In short:
 
-- **Most conversions lose a little detail.** You may see a difference in some files, so look closely at a few before you get rid of any originals. Only JPEG XL lossless keeps every pixel of your photos, and videos always lose something.
+- **Most conversions lose a little detail.** You may see a difference in some files, so look closely at a few before you get rid of any originals. Only JPEG XL lossless, which every TIFF becomes, keeps every pixel of your photos. Videos always lose something.
 - **The new files may not open everywhere.** JPEG XL, the usual choice for photos, doesn't open in many apps yet. WebP opens almost everywhere.
 - **Some details inside files are dropped**, such as comments. [What can be lost](#what-can-be-lost) lists them.
 - **Your originals go to the Trash** unless you choose otherwise. Don't store them there: some computers empty the Trash by themselves, often after 30 days.
@@ -43,7 +43,7 @@ converto ~/Pictures/Holiday --originals keep
 ### What converto promises
 
 - **Nothing is overwritten.** If another file already has a result's name, converto uses a different name or leaves the original alone. Don't let other programs change files in the folder while converto is working on it.
-- **An original isn't moved or deleted until its result has passed every check.** A photo's result has to open in full, at the same size and the same way up. A video's has to have the same size and length, and all the sound and subtitles. When a JPEG, PNG, or WebP becomes a JPEG XL lossless, converto also checks that nothing in the picture has changed.
+- **An original isn't moved or deleted until its result has passed every check.** A photo's result has to open in full, at the same size and the same way up. A video's has to have the same size and length, and all the sound and subtitles. When a JPEG, PNG, TIFF, or WebP becomes a JPEG XL lossless, converto also checks that nothing in the picture has changed. It decodes a TIFF in two separate ways first, and skips it if they don't match exactly.
 - **If there's any doubt, the original is left alone.** The summary at the end says why, and the other files carry on.
 - **Stopping early is safe.** Press Ctrl+C at any time, and converto tidies up after itself. Files that it has already converted stay converted.
 - **After a crash, run converto on the same folder again before you empty the Trash.** Until then, the only copy of a file may be in the Trash, or in a hidden folder called `.converto`. Before it asks anything, converto finishes or undoes whatever was cut short, which can include deleting an original as you told the earlier run to. A dry run doesn't repair anything. If converto can't repair something, do what it says before you empty the Trash or delete that folder.
@@ -73,8 +73,9 @@ A result keeps its original's modification date, its permissions where the disk 
 
 - **Comments and text notes** inside JPEGs, PNGs, and GIFs.
 - **Content credentials**, a record of how a photo was made or edited.
-- **The print resolution (DPI)**, which matters most for scans, unless the photo's EXIF details include it. Most cameras put it there.
-- **A few caption details.** converto copies captions, keywords, and credits from the older kind of label (IPTC) to the newer one (XMP), but not rarer ones, such as contact details and expiry dates. If a photo has both kinds and they differ, only the XMP one is kept.
+- **What Photoshop stores for its own use**, such as guides and paths.
+- **The print resolution (DPI)**, which matters most for scans, unless the photo's EXIF details include it. Most cameras put it there. A TIFF always keeps it.
+- **A few caption details.** converto copies captions, keywords, and credits from the older kind of label (IPTC) to the newer one (XMP), but not rarer ones, such as contact details and expiry dates. If a photo has both kinds and they differ, only the XMP one is kept, but a TIFF like that is skipped.
 
 A JPEG that becomes a JPEG XL lossless is the exception. It keeps all of these, and `djxl photo.jxl restored.jpg` gives you back exactly the same JPEG, as long as you don't convert the JPEG XL again. Use a new name, because `djxl` overwrites a file that's already there.
 
@@ -97,7 +98,7 @@ From videos:
 - **Folders from discs and camcorders**, such as `VIDEO_TS`, `BDMV`, and `AVCHD`.
 - **Apps, and your home `Library` folder** on a Mac. You can still choose folders from iCloud Drive, Dropbox, and similar.
 - **Hidden files, links, other disks, and Git repositories** inside the folder you choose, and files that have more than one name on the disk (hard links).
-- **Raw photos, TIFF, BMP, and AVIF.** converto goes by what's inside a file, so it leaves these alone even if they have another extension, such as a raw photo named `photo.jpeg`.
+- **Raw photos, BMP, and AVIF.** converto goes by what's inside a file, so it leaves these alone even if they have another extension, such as a raw photo named `photo.jpeg`.
 
 ### What converto skips
 
@@ -106,6 +107,8 @@ converto also leaves a file alone if converting it would lose something that mat
 - **Photos that hold more than one picture**, such as brightness data for HDR screens or depth data from portrait mode. Many photos from recent phones do.
 - **Motion photos**, which have a short video hidden inside, as some Android phones save.
 - **Photos that converto can't be sure of getting right**, because of unusual colours, details that disagree about which way up they go, captions with accents that it can't read safely, or captions and other details that are split up, stored twice with differences, or extremely long.
+- **TIFFs that aren't one ordinary picture.** converto skips those with several pages or pictures, layers, tiles, a JPEG inside, CMYK or other print colours, floating-point colours, or any extra channel except ordinary transparency in a colour picture. It also skips those with more than about 268 million pixels, and those with details that it can't be sure of keeping, such as places on a map (GeoTIFF) and the private data of most cameras. It skips colour ones with a printer's profile, or a profile with lookup tables, because macOS can't open some of their JPEG XLs.
+- **Every TIFF, if you choose WebP.**
 - **Animated pictures** other than GIFs, and **HDR photos** if you choose WebP.
 - **WebP and most JPEG XL photos** that have already lost some detail to save space.
 - **Some unusual videos**, such as ProRes, HDR10+, 3D, and interlaced ones, which older camcorders and TV recordings use. Ordinary HDR, and the kind of Dolby Vision that iPhones record, are kept.
@@ -198,7 +201,7 @@ On any other system, install these versions or later:
 
 | Tool | Oldest version | Needed for |
 | --- | --- | --- |
-| `ffmpeg` and `ffprobe` | 7.1, with `libx265` for H.265 and `libsvtav1` for AV1 | Videos. `ffprobe` also checks for Live Photos |
+| `ffmpeg` and `ffprobe` | 7.1, with `libx265` for H.265 and `libsvtav1` for AV1 | Videos and TIFFs. `ffprobe` also checks for Live Photos |
 | `cjxl` and `djxl` | 0.11 | JPEG XL |
 | `cwebp`, `dwebp`, `gif2webp`, and `webpmux` | 1.5 | WebP, and animated GIFs |
 | `heif-dec` | 1.21, with support for reading HEIC | HEIC photos |
@@ -245,7 +248,7 @@ Screenshots of text can be much smaller as either kind of JPEG XL with version 0
 
 converto reads these files:
 
-- **Photos:** JPEG, PNG, GIF, WebP, HEIC, and JPEG XL. Animated GIFs become animated WebPs, whichever format you choose.
+- **Photos:** JPEG, PNG, GIF, WebP, HEIC, JPEG XL, and ordinary TIFF. Animated GIFs become animated WebPs, whichever format you choose. TIFFs become JPEG XL lossless with either kind of JPEG XL, because a TIFF is often the only full copy of a scan. With `webp`, they're skipped.
 - **Videos:** MP4, MOV, MKV, WebM, AVI, WMV, FLV, 3GP, and MPEG. A video becomes an MP4 if that can hold everything in it, and Apple's own apps could play its sound. Otherwise it becomes an MKV, which QuickTime can't open. An MKV stays an MKV. Sound, subtitles, and cover art are copied unchanged.
 
 ### Fast and gentle

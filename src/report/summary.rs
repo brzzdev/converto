@@ -8,7 +8,7 @@ use super::page::{Look, Mark, NARROWEST_FOR_TWO_SIDES, Page};
 use super::{bytes, describe_format, file_name, files, grouped, kinds, length_of_time, name_in};
 use crate::convert::{Failure, OriginalPlace, Outcome};
 use crate::exec::Interruption;
-use crate::plan::SkipReason;
+use crate::plan::{SkipReason, TiffReason};
 use crate::replace::{Displaced, ReplaceError};
 use crate::run::FoundFolder;
 use crate::scan::{Format, UnreadableFolder};
@@ -17,6 +17,7 @@ use crate::terminal::text::{Style, printable, width};
 const COUNT_COLUMNS: usize = 6;
 /// What a mark and a count take up, with the spaces between and after them.
 const BESIDE_COUNT: usize = 1 + 1 + COUNT_COLUMNS + 2;
+const EVERY_PIXEL: &str = "JPEG XL lossless, which keeps every pixel";
 const HIDDEN_DATA: &str = "a hidden data track, such as motion data";
 const MKV: &str = "MKV, which QuickTime can't open";
 const NOTHING_SAVED: &str = "Nothing saved";
@@ -120,6 +121,9 @@ impl FinishedRun {
                     file_name(result),
                     bytes(*result_size),
                 )];
+                if side_effects.is_lossless_tiff {
+                    sentences.push(format!("Like every TIFF, it became {EVERY_PIXEL}."));
+                }
                 if side_effects.lost_hidden_data {
                     sentences.push(format!("It lost {HIDDEN_DATA}."));
                 }
@@ -185,6 +189,7 @@ struct FolderSummary<'a> {
     folder: &'a FoundFolder,
     /// Those whose reason to be skipped is one that the user can do something about.
     listed: BTreeMap<SkipReason, Vec<PathBuf>>,
+    lossless_tiffs: usize,
     lost_folder: Option<&'a Path>,
     lost_hidden_data: usize,
     /// How many of the files left alone have each extension that's wrong for what they really are.
@@ -225,6 +230,7 @@ impl<'a> FolderSummary<'a> {
             failed: Vec::new(),
             folder,
             listed: BTreeMap::new(),
+            lossless_tiffs: 0,
             lost_folder,
             lost_hidden_data: 0,
             misnamed: BTreeMap::new(),
@@ -249,6 +255,7 @@ impl<'a> FolderSummary<'a> {
                     ..
                 } => {
                     summary.became_mkv += usize::from(side_effects.became_mkv);
+                    summary.lossless_tiffs += usize::from(side_effects.is_lossless_tiff);
                     summary.lost_hidden_data += usize::from(side_effects.lost_hidden_data);
                     let converted = summary.converted.get_or_insert(Converted {
                         files: 0,
@@ -377,6 +384,9 @@ impl<'a> FolderSummary<'a> {
         }
         page.leave_a_line();
         write_count(page, (Style::Green, "✓"), self.converted(), "converted");
+        let tiffs = one_or_many(self.lossless_tiffs, "TIFF", "TIFFs");
+        let became = format!("{tiffs} became {EVERY_PIXEL}");
+        write_detail(page, self.lossless_tiffs, &became);
         let videos = one_or_many(self.lost_hidden_data, "video", "videos");
         let lost = format!("{videos} lost {HIDDEN_DATA}");
         write_detail(page, self.lost_hidden_data, &lost);
@@ -661,7 +671,7 @@ const fn describe_skipped(reason: SkipReason) -> &'static str {
             "that may be in a Live Photo, which only `ffprobe` can tell"
         }
         SkipReason::PremultipliedOpacity => "with colours already multiplied by their opacity",
-        SkipReason::ProfileForJxl => "with a colour profile that macOS can't open in JPEG XL",
+        SkipReason::ProfileForJxl => "with a colour profile that macOS may not open in JPEG XL",
         SkipReason::ResultDiffers => "with a result that may be out of date, listed above",
         SkipReason::ResultUnclear => "with a result that could be from another file, listed above",
         SkipReason::SeveralHardLinks => "with several hard links, so no space would be freed",
@@ -676,6 +686,7 @@ const fn describe_skipped(reason: SkipReason) -> &'static str {
             "with subtitles that the installed ffmpeg can't time, but a newer one might"
         }
         SkipReason::SubtitleTimes => "with subtitles timed from before the video starts",
+        SkipReason::Tiff(reason) => describe_skipped_tiff(reason),
         SkipReason::TooDeepForWebP => "with more than the 8 bits a channel that a WebP can store",
         SkipReason::TooLargeForWebP => "over 16,383 pixels a side, the most a WebP can store",
         SkipReason::TooPrecise => "with colours more precise than converto can keep",
@@ -687,10 +698,27 @@ const fn describe_skipped(reason: SkipReason) -> &'static str {
         SkipReason::UnrestorableJpeg => "with a JPEG inside that can't be restored",
         SkipReason::Unsupported => "in an unsupported format",
         SkipReason::UnsupportedHeic => "that would look different, or lose some details",
-        SkipReason::UnsupportedImage => "in raw, TIFF, BMP, or AVIF, which converto can't convert",
+        SkipReason::UnsupportedImage => "in raw, BMP, or AVIF, which converto can't convert",
         SkipReason::UnusualChapters => "with chapters that can't be copied, such as nested ones",
         SkipReason::UnusualSpeakers => "with audio for an unusual set of speakers",
         SkipReason::VideosLeftOut => "left out of this run, which only converts images",
+    }
+}
+
+const fn describe_skipped_tiff(reason: TiffReason) -> &'static str {
+    match reason {
+        TiffReason::Channels => "in TIFF, with extra channels or unusual opacity",
+        TiffReason::Colours => "in TIFF, in CMYK or other colours converto can't convert",
+        TiffReason::Compression => "in TIFF, compressed in a way that may not decode exactly",
+        TiffReason::Decodings => "in TIFF, which two decoders didn't both read the same way",
+        TiffReason::Details => "in TIFF, with details that converto may not be able to keep",
+        TiffReason::ForWebP => "in TIFF, which converto can make into JPEG XL, but not WebP",
+        TiffReason::Layers => "in TIFF, with layers that would be lost",
+        TiffReason::Levels => "in TIFF, with colours that aren't whole numbers of 8 or 16 bits",
+        TiffReason::Pictures => "in TIFF, with several pages or pictures",
+        TiffReason::Tiles => "in TIFF, stored in tiles that ffmpeg can decode wrongly",
+        TiffReason::TooLarge => "in TIFF, with more pixels than ffmpeg can decode",
+        TiffReason::Unusual => "in TIFF, stored in a way that may not decode exactly",
     }
 }
 
@@ -886,6 +914,7 @@ mod tests {
             side_effects: SideEffects {
                 became_mkv: true,
                 lost_hidden_data: true,
+                ..SideEffects::default()
             },
         };
         let mut run = folder_run([

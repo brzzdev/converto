@@ -3,6 +3,10 @@ use std::ops::Range;
 use super::Orientation;
 
 pub const ENTRY_LENGTH: usize = 12;
+/// The tag that says where the directory of most details is.
+pub const EXIF: u16 = 0x8769;
+/// The tag that says where the directory about sharing files between devices is.
+pub const INTEROPERABILITY: u16 = 0xA005;
 /// The orientation tag, stored as one 16-bit number.
 const ORIENTATION: [u16; 2] = [0x0112, 3];
 
@@ -31,10 +35,7 @@ pub fn reset_orientation(tiff: &mut [u8]) {
     let values: Vec<_> = values.collect();
     for value in values {
         if let Some(value) = tiff.get_mut(value) {
-            value.copy_from_slice(&match order {
-                ByteOrder::Big => 1_u16.to_be_bytes(),
-                ByteOrder::Little => 1_u16.to_le_bytes(),
-            });
+            value.copy_from_slice(&order.u16_bytes(1));
         }
     }
 }
@@ -71,9 +72,6 @@ pub struct Calibration {
 
 /// Reads each part only from the directory where macOS looks for it.
 pub fn calibration(tiff: &[u8]) -> Calibration {
-    const EXIF: u16 = 0x8769;
-    /// The types of number that say where another directory is.
-    const PLACES: [u16; 2] = [4, 13];
     const GAMMA: u16 = 0xA500;
     const PRIMARIES: u16 = 0x013F;
     const WHITE: u16 = 0x013E;
@@ -81,16 +79,7 @@ pub fn calibration(tiff: &[u8]) -> Calibration {
     let read = || {
         let order = ByteOrder::of(tiff)?;
         let first = usize::try_from(order.read_u32(tiff, 4)?).ok()?;
-        let exif = find_entries_in(tiff, order, first, EXIF)
-            .and_then(|mut entries| {
-                entries.find(|&entry| {
-                    PLACES
-                        .iter()
-                        .any(|&kind| has_form(tiff, order, entry, kind, 1))
-                })
-            })
-            .and_then(|entry| order.read_u32(tiff, entry + 8))
-            .and_then(|start| usize::try_from(start).ok());
+        let exif = find_directory(tiff, order, first, EXIF);
         Some(Calibration {
             gamma: exif.and_then(|exif| read_fractions(tiff, order, exif, GAMMA)),
             primaries: read_fractions(tiff, order, first, PRIMARIES),
@@ -98,6 +87,43 @@ pub fn calibration(tiff: &[u8]) -> Calibration {
         })
     };
     read().unwrap_or_default()
+}
+
+/// Whether there's a label for Adobe RGB, which macOS ignores but some other apps follow.
+pub fn says_adobe_rgb(tiff: &[u8]) -> bool {
+    const COLOUR_SPACE: u16 = 0xA001;
+    const ADOBE_RGB: u16 = 2;
+    const INDEX: u16 = 1;
+    const ADOBE_RGB_INDEX: &[u8] = b"R03";
+
+    let read = || {
+        let order = ByteOrder::of(tiff)?;
+        let first = usize::try_from(order.read_u32(tiff, 4)?).ok()?;
+        let exif = find_directory(tiff, order, first, EXIF)?;
+        let mut colour_spaces = find_entries_in(tiff, order, exif, COLOUR_SPACE)?;
+        if colour_spaces.any(|entry| order.read_u16(tiff, entry + 8) == Some(ADOBE_RGB)) {
+            return Some(true);
+        }
+        let interoperability = find_directory(tiff, order, exif, INTEROPERABILITY)?;
+        let mut indexes = find_entries_in(tiff, order, interoperability, INDEX)?;
+        Some(indexes.any(|entry| {
+            let index = tiff.get(entry + 8..).unwrap_or_default();
+            index.starts_with(ADOBE_RGB_INDEX)
+        }))
+    };
+    read().unwrap_or_default()
+}
+
+/// Finds where a directory starts that another one has a tag for.
+fn find_directory(tiff: &[u8], order: ByteOrder, directory: usize, tag: u16) -> Option<usize> {
+    /// The types of number that say where it is.
+    const PLACES: [u16; 2] = [4, 13];
+    let is_place = |&entry: &usize| {
+        let mut kinds = PLACES.iter();
+        kinds.any(|&kind| has_form(tiff, order, entry, kind, 1))
+    };
+    let entry = find_entries_in(tiff, order, directory, tag)?.find(is_place)?;
+    usize::try_from(order.read_u32(tiff, entry + 8)?).ok()
 }
 
 fn has_form(tiff: &[u8], order: ByteOrder, entry: usize, kind: u16, count: usize) -> bool {
@@ -202,5 +228,19 @@ impl ByteOrder {
             Self::Big => u32::from_be_bytes(bytes),
             Self::Little => u32::from_le_bytes(bytes),
         })
+    }
+
+    pub const fn u16_bytes(self, number: u16) -> [u8; 2] {
+        match self {
+            Self::Big => number.to_be_bytes(),
+            Self::Little => number.to_le_bytes(),
+        }
+    }
+
+    pub const fn u32_bytes(self, number: u32) -> [u8; 4] {
+        match self {
+            Self::Big => number.to_be_bytes(),
+            Self::Little => number.to_le_bytes(),
+        }
     }
 }

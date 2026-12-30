@@ -4,8 +4,10 @@ use crate::random::Random;
 use crate::scan::{Dimensions, MisreadCurve, Orientation};
 
 mod exact;
+mod tiff;
 
 pub use exact::{ExactComparison, check_png, read_png};
+pub use tiff::read_tiff;
 
 /// Longer than any header the decoders write.
 const LONGEST_HEADER: usize = 256;

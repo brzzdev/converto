@@ -281,7 +281,7 @@ mod tests {
 
     #[test]
     fn a_cloud_only_file_without_an_extension_could_be_either_half() {
-        let photo = Contents::UnsupportedImage(Format::Tiff);
+        let photo = Contents::UnsupportedImage(Format::Bmp);
         let video = Contents::Video(Container::Mp4);
 
         for (one, other, may_be_pair) in [

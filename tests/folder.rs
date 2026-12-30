@@ -668,6 +668,7 @@ fn add_unsupported_images(folder: &Folder) {
         ("fuji.raf", b"FUJIFILMCCD-RAW 0201"),
         ("leaf.jpeg", &tiff_with(&[RGB, LEAF])),
         ("nikon.jpeg", &tiff_with(&[RGB, SMALLER_PICTURES])),
+        ("nikon.nef", &tiff_with(&[RGB, SMALLER_PICTURES])),
         ("other.JPEG", &dng),
         ("pentax.jpeg", &tiff_with(&[SENSOR_DATA])),
         ("phase-one.jpeg", &camera),
@@ -699,9 +700,11 @@ fn add_unsupported_images(folder: &Folder) {
 #[test]
 fn unsupported_images_are_named_for_what_they_are_and_wrong_extensions_are_reported() {
     const IMAGES: &str = "--only images --images jxl --originals keep --mode fast";
+    const SEVERAL: &str =
+        "it's a TIFF with several pages or pictures, and all but one would be lost";
     const VIDEOS: &str = "--only videos --videos h265 --originals keep --mode fast";
-    const WHY: &str =
-        "because it's a raw photo, TIFF, BMP, or AVIF, which converto can't convert\n";
+    const OTHER_COLOURS: &str = "it's a TIFF in CMYK or other colours that converto can't convert";
+    const RAW: &str = "it's a raw photo, BMP, or AVIF, which converto can't convert";
 
     let folder = Folder::new();
     add_unsupported_images(&folder);
@@ -718,14 +721,15 @@ fn unsupported_images_are_named_for_what_they_are_and_wrong_extensions_are_repor
 
     let listed = run("Holiday", &format!("{IMAGES} --dry-run"));
 
-    for file in [
-        "dng.jpeg (really .dng)",
-        "scan.jpeg (really .tif)",
-        "nikon.jpeg (really a TIFF or raw photo)",
-        "whole.tiff",
-        "dng.dng",
+    for (file, why) in [
+        ("dng.jpeg (really .dng)", RAW),
+        ("scan.jpeg (really .tif)", OTHER_COLOURS),
+        ("nikon.jpeg (really a TIFF or raw photo)", SEVERAL),
+        ("whole.tiff", OTHER_COLOURS),
+        ("dng.dng", RAW),
+        ("nikon.nef", RAW),
     ] {
-        let line = format!("would skip      {file}, {WHY}");
+        let line = format!("would skip      {file}, because {why}\n");
         assert!(listed.contains(&line), "{line}{listed}");
     }
     assert!(listed.contains("beach.jpg → beach.jxl\n"), "{listed}");
@@ -741,8 +745,12 @@ fn unsupported_images_are_named_for_what_they_are_and_wrong_extensions_are_repor
         summary.ends_with(
             "
   ✓      1  converted
-  ○     25  skipped
-            24 in raw, TIFF, BMP, or AVIF, which converto can't convert
+  ○     26  skipped
+            17 in raw, BMP, or AVIF, which converto can't convert
+            3 in TIFF, with extra channels or unusual opacity
+            3 in TIFF, in CMYK or other colours converto can't convert
+            1 damaged
+            1 in TIFF, with several pages or pictures
             1 in an unsupported format
 
   2 files named .jpeg are really .dng.
