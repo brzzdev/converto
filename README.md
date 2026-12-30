@@ -108,7 +108,7 @@ converto also leaves a file alone if converting it would lose something that mat
 - **WebP and most JPEG XL photos** that have already lost some detail to save space.
 - **Some unusual videos**, such as ProRes, HDR10+, 3D, and interlaced ones, which older camcorders and TV recordings use. Ordinary HDR, and the kind of Dolby Vision that iPhones record, are kept.
 - **Some edited videos**, if a copy would bring back what was cut, or lose some of the sound or subtitles.
-- **Several videos joined into one file**, because `ffmpeg` reads only the first and would lose the rest.
+- **Several videos joined into one file**, because `ffmpeg` can miss all but the first.
 - **Videos whose picture changes partway**, such as its size, its rotation, or the shape of its pixels. The result could show part of it stretched or on its side.
 - **Videos with an odd size.** H.265 can't store a video with an odd width or height, so converto skips it. AV1 can, with SVT-AV1 3 or later. Homebrew has a recent enough version, but Debian 13 and Ubuntu 26.04 have 2.3.
 

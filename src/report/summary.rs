@@ -634,7 +634,7 @@ const fn describe_skipped(reason: SkipReason) -> &'static str {
         SkipReason::ResultUnclear => "with a result that could be from another file, listed above",
         SkipReason::SeveralHardLinks => "with several hard links, so no space would be freed",
         SkipReason::SeveralVideoTracks => "with several video tracks",
-        SkipReason::SeveralVideos => "with several videos in one file, where ffmpeg reads only one",
+        SkipReason::SeveralVideos => "with several videos in one file, where ffmpeg can miss some",
         SkipReason::SpecialPicture => {
             "with a transparent, stereo, 360°, or other special picture that would be lost"
         }

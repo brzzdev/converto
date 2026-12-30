@@ -40,7 +40,7 @@ pub enum Description {
     Encrypted,
     #[default]
     Ordinary,
-    /// Whole videos follow each other in one file, and `ffmpeg` only reads the first.
+    /// Whole videos follow each other in one file, and `ffmpeg` can miss all but the first.
     SeveralVideos,
 }
 

@@ -477,7 +477,7 @@ pub enum SkipReason {
     SeveralHardLinks,
     #[error("it has several video tracks")]
     SeveralVideoTracks,
-    #[error("it's several videos joined into one file, and ffmpeg only reads the first")]
+    #[error("it's several videos joined into one file, and ffmpeg can miss all but the first")]
     SeveralVideos,
     #[error(
         "its picture is transparent, stereo, 360°, or special in another way that would be lost"

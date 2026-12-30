@@ -3,7 +3,7 @@ use super::{Container, mp4};
 /// Enough of a file for five packets of a transport stream, wherever in a packet it starts.
 pub const HEADER_LENGTH: usize = 1024;
 
-pub const ASF_SIGNATURE: [u8; 16] = [
+const ASF_SIGNATURE: [u8; 16] = [
     0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, 0xA6, 0xD9, 0x00, 0xAA, 0x00, 0x62, 0xCE, 0x6C,
 ];
 pub const FLV_SIGNATURE: &[u8] = b"FLV\x01";

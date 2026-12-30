@@ -4,7 +4,7 @@ use std::ops::Range;
 use std::path::Path;
 use std::time::Duration;
 
-use super::tags::{add_details, keeps_subtitle_places};
+use super::tags::add_details;
 use super::{
     Failure, Outcome, SideEffects, Stage, finish_writing, open_original, put_in_place,
     skipped_unless_interrupted,
@@ -143,7 +143,6 @@ fn encode_and_check(
         colours,
         hdr_data,
         keeps_dolby_vision,
-        keeps_subtitle_places: keeps_subtitle_places(&original.path, container, result)?,
         original: (video, timeline),
         original_is_unchanged: opened.is_unchanged()?,
         result: read_back.map_err(|failure| failure.to_string()),

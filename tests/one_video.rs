@@ -906,7 +906,9 @@ fn a_damaged_video_fails_and_is_left_as_it_was() {
 fn a_file_with_several_videos_in_it_is_skipped() {
     let folder = Folder::new();
     for (args, extension) in [
+        (H264, "avi"),
         (H264, "flv"),
+        (H264, "mkv"),
         (H264, "mp4"),
         ("-c:v wmv2 -q:v 1", "wmv"),
         (
@@ -918,7 +920,11 @@ fn a_file_with_several_videos_in_it_is_skipped() {
         fs::write(&video, fs::read(&video).unwrap().repeat(2)).unwrap();
     }
 
-    let reason = "4 with several videos in one file, where ffmpeg reads only one";
+    let mut mixed = fs::read(folder.clip(H264, "first.mp4")).unwrap();
+    mixed.extend(fs::read(folder.clip(H264, "second.flv")).unwrap());
+    fs::write(folder.path("Clips/mixed.mp4"), mixed).unwrap();
+
+    let reason = "7 with several videos in one file, where ffmpeg can miss some";
     assert_skipped(&folder, &[reason]);
 }
 

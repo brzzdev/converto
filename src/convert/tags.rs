@@ -104,31 +104,34 @@ pub fn add_details(
     Ok(())
 }
 
-/// Overwrites what the headers of a result get wrong: dates that were left out because `ffprobe`
-/// misread them, and where subtitles go in the picture.
+/// Overwrites what `ffmpeg` changes in the headers of a result: dates that differ from the whole
+/// video's or were left out because `ffprobe` misread them, and where subtitles go in the picture.
 fn keep_headers(
     result: &mut File,
     movie: Mp4Box,
     original: &mut BufReader<File>,
     original_movie: Mp4Box,
 ) -> io::Result<()> {
-    let mut parents = vec![(None, movie, original_movie)];
-    for track in matching_tracks(result, movie, original, original_movie)? {
-        parents.push((track.kind, track.result, track.original));
-    }
-    for (kind, result_parent, original_parent) in parents {
+    let mut pairs = matching_tracks(result, movie, original, original_movie)?;
+    pairs.push(Pair {
+        kind: None,
+        original: original_movie,
+        result: movie,
+    });
+    for pair in pairs {
         for path in [&[b"mvhd"][..], &[b"tkhd"], &[b"mdia", b"mdhd"]] {
-            let headers = mp4::at_path(result, result_parent, path)?;
-            let originals = mp4::at_path(original, original_parent, path)?;
+            let headers = mp4::at_path(result, pair.result, path)?;
+            let originals = mp4::at_path(original, pair.original, path)?;
             for (header, original_header) in headers.into_iter().zip(originals) {
                 let mut contents = mp4::read_contents(result, header)?;
                 let original_contents = mp4::read_contents(original, original_header)?;
-                if mp4::read_dates(&contents)? == [0; 2] {
-                    mp4::write_dates(&mut contents, mp4::read_dates(&original_contents)?)?;
+                let dates = mp4::read_dates(&original_contents)?;
+                if dates[0] != 0 {
+                    mp4::write_dates(&mut contents, dates)?;
                 }
-                if kind == Some(SUBTITLES) && header.kind == *b"tkhd" {
-                    let place = mp4::place(&original_contents)?;
-                    let result_place = mp4::place(&contents)?;
+                if pair.kind == Some(SUBTITLES) && header.kind == *b"tkhd" {
+                    let place = mp4::find_place(&original_contents)?;
+                    let result_place = mp4::find_place(&contents)?;
                     contents[result_place].copy_from_slice(&original_contents[place]);
                 }
                 result.seek(SeekFrom::Start(header.contents))?;
@@ -139,40 +142,8 @@ fn keep_headers(
     Ok(())
 }
 
-/// Whether subtitles go where they did in the picture. Only an MP4 says where.
-pub fn keeps_subtitle_places(
-    original: &Path,
-    container: Container,
-    result: &Path,
-) -> io::Result<bool> {
-    if container != Container::Mp4 {
-        return Ok(true);
-    }
-    let places = subtitle_places(original)?;
-    // A result without any can be an MKV.
-    Ok(places.is_empty() || places == subtitle_places(result)?)
-}
-
-/// Finds where each track of subtitles goes in the picture.
-fn subtitle_places(video: &Path) -> io::Result<Vec<Vec<u8>>> {
-    let mut video = BufReader::new(File::open(video)?);
-    let mut places = Vec::new();
-    for movie in mp4::all_of(b"moov", mp4::boxes(&mut video)?) {
-        for (kind, track) in tracks(&mut video, movie)? {
-            if kind != Some(SUBTITLES) {
-                continue;
-            }
-            for header in mp4::at_path(&mut video, track, &[b"tkhd"])? {
-                let contents = mp4::read_contents(&mut video, header)?;
-                places.push(contents[mp4::place(&contents)?].to_owned());
-            }
-        }
-    }
-    Ok(places)
-}
-
-/// A track of a result, and the one it was made from.
-struct MatchingTracks {
+/// A movie or track of a result, and the one it was made from.
+struct Pair {
     kind: Option<[u8; 4]>,
     original: Mp4Box,
     result: Mp4Box,
@@ -183,13 +154,13 @@ fn matching_tracks(
     movie: Mp4Box,
     original: &mut BufReader<File>,
     original_movie: Mp4Box,
-) -> io::Result<Vec<MatchingTracks>> {
+) -> io::Result<Vec<Pair>> {
     let mut originals = tracks(original, original_movie)?;
     let mut matching = Vec::new();
     for (kind, result) in tracks(result, movie)? {
         if let Some(number) = originals.iter().position(|(found, _)| *found == kind) {
             let (_, original) = originals.remove(number);
-            matching.push(MatchingTracks {
+            matching.push(Pair {
                 kind,
                 original,
                 result,

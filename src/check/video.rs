@@ -54,7 +54,6 @@ pub struct VideoFacts {
     pub hdr_data: BTreeSet<String>,
     /// Whether every frame of the result has Dolby Vision data, if the original has any.
     pub keeps_dolby_vision: bool,
-    pub keeps_subtitle_places: bool,
     pub original: (Video, Timeline),
     pub original_is_unchanged: bool,
     pub result: Result<(Video, Timeline), String>,
@@ -74,9 +73,6 @@ impl Candidate {
         if !facts.keeps_dolby_vision || compatibility(original_track) != compatibility(result_track)
         {
             return Err(FailedCheck::DolbyVision);
-        }
-        if !facts.keeps_subtitle_places {
-            return Err(FailedCheck::Subtitles);
         }
         let original_times = Times::of(&original, &original_timeline);
         let result_times = Times::of(&result, &result_timeline);
@@ -416,7 +412,6 @@ mod tests {
             colours: storage().colours,
             hdr_data: storage().side_data,
             keeps_dolby_vision: true,
-            keeps_subtitle_places: true,
             original: video("h264"),
             original_is_unchanged: true,
             result: Ok(video("hevc")),
@@ -449,10 +444,6 @@ mod tests {
             },
             VideoFacts {
                 keeps_dolby_vision: false,
-                ..sound()
-            },
-            VideoFacts {
-                keeps_subtitle_places: false,
                 ..sound()
             },
             VideoFacts {

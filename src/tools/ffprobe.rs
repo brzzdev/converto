@@ -249,7 +249,7 @@ pub fn read_timeline(
     Ok(timeline)
 }
 
-/// Whether any of a track's sound can't be decoded, apart from a packet at either end, since a
+/// Whether any of a track's sound can't be decoded without an error, apart from a packet at either end, since a
 /// recording can start or stop partway through one.
 pub fn has_damaged_sound(
     exec: &impl Exec,
@@ -257,12 +257,16 @@ pub fn has_damaged_sound(
     video: &Path,
     index: usize,
 ) -> Result<bool, ToolFailure> {
-    const PACKETS_WITH_FRAMES: &str = "packet=size:packet_side_data=skip_samples:frame=nb_samples";
+    /// `ffprobe` only takes the number of this level.
+    const ERRORS: &str = "16";
+    const PACKETS_WITH_FRAMES: &str =
+        "packet=size:packet_side_data=skip_samples:frame=nb_samples:log=level";
 
     let mut command = command(container);
     command
         .args(["-select_streams", &index.to_string()])
         .args(["-of", "compact", "-show_entries", PACKETS_WITH_FRAMES])
+        .args(["-show_log", ERRORS])
         .arg(video);
     let mut lines = Lines::default();
     let mut sound = DecodedSound::default();
@@ -272,7 +276,7 @@ pub fn has_damaged_sound(
     Ok(sound.is_damaged())
 }
 
-/// Which packets of a track of sound gave any.
+/// Which packets of a track of sound gave any without an error.
 #[derive(Default)]
 struct DecodedSound {
     frame_length: u64,
@@ -282,18 +286,25 @@ struct DecodedSound {
 }
 
 impl DecodedSound {
-    /// Reads a line for a packet, or for a frame that the packet before it gave.
+    /// Reads a line for a packet, for a frame that it gave, or for an error about that frame.
     fn read(&mut self, line: &str) {
         if line.starts_with("packet|") {
             if self.is_decoded.is_empty() {
                 self.hidden_samples = hidden_samples(line);
             }
             self.is_decoded.push(false);
-        } else if let Some(length) = number(line, "nb_samples")
-            && let Some(is_decoded) = self.is_decoded.last_mut()
-        {
+            return;
+        }
+        let Some(is_decoded) = self.is_decoded.last_mut() else {
+            return;
+        };
+        if let Some(length) = number(line, "nb_samples") {
             *is_decoded = true;
             self.frame_length = self.frame_length.max(length);
+        }
+        // On the frame's line in version 7.1 of `ffprobe`, and later on a line of its own.
+        if line.split('|').any(|name| name == "log") {
+            *is_decoded = false;
         }
     }
 
