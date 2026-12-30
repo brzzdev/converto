@@ -13,8 +13,8 @@ use super::iptc::{
     CAPTION, DC, OTHER_CAPTION, PHOTOSHOP, RATING, expected, iptc_block, properties,
 };
 use super::{
-    Decoded, MARKED, assert_skipped, converto_by_default, converto_to, exif, metadata, run_with,
-    xmp,
+    Decoded, MARKED, XMP, assert_skipped, converto_by_default, converto_to, exif, metadata,
+    run_with, xmp,
 };
 use crate::files::{Folder, cut_short, text};
 use crate::tools::{read, tool};
@@ -119,8 +119,8 @@ impl Folder {
     }
 }
 
-/// Makes a TIFF of the pixels of a PNG, with a profile, a camera's make, and a caption that only IPTC
-/// has, turned by a tag.
+/// Makes a TIFF of the pixels of a PNG, with a profile and a camera's make, turned by a tag. A grey one
+/// has XMP, and any other has a caption that only IPTC has.
 pub fn write_like(folder: &Folder, png: &Path, profile: &[u8], name: &str) {
     const QUARTER_TURN: u16 = 6;
 
@@ -128,6 +128,7 @@ pub fn write_like(folder: &Folder, png: &Path, profile: &[u8], name: &str) {
     let args = ["-i", png.to_str().unwrap(), "-compression_algo", "raw"];
     tool("ffmpeg", &[&args[..], &["-update", "1"]].concat(), &path);
     let mut contents = fs::read(&path).unwrap();
+    let caption = iptc_block(&[([2, CAPTION], b"A kite")]);
     let mut changed = directory_at(&contents, number_at(&contents, 4));
     changed.retain(|tag, _| {
         ![
@@ -141,7 +142,11 @@ pub fn write_like(folder: &Folder, png: &Path, profile: &[u8], name: &str) {
     changed.extend(tags(&[
         (MAKE, TEXT, b"Abc\0"),
         (ORIENTATION, SHORT, &QUARTER_TURN.to_le_bytes()),
-        (IPTC, ANYTHING, &iptc_block(&[([2, CAPTION], b"A kite")])),
+        if name.starts_with("grey") {
+            (XMP_PACKET, BYTES, XMP)
+        } else {
+            (IPTC, ANYTHING, &caption)
+        },
         (PROFILE, ANYTHING, profile),
     ]));
     contents[..4].copy_from_slice(b"MM\0*");

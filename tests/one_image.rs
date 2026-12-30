@@ -1810,7 +1810,7 @@ fn a_photo_with_a_profile_that_macos_misreads_looks_the_same_as_a_jpeg_xl() {
         assert!(names_srgb_curve(&described), "{original}: {described}");
         assert_eq!(metadata(&result, "exif"), exif(1), "{original}");
         let xmp = metadata(&result, "xmp");
-        if name.ends_with("tiff") {
+        if name == "tiff" {
             let caption = iptc::expected(&[(iptc::DC, "description", &["A kite"])]);
             assert_eq!(iptc::properties(&xmp), caption, "{original}");
         } else {
