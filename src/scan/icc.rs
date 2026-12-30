@@ -69,11 +69,13 @@ pub fn has_tables(profile: &[u8]) -> bool {
 
 /// Whether macOS may not open a JPEG XL that keeps it, or it's for RGB and has tables.
 pub fn is_risky_in_jxl(profile: &[u8]) -> bool {
-    const TABLES: [&[u8]; 4] = [b"A2B", b"B2A", b"B2D", b"D2B"];
+    const TABLES: [&[u8]; 5] = [b"A2B", b"B2A", b"B2D", b"D2B", b"gamt"];
+    if !can_be_kept_in_jxl(profile) {
+        return true;
+    }
     let is_table = |name: [u8; 4]| TABLES.iter().any(|table| name.starts_with(table));
-    let has_any_table =
-        || tag_ranges(profile).is_some_and(|mut tags| tags.any(|(name, _)| is_table(name)));
-    !can_be_kept_in_jxl(profile) || (describes_rgb(profile) && has_any_table())
+    describes_rgb(profile)
+        && tag_ranges(profile).is_some_and(|mut tags| tags.any(|(name, _)| is_table(name)))
 }
 
 /// Gives a profile that shows equal red, green, and blue as this one shows the same level of grey, or
@@ -159,9 +161,28 @@ pub fn can_be_kept_in_jxl(profile: &[u8]) -> bool {
         matches!(numbers, [1 | 5 | 9 | 11 | 12, 1 | 6 | 8 | 13..=16 | 18, ..])
     });
     let has_known_version = matches!(profile[8], 2 | 4);
-    // It says which colours a printer can print.
-    let has_gamut = tag(profile, *b"gamt").is_some();
-    has_known_numbers && has_known_version && !has_gamut && has_known_conversion(profile)
+    has_known_numbers
+        && has_known_version
+        && has_sound_tables(profile)
+        && has_known_conversion(profile)
+}
+
+/// Whether each table says that it takes and gives as many numbers as its name calls for. In some
+/// printers' profiles, `gamt` doesn't.
+fn has_sound_tables(profile: &[u8]) -> bool {
+    /// How many numbers describe a colour apart from any device.
+    const CONNECTING: u8 = 3;
+    let device = if describes_rgb(profile) { 3 } else { 1 };
+    let is_sound = |(name, range): ([u8; 4], Range<usize>)| {
+        let expected = match &name {
+            b"gamt" => [CONNECTING, 1],
+            [b'A', b'2', b'B', _] => [device, CONNECTING],
+            [b'B', b'2', b'A', _] => [CONNECTING, device],
+            _ => return true,
+        };
+        profile.get(range).and_then(|table| table.get(8..10)) == Some(&expected)
+    };
+    tag_ranges(profile).is_some_and(|mut tags| tags.all(is_sound))
 }
 
 /// Whether macOS can turn its levels into colours, and back again unless it's for a camera or scanner.
@@ -181,8 +202,13 @@ fn has_known_conversion(profile: &[u8]) -> bool {
 
     let has_table = tag(profile, *b"A2B0").is_some();
     let has_table_back = tag(profile, *b"B2A0").is_some();
-    let has_curves_alone =
-        || connects_through == b"XYZ " && has_curves(&[*b"bTRC", *b"gTRC", *b"rTRC"]);
+    let has_curves_alone = || {
+        connects_through == b"XYZ "
+            && has_curves(&[*b"bTRC", *b"gTRC", *b"rTRC"])
+            && PRIMARIES
+                .iter()
+                .all(|(name, _)| tag(profile, *name).is_some())
+    };
     match class {
         b"mntr" => (has_table && has_table_back) || has_curves_alone(),
         b"prtr" | b"spac" => has_table && has_table_back,

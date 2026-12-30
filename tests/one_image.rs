@@ -2394,7 +2394,7 @@ fn a_photo_whose_profile_macos_refuses_in_a_jpeg_xl_is_skipped() {
 }
 
 #[test]
-fn a_photo_with_a_printers_profile_is_skipped_unless_it_becomes_a_webp() {
+fn a_photo_with_a_printers_profile_that_macos_refuses_in_a_jpeg_xl_can_only_become_a_webp() {
     const REASON: &str = "macOS may not open";
 
     let folder = Folder::new();
