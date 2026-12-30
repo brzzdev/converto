@@ -105,6 +105,16 @@ impl Namesakes {
         })
     }
 
+    /// The originals that share a name with a file, whatever kind of result they could have.
+    fn of_any_kind(&self, path: &Path) -> impl Iterator<Item = &Path> {
+        let names = own_names(path).into_iter();
+        let keys = names
+            .flat_map(|name| [Kind::Image, Kind::Video].map(|kind| name_beside(path, kind, &name)));
+        keys.filter_map(|key| self.0.get(&key))
+            .flatten()
+            .map(|(path, _)| path.as_path())
+    }
+
     /// The other originals that a result with one of an original's names could be from.
     fn others(
         &self,
@@ -747,7 +757,8 @@ struct Names<'a, List> {
 }
 
 impl<List: FnMut(&Path) -> Vec<EarlierFile>> Names<'_, List> {
-    /// Lists the files already there that could be results of some originals, going by their names.
+    /// Lists the files already there that could be results of some originals or of others that share
+    /// a name with them, going by their names.
     fn find_earlier_files<'f>(
         &mut self,
         originals: impl Iterator<Item = &'f ScannedFile>,
@@ -755,10 +766,17 @@ impl<List: FnMut(&Path) -> Vec<EarlierFile>> Names<'_, List> {
         if matches!(self.destination, Destination::InPlace { .. }) {
             return Vec::new();
         }
+        let namesakes = self.namesakes;
+        let paths: HashSet<_> = originals
+            .flat_map(|original| {
+                let others = namesakes.of_any_kind(&original.path);
+                others.chain([original.path.as_path()])
+            })
+            .collect();
         let mut found = HashSet::new();
-        for original in originals {
-            let folder = self.destination.folder_for(&original.path);
-            for own_name in own_names(&original.path) {
+        for path in paths {
+            let folder = self.destination.folder_for(path);
+            for own_name in own_names(path) {
                 let name = self.destination.name_result(&own_name);
                 let files = self.earlier_files(&folder, &name).iter();
                 found.extend(files.map(|file| folder.join(&file.name)));
@@ -783,14 +801,16 @@ impl<List: FnMut(&Path) -> Vec<EarlierFile>> Names<'_, List> {
         choices: Choices,
         reason: SkipReason,
     ) -> Option<SkipReason> {
-        if reason.is_damage() {
+        if reason.is_damage() || matches!(self.destination, Destination::InPlace { .. }) {
             return None;
         }
         [Kind::Image, Kind::Video]
             .into_iter()
-            .filter(|&kind| choices.include(kind) && file.could_have_result(kind))
-            .filter_map(|kind| self.find_earlier_result(file, kind))
-            .find(|&found| found == SkipReason::ResultDiffers)
+            .filter(|&kind| choices.include(kind) && could_have_result_by_name(&file.path, kind))
+            .find_map(|kind| {
+                let has_same_date = self.find_same_date(file, kind).is_some();
+                (!has_same_date).then(|| self.find_other_date(file, kind))?
+            })
     }
 
     fn find_same_date(&mut self, original: &ScannedFile, kind: Kind) -> Option<SkipReason> {
@@ -1575,6 +1595,11 @@ mod tests {
                 [("a.jxl", 1), ("other.jxl", 2)],
                 [Some(DIFFERS), Some(ALREADY)],
             ),
+            (
+                [("a.jpg", ANIMATED, 9), ("a.png", PNG, 2)],
+                [("a.jxl", 1), ("other.jxl", 2)],
+                [Some(UNCLEAR), Some(UNCLEAR)],
+            ),
             // A raw photo never has a result.
             (
                 [("a.dng", Contents::UnsupportedImage, 1), ("a.jpg", PNG, 1)],
@@ -1611,11 +1636,9 @@ mod tests {
             let paths = files.clone().map(|file| file.path);
             let left_alone = BTreeMap::new();
             let plan = plan_simply(files.to_vec(), choices, &destination, &left_alone, list);
-            let reason = |path: &PathBuf| {
-                let mut skipped = plan.skipped.iter();
-                skipped.find_map(|(skipped, reason)| (skipped == path).then_some(*reason))
-            };
-            assert_eq!(paths.each_ref().map(reason), expected, "{originals:?}");
+            let skipped: HashMap<_, _> = plan.skipped.into_iter().collect();
+            let reasons = paths.map(|path| skipped.get(&path).copied());
+            assert_eq!(reasons, expected, "{originals:?}");
         }
     }
 
