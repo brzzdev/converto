@@ -383,11 +383,16 @@ fn accept_changes(kinds: &BTreeSet<FrameKind>, container: &Storage) -> Result<()
         .flat_map(|kind| &kind.storage.hdr_details)
         .chain(&container.hdr_details)
         .any(|(name, value)| !are_close(name, details.entry(name).or_insert(value), value));
+    let has_hdr_details = |storage: &Storage| {
+        let mut types = STILL_HDR_DATA.into_iter();
+        types.any(|data| storage.side_data.contains(data))
+    };
     let only_lack_labels = || {
-        let size = kinds.first().map(|kind| kind.dimensions);
-        details.is_empty()
-            && size.is_some_and(looks_like_bt709_without_a_label)
-            && are_bt709_or_unlabelled(&colours, &container.colours)
+        are_bt709_or_unlabelled(&colours, &container.colours)
+            && !has_hdr_details(container)
+            && kinds.iter().all(|kind| {
+                looks_like_bt709_without_a_label(kind.dimensions) && !has_hdr_details(&kind.storage)
+            })
     };
     if colours.len() > 1 && !only_lack_labels() || have_other_colours || have_other_details {
         return Err(SkipReason::ColoursDiffer);
@@ -646,8 +651,8 @@ mod tests {
         let mut partly_labelled = bt709.clone();
         partly_labelled.colours.primaries = None;
         let mut with_hdr_details = bt709.clone();
-        let light_level = ("max_content".to_owned(), "1000".to_owned());
-        with_hdr_details.hdr_details.extend([light_level]);
+        // `ffprobe` leaves out numbers that make no sense.
+        with_hdr_details.side_data = [MASTERING_DISPLAY.to_owned()].into();
         for frames in [
             &[unlabelled, bt601][..],
             &[bt601, bt709],

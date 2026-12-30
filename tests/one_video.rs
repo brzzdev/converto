@@ -25,6 +25,8 @@ mod tracks;
 const X265: &str = "-c:v libx265 -tag:v hvc1 -x265-params log-level=warning";
 pub const HLG: &str = "arib-std-b67";
 const PQ: &str = "smpte2084";
+const LABEL_AS_BT709: &str =
+    "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv";
 /// The screen a video was made on, and its light levels, as x265 takes them.
 const HDR10_DETAILS: &str = ":master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,50)\
      :max-cll=1000,400";
@@ -733,9 +735,8 @@ fn hdr_and_dolby_vision_survive_in_either_format() {
 /// The average brightness and colour of each quarter of every frame, out of 1023, as it's stored.
 fn stored_colours(video: &Path) -> Vec<u16> {
     let raw = video.with_extension("yuv");
-    let filter = "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv,\
-        scale=2:2:flags=area,format=yuv444p10le";
-    let args = ["-y", "-i", video.to_str().unwrap(), "-vf", filter];
+    let filter = format!("{LABEL_AS_BT709},scale=2:2:flags=area,format=yuv444p10le");
+    let args = ["-y", "-i", video.to_str().unwrap(), "-vf", &filter];
     tool("ffmpeg", &args, &raw);
     let bytes = fs::read(raw).unwrap();
     let (levels, _) = bytes.as_chunks();
@@ -745,9 +746,8 @@ fn stored_colours(video: &Path) -> Vec<u16> {
 #[test]
 fn a_video_whose_first_frames_only_lack_a_label_is_labelled_throughout() {
     let folder = Folder::new();
-    let label = ",setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv";
-    let [unlabelled, labelled] = ["", label].map(|label| {
-        let args = format!("-vf scale=1280:720{label} {H264} -bf 0");
+    let [unlabelled, labelled] = ["null", LABEL_AS_BT709].map(|label| {
+        let args = format!("-vf scale=1280:720,{label} {H264} -bf 0");
         fs::read(folder.clip(&args, "clip.h264")).unwrap()
     });
     let stream = folder.path("clip.h264");
