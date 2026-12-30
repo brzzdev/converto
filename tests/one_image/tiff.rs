@@ -343,22 +343,32 @@ fn a_tiff_becomes_a_lossy_result_that_looks_the_same_if_a_format_for_it_is_chose
         source: SMOOTH,
         ..picture
     });
+    let in_rgb = |picture: &Path| {
+        let ppm = folder.path("rgb.ppm");
+        let args = ["-i", picture.to_str().unwrap(), "-pix_fmt", "rgb24"];
+        tool("ffmpeg", &[&args[..], &["-update", "1"]].concat(), &ppm);
+        let contents = fs::read(&ppm).unwrap();
+        fs::remove_file(ppm).unwrap();
+        Decoded::from_ppm(&contents)
+    };
     for (name, picture) in [("grey", grey), ("rgb", rgb)] {
         let original = folder.tiff(picture, "raw", &format!("{name}.tif"));
-        let ppm = folder.path("expected.ppm");
-        let args = ["-i", original.to_str().unwrap(), "-pix_fmt", "rgb24"];
-        tool("ffmpeg", &[&args[..], &["-update", "1"]].concat(), &ppm);
-        let expected = Decoded::from_ppm(&fs::read(&ppm).unwrap());
+        let expected = in_rgb(&original);
         for format in ["jxl", "webp"] {
             let output = converto_to(format, &original);
 
             assert_eq!(output.status.code(), Some(0), "{output:?}");
             let result = folder.path(&format!("{name} (converted).{format}"));
-            if format == "jxl" {
+            let decoded = if format == "jxl" {
                 let described = read(Command::new("jxlinfo").arg(&result));
                 assert!(described.contains("lossy"), "{name}: {described}");
-            }
-            let decoded = Decoded::new(&result);
+                // Some versions of `djxl` can't write a grey picture as a PPM.
+                let png = folder.path("decoded.png");
+                tool("djxl", &["--quiet", result.to_str().unwrap()], &png);
+                in_rgb(&png)
+            } else {
+                Decoded::new(&result)
+            };
             assert_eq!(decoded.size(), expected.size());
             let difference = difference(&decoded.pixels, &expected.pixels);
             assert!(
@@ -367,7 +377,6 @@ fn a_tiff_becomes_a_lossy_result_that_looks_the_same_if_a_format_for_it_is_chose
             );
             fs::remove_file(result).unwrap();
         }
-        fs::remove_file(ppm).unwrap();
     }
 
     let deep = folder.tiff(deep, "raw", "deep.tif");
