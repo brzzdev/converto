@@ -536,7 +536,7 @@ fn prepare_jpeg_xl(
 ) -> Result<Prepared, Failure> {
     let png = work_folder.create_unfinished()?;
     jxl::decode_to_png(exec, &conversion.original.path, png.path())?;
-    // Its header doesn't always show what its profile says.
+    // Its header doesn't always show that its profile is HDR.
     if conversion.format == ImageFormat::Webp
         && let Contents::Image(image) = scan::identify(png.path())?
         && image.features().range == Range::High

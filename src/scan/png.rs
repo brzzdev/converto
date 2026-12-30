@@ -63,21 +63,16 @@ struct Colours {
     is_srgb: bool,
     /// Those that H.273 gives to primary colours and brightness curves.
     numbers: Vec<[u8; 2]>,
-    /// As much of it as can be read.
+    /// As much of the first one as can be read.
     profile: Option<Vec<u8>>,
 }
 
 impl Colours {
     fn range(&self) -> Range {
         let curves = self.numbers.iter().map(|&[_, curve]| curve.into());
-        let mut ranges = curves
-            .map(Range::of_curve)
-            .chain(self.profile.as_deref().map(Range::of_profile));
-        if ranges.any(|range| range == Range::High) {
-            Range::High
-        } else {
-            Range::Standard
-        }
+        let of_profile = self.profile.as_deref().map(Range::of_profile);
+        let ranges = curves.map(Range::of_curve).chain(of_profile);
+        ranges.max().unwrap_or(Range::Standard)
     }
 
     fn change_in_webp(&self, is_grey: bool) -> bool {
@@ -95,16 +90,8 @@ impl Colours {
         !self.is_srgb && self.has_unusual_coordinates()
     }
 
-    fn reading_in_jxl(&self, channels: Channels) -> JxlReading {
-        match self.reading_of_seen(channels) {
-            reading if !(channels.are_grey && channels.have_transparency) => reading,
-            reading @ (JxlReading::Misread { .. } | JxlReading::MisreadOriginal) => reading,
-            reading => JxlReading::Unseen(self.described(channels, reading)),
-        }
-    }
-
     /// Goes by where macOS draws a JPEG XL more than one step out of 255 away from its PNG.
-    fn reading_of_seen(&self, channels: Channels) -> JxlReading {
+    fn reading_in_jxl(&self, channels: Channels) -> JxlReading {
         const BT_2020: u8 = 9;
         const DISPLAY_P3: u8 = 12;
         const LINEAR: u8 = 8;
@@ -608,7 +595,11 @@ pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>>
                 reached_pixels = true;
                 // `cjxl` ignores one that comes later.
                 has_needless_numbers = colours.has_needless_numbers(channels);
-                jxl_reading = colours.reading_in_jxl(channels);
+                jxl_reading = match colours.reading_in_jxl(channels) {
+                    reading if !(channels.are_grey && channels.have_transparency) => reading,
+                    reading @ (JxlReading::Misread { .. } | JxlReading::MisreadOriginal) => reading,
+                    reading => JxlReading::Unseen(colours.described(channels, reading)),
+                };
             }
             b"IHDR" => {
                 let Some([w1, w2, w3, w4, h1, h2, h3, h4, bits, kind]) = read_array(reader)? else {
@@ -653,7 +644,8 @@ pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>>
                 read = 4;
             }
             b"iCCP" => {
-                colours.profile = Some(read_profile(reader, length)?);
+                let profile = read_profile(reader, length)?;
+                colours.profile.get_or_insert(profile);
                 read = length.into();
             }
             b"sRGB" if !reached_pixels => colours.is_srgb = true,

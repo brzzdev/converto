@@ -798,11 +798,11 @@ pub enum Extra {
     Video,
 }
 
-/// The range of brightness that a picture's colours cover.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// The range of brightness that a picture's colours cover, with the wider one last.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Range {
-    High,
     Standard,
+    High,
 }
 
 impl Range {

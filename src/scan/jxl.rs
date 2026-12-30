@@ -354,9 +354,9 @@ impl<'a> Bits<'a> {
             colours.described = None;
         } else if !all_default {
             colours = self.colours()?;
-            let is_bright = has_more_fields && self.is_brighter_than_usual()?;
-            // The profile itself is compressed, but `cjxl` raises the brightness of one with an HDR curve.
-            if colours.described == Some(JxlColours::Profile) && is_bright {
+            let has_hdr_brightness = has_more_fields && self.has_hdr_brightness()?;
+            // The profile itself is compressed.
+            if colours.described == Some(JxlColours::Profile) && has_hdr_brightness {
                 colours.features.range = Range::High;
             }
         }
@@ -476,11 +476,14 @@ impl<'a> Bits<'a> {
         })
     }
 
-    /// Whether white is brighter than 255 nits, which a file gives as a half-precision number.
-    fn is_brighter_than_usual(&mut self) -> Option<bool> {
-        const USUAL: u32 = 0x5BF8;
+    /// Whether the brightest level is what `cjxl` gives colours with an HDR curve.
+    fn has_hdr_brightness(&mut self) -> Option<bool> {
+        /// 10,000 nits, as a half-precision number.
+        const OF_PQ: u32 = 0x70E2;
+        /// 1,000 nits.
+        const OF_HLG: u32 = 0x63D0;
         let all_default = self.flag()?;
-        Some(!all_default && self.number(16)? > USUAL)
+        Some(!all_default && [OF_HLG, OF_PQ].contains(&self.number(16)?))
     }
 
     fn bit_depth(&mut self) -> Option<u32> {

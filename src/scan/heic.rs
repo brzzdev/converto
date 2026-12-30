@@ -438,17 +438,13 @@ impl<'a> Meta<'a> {
                     let (Some(primaries), Some(curve)) = (fields.u16(), fields.u16()) else {
                         continue;
                     };
-                    if Range::of_curve(curve.into()) == Range::High {
-                        range = Range::High;
-                    }
+                    range = range.max(Range::of_curve(curve.into()));
                     if colours == ImageColours::Undescribed {
                         colours = ImageColours::numbered(primaries, curve);
                     }
                 }
                 b"prof" | b"rICC" => {
-                    if Range::of_profile(fields.0) == Range::High {
-                        range = Range::High;
-                    }
+                    range = range.max(Range::of_profile(fields.0));
                     colours = ImageColours::Profile;
                 }
                 _ => {}

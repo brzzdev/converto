@@ -1406,21 +1406,23 @@ fn photos_that_say_they_are_hdr_only_in_a_profile_never_become_webps() {
     bytes.splice(bytes.len() - 1.., profile.into_iter().chain(*b";"));
     fs::write(gif, bytes).unwrap();
     let path = |name: &str| folder.path(name).to_str().unwrap().to_owned();
-    let (jpeg, png) = (path("pq.jpg"), path("pq.png"));
-    let unlit = ["--quiet", "-d", "0", "--intensity_target=255", &png];
+    let (hlg, pq, wide) = (path("hlg.jpg"), path("pq.png"), path("wide.png"));
+    let bright = ["--quiet", "-d", "0", "--intensity_target=400", &wide];
+    let unlit = ["--quiet", "-d", "0", "--intensity_target=255", &pq];
     for (name, tool_name, args) in [
-        ("lossless.jxl", "cjxl", &["--quiet", "-d", "0", &png][..]),
+        ("lossless.jxl", "cjxl", &["--quiet", "-d", "0", &pq][..]),
         (
             "lossless.webp",
             "cwebp",
-            &["-quiet", "-lossless", "-metadata", "icc", &png, "-o"],
+            &["-quiet", "-lossless", "-metadata", "icc", &pq, "-o"],
         ),
         (
             "repacked.jxl",
             "cjxl",
-            &["--quiet", "--lossless_jpeg=1", &jpeg],
+            &["--quiet", "--lossless_jpeg=1", &hlg],
         ),
         ("unlit.jxl", "cjxl", &unlit),
+        ("wide.jxl", "cjxl", &bright),
     ] {
         tool(tool_name, args, &folder.path(name));
     }
@@ -1447,7 +1449,7 @@ fn photos_that_say_they_are_hdr_only_in_a_profile_never_become_webps() {
         assert!(summary.contains(REASON), "{name}: {summary}");
         assert_skipped(&folder, name, format, REASON);
     }
-    // Its header says that it's no brighter than usual.
+    // Its header says that it's no brighter than usual, so only a real run finds out.
     assert_skipped(&folder, "unlit.jxl", "webp", REASON);
 
     for (name, format) in [
@@ -1456,6 +1458,7 @@ fn photos_that_say_they_are_hdr_only_in_a_profile_never_become_webps() {
         ("pq.png", "jxl"),
         ("pq.png", "jxl-lossless"),
         ("wide.jpg", "webp"),
+        ("wide.jxl", "webp"),
         ("wide.png", "webp"),
     ] {
         let output = converto_to(format, &folder.path(name));
