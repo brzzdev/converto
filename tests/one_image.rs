@@ -2036,7 +2036,7 @@ fn a_jpeg_with_other_colours_in_its_metadata_is_skipped() {
 }
 
 /// Puts a small table in a profile, under each new name in place of the tag with the old one.
-fn with_table(mut profile: Vec<u8>, names: &[(&[u8; 4], &[u8; 4])]) -> Vec<u8> {
+fn with_table(mut profile: Vec<u8>, replacements: &[(&[u8; 4], &[u8; 4])]) -> Vec<u8> {
     const START_OF_TABLE: &[u8] = b"mft2\0\0\0\0\x03\x03\x02\0";
     const IDENTITY: [u32; 9] = [0x1_0000, 0, 0, 0, 0x1_0000, 0, 0, 0, 0x1_0000];
     const ENTRIES: &[u8] = &[0, 3, 0, 2];
@@ -2070,7 +2070,7 @@ fn with_table(mut profile: Vec<u8>, names: &[(&[u8; 4], &[u8; 4])]) -> Vec<u8> {
     ]
     .concat();
     let place = [profile.len(), table.len()].map(|number| u32::try_from(number).unwrap());
-    for (old, new) in names {
+    for (old, new) in replacements {
         let entry = [&new[..], place.map(u32::to_be_bytes).as_flattened()].concat();
         let mut names = profile.windows(4);
         let start = names.position(|name| name == *old).unwrap();

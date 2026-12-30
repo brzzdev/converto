@@ -163,56 +163,54 @@ pub fn can_be_kept_in_jxl(profile: &[u8]) -> bool {
     let has_known_version = matches!(profile[8], 2 | 4);
     has_known_numbers
         && has_known_version
-        && has_sound_tables(profile)
+        && has_sound_tags(profile)
         && has_known_conversion(profile)
 }
 
-/// Whether each table says that it takes and gives as many numbers as its name calls for. In some
-/// printers' profiles, `gamt` doesn't.
-fn has_sound_tables(profile: &[u8]) -> bool {
+/// Whether each tag that macOS reads the colours from is whole, and each table says that it takes and
+/// gives as many numbers as its name calls for. In some printers' profiles, `gamt` doesn't.
+fn has_sound_tags(profile: &[u8]) -> bool {
     /// How many numbers describe a colour apart from any device.
     const CONNECTING: u8 = 3;
+    const LENGTH_OF_NUMBERS: usize = 12;
+    const LENGTH_OF_PRIMARY: usize = 20;
     let device = if describes_rgb(profile) { 3 } else { 1 };
     let is_sound = |(name, range): ([u8; 4], Range<usize>)| {
-        let expected = match &name {
+        let Some(tag) = profile.get(range) else {
+            return false;
+        };
+        let channels = match &name {
+            b"bTRC" | b"gTRC" | b"kTRC" | b"rTRC" => return whole_curve(tag).is_some(),
+            b"bXYZ" | b"gXYZ" | b"rXYZ" => return tag.len() >= LENGTH_OF_PRIMARY,
+            b"cicp" => return tag.len() >= LENGTH_OF_NUMBERS,
             b"gamt" => [CONNECTING, 1],
             [b'A', b'2', b'B', _] => [device, CONNECTING],
             [b'B', b'2', b'A', _] => [CONNECTING, device],
             _ => return true,
         };
-        profile.get(range).and_then(|table| table.get(8..10)) == Some(&expected)
+        tag.get(8..10) == Some(&channels)
     };
     tag_ranges(profile).is_some_and(|mut tags| tags.all(is_sound))
 }
 
 /// Whether macOS can turn its levels into colours, and back again unless it's for a camera or scanner.
 fn has_known_conversion(profile: &[u8]) -> bool {
-    let has_curves = |names: &[[u8; 4]]| {
-        names
-            .iter()
-            .all(|name| tag(profile, *name).and_then(whole_curve).is_some())
-    };
+    let has = |names: &[[u8; 4]]| names.iter().all(|name| tag(profile, *name).is_some());
     let class = &profile[12..16];
     let connects_through = &profile[20..24];
     if !describes_rgb(profile) {
         return matches!(class, b"mntr" | b"prtr" | b"scnr")
             && matches!(connects_through, b"Lab " | b"XYZ ")
-            && has_curves(&[*b"kTRC"]);
+            && has(&[*b"kTRC"]);
     }
 
-    let has_table = tag(profile, *b"A2B0").is_some();
-    let has_table_back = tag(profile, *b"B2A0").is_some();
-    let has_curves_alone = || {
-        connects_through == b"XYZ "
-            && has_curves(&[*b"bTRC", *b"gTRC", *b"rTRC"])
-            && PRIMARIES
-                .iter()
-                .all(|(name, _)| tag(profile, *name).is_some())
-    };
+    let has_tables_both_ways = has(&[*b"A2B0", *b"B2A0"]);
+    let has_curves = connects_through == b"XYZ "
+        && has(&[*b"bTRC", *b"bXYZ", *b"gTRC", *b"gXYZ", *b"rTRC", *b"rXYZ"]);
     match class {
-        b"mntr" => (has_table && has_table_back) || has_curves_alone(),
-        b"prtr" | b"spac" => has_table && has_table_back,
-        b"scnr" => has_table || has_curves_alone(),
+        b"mntr" => has_tables_both_ways || has_curves,
+        b"prtr" | b"spac" => has_tables_both_ways,
+        b"scnr" => has(&[*b"A2B0"]) || has_curves,
         _ => false,
     }
 }
