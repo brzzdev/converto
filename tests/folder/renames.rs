@@ -65,7 +65,7 @@ fn a_file_with_the_wrong_extension_is_renamed_only_if_asked_and_nothing_else_abo
     );
 }
 
-/// Adds two files that can be renamed, others that can't, and what goes with them.
+/// Adds three files that can be renamed, others that can't, and what goes with them.
 fn add_misnamed(folder: &Folder) {
     let dng = tiff_with(DNG);
     for name in [
@@ -80,11 +80,16 @@ fn add_misnamed(folder: &Folder) {
         "live.jpeg",
         "nikon.jpeg",
         "numbered(1).jpeg",
+        "plain-edited.jpeg",
         "plain.jpeg",
+        "raw(1).jpeg",
         "schnee-auf-der-straße-hinter-dem-bauernhof(1).jpeg",
         "snow-on-the-hills-behind-the-old-farmhouse.jpeg",
+        "sunset-over-the-harbour-on-our-last-evening.jpeg",
         "taken.jpeg",
         "takeout(1).jpeg",
+        "touched-up-edited.jpeg",
+        "winter-bearbeitet(1).jpeg",
     ] {
         fs::write(folder.path(name), &dng).unwrap();
     }
@@ -104,10 +109,14 @@ fn add_misnamed(folder: &Folder) {
         "live.mov",
         "numbered(1).jpeg.xmp",
         "plain.jpeg(2).json",
+        "raw.dng.supplemental-metadata(1).json",
         "schnee-auf-der-straße-hinter-dem-bauernhof.jpe(1).json",
         "snow-on-the-hills-behind-the-old-farmhouse.jpe.json",
+        "sunset-over-the-harbour-on-our-last-evening.dn.json",
         "taken.dng",
         "takeout.jpeg.supplemental-metadata(1).json",
+        "touched-up.jpeg.json",
+        "winter.jpeg.supplemental-metadata(1).json",
     ] {
         fs::write(folder.path(name), "something else").unwrap();
     }
@@ -147,15 +156,22 @@ fn a_name_that_may_matter_or_have_no_sure_replacement_is_left_alone_with_the_rea
         ("live.jpeg", COMPANION),
         ("nikon.jpeg", COMPANION),
         ("numbered(1).jpeg", COMPANION),
+        ("raw(1).jpeg", COMPANION),
         (
             "schnee-auf-der-straße-hinter-dem-bauernhof(1).jpeg",
             COMPANION,
         ),
         ("snow-on-the-hills-behind-the-old-farmhouse.jpeg", COMPANION),
         ("sound.mp4", SOUND),
+        (
+            "sunset-over-the-harbour-on-our-last-evening.jpeg",
+            COMPANION,
+        ),
         ("taken.jpeg", TAKEN),
         ("takeout(1).jpeg", COMPANION),
+        ("touched-up-edited.jpeg", COMPANION),
         ("windows.mp4", NOT_SURE),
+        ("winter-bearbeitet(1).jpeg", COMPANION),
     ];
 
     let output = converto_with(folder.0.path(), &["--misnamed", "rename", "--dry-run"]);
@@ -172,13 +188,17 @@ fn a_name_that_may_matter_or_have_no_sure_replacement_is_left_alone_with_the_rea
         let end = format!(". It would keep its name, because {reason}");
         assert!(line_of(name).ends_with(&end), "{listed}");
     }
-    for (name, renamed) in [("plain.jpeg", "plain.dng"), ("video.mp4", "video.mkv")] {
+    for (name, renamed) in [
+        ("plain-edited.jpeg", "plain-edited.dng"),
+        ("plain.jpeg", "plain.dng"),
+        ("video.mp4", "video.mkv"),
+    ] {
         let end = format!(". It would be renamed to “{renamed}”");
         assert!(line_of(name).ends_with(&end), "{listed}");
     }
     let conclusion = text(&output.stderr);
     assert!(
-        conclusion.contains("\n  2 files would be renamed.\n"),
+        conclusion.contains("\n  3 files would be renamed.\n"),
         "{conclusion}"
     );
 
@@ -188,6 +208,7 @@ fn a_name_that_may_matter_or_have_no_sure_replacement_is_left_alone_with_the_rea
     let mut renamed: Vec<_> = names
         .into_iter()
         .map(|name| match name.as_str() {
+            "plain-edited.jpeg" => "plain-edited.dng".to_owned(),
             "plain.jpeg" => "plain.dng".to_owned(),
             "video.mp4" => "video.mkv".to_owned(),
             _ => name,
@@ -199,8 +220,24 @@ fn a_name_that_may_matter_or_have_no_sure_replacement_is_left_alone_with_the_rea
     let lines = kept.map(|(name, reason)| format!("  {name}: {reason}\n"));
     let list = "Not renamed, though the extension is wrong\n".to_owned() + &lines.concat();
     assert!(summary.contains(&list), "{summary}");
-    let count = "2 files were renamed: 1 from .jpeg to .dng, 1 from .mp4 to .mkv.";
+    let count = "3 files were renamed: 2 from .jpeg to .dng, 1 from .mp4 to .mkv.";
     assert!(summary.contains(count), "{summary}");
+}
+
+/// Only macOS moves these Finder tags with their file, and would show them on any other with its name.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_is_not_given_the_finder_tags_of_another() {
+    let folder = Folder::new();
+    fs::write(folder.path("photo.jpeg"), tiff_with(DNG)).unwrap();
+    fs::write(folder.path("._photo.dng"), "another file's tags").unwrap();
+
+    let output = converto_with(folder.0.path(), RENAME);
+
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(tree(folder.0.path()), ["._photo.dng", "photo.jpeg"]);
+    let kept = "photo.jpeg: another file has the same name, and may belong with it\n";
+    assert!(text(&output.stdout).contains(kept), "{output:?}");
 }
 
 #[test]
