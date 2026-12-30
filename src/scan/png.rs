@@ -373,6 +373,7 @@ pub fn read_details(reader: &mut (impl Read + Seek)) -> io::Result<Details> {
                 return Some(text.to_vec());
             }
             let (contents, has_more) = decode_digits(text)?;
+            // macOS reads EXIF data only up to the length that's given too.
             (keyword == EXIF_KEYWORD || !has_more).then_some(contents)
         };
         let short = read_text(LONGEST_FOLLOWED_TEXT);
