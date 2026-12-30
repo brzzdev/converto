@@ -370,8 +370,9 @@ impl Image {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum JpegColours {
     AdobeRgb,
-    /// Those say nothing that would change them.
+    /// The EXIF data and XMP change nothing.
     AsUsual,
+    /// Any others, and those that the XMP has a part in.
     Other,
 }
 

@@ -631,13 +631,13 @@ fn encode_as_jxl(
         Err(_) if encoding.may_be_refused() => return Ok(None),
         ending => ending?,
     }
-    if encoding == jxl::Encoding::ExactRepack && source.path() != source.original() {
-        restore_original(exec, source.original(), file.path(), work_folder)?;
-    }
-    if let Some(xmp) = source.added_xmp()
-        && encoding == jxl::Encoding::ExactRepack
-    {
-        add_xmp_if_still_exact(exec, source.original(), xmp, file.path(), work_folder)?;
+    if encoding == jxl::Encoding::ExactRepack {
+        if source.path() != source.original() {
+            restore_original(exec, source.original(), file.path(), work_folder)?;
+        }
+        if let Some(xmp) = source.added_xmp() {
+            add_xmp_if_still_exact(exec, source.original(), xmp, file.path(), work_folder)?;
+        }
     }
     if !encoding.is_lossy() {
         return Ok(Some(Attempt {

@@ -9,8 +9,7 @@ const OPTIONAL_TAGS: [[u8; 4]; 2] = [*b"chad", *b"cprt"];
 /// Without them, macOS ignores the profile in a PNG.
 const REQUIRED_TAGS: [[u8; 4]; 2] = [*b"desc", *b"wtpt"];
 
-/// Those of Adobe RGB (1998), as red, green, and blue. For grey, any that add up to white leave grey alone, but
-/// with sRGB's or Display P3's, `cjxl` would store a plain gamma so that macOS misreads it.
+/// Those of Adobe RGB (1998), as red, green, and blue.
 const PRIMARIES: [([u8; 4], [i32; 3]); 3] = [
     (*b"rXYZ", [0x9C18, 0x4FA5, 0x04FC]),
     (*b"gXYZ", [0x348D, 0xA02C, 0x0F95]),
@@ -52,7 +51,7 @@ pub fn adobe_rgb() -> Vec<u8> {
 /// Whether tables, rather than curves alone, turn its levels into colours. macOS draws a lossy JPEG XL
 /// that keeps a profile like that in other colours.
 pub fn has_tables(profile: &[u8]) -> bool {
-    [*b"A2B0", *b"A2B1", *b"A2B2"]
+    [*b"A2B0", *b"A2B1"]
         .iter()
         .any(|name| tag(profile, *name).is_some())
 }
@@ -74,6 +73,8 @@ pub fn grey_as_rgb(profile: &[u8]) -> Option<Vec<u8>> {
     for name in OPTIONAL_TAGS {
         tags.extend(tag(profile, name).map(|tag| (vec![name], tag.to_vec())));
     }
+    // Any that add up to white leave grey alone, but with sRGB's or Display P3's, `cjxl` would store a
+    // plain gamma so that macOS misreads it.
     tags.extend(primaries());
     let curve = whole_curve(tag(profile, *b"kTRC")?)?;
     tags.push((vec![*b"rTRC", *b"gTRC", *b"bTRC"], with_offsets(curve)));

@@ -305,13 +305,9 @@ impl Details {
         } = exif.map_or_else(Default::default, |exif| exif::calibration(exif));
         let (Some(gamma), Some(primaries), Some(white)) = (gamma, primaries, white) else {
             // It takes from the XMP whatever the EXIF data lacks, but goes by nothing less than all three.
-            let has_all = [
-                (gamma.is_some(), &b":Gamma"[..]),
-                (primaries.is_some(), b":PrimaryChromaticities"),
-                (white.is_some(), b":WhitePoint"),
-            ]
-            .iter()
-            .all(|(is_in_exif, name)| *is_in_exif || self.has_in_xmp(name));
+            let has_all = (gamma.is_some() || self.has_in_xmp("Gamma"))
+                && (primaries.is_some() || self.has_in_xmp("PrimaryChromaticities"))
+                && (white.is_some() || self.has_in_xmp("WhitePoint"));
             return if has_all {
                 JpegColours::Other
             } else {
@@ -332,9 +328,12 @@ impl Details {
         }
     }
 
-    fn has_in_xmp(&self, name: &[u8]) -> bool {
-        let mut packets = self.packets.iter();
-        packets.any(|packet| packet.windows(name.len()).any(|bytes| bytes == name))
+    fn has_in_xmp(&self, name: &str) -> bool {
+        self.packets.iter().any(|packet| {
+            // In UTF-16, half the bytes are zeros.
+            let xmp = String::from_utf8_lossy(packet).replace('\0', "");
+            xmp.contains(name)
+        })
     }
 
     /// The rotation in the EXIF data, if it gives one.
