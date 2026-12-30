@@ -154,7 +154,7 @@ impl ScannedFile {
             && (Identity::from(found) == self.identity || !system::keeps_identities(&self.path)?))
     }
 
-    /// Reads a file that was scanned before.
+    /// Reads a file that no scan has looked at, unless it's something else, such as a link.
     pub fn read_again(path: PathBuf) -> io::Result<Self> {
         let metadata = fs::symlink_metadata(&path)?;
         if !metadata.is_file() {
