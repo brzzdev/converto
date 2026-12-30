@@ -264,7 +264,7 @@ pub enum BmpProblem {
     ColourDetails,
     Compression,
     CutShort,
-    /// A fourth channel that differs between pixels, with nothing to say what it's for.
+    /// A fourth channel that may be opacity or mean nothing.
     Opacity,
     SixteenBits,
     TooLarge,

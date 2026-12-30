@@ -14,6 +14,7 @@ const HEIGHT: u32 = 67;
 
 const FILE_SIZE: usize = 2;
 const HEIGHT_PLACE: usize = 22;
+const PIXELS_LENGTH: usize = 34;
 const RESOLUTION: usize = 38;
 const COLOURS_USED: usize = 46;
 /// Where the pixels start without a longer header, masks, or a palette.
@@ -257,6 +258,8 @@ fn bmps_that_may_not_decode_exactly_are_skipped_unchanged() {
     let mut calibrated = colour_details(HEADER_WITH_COLOURS, RED_LAST, [0; 4]);
     calibrated[AFTER_COLOUR_SPACE..].fill(1);
     let profile = colour_details(HEADER_WITH_PROFILE, RED_LAST, PROFILE_INSIDE);
+    let opacity = colour_details(HEADER_WITH_COLOURS, RED_LAST, SRGB);
+    let invisible = |column, row| with_last(column, row, 0);
 
     for (name, contents, reason) in [
         (
@@ -270,6 +273,11 @@ fn bmps_that_may_not_decode_exactly_are_skipped_unchanged() {
             "calibrated.bmp",
             bmp([HEADER_WITH_COLOURS, 24, UNCOMPRESSED], &calibrated, spare),
             COLOURS,
+        ),
+        (
+            "invisible.bmp",
+            bmp([HEADER_WITH_COLOURS, 32, MASKS], &opacity, invisible),
+            "may be opacity",
         ),
         ("no-such-colour.bmp", no_such_colour, UNSURE),
         (
@@ -312,7 +320,17 @@ fn a_bmp_that_is_one_byte_short_is_never_replaced() {
     put(&mut without_note, FILE_SIZE, &length);
     without_note.pop();
 
-    for contents in [without_end, without_end_or_warning, without_note] {
+    let mut without_last_padding = ordinary();
+    let pixels_length = u32::try_from(without_last_padding.len() - PIXELS_START).unwrap();
+    let said = (pixels_length + 1).to_le_bytes();
+    put(&mut without_last_padding, PIXELS_LENGTH, &said);
+
+    for contents in [
+        without_end,
+        without_end_or_warning,
+        without_last_padding,
+        without_note,
+    ] {
         assert_skipped_unchanged(&folder, "scan.bmp", &contents, "damaged");
     }
 }

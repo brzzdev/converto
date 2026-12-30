@@ -26,6 +26,7 @@ const HEIGHT: usize = 22;
 const PLANES: usize = 26;
 const BITS_PER_PIXEL: usize = 28;
 const COMPRESSION: usize = 30;
+const PIXELS_LENGTH: usize = 34;
 const HORIZONTAL_RESOLUTION: usize = 38;
 const VERTICAL_RESOLUTION: usize = 42;
 const COLOURS_USED: usize = 46;
@@ -121,7 +122,10 @@ fn parse(start: &[u8], file_length: u64) -> Result<Bmp, BmpProblem> {
     let pixels_length = u64::from(row_length) * u64::from(dimensions.height);
     let pixels_start = u64::from(fields.long(PIXELS_START)?);
     let pixels_end = pixels_start + pixels_length;
-    require(pixels_end <= file_length, BmpProblem::CutShort)?;
+    // Some programs leave this as 0.
+    let said_length = u64::from(fields.long(PIXELS_LENGTH)?);
+    let last_end = pixels_end.max(pixels_start + said_length);
+    require(last_end <= file_length, BmpProblem::CutShort)?;
     let before_pixels = pixels_start.checked_sub(details_end as u64);
     let unused = before_pixels.ok_or(BmpProblem::Unusual)? + (file_length - pixels_end);
     // There would be room for another picture.
@@ -204,6 +208,8 @@ impl Fields<'_> {
         let compression = self.long(COMPRESSION)?;
         let is_known = [UNCOMPRESSED, MASKS].contains(&compression);
         require(is_known, BmpProblem::Compression)?;
+        // Even without a palette, there can be colours that suit an old screen.
+        let suggestions_length = self.long(COLOURS_USED)? as usize * COLOUR_LENGTH;
         Ok(match (bits, compression) {
             (1 | 4 | 8, UNCOMPRESSED) => {
                 let colours = self.palette(bits, header_end)?;
@@ -211,21 +217,21 @@ impl Fields<'_> {
                 (Channels::Palette { bits, colours }, end)
             }
             (16, _) => return Err(BmpProblem::SixteenBits),
-            (24, UNCOMPRESSED) => (Channels::Rgb, header_end),
-            (32, UNCOMPRESSED) => (Channels::RgbWithSpare, header_end),
+            (24, UNCOMPRESSED) => (Channels::Rgb, header_end + suggestions_length),
+            (32, UNCOMPRESSED) => (Channels::RgbWithSpare, header_end + suggestions_length),
             (32, MASKS) => {
                 for (place, mask) in (COLOUR_MASKS..).step_by(4).zip(RED_GREEN_AND_BLUE) {
                     require(self.long(place)? == mask, BmpProblem::Unusual)?;
                 }
                 if header_end < OPACITY_MASK {
-                    return Ok((Channels::RgbWithSpare, OPACITY_MASK));
+                    return Ok((Channels::RgbWithSpare, OPACITY_MASK + suggestions_length));
                 }
                 let channels = match self.long(OPACITY_MASK)? {
                     0 => Channels::RgbWithSpare,
                     LAST_BYTE => Channels::RgbWithOpacity,
                     _ => return Err(BmpProblem::Unusual),
                 };
-                (channels, header_end)
+                (channels, header_end + suggestions_length)
             }
             _ => return Err(BmpProblem::Unusual),
         })

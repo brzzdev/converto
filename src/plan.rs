@@ -554,7 +554,7 @@ pub enum BmpReason {
     Decodings,
     #[error("that converto can make into a JPEG XL, but not a WebP")]
     ForWebP,
-    #[error("with a fourth channel that may be opacity, but doesn't say so")]
+    #[error("with a fourth channel that may be opacity, or may mean nothing")]
     Opacity,
     #[error("with 16 bits a pixel, which converto can't be sure of decoding exactly")]
     SixteenBits,

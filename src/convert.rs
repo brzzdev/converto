@@ -275,8 +275,8 @@ fn encode_and_check(
     };
     let original_is_complete = match image {
         Image::Jpeg { .. } => scan::jpeg_reaches_end_marker(&original.path)?,
-        // Reading a GIF's header already takes reading to its end.
         Image::Bmp { .. }
+        // Reading a GIF's header already takes reading to its end.
         | Image::Gif { .. }
         | Image::Heic { .. }
         | Image::JpegXl { .. }

@@ -45,6 +45,12 @@ fn read_pixels(
             return Ok(Err(problem));
         }
     }
+    // `ffmpeg` takes these for opaque, and other apps for invisible.
+    let is_invisible = matches!(bmp.channels, Channels::RgbWithOpacity)
+        && bytes.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 0);
+    if is_invisible {
+        return Ok(Err(BmpProblem::Opacity));
+    }
     Ok(Ok(Picture {
         bytes,
         header: Header {

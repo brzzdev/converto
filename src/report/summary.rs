@@ -714,7 +714,7 @@ const fn describe_skipped(reason: SkipReason) -> &'static str {
         }
         SkipReason::ImagesLeftOut => "left out of this run, which only converts videos",
         SkipReason::Interlaced => "interlaced",
-        SkipReason::IptcEncoding => "with IPTC captions or details whose accents may be garbled",
+        SkipReason::IptcEncoding => "with IPTC details whose accents or symbols may be garbled",
         SkipReason::IptcUnreadable => {
             "with an IPTC caption or other details that can't be read or copied safely"
         }
