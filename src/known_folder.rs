@@ -35,6 +35,13 @@ impl From<&Metadata> for Identity {
     }
 }
 
+/// Whether a path that led through no links when it was found does now, or is one itself.
+#[must_use]
+pub fn goes_through_link(path: &Path) -> bool {
+    let is_link = |path| fs::symlink_metadata(path).is_ok_and(|found| found.is_symlink());
+    path.ancestors().any(is_link)
+}
+
 /// A folder whose path can come to lead to another one. A disk that's gone can leave behind the
 /// empty folder it was mounted on.
 #[derive(Debug)]

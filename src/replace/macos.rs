@@ -213,8 +213,9 @@ mod tests {
     #[test]
     fn a_version_saved_or_linked_to_while_waiting_or_between_tries_is_never_moved() {
         let folder = tempfile::tempdir().unwrap();
-        let photo = folder.path().join("photo.png");
-        let other = folder.path().join("other");
+        let folder = fs::canonicalize(folder.path()).unwrap();
+        let photo = folder.join("photo.png");
+        let other = folder.join("other");
         let save_beside_a_backup = || {
             fs::rename(&photo, &other).unwrap();
             fs::write(&photo, "the original").unwrap();

@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::fs;
 use std::sync::Mutex;
 
 use super::plan_with_tools;
@@ -8,7 +8,7 @@ use crate::cli::{Choices, Cloud};
 use crate::convert::{Failure, Outcome, Stage};
 use crate::exec::Exec;
 use crate::plan::{Conversion, Destination, Namesakes, SkipReason, Taken, VideoConversion};
-use crate::scan::{Contents, Kind, ScannedFile};
+use crate::scan::{self, Contents, Kind, ScannedFile};
 use crate::space::Space;
 use crate::tools::download::download;
 
@@ -98,7 +98,7 @@ impl<'a, E: Exec> Arrivals<'a, E> {
         drop(set_aside);
         start();
 
-        let planned = self.plan(file.path);
+        let planned = self.plan(file);
         // An interruption stops the tools that planning goes by.
         if self.exec.interruption().is_some() {
             return Err(Outcome::NotReached);
@@ -106,8 +106,13 @@ impl<'a, E: Exec> Arrivals<'a, E> {
         planned
     }
 
-    fn plan(&self, path: PathBuf) -> Result<Planned, Outcome> {
-        let file = ScannedFile::read_again(path).map_err(failed)?;
+    fn plan(&self, scanned: ScannedFile) -> Result<Planned, Outcome> {
+        let metadata = fs::symlink_metadata(&scanned.path).map_err(failed)?;
+        // Another can have taken its place while it was downloaded.
+        if !scanned.is_still(&metadata).map_err(failed)? {
+            return Err(failed(FailedCheck::OriginalChanged));
+        }
+        let file = scan::read_file(scanned.path, &metadata).map_err(failed)?;
         let kind = match file.contents {
             Contents::Video(_) => Kind::Video,
             _ => Kind::Image,
@@ -146,12 +151,16 @@ pub fn space_needed(file: &ScannedFile) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-    use std::path::Path;
+    use std::fs::File;
+    use std::io;
+    use std::ops::ControlFlow;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::time::Duration;
 
     use super::*;
     use crate::cli::{ImageFormat, Mode, Originals};
-    use crate::exec::Installed;
+    use crate::exec::{Ending, Installed};
     use crate::scan::{Subfolders, Unread};
 
     /// As much of a PNG as it takes to be planned.
@@ -168,13 +177,16 @@ mod tests {
     };
 
     /// Brings files that were only in the cloud when they were scanned, but are here by now.
-    fn bring_all(folder: &Path, files: &[(&str, &[u8])]) -> Vec<Result<PathBuf, Outcome>> {
+    fn bring_all(
+        exec: &impl Exec,
+        folder: &Path,
+        files: &[(&str, &[u8])],
+    ) -> Vec<Result<PathBuf, Outcome>> {
         let destination = Destination::Separate {
             originals: folder.to_owned(),
             results: folder.join("results"),
         };
-        let exec = Installed::default();
-        let tools = Toolbox::new(&exec);
+        let tools = Toolbox::new(exec);
         let space = Space::new(folder);
         let namesakes = Namesakes::default();
         let arrivals = Arrivals::new(&tools, CHOICES, &destination, &namesakes, Taken::default());
@@ -197,9 +209,11 @@ mod tests {
     #[test]
     fn a_downloaded_file_is_identified_and_named_around_those_before_it() {
         let folder = tempfile::tempdir().unwrap();
+        let folder = fs::canonicalize(folder.path()).unwrap();
 
         let brought = bring_all(
-            folder.path(),
+            &Installed::default(),
+            &folder,
             &[
                 ("a.png", PNG),
                 ("a.jpg", PNG),
@@ -208,7 +222,7 @@ mod tests {
             ],
         );
 
-        let results = folder.path().join("results");
+        let results = folder.join("results");
         let [Ok(first), Ok(second), Err(damaged), Err(notes)] = brought.as_slice() else {
             panic!("{brought:?}");
         };
@@ -216,5 +230,47 @@ mod tests {
         assert_eq!(*second, results.join("a.jpg.jxl"));
         assert!(matches!(damaged, Outcome::Skipped(SkipReason::Damaged)));
         assert!(matches!(notes, Outcome::Skipped(SkipReason::Unsupported)));
+    }
+
+    /// Puts a copy with the same size and date in a file's place as it's downloaded.
+    struct ReplacesDownload;
+
+    impl Exec for ReplacesDownload {
+        fn run(
+            &self,
+            command: Command,
+            on_output: &mut dyn FnMut(&[u8]) -> ControlFlow<()>,
+        ) -> io::Result<Ending> {
+            Installed::default().run(command, on_output)
+        }
+
+        fn run_within(&self, limit: Duration, command: Command) -> io::Result<Ending> {
+            let file = PathBuf::from(command.get_args().next().unwrap());
+            let ending = Installed::default().run_within(limit, command);
+            let copy = file.with_extension("copy");
+            fs::copy(&file, &copy)?;
+            let written = File::options().write(true).open(&copy)?;
+            written.set_modified(fs::metadata(&file)?.modified()?)?;
+            fs::rename(copy, file)?;
+            ending
+        }
+    }
+
+    #[test]
+    fn a_file_that_is_replaced_as_it_downloads_is_not_taken_for_the_one_that_was_scanned() {
+        let folder = tempfile::tempdir().unwrap();
+        let folder = fs::canonicalize(folder.path()).unwrap();
+
+        let brought = bring_all(&ReplacesDownload, &folder, &[("a.png", PNG)]);
+
+        assert!(
+            matches!(
+                brought[..],
+                [Err(Outcome::Failed(Failure::Check(
+                    FailedCheck::OriginalChanged
+                )))]
+            ),
+            "{brought:?}"
+        );
     }
 }

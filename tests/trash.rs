@@ -11,10 +11,11 @@ use std::sync::{Mutex, mpsc};
 
 use clap::Parser;
 use converto::check::{Candidate, Checked, Efficiency, Facts, Likeness};
-use converto::cli::Cli;
+use converto::cli::{Choices, Cli, Flags};
 use converto::convert::{Failure, Outcome};
 use converto::exec::{Ending, Exec, Installed, Interruption, Watched};
 use converto::memory::Memory;
+use converto::offer::{Choose, Offer};
 use converto::replace::{
     Displaced, Opened, Removal, Repair, ReplaceError, Trash, WorkFolder, WorkFolderError, checksum,
     repair_left_in, replace,
@@ -138,18 +139,24 @@ fn run_choosing(
     trash: &impl Trash,
     target: &Path,
 ) -> Result<Vec<Event>, RunError> {
+    run_asking(parse(choices, target), exec, trash, target)
+}
+
+fn parse(choices: &str, target: &Path) -> Choices {
     let args = ["converto", target.to_str().unwrap()];
     let cli = Cli::try_parse_from(args.into_iter().chain(choices.split(' '))).unwrap();
+    cli.choices().unwrap()
+}
+
+fn run_asking(
+    choose: impl Choose,
+    exec: &impl Exec,
+    trash: &impl Trash,
+    target: &Path,
+) -> Result<Vec<Event>, RunError> {
     let (events, received) = mpsc::channel();
-    run(
-        exec,
-        trash,
-        &cli.target,
-        None,
-        Memory::of_this_computer(),
-        cli.choices().unwrap(),
-        &events,
-    )?;
+    let memory = Memory::of_this_computer();
+    run(exec, trash, target, None, memory, choose, &events)?;
     drop(events);
     Ok(received.into_iter().collect())
 }
@@ -918,12 +925,13 @@ fn checked(result: &Path) -> Checked {
 #[test]
 fn an_original_about_to_be_deleted_stays_if_its_result_will_not_go_in_or_it_was_edited() {
     let folder = Folder::new();
-    let original = folder.path("photo.jpg");
+    let root = fs::canonicalize(folder.0.path()).unwrap();
+    let original = root.join("photo.jpg");
 
     for (last_version, destination) in [("original", "gone/photo.jxl"), ("edit", "photo.jxl")] {
         fs::write(&original, "original").unwrap();
         let opened = Opened::new(&original).unwrap();
-        let work_folder = WorkFolder::open(folder.0.path(), folder.0.path()).unwrap();
+        let work_folder = WorkFolder::open(&root, &root).unwrap();
         let unfinished = work_folder.create_unfinished().unwrap();
         fs::write(unfinished.path(), "result").unwrap();
         let checked = checked(unfinished.path());
@@ -938,7 +946,7 @@ fn an_original_about_to_be_deleted_stays_if_its_result_will_not_go_in_or_it_was_
             unfinished,
             opened,
             original_checksum,
-            &folder.path(destination),
+            &root.join(destination),
         );
         drop(work_folder);
 
@@ -984,6 +992,122 @@ fn an_original_that_cannot_be_trashed_stays_put_and_fails() {
     assert!(!folder.path("Holiday/.converto").exists());
 }
 
+/// Puts another file in an original's place, but only while `cjxl` runs.
+struct SwapsWhileEncoding {
+    other: PathBuf,
+    photo: PathBuf,
+}
+
+impl SwapsWhileEncoding {
+    fn swap(&self) {
+        let backup = self.photo.with_extension("backup");
+        for (from, to) in [
+            (&self.photo, &backup),
+            (&self.other, &self.photo),
+            (&backup, &self.other),
+        ] {
+            fs::rename(from, to).unwrap();
+        }
+    }
+}
+
+impl Exec for SwapsWhileEncoding {
+    fn run(
+        &self,
+        command: Command,
+        on_output: &mut dyn FnMut(&[u8]) -> ControlFlow<()>,
+    ) -> io::Result<Ending> {
+        let is_encoding = command.get_args().any(|arg| arg == self.photo);
+        if !is_encoding {
+            return Installed::default().run(command, on_output);
+        }
+        self.swap();
+        let ending = Installed::default().run(command, on_output);
+        self.swap();
+        ending
+    }
+}
+
+#[test]
+fn a_photo_stays_if_another_had_its_place_while_it_was_encoded() {
+    let folder = Folder::new();
+    let trash = StandIn::new(folder.path("Trash"), |_| {});
+    let photo = fs::canonicalize(folder.png(DETAILED, "Holiday/photo.png")).unwrap();
+    let other = folder.png("mandelbrot=size=320x240:start_scale=0.2", "other.png");
+    let before = fs::read(&photo).unwrap();
+    let swaps = SwapsWhileEncoding {
+        other,
+        photo: photo.clone(),
+    };
+
+    let summary = summary(run_with(&swaps, &trash, &photo).unwrap());
+
+    assert!(
+        summary.contains("it changed while it was being converted"),
+        "{summary}"
+    );
+    assert_eq!(names(&folder.path("Trash")), [""; 0]);
+    assert_eq!(names(&folder.path("Holiday")), ["photo.png"]);
+    assert_eq!(fs::read(&photo).unwrap(), before);
+}
+
+/// Does something else while the questions are open.
+struct ChoosesAfter<F> {
+    choices: Choices,
+    meanwhile: F,
+}
+
+impl<F: Fn()> Choose for ChoosesAfter<F> {
+    fn flags(&self) -> Flags {
+        self.choices.flags()
+    }
+
+    fn choose(&mut self, offer: &Offer) -> Result<Option<Choices>, RunError> {
+        (self.meanwhile)();
+        self.choices.choose(offer)
+    }
+}
+
+#[test]
+fn a_folder_that_was_replaced_during_the_questions_loses_nothing() {
+    for is_link in [false, true] {
+        let folder = Folder::new();
+        let trash = StandIn::new(folder.path("Trash"), |_| {});
+        let photo = folder.png(DETAILED, "Holiday/June/photo.png");
+        let copy = folder.path("Elsewhere/photo.png");
+        fs::create_dir(folder.path("Elsewhere")).unwrap();
+        fs::copy(&photo, &copy).unwrap();
+        let written = fs::File::options().write(true).open(&copy).unwrap();
+        let modified = fs::metadata(&photo).unwrap().modified().unwrap();
+        written.set_modified(modified).unwrap();
+        let june = folder.path("Holiday/June");
+        let replace = || {
+            fs::rename(&june, folder.path("July")).unwrap();
+            if is_link {
+                symlink(folder.path("Elsewhere"), &june).unwrap();
+            } else {
+                fs::rename(folder.path("Elsewhere"), &june).unwrap();
+            }
+        };
+
+        let holiday = folder.path("Holiday");
+        let choose = ChoosesAfter {
+            choices: parse(TRASH, &holiday),
+            meanwhile: replace,
+        };
+
+        let events = run_asking(choose, &Installed::default(), &trash, &holiday);
+
+        let summary = summary(events.unwrap());
+        assert!(
+            summary.contains("it changed while it was being converted"),
+            "{is_link}: {summary}"
+        );
+        assert_eq!(names(&folder.path("Trash")), [""; 0], "{is_link}");
+        assert_eq!(names(&june), ["photo.png"], "{is_link}");
+    }
+}
+
 /// Does something else once, as soon as a tool has written to the work folder.
 struct MeanwhileOnce<F>(Mutex<Option<F>>);
 
@@ -1018,13 +1142,17 @@ fn a_photo_or_video_goes_to_the_trash_unless_it_is_replaced_or_linked_to_as_it_i
     let photo = folder.png(DETAILED, "Holiday/photo.png");
     let video = folder.generate(CLIP, &h264, "Holiday/video.mov");
 
-    for original in [&photo, &video] {
+    for (original, reason) in [
+        // It's noticed sooner, because linking to a file changes it in the same way as moving it.
+        (&photo, "it changed while it was being converted"),
+        (&video, "it gained a hard link"),
+    ] {
         let other = original.with_file_name("other");
         let link = MeanwhileOnce::new(|| fs::hard_link(original, &other).unwrap());
 
         let linked = summary(run_with(&link, &trash, original).unwrap());
 
-        assert!(linked.contains("it gained a hard link"), "{linked}");
+        assert!(linked.contains(reason), "{linked}");
         assert_eq!(names(&folder.path("Trash")), [""; 0]);
         fs::remove_file(&other).unwrap();
         let replace = MeanwhileOnce::new(|| {
@@ -1049,6 +1177,33 @@ fn a_photo_or_video_goes_to_the_trash_unless_it_is_replaced_or_linked_to_as_it_i
 
     assert_eq!(names(&folder.path("Trash")), ["photo.png", "video.mov"]);
     assert_eq!(names(&folder.path("Holiday")), ["photo.jxl", "video.mp4"]);
+}
+
+#[test]
+fn an_original_stays_if_a_link_takes_the_place_of_its_folder_as_it_is_converted() {
+    let h264: Vec<_> = H264.split(' ').collect();
+
+    for name in ["photo.png", "video.mov"] {
+        let folder = Folder::new();
+        let trash = StandIn::new(folder.path("Trash"), |_| {});
+        folder.png(DETAILED, "Holiday/June/photo.png");
+        folder.generate(CLIP, &h264, "Holiday/June/video.mov");
+        let june = folder.path("Holiday/June");
+        let library = folder.path("Photos.photoslibrary");
+        let replace = MeanwhileOnce::new(|| {
+            fs::rename(&june, &library).unwrap();
+            symlink(&library, &june).unwrap();
+        });
+
+        let summary = summary(run_with(&replace, &trash, &june.join(name)).unwrap());
+
+        assert!(
+            summary.contains("it changed while it was being converted"),
+            "{summary}"
+        );
+        assert_eq!(names(&folder.path("Trash")), [""; 0], "{name}");
+        assert_eq!(names(&library), ["photo.png", "video.mov"], "{name}");
+    }
 }
 
 #[test]
@@ -1739,7 +1894,7 @@ fn runs_that_trash_files_with_the_same_name_at_once_overwrite_none_in_the_trash(
     let name =
         "trash::runs_that_trash_files_with_the_same_name_at_once_overwrite_none_in_the_trash";
     if let Some(originals) = env::var_os(ORIGINALS_IN) {
-        for folder in fs::read_dir(originals).unwrap() {
+        for folder in fs::read_dir(fs::canonicalize(originals).unwrap()).unwrap() {
             let photo = folder.unwrap().path().join("photo.png");
             let photo = Opened::new(&photo).unwrap();
             SystemTrash::new(Arc::default(), None, None)

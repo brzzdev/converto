@@ -15,8 +15,8 @@ use rustix::io::Errno;
 use thiserror::Error;
 
 use crate::check::Checked;
-use crate::known_folder::{Identity, KnownFolder};
-use crate::scan::{Stamp, Unread, is_only_in_cloud};
+use crate::known_folder::{Identity, KnownFolder, goes_through_link};
+use crate::scan::{ScannedFile, Stamp, Unread, is_only_in_cloud};
 #[cfg(target_os = "macos")]
 use acl::Acl;
 
@@ -29,7 +29,9 @@ pub use repair::{
     repair_left_in,
 };
 pub use slot::checksum;
-use slot::{Contents, READS, Record, Slot, check_on_disk, is_there, kept_changing, open_on_disk};
+use slot::{
+    Contents, READS, Record, Slot, State, check_on_disk, is_there, kept_changing, open_on_disk,
+};
 pub use trash::{FindTrash, SystemTrash, Trash};
 
 const LOCK_ATTEMPTS: u32 = 100;
@@ -600,6 +602,7 @@ pub struct Opened {
     file: File,
     path: PathBuf,
     stamp: Stamp,
+    state: State,
 }
 
 impl Opened {
@@ -607,6 +610,7 @@ impl Opened {
         let file = open_on_disk(path)?;
         Ok(Self {
             stamp: Stamp::of(&file.metadata()?)?,
+            state: State::of(&file)?,
             file,
             path: path.to_owned(),
         })
@@ -624,9 +628,21 @@ impl Opened {
         self.stamp
     }
 
-    /// Whether no other program has edited, moved, replaced, or deleted it.
+    /// Whether it's the very file that was found by a scan.
+    pub fn is_still(&self, scanned: &ScannedFile) -> io::Result<bool> {
+        scanned.is_still(&self.file.metadata()?)
+    }
+
+    /// As [`Self::is_unchanged`], and whether it has stayed in its place all along, which matters to
+    /// what was read by name. Changing only its attributes looks the same as moving it away and back.
+    pub fn is_untouched(&self) -> io::Result<bool> {
+        Ok(self.is_unchanged()? && State::of(&self.file)? == self.state)
+    }
+
+    /// Whether no other program has edited, moved, replaced, or deleted it, or put a link in the
+    /// place of a folder above it.
     pub fn is_unchanged(&self) -> io::Result<bool> {
-        self.seems_unchanged_at(&self.path)
+        Ok(!goes_through_link(&self.path) && self.seems_unchanged_at(&self.path)?)
     }
 
     /// Finds the checksum of its contents, wherever it is now.
@@ -650,10 +666,11 @@ impl Opened {
         matches!(self.seems_at(path), Ok(true))
     }
 
-    /// Whether it's in its place with the contents that a checksum was found for.
+    /// Whether it's in its place with the contents that a checksum was found for. A link that leads
+    /// there doesn't make it any less whole.
     fn is_known_whole(&self, checksum: u64) -> bool {
         self.checksum().is_ok_and(|found| found == checksum)
-            && matches!(self.is_unchanged(), Ok(true))
+            && matches!(self.seems_unchanged_at(&self.path), Ok(true))
     }
 
     /// Fails if it's no longer fit to be moved, whatever was true before it was converted.

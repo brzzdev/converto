@@ -256,6 +256,7 @@ mod tests {
     use std::time::SystemTime;
 
     use super::*;
+    use crate::known_folder::Identity;
     use crate::scan::Stamp;
 
     const IN_CLOUD: Contents = Contents::Unread(Unread::OnlyInCloud);
@@ -266,6 +267,7 @@ mod tests {
             ScannedFile {
                 contents,
                 extension: Extension::of(&path),
+                identity: Identity::of(Path::new("/")).unwrap(),
                 path,
                 stamp: Stamp {
                     modified: SystemTime::UNIX_EPOCH,

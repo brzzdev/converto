@@ -1,4 +1,4 @@
-use std::fs::File;
+use std::fs::{self, File};
 
 use rustix::process::Signal;
 
@@ -45,4 +45,22 @@ fn a_terminal_that_takes_no_output_holds_up_neither_a_file_nor_the_end() {
 
     assert!(run.end().success());
     assert!(run.screen().contains("4  converted"));
+}
+
+#[test]
+fn a_folder_that_is_gone_by_the_summary_is_not_a_success() {
+    let mut terminal = Terminal::new();
+    terminal.fill();
+    let (output, progress) = (terminal.user(), terminal.user());
+    let mut run = Run::start_showing_on(output, progress, Folder::new(), &[], "fast");
+    let work_folder = run.folder.path("Holiday (converted)/.converto");
+
+    run.let_encoders_through();
+    // The summary still waits for the terminal, which is full.
+    wait_until("every file ends", || !work_folder.exists());
+    fs::rename(run.folder.path("Holiday"), run.folder.path("Elsewhere")).unwrap();
+    let ended = run.end_while(|| terminal.read());
+
+    assert_eq!(ended.code(), Some(1), "{}", terminal.screen());
+    assert!(terminal.screen().contains("Holiday"));
 }

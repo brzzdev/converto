@@ -30,6 +30,8 @@ use summary::{FinishedRun, TrashRisk};
 pub struct Totals {
     /// Includes any file that couldn't be repaired after a crash.
     pub failed: usize,
+    /// Whether the target or the folder for its results is gone, even if every file had ended by then.
+    pub has_lost_folder: bool,
 }
 
 /// Writes each repair and warning to `notices` as it comes, then the summary of the run to
@@ -96,13 +98,11 @@ pub fn summarise(
         drawing.finish();
     }
 
-    let totals = Totals {
-        failed: ended
-            .iter()
-            .filter(|(_, outcome)| matches!(outcome, Outcome::Failed(_)))
-            .count()
-            + not_repaired,
-    };
+    let failed = ended
+        .iter()
+        .filter(|(_, outcome)| matches!(outcome, Outcome::Failed(_)))
+        .count()
+        + not_repaired;
     let has_results = ended
         .iter()
         .any(|(_, outcome)| matches!(outcome, Outcome::Converted { .. }));
@@ -117,6 +117,10 @@ pub fn summarise(
         };
         lost.map(|lost| location.folder_of(lost).to_owned())
     });
+    let totals = Totals {
+        failed,
+        has_lost_folder: lost_folder.is_some(),
+    };
     let run = FinishedRun {
         ended,
         folder,

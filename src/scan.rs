@@ -10,7 +10,7 @@ use std::time::SystemTime;
 use thiserror::Error;
 
 use crate::exec::Watched;
-use crate::known_folder::KnownFolder;
+use crate::known_folder::{Identity, KnownFolder, goes_through_link};
 
 mod closed;
 mod container;
@@ -93,6 +93,7 @@ pub enum Scanned {
 pub struct ScannedFile {
     pub contents: Contents,
     pub extension: Extension,
+    pub identity: Identity,
     pub path: PathBuf,
     pub stamp: Stamp,
 }
@@ -142,11 +143,19 @@ impl ScannedFile {
 
     /// Whether it's still the file that was scanned, which takes no look inside it.
     pub fn is_unchanged(&self) -> io::Result<bool> {
-        let metadata = fs::symlink_metadata(&self.path)?;
-        Ok(metadata.is_file() && Stamp::of(&metadata)? == self.stamp)
+        self.is_still(&fs::symlink_metadata(&self.path)?)
     }
 
-    /// Reads a file that was scanned before.
+    /// Whether what its path leads to by now is still the file that was scanned. Goes by its size and
+    /// date alone on a disk that can give a file another identity by itself.
+    pub fn is_still(&self, found: &Metadata) -> io::Result<bool> {
+        Ok(found.is_file()
+            && Stamp::of(found)? == self.stamp
+            && !goes_through_link(&self.path)
+            && (Identity::from(found) == self.identity || !system::keeps_identities(&self.path)?))
+    }
+
+    /// Reads a file that no scan has looked at, unless it's something else, such as a link.
     pub fn read_again(path: PathBuf) -> io::Result<Self> {
         let metadata = fs::symlink_metadata(&path)?;
         if !metadata.is_file() {
@@ -1219,13 +1228,14 @@ pub fn video_is_cut_short(path: &Path, container: Container) -> io::Result<bool>
     }
 }
 
-fn read_file(path: PathBuf, metadata: &Metadata) -> io::Result<ScannedFile> {
+pub fn read_file(path: PathBuf, metadata: &Metadata) -> io::Result<ScannedFile> {
     Ok(ScannedFile {
         contents: match Unread::of(metadata) {
             Some(unread) => Contents::Unread(unread),
             None => identify(&path)?,
         },
         extension: Extension::of(&path),
+        identity: Identity::from(metadata),
         stamp: Stamp::of(metadata)?,
         path,
     })

@@ -1151,6 +1151,7 @@ mod tests {
 
     use super::*;
     use crate::cli::{Mode, Originals};
+    use crate::known_folder::Identity;
     use crate::scan::{Features, Orientation, Stamp, Subfolders};
 
     const CHOICES: Choices = Choices {
@@ -1189,6 +1190,7 @@ mod tests {
         ScannedFile {
             contents,
             extension,
+            identity: Identity::of(Path::new("/")).unwrap(),
             path: Path::new("/Holiday").join(name),
             stamp: Stamp {
                 modified: SystemTime::UNIX_EPOCH,

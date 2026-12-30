@@ -312,6 +312,7 @@ mod tests {
     use super::*;
     use crate::cli::{Mode, Originals};
     use crate::exec::Installed;
+    use crate::known_folder::Identity;
     use crate::replace::{InTrash, WaitsFor};
     use crate::scan::{
         Dimensions, Extension, Features, JxlReading, Motion, Orientation, Stamp, Subfolders,
@@ -353,6 +354,7 @@ mod tests {
         let file = |name| ScannedFile {
             contents: PNG,
             extension: Extension::Common(Kind::Image),
+            identity: Identity::of(Path::new("/")).unwrap(),
             path: folder.join(name),
             stamp: Stamp {
                 modified: SystemTime::UNIX_EPOCH,
