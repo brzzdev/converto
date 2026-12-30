@@ -346,15 +346,50 @@ fn without_version(rest: &str) -> &str {
     })
 }
 
-/// Lists everything in a folder except other folders. Links count even if they lead nowhere.
+/// Lists everything in a folder except other folders, and the edits that apps keep in folders there.
+/// Links count even if they lead nowhere.
 fn list(folder: &Path) -> io::Result<BTreeSet<(String, OsString)>> {
     let mut names = BTreeSet::new();
-    for entry in fs::read_dir(folder)? {
-        let entry = entry?;
-        if !entry.file_type()?.is_dir() {
-            let name = entry.file_name();
-            names.insert((comparable(&name), name));
+    for name in list_files(folder)? {
+        names.insert((comparable(&name), name));
+    }
+    for edits in folders_of_edits(folder)? {
+        for name in unless_missing(list_files(&folder.join(&edits)))? {
+            names.insert((comparable(&name), edits.join(&name).into()));
         }
     }
     Ok(names)
+}
+
+fn list_files(folder: &Path) -> io::Result<Vec<OsString>> {
+    let mut names = Vec::new();
+    for entry in fs::read_dir(folder)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            names.push(entry.file_name());
+        }
+    }
+    Ok(names)
+}
+
+/// Gives where Nikon's apps and Capture One would keep the edits of a folder's photos, going from it.
+fn folders_of_edits(folder: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut folders = vec![PathBuf::from("NKSC_PARAM")];
+    let capture_one = Path::new("CaptureOne");
+    let entries = fs::read_dir(folder.join(capture_one)).and_then(Iterator::collect);
+    let entries: Vec<fs::DirEntry> = unless_missing(entries)?;
+    let names = entries.iter().map(fs::DirEntry::file_name);
+    // Each version has its own, such as `Settings166`.
+    let settings = names.filter(|name| name.to_string_lossy().starts_with("Settings"));
+    folders.extend(settings.map(|name| capture_one.join(name)));
+    Ok(folders)
+}
+
+fn unless_missing<T>(listed: io::Result<Vec<T>>) -> io::Result<Vec<T>> {
+    match listed {
+        Err(error) if matches!(error.kind(), ErrorKind::NotADirectory | ErrorKind::NotFound) => {
+            Ok(Vec::new())
+        }
+        listed => listed,
+    }
 }

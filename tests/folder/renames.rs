@@ -70,6 +70,7 @@ fn add_misnamed(folder: &Folder) {
     let dng = tiff_with(DNG);
     for name in [
         "Straße.jpeg",
+        "capture-one.jpeg",
         "edited-twice.jpeg",
         "edited.jpeg",
         "icloud.jpeg",
@@ -77,6 +78,7 @@ fn add_misnamed(folder: &Folder) {
         "lightroom.jpeg",
         "linked.jpeg",
         "live.jpeg",
+        "nikon.jpeg",
         "numbered(1).jpeg",
         "plain.jpeg",
         "schnee-auf-der-straße-hinter-dem-bauernhof(1).jpeg",
@@ -87,9 +89,14 @@ fn add_misnamed(folder: &Folder) {
         fs::write(folder.path(name), &dng).unwrap();
     }
     fs::write(folder.path("camera.jpeg"), tiff_with(&[(0x010F, 0)])).unwrap();
+    for folder_of_edits in ["CaptureOne/Settings166", "NKSC_PARAM"] {
+        fs::create_dir_all(folder.path(folder_of_edits)).unwrap();
+    }
     for name in [
+        "CaptureOne/Settings166/capture-one.jpeg.cos",
         "LIGHTROOM.XMP",
-        "STRASSE.xmp",
+        "NKSC_PARAM/nikon.jpeg.nksc",
+        "STRAẞE.xmp",
         "edited-twice_01.jpeg.xmp",
         "edited.jpeg.xmp",
         "icloud_HEVC.MOV",
@@ -130,6 +137,7 @@ fn a_name_that_may_matter_or_have_no_sure_replacement_is_left_alone_with_the_rea
     let kept = [
         ("Straße.jpeg", COMPANION),
         ("camera.jpeg", NOT_SURE),
+        ("capture-one.jpeg", COMPANION),
         ("edited-twice.jpeg", COMPANION),
         ("edited.jpeg", COMPANION),
         ("icloud.jpeg", COMPANION),
@@ -137,6 +145,7 @@ fn a_name_that_may_matter_or_have_no_sure_replacement_is_left_alone_with_the_rea
         ("lightroom.jpeg", COMPANION),
         ("linked.jpeg", COMPANION),
         ("live.jpeg", COMPANION),
+        ("nikon.jpeg", COMPANION),
         ("numbered(1).jpeg", COMPANION),
         (
             "schnee-auf-der-straße-hinter-dem-bauernhof(1).jpeg",

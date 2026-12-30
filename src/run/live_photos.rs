@@ -164,8 +164,8 @@ pub(super) fn comparable(name: &OsStr) -> String {
     if name.is_ascii() {
         return name.to_ascii_uppercase();
     }
-    // Unlike lowercase, uppercase is the same for every form of a letter, such as a Greek sigma.
-    name.to_uppercase().nfc().collect()
+    // Only both changes give the same for every form of a letter, such as a Greek sigma or a German ẞ.
+    name.to_lowercase().to_uppercase().nfc().collect()
 }
 
 pub(super) fn without_suffix(name: &str) -> &str {
