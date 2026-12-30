@@ -38,8 +38,10 @@ const RAW_SIGNATURES: [(&[u8], Format); 8] = [
 /// Every length a BMP's second header can have.
 const BMP_HEADER_LENGTHS: [u32; 8] = [12, 16, 40, 52, 56, 64, 108, 124];
 const AVIF_BRANDS: [&[u8; 4]; 2] = [b"avif", b"avis"];
-/// That of Canon's raw photos, and of its raw videos too.
 const CANON_BRAND: [u8; 4] = *b"crx ";
+/// How a Canon raw photo says near its start what wrote it. A Canon raw video has the same brand, but
+/// says `CanonCRM` instead.
+const CR3_WRITER: &[u8] = b"CNCVCanonCR3";
 
 /// Names the format of a file that starts as a raw photo, TIFF, BMP, or AVIF does.
 pub fn identify(header: &[u8], file: &mut (impl Read + Seek)) -> io::Result<Option<Format>> {
@@ -58,8 +60,12 @@ pub fn identify(header: &[u8], file: &mut (impl Read + Seek)) -> io::Result<Opti
         Some(Format::Bmp)
     } else if brands.iter().any(|brand| AVIF_BRANDS.contains(&brand)) {
         Some(Format::Avif)
-    } else if brands.contains(&CANON_BRAND) {
-        Some(Format::Raw)
+    } else if brands.contains(&CANON_BRAND)
+        && header
+            .windows(CR3_WRITER.len())
+            .any(|bytes| bytes == CR3_WRITER)
+    {
+        Some(Format::Cr3)
     } else {
         None
     })
@@ -83,18 +89,19 @@ fn identify_tiff(header: &[u8], file: &mut (impl Read + Seek)) -> io::Result<For
     let Some(directory) = read_first_directory(header, order, file)? else {
         return Ok(Format::RawOrTiff);
     };
-    let find = |tag| exif::find_entries_in(&directory, order, 0, tag)?.next();
-    if find(DNG_VERSION).is_some() {
-        return Ok(Format::Dng);
-    }
     let (entries, _) = directory[2..].as_chunks::<{ exif::ENTRY_LENGTH }>();
     let mut tags = entries.iter().filter_map(|entry| order.read_u16(entry, 0));
+    if tags.clone().any(|tag| tag == DNG_VERSION) {
+        return Ok(Format::Dng);
+    }
     let may_be_raw = tags.any(|tag| {
         [MAKE, OTHER_PICTURES].contains(&tag)
             || (tag >= FIRST_PRIVATE_TAG && !ORDINARY_PRIVATE_TAGS.contains(&tag))
     });
-    let has_ordinary_colours = find(PHOTOMETRIC_INTERPRETATION)
-        .and_then(|entry| order.read_u16(&directory, entry + 8))
+    let has_ordinary_colours = entries
+        .iter()
+        .find(|entry| order.read_u16(*entry, 0) == Some(PHOTOMETRIC_INTERPRETATION))
+        .and_then(|entry| order.read_u16(entry, 8))
         .is_some_and(|colours| ORDINARY_COLOURS.contains(&colours));
     Ok(if has_ordinary_colours && !may_be_raw {
         Format::Tiff

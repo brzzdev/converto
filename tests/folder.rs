@@ -551,6 +551,18 @@ fn cloud_folders_work_as_targets_but_closed_folders_inside_them_are_left_alone()
     }
 }
 
+/// The start of a raw photo or video from a Canon camera, up to what says which it is.
+fn canon_file(writer: &str) -> Vec<u8> {
+    [
+        &b"\0\0\0\x18ftypcrx \0\0\0\x01crx isom"[..],
+        b"\0\0\0\x46moov\0\0\0\x3Euuid",
+        b"\x85\xC0\xB6\x87\x82\x0F\x11\xE0\x81\x11\xF4\xCE\x46\x2B\x6A\x48",
+        b"\0\0\0\x26CNCV",
+        writer.as_bytes(),
+    ]
+    .concat()
+}
+
 /// The start of a TIFF whose only directory has these tags, each with one 16-bit number.
 fn tiff_with(tags: &[(u16, u16)]) -> Vec<u8> {
     let mut tiff = b"MM\0*\0\0\0\x08".to_vec();
@@ -565,27 +577,24 @@ fn tiff_with(tags: &[(u16, u16)]) -> Vec<u8> {
     tiff
 }
 
-#[test]
-fn unsupported_images_are_named_for_what_they_are_and_wrong_extensions_are_reported() {
+/// Adds images that converto can't convert, and other files that it doesn't recognise.
+fn add_unsupported_images(folder: &Folder) {
     const DNG_VERSION: (u16, u16) = (0xC612, 0x0104);
     const LEAF: (u16, u16) = (34310, 0);
     const MAKE: (u16, u16) = (0x010F, 0);
     const RGB: (u16, u16) = (0x0106, 2);
     const SENSOR_DATA: (u16, u16) = (0x0106, 32803);
     const SMALLER_PICTURES: (u16, u16) = (0x014A, 0);
-    const CANON: &[u8] = b"\0\0\0\x18ftypcrx \0\0\0\x01crx isom";
     const AVIF: &[u8] = b"\0\0\0\x1Cftypmif1\0\0\0\0mif1miafavif";
-    const WHY: &str =
-        "because it's a raw photo, TIFF, BMP, or AVIF, which converto can't convert\n";
 
-    let folder = Folder::new();
+    let canon = canon_file("CanonCR3_001/00.09.00/00.00.00");
     let dng = tiff_with(&[RGB, DNG_VERSION]);
     let camera = tiff_with(&[RGB, MAKE]);
     let whole = tiff_with(&[RGB]);
     fs::create_dir_all(folder.path("Holiday")).unwrap();
     for (name, contents) in [
-        ("canon.cr3", CANON),
-        ("canon.mp4", CANON),
+        ("canon.cr3", &canon[..]),
+        ("canon.mp4", &canon),
         ("cut.jpeg", &whole[..whole.len() - 8]),
         ("dng.dng", &dng),
         ("dng.jpeg", &dng),
@@ -603,6 +612,10 @@ fn unsupported_images_are_named_for_what_they_are_and_wrong_extensions_are_repor
         ("web.png", AVIF),
         // Neither is an image.
         ("BMW.txt", b"BMW is a maker of cars and motorcycles"),
+        (
+            "canon-film.mp4",
+            &canon_file("CanonCRM0001/02.09.00/00.00.00"),
+        ),
         ("film.mp4", b"\0\0\0\x18ftypisom\0\0\0\0isommp42"),
         ("notes.jpg", b"not a picture"),
     ] {
@@ -615,19 +628,29 @@ fn unsupported_images_are_named_for_what_they_are_and_wrong_extensions_are_repor
     for name in ["scan.jpeg", "whole.tif", "whole.tiff"] {
         folder.generate(FLAT, &picture("tiff"), &format!("Holiday/{name}"));
     }
+}
+
+#[test]
+fn unsupported_images_are_named_for_what_they_are_and_wrong_extensions_are_reported() {
+    const IMAGES: &str = "--only images --images jxl --originals keep --mode fast";
+    const VIDEOS: &str = "--only videos --videos h265 --originals keep --mode fast";
+    const WHY: &str =
+        "because it's a raw photo, TIFF, BMP, or AVIF, which converto can't convert\n";
+
+    let folder = Folder::new();
+    add_unsupported_images(&folder);
     // Its result has the right extension.
     folder.png(DETAILED, "Holiday/beach.jpg");
-    let run = |target: &str, last: &[&str]| {
+    let run = |target: &str, flags: &str| {
         let output = Command::new(env!("CARGO_BIN_EXE_converto"))
             .arg(folder.path(target))
-            .args("--only images --images jxl --originals keep".split(' '))
-            .args(last)
+            .args(flags.split(' '))
             .output()
             .unwrap();
         text(&output.stdout).to_owned()
     };
 
-    let listed = run("Holiday", &["--dry-run"]);
+    let listed = run("Holiday", &format!("{IMAGES} --dry-run"));
 
     for file in [
         "dng.jpeg (really .dng)",
@@ -641,13 +664,13 @@ fn unsupported_images_are_named_for_what_they_are_and_wrong_extensions_are_repor
     }
     assert!(listed.contains("beach.jpg → beach.jxl\n"), "{listed}");
 
-    let single = run("Holiday/dng.jpeg", &["--mode", "fast"]);
+    let single = run("Holiday/dng.jpeg", IMAGES);
     assert!(
         single.ends_with("can't convert. Despite its name, it's really .dng.\n"),
         "{single}"
     );
 
-    let summary = run("Holiday", &["--mode", "fast"]);
+    let summary = run("Holiday", IMAGES);
     assert!(
         summary.ends_with(
             "
@@ -660,7 +683,7 @@ fn unsupported_images_are_named_for_what_they_are_and_wrong_extensions_are_repor
   4 files named .jpeg are really TIFFs or raw photos.
   1 file named .jpeg is really .tif.
   1 file named .jpg is really .raf.
-  1 file named .mp4 is really a raw photo.
+  1 file named .mp4 is really .cr3.
   1 file named .png is really .avif.
   1 file named .tif is really .dng.
   1 file named .webp is really .bmp.
@@ -668,6 +691,9 @@ fn unsupported_images_are_named_for_what_they_are_and_wrong_extensions_are_repor
         ),
         "{summary}"
     );
+
+    let videos = run("Holiday", VIDEOS);
+    assert!(!videos.contains("really"), "{videos}");
 }
 
 #[test]

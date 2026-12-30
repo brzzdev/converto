@@ -58,18 +58,18 @@ impl Outcome {
         }
     }
 
-    /// Whether the file stays as it was, with no result that was kept from this run or an earlier one.
+    /// Whether to say that the file has the wrong extension, because it's still there as it was read.
     #[must_use]
-    pub const fn leaves_file_alone(&self) -> bool {
+    pub const fn reports_misnamed(&self) -> bool {
         match self {
             Self::Converted { .. }
             | Self::Failed(
                 Failure::Check(FailedCheck::OriginalChanged)
                 | Failure::NotReplaced(ReplaceError::Displaced(_)),
             )
-            | Self::NotReached
-            | Self::Skipped(SkipReason::AlreadyConverted) => false,
-            Self::Dropped { .. } | Self::Failed(_) | Self::Skipped(_) => true,
+            | Self::NotReached => false,
+            Self::Dropped { .. } | Self::Failed(_) => true,
+            Self::Skipped(reason) => reason.reports_misnamed(),
         }
     }
 }

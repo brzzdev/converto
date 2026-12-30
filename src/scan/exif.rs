@@ -160,7 +160,7 @@ pub fn find_entries(tiff: &[u8], tag: u16) -> Option<impl Iterator<Item = usize>
     find_entries_in(tiff, order, directory, tag)
 }
 
-pub fn find_entries_in(
+fn find_entries_in(
     tiff: &[u8],
     order: ByteOrder,
     directory: usize,

@@ -5,6 +5,7 @@ pub enum Format {
     Avi,
     Avif,
     Bmp,
+    Cr3,
     Crw,
     Dng,
     Flv,
@@ -34,7 +35,7 @@ pub enum Format {
 }
 
 impl Format {
-    /// The extension to give a file, if it's sure to be right.
+    /// The extension that its files usually have, if there's one that's sure to be right.
     #[must_use]
     pub const fn usual_extension(self) -> Option<&'static str> {
         Some(match self {
@@ -42,6 +43,7 @@ impl Format {
             Self::Avi => "avi",
             Self::Avif => "avif",
             Self::Bmp => "bmp",
+            Self::Cr3 => "cr3",
             Self::Crw => "crw",
             Self::Dng => "dng",
             Self::Flv => "flv",

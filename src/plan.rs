@@ -562,6 +562,13 @@ impl SkipReason {
         )
     }
 
+    /// Whether to say that a file skipped for it has the wrong extension. One that was converted
+    /// earlier has a result with the right one.
+    #[must_use]
+    pub const fn reports_misnamed(self) -> bool {
+        !matches!(self, Self::AlreadyConverted | Self::OnlyInCloud)
+    }
+
     #[must_use]
     pub const fn left_out(kind: Kind) -> Self {
         match kind {

@@ -68,12 +68,7 @@ impl TrashRisk {
 }
 
 impl FinishedRun {
-    pub fn summary(mut self, look: Look) -> Vec<String> {
-        for (path, outcome) in &self.ended {
-            if !outcome.leaves_file_alone() {
-                self.misnamed.remove(path);
-            }
-        }
+    pub fn summary(self, look: Look) -> Vec<String> {
         let mut page = Page::new(look);
         if let Some(folder) = &self.folder {
             let summary = FolderSummary::new(
@@ -163,7 +158,9 @@ impl FinishedRun {
         };
         let cut_short = self.interruption.filter(|_| is_unfinished);
         let mut sentences = vec![reason];
-        if let Some(format) = self.misnamed.get(path) {
+        if outcome.reports_misnamed()
+            && let Some(format) = self.misnamed.get(path)
+        {
             let format = describe_format(*format, 1);
             sentences.push(format!("Despite its name, it's really {format}."));
         }
@@ -190,7 +187,7 @@ struct FolderSummary<'a> {
     listed: BTreeMap<SkipReason, Vec<PathBuf>>,
     lost_folder: Option<&'a Path>,
     lost_hidden_data: usize,
-    /// How many files have each extension that's wrong for the format they're really in.
+    /// How many of the files left alone have each extension that's wrong for what they really are.
     misnamed: BTreeMap<(String, Format), usize>,
     not_reached: usize,
     /// Includes those that are listed.
@@ -235,12 +232,14 @@ impl<'a> FolderSummary<'a> {
             skipped: BTreeMap::new(),
             trash_risk,
         };
-        for (path, format) in misnamed {
-            let extension = path.extension().unwrap_or_default();
-            let extension = extension.to_string_lossy().to_lowercase();
-            *summary.misnamed.entry((extension, *format)).or_default() += 1;
-        }
         for (path, outcome) in ended {
+            if outcome.reports_misnamed()
+                && let Some(&format) = misnamed.get(&path)
+            {
+                let extension = path.extension().unwrap_or_default();
+                let extension = extension.to_string_lossy().to_lowercase();
+                *summary.misnamed.entry((extension, format)).or_default() += 1;
+            }
             match outcome {
                 Outcome::Converted {
                     original_place,

@@ -55,7 +55,7 @@ fn describe_fate(listing: &Listing, path: &Path, fate: &Fate) -> String {
         None => file_name(path),
     };
     let really = match fate {
-        Fate::Skip(reason) if *reason != SkipReason::AlreadyConverted => listing.misnamed.get(path),
+        Fate::Skip(reason) if reason.reports_misnamed() => listing.misnamed.get(path),
         _ => None,
     };
     let really = really.map(|format| format!(" (really {})", describe_format(*format, 1)));
