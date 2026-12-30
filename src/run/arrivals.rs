@@ -1,3 +1,4 @@
+use std::fs;
 use std::sync::Mutex;
 
 use super::plan_with_tools;
@@ -7,7 +8,7 @@ use crate::cli::{Choices, Cloud};
 use crate::convert::{Failure, Outcome, Stage};
 use crate::exec::Exec;
 use crate::plan::{Conversion, Destination, Namesakes, SkipReason, Taken, VideoConversion};
-use crate::scan::{Contents, Kind, ScannedFile};
+use crate::scan::{self, Contents, Kind, ScannedFile};
 use crate::space::Space;
 use crate::tools::download::download;
 
@@ -106,15 +107,12 @@ impl<'a, E: Exec> Arrivals<'a, E> {
     }
 
     fn plan(&self, scanned: &ScannedFile) -> Result<Planned, Outcome> {
-        // Another can have taken its place while it was downloaded, or can come and go from now on.
-        let file = ScannedFile {
-            identity: scanned.identity,
-            stamp: scanned.stamp,
-            ..ScannedFile::read_again(scanned.path.clone()).map_err(failed)?
-        };
-        if !scanned.is_unchanged().map_err(failed)? {
+        let metadata = fs::symlink_metadata(&scanned.path).map_err(failed)?;
+        // Another can have taken its place while it was downloaded.
+        if !scanned.is_still(&metadata).map_err(failed)? {
             return Err(failed(FailedCheck::OriginalChanged));
         }
+        let file = scan::read_file(scanned.path.clone(), &metadata).map_err(failed)?;
         let kind = match file.contents {
             Contents::Video(_) => Kind::Video,
             _ => Kind::Image,
@@ -153,7 +151,7 @@ pub fn space_needed(file: &ScannedFile) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use std::fs::{self, File};
+    use std::fs::File;
     use std::io;
     use std::ops::ControlFlow;
     use std::path::{Path, PathBuf};

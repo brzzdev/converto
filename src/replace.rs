@@ -666,7 +666,8 @@ impl Opened {
         matches!(self.seems_at(path), Ok(true))
     }
 
-    /// Whether it's in its place with the contents that a checksum was found for.
+    /// Whether it's in its place with the contents that a checksum was found for. A link that leads
+    /// there doesn't make it any less whole.
     fn is_known_whole(&self, checksum: u64) -> bool {
         self.checksum().is_ok_and(|found| found == checksum)
             && matches!(self.seems_unchanged_at(&self.path), Ok(true))

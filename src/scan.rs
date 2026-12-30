@@ -1213,7 +1213,7 @@ pub fn video_is_cut_short(path: &Path, container: Container) -> io::Result<bool>
     }
 }
 
-fn read_file(path: PathBuf, metadata: &Metadata) -> io::Result<ScannedFile> {
+pub fn read_file(path: PathBuf, metadata: &Metadata) -> io::Result<ScannedFile> {
     Ok(ScannedFile {
         contents: match Unread::of(metadata) {
             Some(unread) => Contents::Unread(unread),
