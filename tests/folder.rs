@@ -608,6 +608,7 @@ fn add_unsupported_images(folder: &Folder) {
         ("phase-one.jpeg", &camera),
         ("photo.unknown", AVIF),
         ("right.avif", AVIF),
+        ("right.heif", AVIF),
         ("scan.tif", &camera),
         ("web.png", AVIF),
         // Neither is an image.
@@ -675,8 +676,8 @@ fn unsupported_images_are_named_for_what_they_are_and_wrong_extensions_are_repor
         summary.ends_with(
             "
   ✓      1  converted
-  ○     24  skipped
-            23 in raw, TIFF, BMP, or AVIF, which converto can't convert
+  ○     25  skipped
+            24 in raw, TIFF, BMP, or AVIF, which converto can't convert
             1 in an unsupported format
 
   2 files named .jpeg are really .dng.

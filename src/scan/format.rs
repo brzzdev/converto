@@ -49,7 +49,7 @@ impl Format {
         match self {
             Self::Asf => &["asf", "wmv"],
             Self::Avi => &["avi"],
-            Self::Avif => &["avif"],
+            Self::Avif => &["avif", "heif", "hif"],
             Self::Bmp => &["bmp"],
             Self::Cr3 => &["cr3"],
             Self::Crw => &["crw"],

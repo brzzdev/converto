@@ -427,7 +427,7 @@ fn describe_format(format: Format, count: usize) -> String {
         return format!(".{extension}");
     }
     let (one, many) = match format {
-        Format::Mp4 => ("an MP4 or MOV", "MP4s or MOVs"),
+        Format::Mp4 => ("an MP4, MOV, or 3GP", "MP4s, MOVs, or 3GPs"),
         Format::MpegTs => ("an MPEG transport stream", "MPEG transport streams"),
         Format::RawOrTiff => ("a TIFF or raw photo", "TIFFs or raw photos"),
         _ => ("a raw photo", "raw photos"),
