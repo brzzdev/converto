@@ -2,7 +2,7 @@ use std::ops::Range;
 
 use super::Orientation;
 
-const ENTRY_LENGTH: usize = 12;
+pub const ENTRY_LENGTH: usize = 12;
 /// The orientation tag, stored as one 16-bit number.
 const ORIENTATION: [u16; 2] = [0x0112, 3];
 

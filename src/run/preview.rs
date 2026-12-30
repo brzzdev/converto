@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use super::arrivals::space_needed;
@@ -18,7 +19,7 @@ use crate::memory::{LowMemory, Memory};
 use crate::offer::{Choose, Found, LowSpace, Purpose, Tally};
 use crate::plan::{Plan, SkipReason};
 use crate::replace::{Claim, FindTrash, LeftBehind, WorkFolder, find_left_in};
-use crate::scan::Location;
+use crate::scan::{Format, Location};
 use crate::space::{Disk, Room};
 
 /// What a run would do, and what it takes to estimate how much that saves.
@@ -37,6 +38,8 @@ pub struct Listing {
     pub folder: Option<FoundFolder>,
     /// The images that would be converted.
     pub images: Tally,
+    /// What each file with the wrong extension really is, whatever would become of it.
+    pub misnamed: BTreeMap<PathBuf, Format>,
     /// How many videos would be converted.
     pub videos: usize,
 }
@@ -155,6 +158,7 @@ fn settle<'a, E: Exec>(exec: &'a E, prepared: Prepared<'a, E>) -> Preview<'a, E>
         estimator,
         folder,
         location,
+        misnamed,
         plan,
         unreadable_files,
         ..
@@ -236,6 +240,7 @@ fn settle<'a, E: Exec>(exec: &'a E, prepared: Prepared<'a, E>) -> Preview<'a, E>
             files,
             folder,
             images: count_candidates(estimator.candidates()),
+            misnamed,
             videos: video_conversions.len(),
         },
         location,

@@ -97,7 +97,7 @@ From videos:
 - **Folders from discs and camcorders**, such as `VIDEO_TS`, `BDMV`, and `AVCHD`.
 - **Apps, and your home `Library` folder** on a Mac. You can still choose folders from iCloud Drive, Dropbox, and similar.
 - **Hidden files, links, other disks, and Git repositories** inside the folder you choose, and files that have more than one name on the disk (hard links).
-- **Raw photos, TIFF, BMP, and AVIF.**
+- **Raw photos, TIFF, BMP, and AVIF.** converto goes by what's inside a file, so it leaves these alone even if they have another extension, such as a raw photo named `photo.jpeg`.
 
 ### What converto skips
 
@@ -116,6 +116,8 @@ converto also leaves a file alone if converting it would lose something that mat
 - **MKVs that another one plays**, such as an opening that several episodes share. converto finds out only if both are in the same folder and it can read the other one without downloading it.
 - **WMVs with several sound tracks that may be in the same language**, because a copy couldn't say which region each is for.
 - **Videos with an odd size.** H.265 can't store a video with an odd width or height, so converto skips it. AV1 can, with SVT-AV1 3 or later. Homebrew has a recent enough version, but Debian 13 and Ubuntu 26.04 have 2.3.
+
+If a file that converto leaves alone has the wrong extension, the summary says what it really is, such as "10 files named .jpeg are really .dng", and `--dry-run` names each one. converto doesn't rename them. It can't always tell a TIFF from a raw photo, and says so when it isn't sure.
 
 A result also has to save enough space. It must take up at most 90% of the original's size, or at most half if the original is already in an efficient format: H.265, AV1, VP9, or HEIC. Otherwise the original stays, and the summary lists it by name.
 

@@ -57,6 +57,21 @@ impl Outcome {
             result_size,
         }
     }
+
+    /// Whether to say that the file has the wrong extension, because it's still there as it was read.
+    #[must_use]
+    pub const fn reports_misnamed(&self) -> bool {
+        match self {
+            Self::Converted { .. }
+            | Self::Failed(
+                Failure::Check(FailedCheck::OriginalChanged)
+                | Failure::NotReplaced(ReplaceError::Displaced(_)),
+            )
+            | Self::NotReached => false,
+            Self::Dropped { .. } | Self::Failed(_) => true,
+            Self::Skipped(reason) => reason.reports_misnamed(),
+        }
+    }
 }
 
 /// How far a file has got. An image says only that it's downloading.

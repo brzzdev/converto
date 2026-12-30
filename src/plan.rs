@@ -519,6 +519,8 @@ pub enum SkipReason {
     Unsupported,
     #[error("converting it would change how it looks, or leave out some of its details")]
     UnsupportedHeic,
+    #[error("it's a raw photo, TIFF, BMP, or AVIF, which converto can't convert")]
+    UnsupportedImage,
     #[error(
         "it has chapters that a copy can't keep, such as nested or hidden ones, several versions of them, or ones that play it in another order"
     )]
@@ -558,6 +560,13 @@ impl SkipReason {
             self,
             Self::Damaged | Self::DamagedJpeg | Self::UndecodableVideo | Self::UnreadableVideo
         )
+    }
+
+    /// Whether to say that a file skipped for it has the wrong extension. One that was converted
+    /// earlier has a result with the right one.
+    #[must_use]
+    pub const fn reports_misnamed(self) -> bool {
+        !matches!(self, Self::AlreadyConverted | Self::OnlyInCloud)
     }
 
     #[must_use]
@@ -751,7 +760,7 @@ fn is_considered(file: &ScannedFile, choices: Choices) -> bool {
             | Contents::Damaged
             | Contents::Image(_)
             | Contents::UnsupportedHeic
-            | Contents::UnsupportedImage,
+            | Contents::UnsupportedImage(_),
             _,
         ) => choices.include(Kind::Image),
         (Contents::Unread(_) | Contents::Unsupported, Extension::Common(kind)) => {
@@ -1007,10 +1016,9 @@ fn convertible_image(
                 _ => unread.into(),
             });
         }
-        Contents::Unsupported | Contents::UnsupportedImage | Contents::Video(_) => {
-            return Err(SkipReason::Unsupported);
-        }
+        Contents::Unsupported | Contents::Video(_) => return Err(SkipReason::Unsupported),
         Contents::UnsupportedHeic => Err(SkipReason::UnsupportedHeic),
+        Contents::UnsupportedImage(_) => return Err(SkipReason::UnsupportedImage),
     };
     let Some(format) = choices.images else {
         return Err(SkipReason::ImagesLeftOut);
@@ -1176,7 +1184,7 @@ mod tests {
     use super::*;
     use crate::cli::{Mode, Originals};
     use crate::known_folder::Identity;
-    use crate::scan::{Features, Orientation, Stamp, Subfolders};
+    use crate::scan::{Features, Format, Orientation, Stamp, Subfolders};
 
     const CHOICES: Choices = Choices {
         cloud: None,
@@ -1197,6 +1205,7 @@ mod tests {
         motion: Motion::Animated,
         orientation: Orientation::UPRIGHT,
     });
+    const DNG: Contents = Contents::UnsupportedImage(Format::Dng);
     const IN_CLOUD: Contents = Contents::Unread(Unread::OnlyInCloud);
     const PNG: Contents = Contents::Image(Image::Png {
         dimensions: Dimensions {
@@ -1631,9 +1640,9 @@ mod tests {
             ),
             // A raw photo never has a result.
             (
-                [("a.dng", Contents::UnsupportedImage, 1), ("a.jpg", PNG, 1)],
+                [("a.dng", DNG, 1), ("a.jpg", PNG, 1)],
                 [("a.jxl", 1), ("other.jxl", 0)],
-                [Some(SkipReason::Unsupported), Some(ALREADY)],
+                [Some(SkipReason::UnsupportedImage), Some(ALREADY)],
             ),
             // Another file had the shorter name when the first was converted.
             (
