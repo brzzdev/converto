@@ -118,10 +118,7 @@ impl ScannedFile {
     #[must_use]
     pub fn misnamed_format(&self) -> Option<Format> {
         let format = self.contents.format()?;
-        let mut right = format
-            .usual_extension()
-            .into_iter()
-            .chain(format.other_extensions().iter().copied());
+        let mut right = format.extensions().iter();
         let is_misnamed = matches!(self.extension, Extension::Common(_))
             && !right.any(|extension| self.has_extension(extension));
         is_misnamed.then_some(format)

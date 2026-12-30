@@ -54,12 +54,12 @@ fn describe_fate(listing: &Listing, path: &Path, fate: &Fate) -> String {
         }
         None => file_name(path),
     };
-    let really = match fate {
-        Fate::Skip(reason) if reason.reports_misnamed() => listing.misnamed.get(path),
-        _ => None,
+    let really = match (fate, listing.misnamed.get(path)) {
+        (Fate::Skip(reason), Some(&format)) if reason.reports_misnamed() => {
+            format!(" (really {})", describe_format(format, 1))
+        }
+        _ => String::new(),
     };
-    let really = really.map(|format| format!(" (really {})", describe_format(*format, 1)));
-    let really = really.unwrap_or_default();
     let (what, why) = match fate {
         Fate::Become(result) => ("convert", format!(" → {}", name(result))),
         Fate::Download => ("download", ", and then convert if it can be".to_owned()),

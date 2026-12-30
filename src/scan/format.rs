@@ -37,51 +37,42 @@ pub enum Format {
 impl Format {
     /// The extension that its files usually have, if there's one that's sure to be right.
     #[must_use]
-    pub const fn usual_extension(self) -> Option<&'static str> {
-        Some(match self {
-            Self::Asf => "wmv",
-            Self::Avi => "avi",
-            Self::Avif => "avif",
-            Self::Bmp => "bmp",
-            Self::Cr3 => "cr3",
-            Self::Crw => "crw",
-            Self::Dng => "dng",
-            Self::Flv => "flv",
-            Self::Gif => "gif",
-            Self::Heic => "heic",
-            Self::Heif => "heif",
-            Self::Jpeg => "jpg",
-            Self::JpegXl => "jxl",
-            Self::Matroska => "mkv",
-            Self::MpegPs => "mpg",
-            Self::MpegTs => "ts",
-            Self::Mrw => "mrw",
-            Self::Orf => "orf",
-            Self::Png => "png",
-            Self::Raf => "raf",
-            Self::Tiff => "tif",
-            Self::WebM => "webm",
-            Self::WebP => "webp",
-            Self::X3f => "x3f",
-            Self::Mp4 | Self::Raw | Self::RawOrTiff => return None,
-        })
+    pub fn usual_extension(self) -> Option<&'static str> {
+        match self {
+            Self::Mp4 | Self::MpegTs | Self::RawOrTiff => None,
+            _ => self.extensions().first().copied(),
+        }
     }
 
-    /// The other extensions that a file can have without being misnamed.
-    pub(super) const fn other_extensions(self) -> &'static [&'static str] {
+    /// Every extension that its files commonly have, with any usual one first.
+    pub(super) const fn extensions(self) -> &'static [&'static str] {
         match self {
-            Self::Asf => &["asf"],
-            Self::Heic => &["heif", "hif"],
-            Self::Heif => &["avif", "heic", "hif"],
-            Self::Jpeg => &["jfif", "jpe", "jpeg"],
+            Self::Asf => &["asf", "wmv"],
+            Self::Avi => &["avi"],
+            Self::Avif => &["avif"],
+            Self::Bmp => &["bmp"],
+            Self::Cr3 => &["cr3"],
+            Self::Crw => &["crw"],
+            Self::Dng => &["dng"],
+            Self::Flv => &["flv"],
+            Self::Gif => &["gif"],
+            Self::Heic => &["heic", "heif", "hif"],
+            Self::Heif => &["heif", "avif", "heic", "hif"],
+            Self::Jpeg => &["jpg", "jfif", "jpe", "jpeg"],
+            Self::JpegXl => &["jxl"],
+            Self::Matroska => &["mkv"],
             Self::Mp4 => &["3g2", "3gp", "m4v", "mov", "mp4"],
-            Self::MpegPs => &["mpe", "mpeg", "vob"],
-            Self::MpegTs => &["m2ts", "mpe", "mpeg", "mpg", "mts"],
-            Self::Png => &["apng"],
-            Self::RawOrTiff => &["tif", "tiff"],
-            Self::Tiff => &["tiff"],
-            Self::WebM => &["mkv"],
-            _ => &[],
+            Self::MpegPs => &["mpg", "mpe", "mpeg", "vob"],
+            Self::MpegTs => &["m2ts", "mpe", "mpeg", "mpg", "mts", "ts"],
+            Self::Mrw => &["mrw"],
+            Self::Orf => &["orf"],
+            Self::Png => &["png", "apng"],
+            Self::Raf => &["raf"],
+            Self::Raw => &[],
+            Self::RawOrTiff | Self::Tiff => &["tif", "tiff"],
+            Self::WebM => &["webm", "mkv"],
+            Self::WebP => &["webp"],
+            Self::X3f => &["x3f"],
         }
     }
 }

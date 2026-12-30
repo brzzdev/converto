@@ -603,9 +603,9 @@ fn add_unsupported_images(folder: &Folder) {
         ("fuji.raf", b"FUJIFILMCCD-RAW 0201"),
         ("leaf.jpeg", &tiff_with(&[RGB, LEAF])),
         ("nikon.jpeg", &tiff_with(&[RGB, SMALLER_PICTURES])),
-        ("nikon.nef", &camera),
         ("other.JPEG", &dng),
         ("pentax.jpeg", &tiff_with(&[SENSOR_DATA])),
+        ("phase-one.jpeg", &camera),
         ("photo.unknown", AVIF),
         ("right.avif", AVIF),
         ("scan.tif", &camera),
@@ -680,7 +680,7 @@ fn unsupported_images_are_named_for_what_they_are_and_wrong_extensions_are_repor
             1 in an unsupported format
 
   2 files named .jpeg are really .dng.
-  4 files named .jpeg are really TIFFs or raw photos.
+  5 files named .jpeg are really TIFFs or raw photos.
   1 file named .jpeg is really .tif.
   1 file named .jpg is really .raf.
   1 file named .mp4 is really .cr3.
@@ -691,6 +691,9 @@ fn unsupported_images_are_named_for_what_they_are_and_wrong_extensions_are_repor
         ),
         "{summary}"
     );
+
+    let again = run("Holiday", IMAGES);
+    assert!(!again.contains("really .png"), "{again}");
 
     let videos = run("Holiday", VIDEOS);
     assert!(!videos.contains("really"), "{videos}");
