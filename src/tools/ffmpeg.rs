@@ -3,9 +3,10 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-use super::ffprobe::{EMPTY_TEXT, MP4_TEXT};
+use super::ffprobe::{self, EMPTY_TEXT, MP4_TEXT};
 use super::{
-    Lines, Tool, ToolError, ToolFailure, refuse_errors, run, run_until, run_without_errors,
+    Lines, Tool, ToolError, ToolFailure, refuse_errors, run, run_and_read_errors, run_until,
+    run_without_errors,
 };
 use crate::check::{PIXEL_FORMAT, SampleSizes};
 use crate::cli::VideoFormat;
@@ -16,7 +17,7 @@ use crate::scan::{AudioTrack, Colours, Container, CoverArt, Video};
 
 pub const TOOLS: [Tool; 2] = [Tool::Ffmpeg, Tool::Ffprobe];
 
-pub(super) const CREATION_TIME: &str = "creation_time";
+pub(crate) const CREATION_TIME: &str = "creation_time";
 /// The most bits a second, and the size of a decoder's buffer, which x265 needs for Dolby Vision.
 /// The highest limit of level 5.1, which 4K at 60 frames a second needs anyway. At CRF 20 a grainy
 /// 1080p clip peaked at 12 Mb/s, and its quality stayed within 0.01 dB of having no limit.
@@ -101,7 +102,7 @@ pub fn check_encoder(exec: &impl Exec, format: VideoFormat) -> Result<(), ToolEr
 
 /// Whether a track of AAC changes its sample rate, channels, or kind of AAC partway, found by
 /// decoding it. Most containers describe those once for the whole track, so a copy would play the
-/// rest wrongly.
+/// rest wrongly. Fails if any of it is damaged.
 pub fn aac_changes(
     exec: &impl Exec,
     container: Container,
@@ -119,14 +120,24 @@ pub fn aac_changes(
         .args(["-f", "framecrc", "pipe:1"]);
     let mut lines = Lines::default();
     let mut lengths = Vec::new();
-    // Ignores errors that don't stop `ffmpeg`, since a copy has the same damage.
-    let ending = run(exec, Tool::Ffmpeg, command, &mut |bytes| {
+    let ending = run_and_read_errors(exec, Tool::Ffmpeg, command, &mut |bytes| {
         lines.read(bytes, |line| lengths.extend(frame_length(line)));
     });
-    match ending {
-        Err(ToolFailure::Failed { errors, .. }) if errors.contains(CHANGE) => Ok(true),
-        other => other.map(|()| length_changes(&lengths, container)),
+    let errors = match ending {
+        Err(ToolFailure::Failed { errors, .. }) if errors.contains(CHANGE) => return Ok(true),
+        other => other?,
+    };
+    // An error doesn't say which packet it's about.
+    if !errors.is_empty() && ffprobe::has_damaged_sound(exec, container, original, track.index)? {
+        return Err(ToolFailure::DamagedOriginal);
     }
+    if lengths.is_empty() {
+        return Err(ToolFailure::Unreadable {
+            reason: "it has no sound in it".to_owned(),
+            tool: Tool::Ffmpeg,
+        });
+    }
+    Ok(length_changes(&lengths, container))
 }
 
 /// How many samples are in a decoded frame, from a line such as
@@ -250,6 +261,10 @@ pub fn encode(
         // A file can have the date twice, which `ffmpeg` joins into one that it can't read.
         let created = created.split(';').next().unwrap_or_default();
         command.args(["-metadata", &format!("{CREATION_TIME}={created}")]);
+    } else {
+        // Otherwise `ffmpeg` copies one that was left out because it's wrong.
+        let no_date = format!("{CREATION_TIME}=");
+        command.args(["-metadata", &no_date, "-metadata:s", &no_date]);
     }
     // The names of tracks are only written if they're given as titles.
     let pictures = video.video_tracks.iter().map(|track| &track.name);

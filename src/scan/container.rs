@@ -6,7 +6,7 @@ pub const HEADER_LENGTH: usize = 1024;
 const ASF_SIGNATURE: [u8; 16] = [
     0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, 0xA6, 0xD9, 0x00, 0xAA, 0x00, 0x62, 0xCE, 0x6C,
 ];
-const FLV_SIGNATURE: &[u8] = b"FLV\x01";
+pub const FLV_SIGNATURE: &[u8] = b"FLV\x01";
 const MATROSKA_SIGNATURE: [u8; 4] = [0x1A, 0x45, 0xDF, 0xA3];
 /// How far into a Matroska file its type can be.
 const MATROSKA_HEADER_LENGTH: usize = 64;

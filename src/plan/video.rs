@@ -6,7 +6,8 @@ use crate::check::{SUBTITLE_TOLERANCE, sound_tolerance};
 use crate::cli::VideoFormat;
 use crate::scan::{
     AudioTrack, Colours, Container, Description, DolbyVision, EditTimes, FrameKind, Hidden,
-    MASTERING_DISPLAY, STILL_HDR_DATA, Storage, SubtitleTrack, Timeline, Video, VideoTrack,
+    MASTERING_DISPLAY, STILL_HDR_DATA, Storage, SubtitleTrack, Timeline, UPRIGHT, Video,
+    VideoTrack,
 };
 
 /// 4:2:0 in 8 bits, with either range of brightness, or in 10.
@@ -161,9 +162,11 @@ pub fn accept(
     match video.description {
         Description::Compressed => return Err(SkipReason::CompressedDescription),
         Description::Damaged => return Err(SkipReason::Damaged),
+        Description::DifferentPixelShapes => return Err(SkipReason::PictureShapeChanges),
         Description::Edited => return Err(SkipReason::Edited),
         Description::Encrypted => return Err(SkipReason::Encrypted),
         Description::Ordinary => {}
+        Description::SeveralVideos => return Err(SkipReason::SeveralVideos),
     }
     let track = match &video.video_tracks[..] {
         [] => return Err(SkipReason::NoVideoTrack),
@@ -336,6 +339,12 @@ pub fn accept_frames(
         if Some(kind.dimensions) != track.dimensions {
             return Err(SkipReason::PictureSizeChanges);
         }
+    }
+    let pixel_shapes: BTreeSet<_> = kinds.iter().map(|kind| &kind.pixel_shape).collect();
+    let track_rotation = track.rotation.unwrap_or(UPRIGHT);
+    let mut rotations = kinds.iter().filter_map(|kind| kind.rotation);
+    if pixel_shapes.len() > 1 || rotations.any(|rotation| rotation != track_rotation) {
+        return Err(SkipReason::PictureShapeChanges);
     }
     let plays_as_hdr10 = track
         .dolby_vision
@@ -557,6 +566,8 @@ mod tests {
         let kinds = [FrameKind {
             dimensions,
             is_interlaced: false,
+            pixel_shape: None,
+            rotation: None,
             storage: details([
                 ("red_x", "44564/65536"),
                 ("min_luminance", "82/16384"),

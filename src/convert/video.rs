@@ -265,6 +265,7 @@ fn read_original(
     }
     for track in &video.audio_tracks {
         if track.codec.as_deref() == Some("aac")
+            && timeline.spans.contains_key(&track.index)
             && ffmpeg::aac_changes(exec, *container, &original.path, track)?
         {
             return Ok(Err(SkipReason::AudioFormatChanges));
@@ -286,7 +287,10 @@ fn read_original(
         hdr_data,
         opened,
         timeline: Timeline {
-            frame_times: frames.times.unwrap_or(timeline.frame_times),
+            frame_times: FrameTimes {
+                count: frames.count,
+                ..frames.times.unwrap_or(timeline.frame_times)
+            },
             ..timeline
         },
     }))

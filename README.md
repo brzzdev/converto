@@ -83,6 +83,7 @@ From videos:
 - **Content credentials**, a few rare kinds of HDR details, and private data that some apps and cameras add. That can include a camcorder's recording date.
 - **A camera's own private data**, if the video becomes an MKV. The date, the place, and the camera's make and model are kept. See [Formats](#formats) for when that happens.
 - **The names of sound and subtitle tracks** in MP4 and MOV files, if converto uses version 7.1 of `ffmpeg`.
+- **A date before 1970**, if a MOV or MP4 becomes an MKV. `ffmpeg` can't tell those from newer dates that a few cameras store in an unusual way, so converto leaves out both kinds rather than risk a wrong one. An MP4 keeps them.
 - **Hidden data tracks**, such as a phone's motion readings or an action camera's GPS route. For these, the summary does say how many videos lost one.
 
 **Names can change.** `beach.jpg` becomes `beach.jxl`, for example. Anything that refers to the original by its name isn't updated and may stop finding it. That includes video projects, photo catalogues, links, and the `beach.jpg.xmp` files that some photo editors make.
@@ -107,6 +108,8 @@ converto also leaves a file alone if converting it would lose something that mat
 - **WebP and most JPEG XL photos** that have already lost some detail to save space.
 - **Some unusual videos**, such as ProRes, HDR10+, 3D, and interlaced ones, which older camcorders and TV recordings use. Ordinary HDR, and the kind of Dolby Vision that iPhones record, are kept.
 - **Some edited videos**, if a copy would bring back what was cut, or lose some of the sound or subtitles.
+- **Several videos joined into one file**, because `ffmpeg` can miss all but the first.
+- **Videos whose picture changes partway**, such as its size, its rotation, or the shape of its pixels. The result could show part of it stretched or on its side.
 - **Videos with an odd size.** H.265 can't store a video with an odd width or height, so converto skips it. AV1 can, with SVT-AV1 3 or later. Homebrew has a recent enough version, but Debian 13 and Ubuntu 26.04 have 2.3.
 
 A result also has to save enough space. It must take up at most 90% of the original's size, or at most half if the original is already in an efficient format: H.265, AV1, VP9, or HEIC. Otherwise the original stays, and the summary lists it by name.

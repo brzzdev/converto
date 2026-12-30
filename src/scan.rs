@@ -21,6 +21,7 @@ mod heic;
 pub(crate) mod hevc;
 mod icc;
 mod iptc;
+mod joined;
 mod jpeg;
 mod jxl;
 mod mov;
@@ -41,7 +42,7 @@ pub use exif::{is_exif, reset_orientation};
 pub use video::{
     AudioTrack, Colours, CoverArt, Description, DolbyVision, EditTimes, FrameKind, FrameTimes,
     Frames, Hidden, MASTERING_DISPLAY, Rotation, STILL_HDR_DATA, Span, Storage, SubtitleTrack,
-    Text, Timeline, Video, VideoTrack,
+    Text, Timeline, UPRIGHT, Video, VideoTrack,
 };
 pub use walk::{READS_AT_ONCE, RESULTS_SUFFIX, ScannedFolder, UnreadableFile, UnreadableFolder};
 pub use xmp::reset_orientation as reset_xmp_orientation;
@@ -1206,7 +1207,18 @@ pub fn webp_metadata(path: &Path) -> io::Result<Vec<(MetadataKind, Vec<u8>)>> {
 pub fn read_video_description(path: &Path, container: Container) -> io::Result<Description> {
     match container {
         Container::Mp4 => mp4::read_description(&mut BufReader::new(File::open(path)?)),
+        _ if joined::has_several_videos(File::open(path)?, container)? => {
+            Ok(Description::SeveralVideos)
+        }
         _ => Ok(Description::Ordinary),
+    }
+}
+
+/// Whether an MP4 gives a date that `ffprobe` reads wrongly.
+pub fn has_misread_date(path: &Path, container: Container) -> io::Result<bool> {
+    match container {
+        Container::Mp4 => mp4::has_misread_date(&mut BufReader::new(File::open(path)?)),
+        _ => Ok(false),
     }
 }
 

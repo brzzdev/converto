@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
 use std::ops::Range;
 
+use super::container::identify;
 use super::{Description, EditTimes};
 
 const HEADER_LENGTH: u64 = 8;
@@ -14,11 +15,19 @@ pub const BEFORE_LIST: u64 = 8;
 /// How much of a picture or sound format comes before the boxes in it.
 const BEFORE_BOXES_OF_PICTURE: u64 = 78;
 const BEFORE_BOXES_OF_SOUND: u64 = 28;
+/// The length of a header's version and flags.
+const BEFORE_DATES: usize = 4;
 const PICTURE: [u8; 4] = *b"vide";
 pub const SOUND: [u8; 4] = *b"soun";
 
 /// What the first box can be in a MOV file from before there were brands.
 const UNBRANDED_BOXES: [&[u8]; 6] = [b"free", b"mdat", b"moov", b"pnot", b"skip", b"wide"];
+
+/// What else a whole MP4 or MOV can be made of.
+const OTHER_BOXES: [&[u8]; 17] = [
+    b"PICT", b"emsg", b"etyp", b"ftyp", b"imda", b"meco", b"meta", b"mfra", b"moof", b"otyp",
+    b"pdin", b"prft", b"sidx", b"ssix", b"styp", b"udta", b"uuid",
+];
 
 /// The brands of MP4 and MOV video. Photos, music, and raw photos have others.
 const VIDEO_BRANDS: [&[u8]; 24] = [
@@ -100,6 +109,8 @@ fn describe(file: &mut (impl Read + Seek)) -> io::Result<Description> {
     let mut is_edited = false;
     let mut is_encrypted = false;
     let mut is_in_fragments = false;
+    let mut is_reshaped = false;
+    let has_several_videos = movies.len() > 1 || has_another_video(file, &found)?;
     let mut has_samples = false;
     let mut are_edits_followed = true;
     for movie in movies {
@@ -110,21 +121,27 @@ fn describe(file: &mut (impl Read + Seek)) -> io::Result<Description> {
             are_edits_followed &= has_times(file, track)?;
             is_edited |= would_lose_edits(file, track)?
                 || (!are_edits_followed && has_several_edits(file, track)?);
-            is_encrypted |= check_formats(file, track)?;
+            let formats = check_formats(file, track)?;
+            is_encrypted |= formats.are_encrypted;
+            is_reshaped |= formats.change_pixel_shape;
             has_samples |= has_own_samples(file, track)?;
         }
     }
-    if is_in_fragments {
+    if is_in_fragments && !has_several_videos {
         check_fragments(file, &found, has_samples)?;
     }
     check_boxes(file, found)?;
 
-    Ok(if is_compressed {
+    Ok(if has_several_videos {
+        Description::SeveralVideos
+    } else if is_compressed {
         Description::Compressed
     } else if is_encrypted {
         Description::Encrypted
     } else if is_edited {
         Description::Edited
+    } else if is_reshaped {
+        Description::DifferentPixelShapes
     } else {
         Description::Ordinary
     })
@@ -278,17 +295,42 @@ fn check_boxes(file: &mut (impl Read + Seek), mut unchecked: Vec<Mp4Box>) -> io:
     Ok(())
 }
 
-/// Checks the boxes in each format of a track, and finds whether any only says how to decrypt
-/// another. `ffprobe` names the other.
-fn check_formats(file: &mut (impl Read + Seek), track: Mp4Box) -> io::Result<bool> {
+/// Whether a video of another kind follows, whose start reads as a box.
+fn has_another_video(file: &mut (impl Read + Seek), boxes: &[Mp4Box]) -> io::Result<bool> {
+    for found in boxes {
+        let kind = &found.kind[..];
+        // One of 442 bytes starts with the signature of an MPEG.
+        if UNBRANDED_BOXES.contains(&kind) || OTHER_BOXES.contains(&kind) {
+            continue;
+        }
+        file.seek(SeekFrom::Start(found.start))?;
+        if identify(&super::read_start(file)?).is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// What the formats of a track say about it.
+struct Formats {
+    /// Whether any only says how to decrypt another. `ffprobe` names the other.
+    are_encrypted: bool,
+    /// Whether the parts of a picture that an editing app joined have pixels of different shapes.
+    /// `ffmpeg` goes by the last one for them all.
+    change_pixel_shape: bool,
+}
+
+/// Checks the boxes in each format of a track.
+fn check_formats(file: &mut (impl Read + Seek), track: Mp4Box) -> io::Result<Formats> {
     const APPLE_ENCRYPTED: [[u8; 4]; 2] = [*b"drmi", *b"drms"];
 
     let kind = handler(file, track)?;
-    let mut is_encrypted = false;
+    let mut are_encrypted = false;
+    let mut pixel_shapes = Vec::new();
     for list in at_path(file, track, &[b"mdia", b"minf", b"stbl", b"stsd"])? {
         let list_version = read_start(file, list, 1)?;
         for format in boxes_in(file, after(list, BEFORE_LIST))? {
-            is_encrypted |=
+            are_encrypted |=
                 format.kind.starts_with(b"enc") || APPLE_ENCRYPTED.contains(&format.kind);
             let details = read_start(file, format, BEFORE_BOXES_OF_PICTURE)?;
             let before_boxes = match kind {
@@ -302,10 +344,28 @@ fn check_formats(file: &mut (impl Read + Seek), track: Mp4Box) -> io::Result<boo
                 Some(SOUND) => BEFORE_BOXES_OF_SOUND,
                 _ => continue,
             };
-            boxes_in(file, after(format, before_boxes))?;
+            let boxes = boxes_in(file, after(format, before_boxes))?;
+            if kind == Some(PICTURE) {
+                pixel_shapes.push(pixel_shape(file, boxes)?);
+            }
         }
     }
-    Ok(is_encrypted)
+    let differ = |pair: &[(u64, u64)]| pair[0].0 * pair[1].1 != pair[1].0 * pair[0].1;
+    Ok(Formats {
+        are_encrypted,
+        change_pixel_shape: pixel_shapes.windows(2).any(differ),
+    })
+}
+
+/// The shape of the pixels in a picture format, from the boxes in it.
+fn pixel_shape(file: &mut (impl Read + Seek), boxes: Vec<Mp4Box>) -> io::Result<(u64, u64)> {
+    const SQUARE: (u64, u64) = (1, 1);
+
+    let Some(shape) = all_of(b"pasp", boxes).next() else {
+        return Ok(SQUARE);
+    };
+    let shape = read_start(file, shape, 8)?;
+    Ok((number(&shape, 0..4)?, number(&shape, 4..8)?))
 }
 
 /// Whether a list of colours comes before the boxes in a picture format, as in some old MOVs.
@@ -391,6 +451,66 @@ pub fn read_edit_times(file: &mut (impl Read + Seek)) -> io::Result<BTreeMap<u32
         }
     }
     Ok(times)
+}
+
+/// Whether `ffprobe` takes the date that it gives for the whole video to count from 1970, as some
+/// cameras do, although an MP4's should count from 1904. It could be either, so a date before 1970
+/// comes out wrong.
+pub fn has_misread_date(file: &mut (impl Read + Seek)) -> io::Result<bool> {
+    const SECONDS_UNTIL_1970: u64 = 2_082_844_800;
+
+    for movie in all_of(b"moov", boxes(file)?) {
+        let mut headers = at_path(file, movie, &[b"mvhd"])?;
+        // Some cameras give the date only to the tracks.
+        headers.extend(at_path(file, movie, &[b"trak", b"mdia", b"mdhd"])?);
+        for header in headers {
+            let [created, _] = read_dates(&read_contents(file, header)?)?;
+            if created != 0 {
+                return Ok(created < SECONDS_UNTIL_1970);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Reads when a movie or track was created and modified, from the header of either.
+pub fn read_dates(header: &[u8]) -> io::Result<[u64; 2]> {
+    let length = date_length(header);
+    let start = BEFORE_DATES + length;
+    Ok([
+        number(header, BEFORE_DATES..start)?,
+        number(header, start..start + length)?,
+    ])
+}
+
+/// Overwrites what [`read_dates`] reads, apart from a date that this kind of header has no room for.
+pub fn write_dates(header: &mut [u8], dates: [u64; 2]) -> io::Result<()> {
+    let length = date_length(header);
+    for (position, date) in dates.into_iter().enumerate() {
+        let start = BEFORE_DATES + position * length;
+        let field = header.get_mut(start..start + length);
+        let bytes = date.to_be_bytes();
+        let (left_out, written) = bytes.split_at(bytes.len() - length);
+        if left_out.iter().all(|&byte| byte == 0) {
+            field.ok_or_else(malformed)?.copy_from_slice(written);
+        }
+    }
+    Ok(())
+}
+
+/// Finds which part of a track's header says where it goes in the picture, and its size there.
+pub fn find_place(header: &[u8]) -> io::Result<Range<usize>> {
+    const LENGTH: usize = 44;
+
+    // After two dates, a length that takes as much, and 28 bytes of other things.
+    let start = 28 + 3 * date_length(header);
+    let place = start..start + LENGTH;
+    header.get(place.clone()).ok_or_else(malformed)?;
+    Ok(place)
+}
+
+fn date_length(header: &[u8]) -> usize {
+    if header.first() == Some(&1) { 8 } else { 4 }
 }
 
 struct Edit {
@@ -714,8 +834,38 @@ mod tests {
     }
 
     #[test]
+    fn joined_parts_with_pixels_of_different_shapes_are_noticed() {
+        const IN_24_BITS: [u8; 4] = [0, 24, 0xff, 0xff];
+
+        let format = |shape: Option<[u8; 2]>| {
+            let shape =
+                shape.map(|[width, height]| whole(*b"pasp", &[0, 0, 0, width, 0, 0, 0, height]));
+            whole(
+                *b"avc1",
+                &[&[0; 74], &IN_24_BITS[..], &shape.unwrap_or_default()].concat(),
+            )
+        };
+        let differ = |shapes: &[Option<[u8; 2]>]| {
+            let formats: Vec<_> = shapes.iter().copied().flat_map(format).collect();
+            let list = whole(*b"stsd", &[&[0; 8], &formats[..]].concat());
+            let handler = whole(*b"hdlr", &[&[0; 8], &b"vide"[..]].concat());
+            let list = whole(*b"minf", &whole(*b"stbl", &list));
+            let track = whole(*b"trak", &whole(*b"mdia", &[handler, list].concat()));
+            let movie = whole(*b"moov", &track);
+            let description = read_description(&mut Cursor::new(movie)).unwrap();
+            description == Description::DifferentPixelShapes
+        };
+
+        assert!(differ(&[Some([1, 1]), Some([2, 1])]));
+        assert!(differ(&[None, Some([4, 3])]));
+        assert!(!differ(&[None, Some([1, 1])]));
+        assert!(!differ(&[Some([4, 3]), Some([8, 6])]));
+    }
+
+    #[test]
     fn a_missing_fragment_is_damage_whichever_order_each_is_in() {
-        let movie = whole(*b"moov", &whole(*b"mvex", &[]));
+        let fragments = whole(*b"mvex", &[]);
+        let movie = whole(*b"moov", &fragments);
         let moof = whole(*b"moof", &[]);
         let mdat = whole(*b"mdat", &[1; 4]);
         // Two parts of 20 bytes, then a fragment that starts at the end of the movie.
@@ -736,10 +886,10 @@ mod tests {
         };
         let with_samples = {
             let mut contents = whole(*b"stsz", &[0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1]);
-            for kind in [b"stbl", b"minf", b"mdia", b"trak", b"moov"] {
+            for kind in [b"stbl", b"minf", b"mdia", b"trak"] {
                 contents = whole(*kind, &contents);
             }
-            contents
+            whole(*b"moov", &[fragments, contents].concat())
         };
         let hiding = |hidden: &[&[u8]]| whole(*b"mdat", &hidden.concat());
 
@@ -757,7 +907,8 @@ mod tests {
             (true, vec![&mdat, &moof, &mfra]),
             (true, vec![&moof, &hiding(&[&mfra])]),
         ] {
-            let mut file = movie.clone();
+            let is_whole = parts.first() == Some(&&with_samples);
+            let mut file = if is_whole { vec![] } else { movie.clone() };
             for part in &parts {
                 file.extend(*part);
             }

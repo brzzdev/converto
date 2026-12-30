@@ -211,9 +211,23 @@ fn a_mov_keeps_its_subtitles_chapters_and_cover_art_in_either_container() {
         ),
         &original,
     );
+    // Near the bottom of the picture, where some apps put them.
+    let mut bytes = fs::read(&original).unwrap();
+    let headers = starts(&bytes, b"tkhd");
+    let down = headers[2] + 4 + 40 + 7 * 4;
+    bytes[down..down + 4].copy_from_slice(&(70_u32 << 16).to_be_bytes());
+    fs::write(&original, bytes).unwrap();
     let output = converto(&original);
     assert!(!text(&output.stdout).contains("hidden data"), "{output:?}");
     let result = folder.path("with-subtitles (converted).mp4");
+    // The matrix that moves each track, and its size.
+    let places = |video: &Path| {
+        let bytes = fs::read(video).unwrap();
+        let headers = starts(&bytes, b"tkhd").into_iter();
+        let places = headers.map(|start| bytes[start + 44..start + 88].to_owned());
+        places.collect::<Vec<_>>()
+    };
+    assert_eq!(places(&result)[..3], places(&original)[..3]);
     assert_eq!(probe(details, &result), probe(details, &original));
     let subtitle = "stream=codec_name:stream_tags=language";
     assert_eq!(
@@ -605,7 +619,7 @@ fn subtitles_that_would_count_from_the_wrong_time_are_skipped() {
     fs::create_dir(folder.path("Clips")).unwrap();
     fs::write(folder.path("Clips/late.mp4"), bytes).unwrap();
 
-    let reason = "1 with subtitles that count their times from before the video starts";
+    let reason = "1 with subtitles timed from before the video starts";
     assert_skipped(&folder, &[reason]);
 }
 

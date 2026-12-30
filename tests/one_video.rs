@@ -508,10 +508,12 @@ fn a_video_that_would_lose_something_is_skipped_with_the_reason() {
     cut_short(&clip(H264, "cut-short.mp4"));
 
     // These only show in the frames themselves.
-    let [plain, small, fuller_colour] = [
+    let [plain, small, fuller_colour, wide_pixels, on_its_side] = [
         "-pix_fmt yuv420p",
         "-vf scale=64:64 -pix_fmt yuv420p",
         "-pix_fmt yuv422p",
+        "-vf setsar=2 -pix_fmt yuv420p",
+        "-pix_fmt yuv420p -bsf:v h264_metadata=display_orientation=insert:rotate=90",
     ]
     .map(|args| {
         let stream = folder.clip(&format!("{args} -c:v libx264 -bf 0"), "clip.h264");
@@ -529,6 +531,9 @@ fn a_video_that_would_lose_something_is_skipped_with_the_reason() {
         ([&plain[..], &small].concat(), "resized.mp4"),
         ([&plain[..], &fuller_colour].concat(), "recoloured.mp4"),
         ([settings, captions, pictures].concat(), "captions.mp4"),
+        // An MP4 would give the shape of the first pixels for them all.
+        ([&plain[..], &wide_pixels].concat(), "stretched.ts"),
+        ([&plain[..], &on_its_side].concat(), "turned.mp4"),
     ] {
         let path = folder.path("clip.h264");
         fs::write(&path, stream).unwrap();
@@ -547,6 +552,7 @@ fn a_video_that_would_lose_something_is_skipped_with_the_reason() {
              encoder can (SVT-AV1 3 and later)",
             "1 with no video track",
             "1 with a picture size that changes partway",
+            "2 with pixel shapes or rotations that change or disagree",
             "1 that the installed ffmpeg can't decode",
             "1 that ffprobe can't read",
         ],
@@ -894,6 +900,145 @@ fn a_damaged_video_fails_and_is_left_as_it_was() {
         let stem = original.file_stem().unwrap().to_str().unwrap();
         assert!(!folder.path(&format!("{stem} (converted).mp4")).exists());
     }
+}
+
+#[test]
+fn a_file_with_several_videos_in_it_is_skipped() {
+    let folder = Folder::new();
+    for (args, extension) in [
+        (H264, "avi"),
+        (H264, "flv"),
+        (H264, "mkv"),
+        (H264, "mp4"),
+        // Doesn't say how long it is, as when a recording is streamed.
+        (&format!("{H264} -live 1"), "live.mkv"),
+        ("-c:v wmv2 -q:v 1", "wmv"),
+        (
+            "-c:v libx264 -crf 1 -pix_fmt yuv420p -movflags empty_moov+frag_keyframe",
+            "streamed.mp4",
+        ),
+    ] {
+        let video = folder.clip(args, &format!("Clips/clip.{extension}"));
+        fs::write(&video, fs::read(&video).unwrap().repeat(2)).unwrap();
+    }
+
+    let avi = fs::read(folder.clip(H264, "clip.avi")).unwrap();
+    let frames = avi.windows(4).position(|name| name == b"movi").unwrap();
+    // What's there instead of a length if a recording was streamed, or never finished.
+    for (name, unknown) in [("streamed", 0xFF), ("unfinished", 0)] {
+        let mut avi = avi.clone();
+        for length in [4, frames - 4] {
+            avi[length..length + 4].fill(unknown);
+        }
+        fs::write(folder.path(&format!("Clips/{name}.avi")), avi.repeat(2)).unwrap();
+    }
+
+    let mp4 = fs::read(folder.clip(H264, "clip.mp4")).unwrap();
+    let mpeg = "-c:v mpeg2video -maxrate 9M -bufsize 1835k -threads 1";
+    let mpeg = fs::read(folder.clip(mpeg, "clip.mpg")).unwrap();
+    // One whose length could be the name of a box in an MP4.
+    let mut long_avi = avi;
+    long_avi[4..8].copy_from_slice(b"0123");
+    for (name, second) in [("avi", long_avi), ("mpg", mpeg)] {
+        let mixed = [&mp4[..], &second].concat();
+        fs::write(folder.path(&format!("Clips/{name}.mp4")), mixed).unwrap();
+    }
+
+    let reason = "11 with several videos in one file, where ffmpeg can miss some";
+    assert_skipped(&folder, &[reason]);
+}
+
+#[test]
+fn damaged_sound_fails_a_video_unless_a_recording_starts_or_ends_there() {
+    let folder = Folder::new();
+    let sound = "-f lavfi -i anoisesrc=duration=1:amplitude=0.3 -c:a aac";
+    let whole = folder.clip(&format!("{sound} {H264}"), "whole.mp4");
+    let packets = report(
+        "ffprobe",
+        &[
+            "-select_streams",
+            "a",
+            "-of",
+            "csv=p=0",
+            "-show_entries",
+            "packet=size,pos",
+        ],
+        &whole,
+    );
+    let packets: Vec<Vec<usize>> = packets
+        .lines()
+        .map(|line| line.split(',').flat_map(str::parse).collect())
+        .collect();
+    let last = packets.len() - 1;
+    // An edit hides the first, which is silence that the encoder added.
+    for (name, damaged, converts) in [
+        ("middle", vec![20], false),
+        ("several", (20..35).collect(), false),
+        ("start", vec![1, 2], false),
+        ("ends", vec![1, last], true),
+    ] {
+        let mut bytes = fs::read(&whole).unwrap();
+        for packet in damaged {
+            let [size, start] = packets[packet][..] else {
+                panic!("{packets:?}");
+            };
+            bytes[start..start + size]
+                .iter_mut()
+                .for_each(|byte| *byte ^= 0x5A);
+        }
+        let original = folder.path(&format!("{name}.mp4"));
+        fs::write(&original, bytes).unwrap();
+
+        let output = converto(&original, "h265");
+
+        let status = if converts { 0 } else { 3 };
+        assert_eq!(output.status.code(), Some(status), "{name}: {output:?}");
+        let result = folder.path(&format!("{name} (converted).mp4"));
+        assert_eq!(result.exists(), converts, "{name}: {output:?}");
+    }
+
+    // Says nothing about the sound, although it succeeds.
+    let tools = tools_without_ffmpeg(&folder);
+    symlink(installed("ffprobe"), tools.join("ffprobe")).unwrap();
+    let real = installed("ffmpeg");
+    let silent = format!(
+        "case \"$*\" in *-reinit_filter*) ;; *) exec {} \"$@\";; esac",
+        real.display()
+    );
+    write_script(&tools.join("ffmpeg"), &silent);
+    let flags = ["--videos", "h265"];
+    let output = converto_with_tools_in(tools.to_str().unwrap(), &whole, &flags);
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+}
+
+#[test]
+fn a_date_before_1970_is_never_changed() {
+    const DATE: [u8; 4] = 1_767_323_045_u32.to_be_bytes();
+
+    let folder = Folder::new();
+    let date = "creation_time=1960-01-02T03:04:05Z";
+    let sound = "-f lavfi -i sine=duration=1";
+    let original = |codec: &str| {
+        folder.clip(
+            &format!("{sound} {H264} -c:a {codec} -metadata {date} -metadata:s {date}"),
+            &format!("{codec}.mov"),
+        )
+    };
+    // When each is created and modified, for the movie, its two tracks, and what they hold.
+    let count_dates = |video: &Path| {
+        let bytes = fs::read(video).unwrap();
+        bytes.windows(4).filter(|bytes| *bytes == DATE).count()
+    };
+
+    let becomes_mp4 = original("aac");
+    assert_eq!(count_dates(&becomes_mp4), 10);
+    assert_eq!(converto(&becomes_mp4, "h265").status.code(), Some(0));
+    assert_eq!(count_dates(&folder.path("aac (converted).mp4")), 10);
+
+    let becomes_mkv = original("libmp3lame");
+    assert_eq!(converto(&becomes_mkv, "h265").status.code(), Some(0));
+    let result = folder.path("libmp3lame (converted).mkv");
+    assert_eq!(probe("format_tags=creation_time", &result), "");
 }
 
 #[test]

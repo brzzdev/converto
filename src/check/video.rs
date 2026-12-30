@@ -82,6 +82,10 @@ impl Candidate {
         {
             return Err(FailedCheck::Duration);
         }
+        // Every frame that `ffmpeg` decodes becomes one of the result's.
+        if result_timeline.frame_times.count < original_timeline.frame_times.count {
+            return Err(FailedCheck::Frames);
+        }
         facts
             .attributes_copied
             .map_err(FailedCheck::AttributesNotCopied)?;
@@ -451,6 +455,7 @@ mod tests {
                 ..sound()
             },
             changed(&|result, _| result.video_tracks[0].codec = Some("h264".to_owned())),
+            changed(&|_, timeline| timeline.frame_times.count -= 1),
             changed(&|_, timeline| {
                 timeline.frame_times.first_to_last -= Duration::from_millis(40);
             }),
