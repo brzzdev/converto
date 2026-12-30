@@ -648,6 +648,7 @@ pub enum Extra {
     IptcEncoding,
     /// IPTC that can't be read, or can't be added to the XMP.
     IptcUnreadable,
+    DamagedProfile,
     LostMetadata,
     Picture,
     /// Metadata that only some apps would turn the picture by.
