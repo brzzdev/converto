@@ -180,10 +180,11 @@ fn has_sound_tags(profile: &[u8]) -> bool {
             return false;
         };
         let channels = match &name {
-            // The first three are Apple's own.
-            b"aabg" | b"aagg" | b"aarg" | b"bTRC" | b"gTRC" | b"kTRC" | b"rTRC" => {
-                return whole_curve(tag).is_some();
+            // Apple's own curves, which macOS reads only in this form.
+            b"aabg" | b"aagg" | b"aarg" => {
+                return tag.starts_with(b"para") && whole_curve(tag).is_some();
             }
+            b"bTRC" | b"gTRC" | b"kTRC" | b"rTRC" => return whole_curve(tag).is_some(),
             b"bXYZ" | b"gXYZ" | b"rXYZ" => return tag.len() >= LENGTH_OF_PRIMARY,
             b"cicp" => return tag.len() >= LENGTH_OF_NUMBERS,
             b"gamt" => [CONNECTING, 1],
