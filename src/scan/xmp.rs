@@ -7,6 +7,8 @@ use super::{Orientation, UnclearRotation, extra};
 
 pub const EMPTY: &[u8] = b"<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\
     <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"/></x:xmpmeta>";
+/// What marks XMP in a JPEG.
+pub const PREFIX: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
 const ORIENTATION: &str = "tiff:Orientation";
 const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
 

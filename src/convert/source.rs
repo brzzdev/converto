@@ -457,8 +457,8 @@ fn list(exif: Option<Vec<u8>>, xmp: Option<Vec<u8>>) -> Metadata {
 /// chunks, `cjxl` can choose another chunk than macOS does, and both leave out some XMP that's long or
 /// laid out in an unusual way.
 fn metadata_in_png(png: &Path) -> Result<Metadata, Failure> {
-    let PngMetadata { exif, xmp } = scan::png_metadata(png)?;
-    Ok(list(exif, xmp?))
+    let PngMetadata { exif, xmp } = scan::png_metadata(png)??;
+    Ok(list(exif, xmp))
 }
 
 /// A copy for the encoder, if it needs one, and the metadata to go with it.

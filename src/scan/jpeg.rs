@@ -24,10 +24,9 @@ const PHOTOSHOP_PREFIX: &[u8] = b"Photoshop 3.0\0";
 const PROFILE_PREFIX: &[u8] = b"ICC_PROFILE\0\x01";
 const START_OF_SCAN: u8 = 0xDA;
 const THERMAL_PREFIXES: [&[u8]; 2] = [b"FLIR\0", b"PARROT\0"];
-const XMP_PREFIX: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
 
 /// What the segments start with that hold metadata every result keeps.
-const KEPT_PREFIXES: [&[u8]; 3] = [exif::PREFIX, b"ICC_PROFILE\0", XMP_PREFIX];
+const KEPT_PREFIXES: [&[u8]; 3] = [exif::PREFIX, b"ICC_PROFILE\0", xmp::PREFIX];
 
 /// How every known use of APP3 starts, except thermal pictures, which have no mark of their own.
 const APP3_PREFIXES: [&[u8]; 6] = [
@@ -155,7 +154,7 @@ fn extra_in_segment(marker: u8, segment: &[u8]) -> Option<Extra> {
     match marker {
         APP1 if starts_with_any(&THERMAL_PREFIXES) => Some(Extra::Picture),
         APP1 if segment.starts_with(EXTENDED_XMP_PREFIX) => Some(Extra::ExtendedMetadata),
-        APP1 => extra::in_xmp(segment.strip_prefix(XMP_PREFIX)?),
+        APP1 => extra::in_xmp(segment.strip_prefix(xmp::PREFIX)?),
         APP2 if segment.starts_with(GAIN_MAP_PREFIX) => Some(Extra::Picture),
         APP2 => {
             let listed = mpf::read_index(segment.strip_prefix(INDEX_PREFIX)?);
@@ -256,7 +255,7 @@ impl Details {
             APP1 => {
                 for (prefix, found) in [
                     (exif::PREFIX, &mut self.exif),
-                    (XMP_PREFIX, &mut self.packets),
+                    (xmp::PREFIX, &mut self.packets),
                 ] {
                     let contents = segment.strip_prefix(prefix).map(<[u8]>::to_vec);
                     let is_new = |new: &Vec<u8>| !new.is_empty() && !found.contains(new);

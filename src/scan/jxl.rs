@@ -340,6 +340,13 @@ impl<'a> Bits<'a> {
         if boxes.has_gain_map {
             colours.features.extra = Some(Extra::Picture);
         }
+        // `djxl` gives only the last of each kind.
+        if [MetadataKind::Exif, MetadataKind::Xmp]
+            .iter()
+            .any(|kind| boxes.metadata.iter().filter(|(it, _)| it == kind).count() > 1)
+        {
+            colours.features.extra = Some(Extra::LostMetadata);
+        }
 
         let image = Image::JpegXl {
             compression: colours.compression,

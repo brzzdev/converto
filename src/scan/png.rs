@@ -6,8 +6,8 @@ use flate2::read::ZlibDecoder;
 
 use super::{
     Coordinates, D65, Dimensions, Extra, Features, Image, ImageColours, JxlCurve, JxlReading,
-    LostXmp, MisreadCurve, Motion, Orientation, PngMetadata, Range, are_near, exif, read_array,
-    xmp,
+    LostMetadata, MisreadCurve, Motion, Orientation, PngMetadata, Range, are_near, exif,
+    read_array, xmp,
 };
 
 pub const SIGNATURE: [u8; 8] = *b"\x89PNG\r\n\x1A\n";
@@ -19,13 +19,21 @@ const HEADER_END: usize = 33;
 const HAS_ALPHA: u8 = 1 << 2;
 /// Set in the kind of pixels that a PNG has, unless they're grey.
 const HAS_COLOURS: u8 = 1 << 1;
+/// Text that can hold either EXIF data or XMP, as a JPEG's `APP1` segments can.
+const APP1_KEYWORDS: [&[u8]; 2] = [b"Raw profile type APP1\0", b"Raw profile type app1\0"];
 const EXIF_KEYWORD: &[u8] = b"Raw profile type exif\0";
 /// What the text chunks start with that every result keeps.
-const KEPT_KEYWORDS: [&[u8]; 3] = [EXIF_KEYWORD, b"Raw profile type xmp\0", XMP_KEYWORD];
+const KEPT_KEYWORDS: [&[u8]; 5] = [
+    APP1_KEYWORDS[0],
+    APP1_KEYWORDS[1],
+    EXIF_KEYWORD,
+    b"Raw profile type xmp\0",
+    XMP_KEYWORD,
+];
 const LONGEST_KEYWORD: u32 = 80;
 /// macOS and `cjxl` ignore any that's longer, compressed or not.
 const LONGEST_FOLLOWED_TEXT: u32 = 8_000_000;
-/// The most to read of XMP, because a small chunk could expand to fill the memory.
+/// The most to read of EXIF data or XMP, because a small chunk could expand to fill the memory.
 const LONGEST_KEPT_TEXT: u32 = 32_000_000;
 
 const SRGB_GAMMA: u32 = 45_455;
@@ -321,20 +329,27 @@ pub struct Details {
     pub metadata: PngMetadata,
 }
 
-pub fn read_details(reader: &mut (impl Read + Seek)) -> io::Result<Details> {
+/// Where EXIF data is, with what macOS follows first last.
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum ExifPlace {
+    Unfollowed,
+    OwnChunk,
+    FollowedText,
+}
+
+pub fn read_details(reader: &mut (impl Read + Seek)) -> io::Result<Result<Details, LostMetadata>> {
     let mut decompressed = Vec::new();
-    let mut followed = None;
-    let mut in_own_chunk = None;
+    let mut exif = None;
     let mut in_xmp = Vec::new();
+    let mut is_text_followed = false;
     let mut reached_pixels = false;
-    let mut unfollowed = None;
-    let mut xmp = Ok(None);
+    let mut xmp = None;
     reader.seek(SeekFrom::Start(SIGNATURE.len() as u64))?;
     while let Some([l1, l2, l3, l4, kind @ ..]) = read_array::<8>(reader)? {
         let length = u32::from_be_bytes([l1, l2, l3, l4]);
         reached_pixels |= kind == *b"IDAT";
         let read = match &kind {
-            b"eXIf" if in_own_chunk.is_none() => length,
+            b"eXIf" => length,
             b"iTXt" | b"tEXt" | b"zTXt" => length.min(LONGEST_KEYWORD),
             _ => 0,
         };
@@ -349,21 +364,25 @@ pub fn read_details(reader: &mut (impl Read + Seek)) -> io::Result<Details> {
             reader.seek_relative(CHECKSUM_LENGTH)?;
         }
 
-        if kind == *b"eXIf" && !chunk.is_empty() {
+        if kind == *b"eXIf" {
             if reached_pixels {
                 exif::reset_orientation(&mut chunk);
             }
             // macOS passes over one that doesn't start with its byte order.
-            in_own_chunk = Some(chunk).filter(|tiff| {
-                [&b"II"[..], b"MM"]
-                    .iter()
-                    .any(|order| tiff.starts_with(order))
-            });
+            if [&b"II"[..], b"MM"]
+                .iter()
+                .any(|order| chunk.starts_with(order))
+            {
+                let Ok(()) = add_exif(&mut exif, ExifPlace::OwnChunk, chunk) else {
+                    return Ok(Err(LostMetadata));
+                };
+            }
             continue;
         }
         let Some(&keyword) = keyword else {
             continue;
         };
+        let is_app1 = APP1_KEYWORDS.contains(&keyword);
         let mut read_text = |longest| {
             if length > LONGEST_KEPT_TEXT {
                 return None;
@@ -377,40 +396,76 @@ pub fn read_details(reader: &mut (impl Read + Seek)) -> io::Result<Details> {
             (keyword == EXIF_KEYWORD || !has_more).then_some(contents)
         };
         let short = read_text(LONGEST_FOLLOWED_TEXT);
-        if keyword != EXIF_KEYWORD {
-            if !reached_pixels && followed.is_none() {
-                in_xmp.extend(short.as_deref().map(xmp::orientation));
+        let can_be_followed = short.is_some() && !is_app1 && !is_text_followed && !reached_pixels;
+        let Some(contents) = short.or_else(|| read_text(LONGEST_KEPT_TEXT)) else {
+            return Ok(Err(LostMetadata));
+        };
+
+        let packet = if is_app1 {
+            contents.strip_prefix(xmp::PREFIX)
+        } else {
+            (keyword != EXIF_KEYWORD).then_some(&contents[..])
+        };
+        if let Some(packet) = packet {
+            if can_be_followed {
+                in_xmp.push(xmp::orientation(packet));
             }
-            let packet = short.or_else(|| read_text(LONGEST_KEPT_TEXT));
-            xmp = match (xmp, packet) {
-                (xmp, Some(packet)) if packet.is_empty() => xmp,
-                (Ok(None), Some(packet)) => Ok(Some(packet)),
-                (Ok(Some(first)), Some(packet)) if first == packet => Ok(Some(first)),
-                _ => Err(LostXmp),
-            };
+            if packet.is_empty() {
+                continue;
+            }
+            if xmp.get_or_insert_with(|| packet.to_vec()) != packet {
+                return Ok(Err(LostMetadata));
+            }
             continue;
         }
-        let Some(contents) = short else {
+        let mut tiff = contents
+            .strip_prefix(exif::PREFIX)
+            .unwrap_or(&contents)
+            .to_vec();
+        let place = if can_be_followed && exif::has_orientation(&tiff) {
+            is_text_followed = true;
+            ExifPlace::FollowedText
+        } else if exif::is_exif(&tiff) {
+            exif::reset_orientation(&mut tiff);
+            ExifPlace::Unfollowed
+        } else if is_app1 {
+            return Ok(Err(LostMetadata));
+        } else {
             continue;
         };
-        let tiff = contents.strip_prefix(exif::PREFIX).unwrap_or(&contents);
-        if !reached_pixels && followed.is_none() && exif::has_orientation(tiff) {
-            followed = Some(tiff.to_vec());
-        } else {
-            unfollowed = Some(tiff.to_vec());
-        }
+        let Ok(()) = add_exif(&mut exif, place, tiff) else {
+            return Ok(Err(LostMetadata));
+        };
     }
 
-    if let Some(tiff) = &mut unfollowed {
-        exif::reset_orientation(tiff);
-    }
-    let exif = followed
-        .or(in_own_chunk)
-        .or(unfollowed.filter(|tiff| exif::is_exif(tiff)));
-    Ok(Details {
+    let exif = exif.map(|(_, tiff)| tiff);
+    Ok(Ok(Details {
         in_xmp,
         metadata: PngMetadata { exif, xmp },
-    })
+    }))
+}
+
+/// Keeps the one that macOS follows first, unless they differ in more than their rotations.
+fn add_exif(
+    kept: &mut Option<(ExifPlace, Vec<u8>)>,
+    place: ExifPlace,
+    tiff: Vec<u8>,
+) -> Result<(), LostMetadata> {
+    if let Some((kept_place, kept)) = kept {
+        let [upright, kept_upright] = [&tiff, &*kept].map(|tiff| {
+            let mut tiff = tiff.clone();
+            exif::reset_orientation(&mut tiff);
+            tiff
+        });
+        if upright != kept_upright {
+            return Err(LostMetadata);
+        }
+        if place <= *kept_place {
+            return Ok(());
+        }
+    }
+    *kept = Some((place, tiff));
+    Ok(())
 }
 
 fn decode_text<'a>(
@@ -575,15 +630,18 @@ pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>>
 
     let mut orientation = Orientation::UPRIGHT;
     if has_details {
-        let Details { in_xmp, metadata } = read_details(reader)?;
-        if let Some(tiff) = metadata.exif {
-            orientation = exif::orientation(&tiff);
-        }
-        features.extra = metadata.xmp.is_err().then_some(Extra::LostXmp);
-        // Quick Look and Safari follow XMP instead of an `eXIf` chunk, even if it names no rotation.
-        if in_xmp.iter().any(|&in_xmp| in_xmp != Some(orientation)) {
-            features.extra = Some(Extra::UnclearRotation);
-        }
+        features.extra = match read_details(reader)? {
+            Ok(Details { in_xmp, metadata }) => {
+                if let Some(tiff) = metadata.exif {
+                    orientation = exif::orientation(&tiff);
+                }
+                // Quick Look and Safari follow XMP instead of an `eXIf` chunk, even if it names no
+                // rotation.
+                let is_unclear = in_xmp.iter().any(|&in_xmp| in_xmp != Some(orientation));
+                is_unclear.then_some(Extra::UnclearRotation)
+            }
+            Err(LostMetadata) => Some(Extra::LostMetadata),
+        };
     }
     features.loses_colours_as_webp = colours.change_in_webp(channels.are_grey);
     Ok(stored.map(|stored| Image::Png {

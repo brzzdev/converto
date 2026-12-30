@@ -12,7 +12,7 @@ use crate::exec::Exec;
 use crate::plan::{Conversion, SkipReason};
 use crate::replace::{self, Opened, Removal, ReplaceError, Trash, Unfinished, WorkFolder};
 use crate::scan::{
-    self, Compression, Contents, Dimensions, Image, JpegMetadata, JxlReading, LostXmp,
+    self, Compression, Contents, Dimensions, Image, JpegMetadata, JxlReading, LostMetadata,
     MetadataKind, MisreadCurve, ProfileReading, ScannedFile, UnclearRotation, Unread,
 };
 use crate::tools::download::NotDownloaded;
@@ -112,8 +112,8 @@ pub enum Failure {
     Unsuitable(SkipReason),
 }
 
-impl From<LostXmp> for Failure {
-    fn from(LostXmp: LostXmp) -> Self {
+impl From<LostMetadata> for Failure {
+    fn from(LostMetadata: LostMetadata) -> Self {
         Self::Unsuitable(SkipReason::LostMetadata)
     }
 }

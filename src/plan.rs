@@ -527,7 +527,7 @@ impl SkipReason {
                 ImageFormat::JxlLossless,
             ) => None,
             (Extra::ExtendedMetadata, ImageFormat::Jxl | ImageFormat::Webp)
-            | (Extra::LostXmp, _) => Some(Self::LostMetadata),
+            | (Extra::LostMetadata, _) => Some(Self::LostMetadata),
             (Extra::IptcEncoding, ImageFormat::Jxl | ImageFormat::Webp) => Some(Self::IptcEncoding),
             (Extra::IptcUnreadable, ImageFormat::Jxl | ImageFormat::Webp) => {
                 Some(Self::IptcUnreadable)

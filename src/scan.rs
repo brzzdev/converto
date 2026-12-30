@@ -635,7 +635,7 @@ pub enum Extra {
     IptcEncoding,
     /// IPTC that can't be read, or can't be added to the XMP.
     IptcUnreadable,
-    LostXmp,
+    LostMetadata,
     Picture,
     /// Metadata that only some apps would turn the picture by.
     UnclearRotation,
@@ -824,12 +824,12 @@ pub struct JpegMetadata {
 /// The EXIF data and XMP in a PNG, whatever chunks they're in.
 pub struct PngMetadata {
     pub exif: Option<Vec<u8>>,
-    pub xmp: Result<Option<Vec<u8>>, LostXmp>,
+    pub xmp: Option<Vec<u8>>,
 }
 
-/// XMP in a PNG that's too long, can't be read, or differs from that in another chunk.
+/// EXIF data or XMP in a PNG that's too long, can't be read, or differs from that in another chunk.
 #[derive(Clone, Copy, Debug)]
-pub struct LostXmp;
+pub struct LostMetadata;
 
 /// XMP that could still turn a picture that's upright.
 #[derive(Clone, Copy, Debug)]
@@ -1099,8 +1099,9 @@ pub fn jxl_with_xmp(path: &Path, xmp: &[u8]) -> io::Result<Option<Vec<u8>>> {
     Ok(jxl::with_xmp(fs::read(path)?, xmp))
 }
 
-pub fn png_metadata(path: &Path) -> io::Result<PngMetadata> {
-    png::read_details(&mut BufReader::new(File::open(path)?)).map(|details| details.metadata)
+pub fn png_metadata(path: &Path) -> io::Result<Result<PngMetadata, LostMetadata>> {
+    let details = png::read_details(&mut BufReader::new(File::open(path)?))?;
+    Ok(details.map(|details| details.metadata))
 }
 
 /// Changes every rotation in a WebP to say that the picture is upright.
