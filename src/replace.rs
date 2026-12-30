@@ -34,6 +34,7 @@ use slot::{
 };
 pub use trash::{FindTrash, SystemTrash, Trash};
 
+const FINDER_FILE_NAME: &str = ".DS_Store";
 const LOCK_ATTEMPTS: u32 = 100;
 const LOCK_NAME: &str = "lock";
 const LOCK_WAIT: Duration = Duration::from_millis(10);
@@ -95,7 +96,8 @@ impl Drop for Claim {
 }
 
 /// The hidden folder where results are built, which only one run can use at a time. Dropping it
-/// removes it if it's empty, and its parent too if that was created with it.
+/// removes it if nothing but Finder's own file is left in it, and its parent too if that was created
+/// with it and is empty.
 #[derive(Debug)]
 pub struct WorkFolder {
     files_named: AtomicUsize,
@@ -119,7 +121,7 @@ impl WorkFolder {
         })?;
         let mut work_folder = Self::open_existing(parent).inspect_err(|_| {
             if parent_is_new {
-                remove_if_empty(&parent.join(WORK_FOLDER_NAME));
+                remove_if_unused(&parent.join(WORK_FOLDER_NAME));
                 remove_if_empty(parent);
             }
         })?;
@@ -206,7 +208,7 @@ impl Drop for WorkFolder {
         let _ = fs::remove_file(self.path.join(LOCK_NAME));
         // NFS keeps a deleted file in its folder until it's closed.
         drop(self.lock.take());
-        remove_if_empty(&self.path);
+        remove_if_unused(&self.path);
         if self.parent_is_new {
             remove_if_empty(&self.parent);
         }
@@ -1157,7 +1159,7 @@ fn lock(parent: &Path, work_folder: &Path) -> Result<File, WorkFolderError> {
         TryLockError::Error(error) => {
             // This disk has no locks, so no other run can be using the folder.
             let _ = fs::remove_file(&path);
-            remove_if_empty(work_folder);
+            remove_if_unused(work_folder);
             unusable(error)
         }
         TryLockError::WouldBlock => in_use(),
@@ -1215,6 +1217,24 @@ fn is_locked(lock: &File) -> bool {
 
 fn remove_if_empty(folder: &Path) {
     let _ = fs::remove_dir(folder);
+}
+
+/// Removes a work folder that has nothing in it, or only the file that Finder keeps in a folder it
+/// has shown.
+fn remove_if_unused(work_folder: &Path) {
+    if has_only_finder_file(work_folder).unwrap_or(false) {
+        let _ = fs::remove_file(work_folder.join(FINDER_FILE_NAME));
+    }
+    remove_if_empty(work_folder);
+}
+
+fn has_only_finder_file(folder: &Path) -> io::Result<bool> {
+    let mut entries = fs::read_dir(folder)?;
+    let Some(first) = entries.next().transpose()? else {
+        return Ok(false);
+    };
+    let is_finder_file = first.file_name() == FINDER_FILE_NAME && first.file_type()?.is_file();
+    Ok(is_finder_file && entries.next().is_none())
 }
 
 fn create_folder(path: &Path) -> io::Result<()> {
