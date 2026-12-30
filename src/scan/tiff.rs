@@ -1,4 +1,5 @@
 use std::io::{self, Read, Seek, SeekFrom};
+use std::ops::RangeInclusive;
 
 use super::exif::{ByteOrder, ENTRY_LENGTH};
 use super::{
@@ -104,6 +105,10 @@ const COPIED: [u16; 28] = [
     40094, // Keywords, from Windows
     40095, // Subject, from Windows
 ];
+/// Those that the EXIF standard defines for each directory of its own.
+const EXIF_TAGS: RangeInclusive<u16> = 33434..=42240;
+const GPS_TAGS: RangeInclusive<u16> = 0..=31;
+const INTEROPERABILITY_TAGS: [u16; 5] = [1, 2, 4096, 4097, 4098];
 /// Those of photo editors, printing, and maps that never come from a raw photo.
 const ORDINARY_PRIVATE_TAGS: [u16; 10] = [
     33550, // GeoTIFF's scale
@@ -155,14 +160,15 @@ pub fn read_profile(
 
 /// Adds up the metadata that every result keeps, and what it takes to keep IPTC as XMP.
 pub fn metadata_size(file: &mut (impl Read + Seek)) -> io::Result<u64> {
-    let profile = read_profile(file)?.ok().flatten();
-    let metadata = read_metadata(file)?.ok();
-    let [exif, xmp] = metadata.map_or([None, None], |metadata| {
-        let with_iptc = metadata.xmp_with_iptc.ok().flatten();
-        [metadata.exif, with_iptc.or(metadata.xmp)]
-    });
-    let sizes = [exif, profile, xmp].into_iter().flatten();
-    Ok(sizes.map(|contents| contents.len() as u64).sum())
+    let found =
+        Tiff::open(file).and_then(|mut tiff| Ok((tiff.contents_of(PROFILE)?, tiff.metadata()?)));
+    let Ok((profile, metadata)) = problem_apart(found)? else {
+        return Ok(0);
+    };
+    let with_iptc = metadata.xmp_with_iptc.ok().flatten();
+    let kept = [metadata.exif, profile, with_iptc.or(metadata.xmp)];
+    let sizes = kept.iter().flatten().map(|contents| contents.len() as u64);
+    Ok(sizes.sum())
 }
 
 type Reading<T> = Result<T, Refusal>;
@@ -208,16 +214,25 @@ fn require(is_met: bool, problem: TiffProblem) -> Reading<()> {
 /// The types of value that the TIFF standard defines, by number.
 mod kind {
     pub const BYTE: u16 = 1;
+    const TEXT: u16 = 2;
     pub const SHORT: u16 = 3;
     pub const LONG: u16 = 4;
+    const FRACTION: u16 = 5;
+    const SIGNED_BYTE: u16 = 6;
+    const ANYTHING: u16 = 7;
+    const SIGNED_SHORT: u16 = 8;
+    const SIGNED_LONG: u16 = 9;
+    const SIGNED_FRACTION: u16 = 10;
+    const FLOAT: u16 = 11;
+    const DOUBLE: u16 = 12;
     pub const DIRECTORY: u16 = 13;
 
     pub const fn length(kind: u16) -> Option<u64> {
         match kind {
-            BYTE | 2 | 6 | 7 => Some(1),
-            SHORT | 8 => Some(2),
-            LONG | 9 | 11 | DIRECTORY => Some(4),
-            5 | 10 | 12 => Some(8),
+            BYTE | TEXT | SIGNED_BYTE | ANYTHING => Some(1),
+            SHORT | SIGNED_SHORT => Some(2),
+            LONG | SIGNED_LONG | FLOAT | DIRECTORY => Some(4),
+            FRACTION | SIGNED_FRACTION | DOUBLE => Some(8),
             _ => None,
         }
     }
@@ -404,9 +419,10 @@ impl<'a, R: Read + Seek> Tiff<'a, R> {
         } = self.pixels()?;
         let stored = self.stored_dimensions()?;
         require(is_small_enough(stored), TiffProblem::TooLarge)?;
-        self.check_strips(stored)?;
+        let stored_length = self.check_strips(stored)?;
         self.check_colours(profile_is_for)?;
         let orientation = self.check_metadata()?;
+        self.check_for_unlisted_pictures(stored_length)?;
         Ok(Image::Tiff {
             bits_per_channel,
             dimensions: stored.displayed(orientation),
@@ -416,12 +432,12 @@ impl<'a, R: Read + Seek> Tiff<'a, R> {
 
     fn check_that_it_is_the_only_one(&mut self) -> Reading<()> {
         const FULL_SIZE: u32 = 1;
-        /// The first kind of colours that only the sensors of cameras have.
-        const FIRST_OF_SENSORS: u32 = 32803;
+        /// The colours that only the sensors of cameras have, one or all of them for each pixel.
+        const OF_SENSORS: [u32; 2] = [32803, 34892];
 
         let is_from_sensor = self
             .number(COLOURS)?
-            .is_some_and(|colours| colours >= FIRST_OF_SENSORS);
+            .is_some_and(|colours| OF_SENSORS.contains(&colours));
         let is_raw = is_from_sensor || self.first.has(DNG_VERSION);
         require(!is_raw, TiffProblem::RawPhoto)?;
         require(!self.first.has_repeats(), TiffProblem::Unusual)?;
@@ -442,7 +458,10 @@ impl<'a, R: Read + Seek> Tiff<'a, R> {
         const LZW: u32 = 5;
         const DEFLATE: [u32; 2] = [8, 32946];
         const PACK_BITS: u32 = 32773;
+        const UNCHANGED: u32 = 1;
         const DIFFERENCES: u32 = 2;
+        const HIGHEST_BIT_FIRST: u32 = 1;
+        const CHANNELS_TOGETHER: u32 = 1;
         /// Opacity that the colours haven't been multiplied by.
         const OPACITY: u32 = 2;
 
@@ -477,10 +496,12 @@ impl<'a, R: Read + Seek> Tiff<'a, R> {
         let can_have_differences = compression == LZW || DEFLATE.contains(&compression);
         let is_known = can_have_differences || [NONE, PACK_BITS].contains(&compression);
         require(is_known, TiffProblem::Compression)?;
-        let predictor = self.number(PREDICTOR)?.unwrap_or(1);
-        let is_ordinary = self.number(FILL_ORDER)?.unwrap_or(1) == 1
-            && self.number(PLANES)?.unwrap_or(1) == 1
-            && (predictor == 1 || (predictor == DIFFERENCES && can_have_differences));
+        let predictor = self.number(PREDICTOR)?.unwrap_or(UNCHANGED);
+        let fill_order = self.number(FILL_ORDER)?.unwrap_or(HIGHEST_BIT_FIRST);
+        let planes = self.number(PLANES)?.unwrap_or(CHANNELS_TOGETHER);
+        let is_ordinary = fill_order == HIGHEST_BIT_FIRST
+            && planes == CHANNELS_TOGETHER
+            && (predictor == UNCHANGED || (predictor == DIFFERENCES && can_have_differences));
         require(is_ordinary, TiffProblem::Unusual)?;
         Ok(Pixels {
             bits_per_channel,
@@ -497,7 +518,8 @@ impl<'a, R: Read + Seek> Tiff<'a, R> {
         Ok(dimensions)
     }
 
-    fn check_strips(&mut self, stored: Dimensions) -> Reading<()> {
+    /// Gives how many bytes they take up together.
+    fn check_strips(&mut self, stored: Dimensions) -> Reading<u64> {
         let rows = self.number(ROWS_PER_STRIP)?.unwrap_or(stored.height);
         require(rows > 0, TiffProblem::Unusual)?;
         let count = stored.height.div_ceil(rows) as usize;
@@ -505,10 +527,23 @@ impl<'a, R: Read + Seek> Tiff<'a, R> {
         let lengths = self.numbers(STRIP_LENGTHS)?.unwrap_or_default();
         let has_every_strip = starts.len() == count && lengths.len() == count;
         require(has_every_strip, TiffProblem::Unusual)?;
-        let mut strips = starts.into_iter().zip(lengths);
+        let mut strips = starts.iter().zip(&lengths);
         let end = self.length;
-        let are_whole = strips.all(|(start, length)| u64::from(start) + u64::from(length) <= end);
-        require(are_whole, TiffProblem::CutShort)
+        let are_whole = strips.all(|(&start, &length)| u64::from(start) + u64::from(length) <= end);
+        require(are_whole, TiffProblem::CutShort)?;
+        Ok(lengths.into_iter().map(u64::from).sum())
+    }
+
+    /// Refuses a file with room for another picture that no directory lists, as some microscopes'
+    /// software writes. Less than that can be what an editor no longer needs.
+    fn check_for_unlisted_pictures(&mut self, stored_length: u64) -> Reading<()> {
+        let entries = self.first.entries.iter();
+        let values: u64 = entries
+            .filter_map(|entry| Some(kind::length(entry.kind)? * u64::from(entry.count)))
+            .sum();
+        let exif = self.exif()?.map_or(0, |exif| exif.len() as u64);
+        let unlisted = self.length.saturating_sub(stored_length + values + exif);
+        require(unlisted < stored_length, TiffProblem::Unusual)
     }
 
     fn check_colours(&mut self, profile_is_for: Option<&[u8; 4]>) -> Reading<()> {
@@ -559,6 +594,10 @@ impl<'a, R: Read + Seek> Tiff<'a, R> {
             xmp.truncate(end + 1);
             Some(xmp)
         });
+        // Anything else couldn't be checked, or have its rotation changed. UTF-16 can pass for UTF-8
+        // with zeros in it.
+        let is_utf_8 = |xmp: &Vec<u8>| str::from_utf8(xmp).is_ok() && !xmp.contains(&0);
+        require(xmp.as_ref().is_none_or(is_utf_8), TiffProblem::Details)?;
         let resources = self.contents_of(PHOTOSHOP_RESOURCES)?.unwrap_or_default();
         let block = self.contents_of(IPTC)?;
         Ok(MetadataWithIptc {
@@ -613,13 +652,15 @@ impl<'a, R: Read + Seek> Tiff<'a, R> {
         require(is_place, TiffProblem::Details)?;
         let start = self.order.read_u32(&entry.value, 0).unwrap_or_default();
         let directory = self.directory(start)?;
-        // These are never inside each other, except in a file that goes round in circles.
+        // Any other could say where something is in the file, or lead round in circles.
         let mut tags = directory.entries.iter().map(|entry| entry.tag);
-        let has_place_for = |tag| match entry.tag {
-            EXIF => ![EXIF, GPS].contains(&tag),
-            _ => ![EXIF, GPS, INTEROPERABILITY].contains(&tag),
+        let is_defined = |tag| match entry.tag {
+            EXIF => EXIF_TAGS.contains(&tag) && ![EXIF, GPS].contains(&tag),
+            GPS => GPS_TAGS.contains(&tag),
+            _ => INTEROPERABILITY_TAGS.contains(&tag),
         };
-        require(tags.all(has_place_for), TiffProblem::Details)?;
+        let is_whole = directory.next == 0 && tags.all(is_defined);
+        require(is_whole, TiffProblem::Details)?;
         Ok(CopiedContents::Directory(self.copy(directory.entries)?))
     }
 
@@ -628,16 +669,8 @@ impl<'a, R: Read + Seek> Tiff<'a, R> {
         const NEXT_LENGTH: usize = 4;
 
         let number = |number: usize| u32::try_from(number).map_err(|_| TiffProblem::Details);
-        let long = |number: u32| match self.order {
-            ByteOrder::Big => number.to_be_bytes(),
-            ByteOrder::Little => number.to_le_bytes(),
-        };
-        let short = |number: u16| match self.order {
-            ByteOrder::Big => number.to_be_bytes(),
-            ByteOrder::Little => number.to_le_bytes(),
-        };
         let count = u16::try_from(copied.len()).map_err(|_| TiffProblem::Details)?;
-        exif.extend(short(count));
+        exif.extend(self.order.u16_bytes(count));
         let mut place = exif.len();
         exif.resize(place + copied.len() * ENTRY_LENGTH + NEXT_LENGTH, 0);
         for Copied { contents, entry } in copied {
@@ -646,20 +679,20 @@ impl<'a, R: Read + Seek> Tiff<'a, R> {
             match contents {
                 CopiedContents::Value(bytes) if bytes.len() <= value.len() => {}
                 CopiedContents::Value(bytes) => {
-                    value = long(end);
+                    value = self.order.u32_bytes(end);
                     exif.resize(end as usize, 0);
                     exif.extend(bytes);
                 }
                 CopiedContents::Directory(directory) => {
-                    value = long(end);
+                    value = self.order.u32_bytes(end);
                     exif.resize(end as usize, 0);
                     self.write(directory, exif)?;
                 }
             }
             let written = [
-                &short(entry.tag)[..],
-                &short(entry.kind),
-                &long(entry.count),
+                &self.order.u16_bytes(entry.tag)[..],
+                &self.order.u16_bytes(entry.kind),
+                &self.order.u32_bytes(entry.count),
                 &value,
             ];
             exif[place..place + ENTRY_LENGTH].copy_from_slice(&written.concat());

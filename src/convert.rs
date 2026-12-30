@@ -140,7 +140,11 @@ impl From<LostMetadata> for Failure {
 impl From<TiffError> for Failure {
     fn from(error: TiffError) -> Self {
         match error {
-            TiffError::IoError(source) if source.raw_os_error().is_some() => Self::File(source),
+            TiffError::IoError(source)
+                if source.raw_os_error().is_some() || source.kind() == ErrorKind::OutOfMemory =>
+            {
+                Self::File(source)
+            }
             _ => Self::Unsuitable(SkipReason::Tiff(TiffReason::Decodings)),
         }
     }

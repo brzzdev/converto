@@ -111,18 +111,42 @@ fn tags(changes: &[(u16, u16, &[u8])]) -> Tags {
         .collect()
 }
 
+/// Whether a TIFF is big-endian.
+fn is_big(tiff: &[u8]) -> bool {
+    tiff.starts_with(b"MM")
+}
+
+/// Changes little-endian contents to a TIFF's own order, or the other way round.
+fn in_order_of(tiff: &[u8], kind: u16, contents: &[u8]) -> Vec<u8> {
+    let length = match kind {
+        FRACTION => 4,
+        kind => length_of(kind),
+    };
+    let mut contents = contents.to_vec();
+    if is_big(tiff) {
+        contents.chunks_mut(length).for_each(<[u8]>::reverse);
+    }
+    contents
+}
+
+fn number(contents: &[u8]) -> usize {
+    u32::from_le_bytes(contents.try_into().unwrap()) as usize
+}
+
 fn number_at(tiff: &[u8], place: usize) -> usize {
-    let bytes = tiff[place..][..4].try_into().unwrap();
-    u32::from_le_bytes(bytes) as usize
+    number(&in_order_of(tiff, LONG, &tiff[place..][..4]))
 }
 
 fn long(number: usize) -> [u8; 4] {
     u32::try_from(number).unwrap().to_le_bytes()
 }
 
-/// Reads one directory of a little-endian TIFF, or of EXIF data that's stored in the same way.
+/// Reads one directory of a TIFF, or of EXIF data that's stored in the same way.
 fn directory_at(tiff: &[u8], start: usize) -> Tags {
-    let short_at = |place: usize| u16::from_le_bytes(tiff[place..][..2].try_into().unwrap());
+    let short_at = |place: usize| {
+        let bytes = in_order_of(tiff, SHORT, &tiff[place..][..2]);
+        u16::from_le_bytes(bytes.try_into().unwrap())
+    };
     let entries = (0..usize::from(short_at(start))).map(|index| start + 2 + index * 12);
     entries
         .map(|entry| {
@@ -133,7 +157,8 @@ fn directory_at(tiff: &[u8], start: usize) -> Tags {
             } else {
                 entry + 8
             };
-            (short_at(entry), (kind, tiff[place..][..length].to_vec()))
+            let contents = in_order_of(tiff, kind, &tiff[place..][..length]);
+            (short_at(entry), (kind, contents))
         })
         .collect()
 }
@@ -142,22 +167,28 @@ fn directory_at(tiff: &[u8], start: usize) -> Tags {
 fn append_directory(tiff: &mut Vec<u8>, tags: &Tags, next: usize) -> usize {
     tiff.resize(tiff.len().next_multiple_of(2), 0);
     let start = tiff.len();
+    let short = |tiff: &[u8], number: u16| in_order_of(tiff, SHORT, &number.to_le_bytes());
     let mut values = Vec::new();
-    tiff.extend(u16::try_from(tags.len()).unwrap().to_le_bytes());
+    tiff.extend(short(tiff, tags.len().try_into().unwrap()));
     for (tag, (kind, contents)) in tags {
-        let mut value = contents.clone();
-        if contents.len() > 4 {
-            value = long(start + 2 + tags.len() * 12 + 4 + values.len()).to_vec();
-            values.extend(contents);
+        let mut value = in_order_of(tiff, *kind, contents);
+        if value.len() > 4 {
+            let place = start + 2 + tags.len() * 12 + 4 + values.len();
+            values.extend(value);
             values.resize(values.len().next_multiple_of(2), 0);
+            value = in_order_of(tiff, LONG, &long(place));
         }
         value.resize(4, 0);
-        tiff.extend(tag.to_le_bytes());
-        tiff.extend(kind.to_le_bytes());
-        tiff.extend(long(contents.len() / length_of(*kind)));
+        tiff.extend(short(tiff, *tag));
+        tiff.extend(short(tiff, *kind));
+        tiff.extend(in_order_of(
+            tiff,
+            LONG,
+            &long(contents.len() / length_of(*kind)),
+        ));
         tiff.extend(value);
     }
-    tiff.extend(long(next));
+    tiff.extend(in_order_of(tiff, LONG, &long(next)));
     tiff.extend(values);
     start
 }
@@ -167,7 +198,17 @@ fn change(tiff: &mut Vec<u8>, changes: Tags, next: usize) {
     let mut tags = directory_at(tiff, number_at(tiff, 4));
     tags.extend(changes);
     let start = append_directory(tiff, &tags, next);
-    tiff[4..8].copy_from_slice(&long(start));
+    let start = in_order_of(tiff, LONG, &long(start));
+    tiff[4..8].copy_from_slice(&start);
+}
+
+/// Changes a TIFF from little-endian, if its levels are single bytes.
+fn make_big_endian(tiff: &mut Vec<u8>) {
+    let tags = directory_at(tiff, number_at(tiff, 4));
+    tiff[..4].copy_from_slice(b"MM\0*");
+    let start = append_directory(tiff, &tags, 0);
+    let start = in_order_of(tiff, LONG, &long(start));
+    tiff[4..8].copy_from_slice(&start);
 }
 
 /// The pixels of a picture, in the same layout as `djxl` gives those of a result.
@@ -230,6 +271,9 @@ fn ordinary_tiffs_become_jpeg_xls_with_exactly_the_same_pixels_but_not_webps() {
 fn a_tiff_keeps_its_profile_date_place_captions_rotation_and_resolution() {
     let folder = Folder::new();
     let original = folder.tiff(RGB, "deflate", "scan.tif");
+    let little = fs::read(&original).unwrap();
+    let mut big = little.clone();
+    make_big_endian(&mut big);
     let profile = folder.profile("RGB_D65_DCI_Rel_SRG");
     let taken = tags(&[(36867, TEXT, b"2004:03:02 10:11:12\0")]);
     let place = tags(&[
@@ -249,40 +293,43 @@ fn a_tiff_keeps_its_profile_date_place_captions_rotation_and_resolution() {
         (296, SHORT, &[2, 0]),
         (305, TEXT, b"Scan\0"),
     ]);
-    let mut bytes = fs::read(&original).unwrap();
-    let exif = append_directory(&mut bytes, &taken, 0);
-    let gps = append_directory(&mut bytes, &place, 0);
-    let mut changes = copied.clone();
-    changes.extend(tags(&[
-        (ORIENTATION, SHORT, &[6, 0]),
-        (XMP_PACKET, BYTES, &xmp(RATING)),
-        (IPTC, ANYTHING, &iptc_block(&[([2, CAPTION], b"A kite")])),
-        (EXIF, LONG, &long(exif)),
-        (PROFILE, ANYTHING, &profile),
-        (GPS, LONG, &long(gps)),
-    ]));
-    change(&mut bytes, changes, 0);
-    fs::write(&original, bytes).unwrap();
+    for mut bytes in [little, big] {
+        let exif = append_directory(&mut bytes, &taken, 0);
+        let gps = append_directory(&mut bytes, &place, 0);
+        let mut changes = copied.clone();
+        changes.extend(tags(&[
+            (ORIENTATION, SHORT, &[6, 0]),
+            (XMP_PACKET, BYTES, &xmp(RATING)),
+            (IPTC, ANYTHING, &iptc_block(&[([2, CAPTION], b"A kite")])),
+            (EXIF, LONG, &long(exif)),
+            (PROFILE, ANYTHING, &profile),
+            (GPS, LONG, &long(gps)),
+        ]));
+        change(&mut bytes, changes, 0);
+        fs::write(&original, &bytes).unwrap();
 
-    let output = converto_to("jxl", &original);
+        let output = converto_to("jxl", &original);
 
-    assert_eq!(output.status.code(), Some(0), "{output:?}");
-    let result = folder.path("scan (converted).jxl");
-    let exif = metadata(&result, "exif");
-    let mut found = directory_at(&exif, number_at(&exif, 4));
-    let mut directory = |tag| directory_at(&exif, number_at(&found.remove(&tag).unwrap().1, 0));
-    assert_eq!(directory(EXIF), taken);
-    assert_eq!(directory(GPS), place);
-    // The picture has been turned instead.
-    let (_, orientation) = found.remove(&ORIENTATION).unwrap();
-    assert_eq!(orientation, [1, 0]);
-    assert_eq!(found, copied);
-    let caption_and_rating = expected(&[
-        (DC, "description", &["A kite"]),
-        (XMP_BASIC, "Rating", &["3"]),
-    ]);
-    assert_eq!(properties(&metadata(&result, "xmp")), caption_and_rating);
-    assert!(metadata(&result, "icc") == profile);
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let result = folder.path("scan (converted).jxl");
+        let exif = metadata(&result, "exif");
+        assert_eq!(is_big(&exif), is_big(&bytes));
+        let mut found = directory_at(&exif, number_at(&exif, 4));
+        let mut directory = |tag| directory_at(&exif, number(&found.remove(&tag).unwrap().1));
+        assert_eq!(directory(EXIF), taken);
+        assert_eq!(directory(GPS), place);
+        // The picture has been turned instead.
+        let (_, orientation) = found.remove(&ORIENTATION).unwrap();
+        assert_eq!(orientation, [1, 0]);
+        assert_eq!(found, copied);
+        let caption_and_rating = expected(&[
+            (DC, "description", &["A kite"]),
+            (XMP_BASIC, "Rating", &["3"]),
+        ]);
+        assert_eq!(properties(&metadata(&result, "xmp")), caption_and_rating);
+        assert!(metadata(&result, "icc") == profile);
+        fs::remove_file(result).unwrap();
+    }
 }
 
 #[test]
@@ -308,6 +355,10 @@ fn tiffs_that_would_lose_something_or_may_not_decode_exactly_are_skipped_unchang
         bytes
     };
     let [rgb, transparent] = [RGB, TRANSPARENT].map(generated);
+    let utf_16: Vec<_> = text(&xmp(RATING))
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
 
     for (name, original, changes, reason) in [
         (
@@ -361,6 +412,7 @@ fn tiffs_that_would_lose_something_or_may_not_decode_exactly_are_skipped_unchang
             (EXTRA_SAMPLES, SHORT, &[0, 0]),
             EXTRA_CHANNELS,
         ),
+        ("utf-16.tif", &rgb, (XMP_PACKET, BYTES, &utf_16), DETAILS),
     ] {
         let mut contents = original.clone();
         change(&mut contents, tags(&[changes]), 0);
@@ -372,6 +424,14 @@ fn tiffs_that_would_lose_something_or_may_not_decode_exactly_are_skipped_unchang
     let second = append_directory(&mut pages, &page, 0);
     change(&mut pages, Tags::new(), second);
     assert_unchanged("pages.tif", &pages, SEVERAL);
+
+    let mut stack = fs::read(folder.tiff(RGB, "raw", "stack.tif")).unwrap();
+    stack.extend(as_pam(&folder, RGB));
+    assert_unchanged(
+        "stack.tif",
+        &stack,
+        "stored in a way that converto can't be sure of",
+    );
 }
 
 #[test]
@@ -383,10 +443,14 @@ fn a_tiff_that_is_cut_short_is_never_replaced() {
     assert_skipped(&folder, "scan.tif", "jxl", "damaged");
 
     let (_, length) = &directory_at(&whole, number_at(&whole, 4))[&STRIP_LENGTHS];
-    let half = long(number_at(length, 0) / 2);
-    let mut without_half = whole;
-    change(&mut without_half, tags(&[(STRIP_LENGTHS, LONG, &half)]), 0);
-    fs::write(&original, without_half).unwrap();
+    let shorter = long(number(length) * 3 / 4);
+    let mut without_end = whole;
+    change(
+        &mut without_end,
+        tags(&[(STRIP_LENGTHS, LONG, &shorter)]),
+        0,
+    );
+    fs::write(&original, without_end).unwrap();
     assert_skipped(&folder, "scan.tif", "jxl", "it may be damaged");
 }
 

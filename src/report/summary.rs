@@ -187,9 +187,9 @@ struct FolderSummary<'a> {
     dropped: Vec<DroppedFile>,
     failed: Vec<(PathBuf, Failure)>,
     folder: &'a FoundFolder,
-    lossless_tiffs: usize,
     /// Those whose reason to be skipped is one that the user can do something about.
     listed: BTreeMap<SkipReason, Vec<PathBuf>>,
+    lossless_tiffs: usize,
     lost_folder: Option<&'a Path>,
     lost_hidden_data: usize,
     /// How many of the files left alone have each extension that's wrong for what they really are.
@@ -229,8 +229,8 @@ impl<'a> FolderSummary<'a> {
             dropped: Vec::new(),
             failed: Vec::new(),
             folder,
-            lossless_tiffs: 0,
             listed: BTreeMap::new(),
+            lossless_tiffs: 0,
             lost_folder,
             lost_hidden_data: 0,
             misnamed: BTreeMap::new(),

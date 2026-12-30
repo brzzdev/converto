@@ -31,10 +31,7 @@ pub fn reset_orientation(tiff: &mut [u8]) {
     let values: Vec<_> = values.collect();
     for value in values {
         if let Some(value) = tiff.get_mut(value) {
-            value.copy_from_slice(&match order {
-                ByteOrder::Big => 1_u16.to_be_bytes(),
-                ByteOrder::Little => 1_u16.to_le_bytes(),
-            });
+            value.copy_from_slice(&order.u16_bytes(1));
         }
     }
 }
@@ -202,5 +199,19 @@ impl ByteOrder {
             Self::Big => u32::from_be_bytes(bytes),
             Self::Little => u32::from_le_bytes(bytes),
         })
+    }
+
+    pub const fn u16_bytes(self, number: u16) -> [u8; 2] {
+        match self {
+            Self::Big => number.to_be_bytes(),
+            Self::Little => number.to_le_bytes(),
+        }
+    }
+
+    pub const fn u32_bytes(self, number: u32) -> [u8; 4] {
+        match self {
+            Self::Big => number.to_be_bytes(),
+            Self::Little => number.to_le_bytes(),
+        }
     }
 }
