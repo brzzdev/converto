@@ -375,9 +375,20 @@ fn a_second_run_cannot_use_the_same_work_folder() {
 #[test]
 fn a_work_folder_left_with_only_finders_file_is_removed_and_with_anything_else_is_kept() {
     type Leave = fn(&Path);
-    let finders_file: Leave = |file| fs::write(file, "Finder's").unwrap();
-    let cases: [(&str, Leave, &[&str]); 4] = [
-        ("only Finder's file", finders_file, &[]),
+    let cases: [(&str, Leave, &[&str]); 5] = [
+        (
+            "only Finder's file",
+            |file| fs::write(file, "Finder's").unwrap(),
+            &[],
+        ),
+        (
+            "Finder's file as macOS stores it on exFAT",
+            |file| {
+                fs::write(file, "Finder's").unwrap();
+                fs::write(file.with_file_name("._.DS_Store"), "its attributes").unwrap();
+            },
+            &[],
+        ),
         (
             "another file too",
             |file| {

@@ -34,6 +34,8 @@ use slot::{
 };
 pub use trash::{FindTrash, SystemTrash, Trash};
 
+/// Where macOS keeps the extended attributes of Finder's file on disks that have none, such as exFAT.
+const FINDER_FILE_ATTRIBUTES_NAME: &str = "._.DS_Store";
 const FINDER_FILE_NAME: &str = ".DS_Store";
 const LOCK_ATTEMPTS: u32 = 100;
 const LOCK_NAME: &str = "lock";
@@ -121,7 +123,7 @@ impl WorkFolder {
         })?;
         let mut work_folder = Self::open_existing(parent).inspect_err(|_| {
             if parent_is_new {
-                remove_if_unused(&parent.join(WORK_FOLDER_NAME));
+                remove_if_empty(&parent.join(WORK_FOLDER_NAME));
                 remove_if_empty(parent);
             }
         })?;
@@ -208,7 +210,12 @@ impl Drop for WorkFolder {
         let _ = fs::remove_file(self.path.join(LOCK_NAME));
         // NFS keeps a deleted file in its folder until it's closed.
         drop(self.lock.take());
-        remove_if_unused(&self.path);
+        if has_only_finder_file(&self.path).unwrap_or(false) {
+            for name in [FINDER_FILE_NAME, FINDER_FILE_ATTRIBUTES_NAME] {
+                let _ = fs::remove_file(self.path.join(name));
+            }
+        }
+        remove_if_empty(&self.path);
         if self.parent_is_new {
             remove_if_empty(&self.parent);
         }
@@ -1159,7 +1166,7 @@ fn lock(parent: &Path, work_folder: &Path) -> Result<File, WorkFolderError> {
         TryLockError::Error(error) => {
             // This disk has no locks, so no other run can be using the folder.
             let _ = fs::remove_file(&path);
-            remove_if_unused(work_folder);
+            remove_if_empty(work_folder);
             unusable(error)
         }
         TryLockError::WouldBlock => in_use(),
@@ -1219,22 +1226,19 @@ fn remove_if_empty(folder: &Path) {
     let _ = fs::remove_dir(folder);
 }
 
-/// Removes a work folder that has nothing in it, or only the file that Finder keeps in a folder it
-/// has shown.
-fn remove_if_unused(work_folder: &Path) {
-    if has_only_finder_file(work_folder).unwrap_or(false) {
-        let _ = fs::remove_file(work_folder.join(FINDER_FILE_NAME));
-    }
-    remove_if_empty(work_folder);
-}
-
 fn has_only_finder_file(folder: &Path) -> io::Result<bool> {
-    let mut entries = fs::read_dir(folder)?;
-    let Some(first) = entries.next().transpose()? else {
-        return Ok(false);
-    };
-    let is_finder_file = first.file_name() == FINDER_FILE_NAME && first.file_type()?.is_file();
-    Ok(is_finder_file && entries.next().is_none())
+    let mut has_finder_file = false;
+    for entry in fs::read_dir(folder)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let is_finder_file = name == FINDER_FILE_NAME;
+        let is_expected = is_finder_file || name == FINDER_FILE_ATTRIBUTES_NAME;
+        if !is_expected || !entry.file_type()?.is_file() {
+            return Ok(false);
+        }
+        has_finder_file |= is_finder_file;
+    }
+    Ok(has_finder_file)
 }
 
 fn create_folder(path: &Path) -> io::Result<()> {
