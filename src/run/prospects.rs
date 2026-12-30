@@ -8,7 +8,7 @@ use crate::exec::Exec;
 use crate::measure::Candidate;
 use crate::offer::{Found, Tally};
 use crate::plan::{Conversion, Destination, Taken, VideoConversion};
-use crate::scan::{Kind, ScannedFile};
+use crate::scan::{ImageGroup, Kind, ScannedFile};
 use crate::threads::map_together;
 use crate::tools::ToolError;
 
@@ -51,7 +51,7 @@ struct ConvertibleVideos {
 pub struct Prospects<'a, E> {
     destinations: Vec<Destination>,
     flags: Flags,
-    images: Vec<(ImageFormat, Vec<Conversion>)>,
+    images: Vec<Conversion>,
     /// Images that are only in the cloud, and could be converted once they're downloaded.
     images_in_cloud: Vec<ScannedFile>,
     planner: &'a Planner<'a, 'a, E>,
@@ -59,63 +59,95 @@ pub struct Prospects<'a, E> {
 }
 
 impl<'a, E: Exec> Prospects<'a, E> {
-    /// Plans the images with every format that can still be chosen.
+    /// Plans the images with every pair of formats that can still be chosen, because an image can take
+    /// a name that one from the other group would have had.
     pub fn find(
         planner: &'a Planner<'a, 'a, E>,
         flags: Flags,
         destinations: Vec<Destination>,
     ) -> Self {
-        let formats = ImageFormat::OFFERED.into_iter();
-        let formats: Vec<_> = formats
-            .filter(|_| flags.include(Kind::Image))
-            .filter(|&format| flags.images.is_none_or(|chosen| chosen == format))
-            .collect();
-        let ways = formats.iter().flat_map(|&format| {
-            destinations
-                .iter()
-                .map(move |destination| (format, destination))
-        });
-        let plans = map_together(ways.collect(), planner.at_once, |(format, destination)| {
-            let choices = Flags {
-                cloud: flags.cloud.or(Some(Cloud::Download)),
-                images: Some(format),
-                only: Some(Only::Images),
-                ..flags
-            };
-            let plan = planner.plan(choices.settle(), destination, &Taken::default());
-            (plan.conversions, plan.downloads)
-        });
-        let mut plans = plans.into_iter();
-        let mut in_cloud = BTreeMap::new();
-        let images = formats.into_iter().map(|format| {
-            let mut conversions = Vec::new();
-            for (planned, downloads) in plans.by_ref().take(destinations.len()) {
-                let downloads = downloads.into_iter();
-                in_cloud.extend(downloads.map(|file| (file.path.clone(), file)));
-                conversions.extend(planned);
+        let formats = |group| match flags.image_format(group) {
+            _ if !flags.include(Kind::Image) => Vec::new(),
+            Some(chosen) => vec![chosen],
+            None => ImageFormat::ALL.to_vec(),
+        };
+        let tiff_formats = formats(ImageGroup::TiffsAndBmps);
+        let mut ways = Vec::new();
+        for images in formats(ImageGroup::Others) {
+            for &tiffs_and_bmps in &tiff_formats {
+                let to_way = |destination| (images, tiffs_and_bmps, destination);
+                ways.extend(destinations.iter().map(to_way));
             }
-            (format, conversions)
-        });
-        let images = images.collect();
-        Self {
+        }
+        let plans = map_together(
+            ways,
+            planner.at_once,
+            |(images, tiffs_and_bmps, destination)| {
+                let choices = Flags {
+                    cloud: flags.cloud.or(Some(Cloud::Download)),
+                    images: Some(images),
+                    only: Some(Only::Images),
+                    tiffs_and_bmps: Some(tiffs_and_bmps),
+                    ..flags
+                };
+                let plan = planner.plan(choices.settle(), destination, &Taken::default());
+                (plan.conversions, plan.downloads)
+            },
+        );
+        let mut in_cloud = BTreeMap::new();
+        let mut images = Vec::new();
+        for (conversions, downloads) in plans {
+            let downloads = downloads.into_iter();
+            in_cloud.extend(downloads.map(|file| (file.path.clone(), file)));
+            images.extend(conversions);
+        }
+        let mut prospects = Self {
             destinations,
             flags,
             images,
             images_in_cloud: in_cloud.into_values().collect(),
             planner,
             videos: RefCell::default(),
+        };
+        if flags.tiffs_and_bmps.is_none() {
+            prospects.leave_out_tiffs_without_tools();
         }
+        prospects
     }
 
-    /// Every image that at least one format would convert.
-    pub fn candidates(&self) -> Vec<Candidate> {
-        candidates_among(self.images.iter().flat_map(|(_, conversions)| conversions))
+    /// Leaves out TIFFs and BMPs if none of their formats can be offered, because a run without a
+    /// choice for them skips them then.
+    fn leave_out_tiffs_without_tools(&mut self) {
+        const GROUP: ImageGroup = ImageGroup::TiffsAndBmps;
+        let cloud = self.flags.cloud.or(Some(Cloud::Download));
+        let mut formats = ImageFormat::ALL.into_iter();
+        if formats.any(|format| self.check_image_tools(GROUP, format, cloud).is_ok()) {
+            return;
+        }
+        self.images.retain(|to| to.image.group() != GROUP);
+        self.images_in_cloud
+            .retain(|file| file.likely_group() != GROUP);
+    }
+
+    /// Every image of a group that at least one format would convert.
+    pub fn candidates(&self, group: ImageGroup) -> Vec<Candidate> {
+        candidates_among(self.conversions(group))
+    }
+
+    fn conversions(&self, group: ImageGroup) -> impl Iterator<Item = &Conversion> {
+        let images = self.images.iter();
+        images.filter(move |conversion| conversion.image.group() == group)
     }
 
     /// Counts every video, because telling which of them would be converted takes tools.
     pub fn found(&self) -> Found {
-        let images = self.images.iter().flat_map(|(_, conversions)| conversions);
-        let images = images.map(|conversion| &conversion.original);
+        let [images, tiffs_and_bmps] =
+            [ImageGroup::Others, ImageGroup::TiffsAndBmps].map(|group| {
+                let conversions = self.conversions(group);
+                count(&sizes(conversions.map(|conversion| &conversion.original)))
+            });
+        let [cloud_images, cloud_tiffs_and_bmps] = [ImageGroup::Others, ImageGroup::TiffsAndBmps]
+            .map(|group| count(&sizes(self.group_in_cloud(group))));
         let choices = self.flags.settle();
         let videos = self
             .destinations
@@ -126,29 +158,32 @@ impl<'a, E: Exec> Prospects<'a, E> {
             .videos_in_cloud(choices)
             .filter(|_| choices.cloud != Some(Cloud::Leave));
         Found {
-            cloud_images: count(&sizes(&self.images_in_cloud)),
+            cloud_images,
+            cloud_tiffs_and_bmps,
             cloud_videos: count(&sizes(videos_in_cloud)),
-            images: count(&sizes(images)),
+            images,
+            tiffs_and_bmps,
             videos: count(&sizes(videos)),
         }
     }
 
     pub fn check_image_tools(
         &self,
+        group: ImageGroup,
         format: ImageFormat,
         cloud: Option<Cloud>,
     ) -> Result<(), ToolError> {
-        let downloads = match cloud {
-            Some(Cloud::Download) => self.images_in_cloud.as_slice(),
-            Some(Cloud::Leave) | None => &[],
+        let downloads: Vec<_> = match cloud {
+            Some(Cloud::Download) => self.group_in_cloud(group).collect(),
+            Some(Cloud::Leave) | None => Vec::new(),
         };
-        let conversions = self.images_for(format);
+        let conversions: Vec<_> = self.images_for(group, format).collect();
         self.planner
-            .check_image_tools(conversions, downloads, format)
+            .check_image_tools(&conversions, &downloads, format)
     }
 
-    pub fn count_images(&self, format: ImageFormat) -> Tally {
-        let conversions = self.images_for(format).iter();
+    pub fn count_images(&self, group: ImageGroup, format: ImageFormat) -> Tally {
+        let conversions = self.images_for(group, format);
         count(&sizes(conversions.map(|conversion| &conversion.original)))
     }
 
@@ -177,11 +212,18 @@ impl<'a, E: Exec> Prospects<'a, E> {
         videos.get(&format)?.largest
     }
 
-    fn images_for(&self, format: ImageFormat) -> &[Conversion] {
-        let mut images = self.images.iter();
-        images
-            .find(|(planned, _)| *planned == format)
-            .map_or(&[], |(_, conversions)| conversions)
+    fn images_for(
+        &self,
+        group: ImageGroup,
+        format: ImageFormat,
+    ) -> impl Iterator<Item = &Conversion> {
+        let conversions = self.conversions(group);
+        conversions.filter(move |conversion| conversion.format == format)
+    }
+
+    fn group_in_cloud(&self, group: ImageGroup) -> impl Iterator<Item = &ScannedFile> {
+        let images = self.images_in_cloud.iter();
+        images.filter(move |image| image.likely_group() == group)
     }
 
     fn convertible_videos(&self, format: VideoFormat) -> ConvertibleVideos {

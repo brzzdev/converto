@@ -11,6 +11,7 @@ use crate::estimate::Estimates;
 use crate::exec::{Interruption, Stop};
 use crate::offer::Offer;
 use crate::run::RunError;
+use crate::scan::ImageGroup;
 use crate::terminal::text::Paint;
 use crate::terminal::{Key, Keyboard, Press, Region, Size, pauses};
 
@@ -20,8 +21,8 @@ const WAKES_PER_FRAME: usize = 5;
 /// Goes through the questions, with the answers so far above the current one.
 pub struct Asking<'a> {
     answered: Vec<Answered>,
-    /// How much the image formats save, once that has been measured.
-    estimated: Option<Estimating>,
+    /// How much the formats save on each group of images, once that has been measured.
+    estimated: [Option<Estimating>; ImageGroup::ALL.len()],
     offer: &'a Offer<'a>,
     paint: Paint,
     region: Region,
@@ -54,7 +55,7 @@ impl<'a> Asking<'a> {
     pub fn new(offer: &'a Offer<'a>, paint: Paint, seed: u64) -> io::Result<Self> {
         Ok(Self {
             answered: Vec::new(),
-            estimated: None,
+            estimated: Default::default(),
             offer,
             paint,
             region: Region::default(),
@@ -168,13 +169,17 @@ impl<'a> Asking<'a> {
         way_back: WayBack,
         keyboard: &mut Keyboard,
     ) -> Result<Reply, RunError> {
-        let formats = self.formats_to_estimate(question);
+        let to_estimate = self.to_estimate(question);
         let offer = self.offer;
         let seed = self.seed;
         let stop = Stop::default();
         thread::scope(|scope| {
-            let measuring = (!formats.is_empty() && self.estimated.is_none())
-                .then(|| scope.spawn(|| (offer.estimate_images)(&formats, seed, &stop)));
+            let measuring = to_estimate
+                .as_ref()
+                .filter(|(group, _)| self.estimated[*group as usize].is_none())
+                .map(|(group, formats)| {
+                    scope.spawn(|| (offer.estimate_images)(*group, formats, seed, &stop))
+                });
             let reply = self.ask(question, chosen_before, way_back, keyboard, measuring);
             stop.cut_short();
             reply
@@ -193,27 +198,28 @@ impl<'a> Asking<'a> {
         let mut highlighted = choices
             .position(|choice| choice.answer == chosen_before)
             .unwrap_or(0);
-        let has_estimates = !self.formats_to_estimate(question).is_empty();
+        let estimated_group = self.to_estimate(question).map(|(group, _)| group);
         let mut drawn = None;
         keyboard.listen().map_err(RunError::Terminal)?;
         let mut wakes = 0;
         loop {
             wakes += 1;
-            if let Some(measured) = measuring.take_if(|measuring| measuring.is_finished()) {
-                let estimates = measured.join().expect("measuring doesn't panic");
-                self.estimated = Some(Estimating::Done(estimates));
-            }
-            let estimating = has_estimates.then(|| {
-                let estimated = self.estimated.clone();
-                estimated.unwrap_or(Estimating::Measuring {
+            let estimating = estimated_group.map(|group| {
+                let known = &mut self.estimated[group as usize];
+                if let Some(measured) = measuring.take_if(|measuring| measuring.is_finished()) {
+                    let estimates = measured.join().expect("measuring doesn't panic");
+                    *known = Some(Estimating::Done(estimates));
+                }
+                let estimating = known.clone().unwrap_or(Estimating::Measuring {
                     frame: wakes / WAKES_PER_FRAME,
-                })
+                });
+                (group, estimating)
             });
             let size = Size::of(&self.screen);
             let view = Some((highlighted, size, pauses(), estimating));
             if drawn != view && keyboard.is_in_front() {
-                if let Some((.., Some(estimating))) = &view {
-                    question.show_estimates(estimating, self.offer.found.images);
+                if let Some((.., Some((group, estimating)))) = &view {
+                    question.show_estimates(estimating, self.offer.found.tally_in_group(*group));
                 }
                 let page = Page::new(size, self.paint);
                 let mut lines = self.answers(page);
@@ -245,12 +251,10 @@ impl<'a> Asking<'a> {
         }
     }
 
-    /// The formats to choose between, unless there's no image here to try them on.
-    fn formats_to_estimate(&self, question: &Question) -> Vec<ImageFormat> {
-        if self.offer.found.images.files == 0 {
-            return Vec::new();
-        }
-        question.image_formats()
+    /// The formats to choose between for a group of images, unless there's no image here to try them on.
+    fn to_estimate(&self, question: &Question) -> Option<(ImageGroup, Vec<ImageFormat>)> {
+        let to_estimate = question.image_formats();
+        to_estimate.filter(|(group, _)| self.offer.found.tally_in_group(*group).files > 0)
     }
 
     fn lose_terminal(&self) -> Reply {

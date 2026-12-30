@@ -9,7 +9,7 @@ use thiserror::Error;
 use crate::cli::ImageFormat;
 use crate::exec::{Ending, Exec};
 use crate::plan::Conversion;
-use crate::scan::{Dimensions, Format, Image, ScannedFile};
+use crate::scan::{Dimensions, Image, ImageGroup, ScannedFile};
 
 pub mod download;
 pub mod ffmpeg;
@@ -118,7 +118,7 @@ impl Tool {
             | Self::HeifDec
             | Self::Webpmux => "",
             Self::Ffmpeg => {
-                " Or leave videos out with `--only images`, and BMPs and TIFFs with `--images webp`."
+                " Or leave videos out with `--only images`, and leave out `--tiffs-and-bmps`."
             }
             Self::Ffprobe => " Or leave videos out with `--only images`.",
         }
@@ -208,8 +208,8 @@ pub enum ToolFailure {
 /// The tools it takes to read every original apart from HEIC, and to write its result and read it
 /// back.
 #[must_use]
-pub fn needed(conversions: &[Conversion]) -> Vec<Tool> {
-    let any = |is_needed: fn(&Conversion) -> bool| conversions.iter().any(is_needed);
+pub fn needed(conversions: &[&Conversion]) -> Vec<Tool> {
+    let any = |is_needed: fn(&Conversion) -> bool| conversions.iter().any(|to| is_needed(to));
     let mut tools = Vec::new();
     if any(|to| !to.becomes_webp() || matches!(to.image, Image::JpegXl { .. })) {
         tools.extend(jxl::TOOLS);
@@ -228,7 +228,7 @@ pub fn needed(conversions: &[Conversion]) -> Vec<Tool> {
 
 /// As [`needed`], but for images that are only in the cloud, going by their extensions.
 #[must_use]
-pub fn needed_after_download(images: &[ScannedFile], format: ImageFormat) -> Vec<Tool> {
+pub fn needed_after_download(images: &[&ScannedFile], format: ImageFormat) -> Vec<Tool> {
     let any = |extension| images.iter().any(|image| image.has_extension(extension));
     let becomes_webp = format == ImageFormat::Webp;
     let mut tools = Vec::new();
@@ -245,7 +245,7 @@ pub fn needed_after_download(images: &[ScannedFile], format: ImageFormat) -> Vec
         tools.push(Tool::Gif2webp);
     }
     let mut names = images.iter();
-    if !becomes_webp && names.any(|image| image.seems(Format::Bmp) || image.seems(Format::Tiff)) {
+    if names.any(|image| image.likely_group() == ImageGroup::TiffsAndBmps) {
         tools.push(Tool::Ffmpeg);
     }
     tools

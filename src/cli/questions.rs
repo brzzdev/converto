@@ -6,7 +6,7 @@ use super::{Cloud, Flags, ImageFormat, Misnamed, Mode, Only, Originals, VideoFor
 use crate::offer::{Offer, Purpose, Tally};
 use crate::report::{bytes, describe_in_cloud, describe_low_memory, files};
 use crate::run::RunError;
-use crate::scan::Kind;
+use crate::scan::{ImageGroup, Kind};
 use crate::tools::ToolError;
 
 /// What a question is about, in the order they're asked.
@@ -15,6 +15,7 @@ pub enum Topic {
     Kinds,
     Cloud,
     Images,
+    TiffsAndBmps,
     Videos,
     Originals,
     Misnamed,
@@ -22,10 +23,11 @@ pub enum Topic {
 }
 
 impl Topic {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Kinds,
         Self::Cloud,
         Self::Images,
+        Self::TiffsAndBmps,
         Self::Videos,
         Self::Originals,
         Self::Misnamed,
@@ -42,13 +44,15 @@ pub enum Answer {
     Misnamed(Misnamed),
     Mode(Mode),
     Originals(Originals),
+    TiffsAndBmps(ImageFormat),
     Videos(VideoFormat),
 }
 
 impl Answer {
-    const fn image_format(self) -> Option<ImageFormat> {
+    const fn image_format(self) -> Option<(ImageGroup, ImageFormat)> {
         match self {
-            Self::Images(format) => Some(format),
+            Self::Images(format) => Some((ImageGroup::Others, format)),
+            Self::TiffsAndBmps(format) => Some((ImageGroup::TiffsAndBmps, format)),
             _ => None,
         }
     }
@@ -76,6 +80,10 @@ impl Answer {
                 originals: Some(originals),
                 ..flags
             },
+            Self::TiffsAndBmps(format) => Flags {
+                tiffs_and_bmps: Some(format),
+                ..flags
+            },
             Self::Videos(format) => Flags {
                 videos: Some(format),
                 ..flags
@@ -88,9 +96,11 @@ impl Answer {
         match self {
             Self::Cloud(Cloud::Download) => "Download",
             Self::Cloud(Cloud::Leave) => "Leave there",
-            Self::Images(ImageFormat::Jxl) => "JPEG XL",
-            Self::Images(ImageFormat::JxlLossless) => "JPEG XL lossless",
-            Self::Images(ImageFormat::Webp) => "WebP",
+            Self::Images(format) | Self::TiffsAndBmps(format) => match format {
+                ImageFormat::Jxl => "JPEG XL",
+                ImageFormat::JxlLossless => "JPEG XL lossless",
+                ImageFormat::Webp => "WebP",
+            },
             Self::Kinds(None) => "Images and videos",
             Self::Kinds(Some(Only::Images)) => "Only images",
             Self::Kinds(Some(Only::Videos)) => "Only videos",
@@ -179,12 +189,11 @@ pub enum Next {
 }
 
 impl Question {
-    /// The formats to choose between, if it's about images.
-    pub fn image_formats(&self) -> Vec<ImageFormat> {
-        let choices = self.choices.iter();
-        choices
-            .filter_map(|choice| choice.answer?.image_format())
-            .collect()
+    /// The formats to choose between, and the images they're for, if it's about images.
+    pub fn image_formats(&self) -> Option<(ImageGroup, Vec<ImageFormat>)> {
+        let answers = self.choices.iter().filter_map(|choice| choice.answer);
+        let (groups, formats): (Vec<_>, Vec<_>) = answers.filter_map(Answer::image_format).unzip();
+        groups.first().map(|&group| (group, formats))
     }
 
     pub fn show_estimates(&mut self, estimating: &Estimating, images: Tally) {
@@ -195,7 +204,7 @@ impl Question {
         self.about_estimates = Some(about);
         for choice in &mut self.choices {
             let format = choice.answer.and_then(Answer::image_format);
-            choice.estimate = format.and_then(|format| estimating.beside(format));
+            choice.estimate = format.and_then(|(_, format)| estimating.beside(format));
         }
     }
 
@@ -233,8 +242,9 @@ pub fn next(topic: Topic, so_far: Flags, offer: &Offer) -> Result<Next, RunError
         Topic::Mode | Topic::Originals if !converts_something(so_far, offer) => Ok(Next::LeaveOut),
         Topic::Cloud => Ok(cloud(so_far, offer)),
         Topic::Images => {
-            let images = images(so_far, offer)?;
-            // Done now, so that no missing tool or long wait comes after the image question.
+            let images = images(ImageGroup::Others, so_far, offer)?;
+            // Done now, so that no missing tool or long wait comes after an image question.
+            self::images(ImageGroup::TiffsAndBmps, so_far, offer)?;
             videos(so_far, offer)?;
             Ok(images)
         }
@@ -242,6 +252,7 @@ pub fn next(topic: Topic, so_far: Flags, offer: &Offer) -> Result<Next, RunError
         Topic::Misnamed => misnamed(so_far, offer),
         Topic::Mode => Ok(mode(so_far, offer)),
         Topic::Originals => Ok(originals(so_far, offer)),
+        Topic::TiffsAndBmps => images(ImageGroup::TiffsAndBmps, so_far, offer),
         Topic::Videos => videos(so_far, offer),
     }
 }
@@ -275,7 +286,8 @@ fn kinds(so_far: Flags, offer: &Offer) -> Next {
         let in_cloud = offer.found.tally_in_cloud(kind).files;
         (offer.found.tally(kind), in_cloud)
     });
-    let has_both_formats = so_far.images.is_some() && so_far.videos.is_some();
+    let has_image_format = so_far.images.or(so_far.tiffs_and_bmps).is_some();
+    let has_both_formats = has_image_format && so_far.videos.is_some();
     if has_both_formats || tallies.iter().any(|(here, cloud)| here.files + cloud == 0) {
         return Next::LeaveOut;
     }
@@ -359,29 +371,43 @@ fn cloud(so_far: Flags, offer: &Offer) -> Next {
     })
 }
 
-fn images(so_far: Flags, offer: &Offer) -> Result<Next, RunError> {
+fn images(group: ImageGroup, so_far: Flags, offer: &Offer) -> Result<Next, RunError> {
     if !so_far.include(Kind::Image) {
         return Ok(Next::LeaveOut);
     }
-    let downloads = downloads(Kind::Image, so_far, offer).files;
-    let (subject, title) = match offer.found.images.files + downloads {
-        0 => return Ok(Next::LeaveOut),
-        1 => ("Image", "Which format for the image?"),
-        _ => ("Images", "Which format for the images?"),
+    let downloads = match so_far.cloud {
+        Some(Cloud::Download) => offer.found.tally_of_group_in_cloud(group).files,
+        Some(Cloud::Leave) | None => 0,
+    };
+    let files = offer.found.tally_in_group(group).files + downloads;
+    let (subject, title) = match (group, files) {
+        (_, 0) => return Ok(Next::LeaveOut),
+        (ImageGroup::Others, 1) => ("Image", "Which format for the image?"),
+        (ImageGroup::Others, _) => ("Images", "Which format for the images?"),
+        (ImageGroup::TiffsAndBmps, _) => ("TIFFs and BMPs", "Which format for TIFFs and BMPs?"),
+    };
+    let answer = match group {
+        ImageGroup::Others => Answer::Images,
+        ImageGroup::TiffsAndBmps => Answer::TiffsAndBmps,
     };
     let formats = so_far
-        .images
-        .map_or(ImageFormat::OFFERED.to_vec(), |format| vec![format]);
+        .image_format(group)
+        .map_or(ImageFormat::offered_for(group).to_vec(), |format| {
+            vec![format]
+        });
     let checked = formats.into_iter().map(|format| {
         let choice = Choice::new(
-            Answer::Images(format),
+            answer(format),
             match format {
                 ImageFormat::Jxl => "Looks the same. Opens in Apple apps and most new browsers",
                 ImageFormat::JxlLossless => "Keeps every pixel exactly",
                 ImageFormat::Webp => "Looks the same. Opens almost everywhere",
             },
         );
-        (choice, (offer.check_image_tools)(format, so_far.cloud))
+        (
+            choice,
+            (offer.check_image_tools)(group, format, so_far.cloud),
+        )
     });
     let offered = Offered::new(checked);
     if offered.choices.is_empty() {
@@ -445,8 +471,14 @@ fn has_videos_here(so_far: Flags, offer: &Offer) -> bool {
 
 /// Whether the choices so far convert anything, whatever comes after them.
 fn converts_something(so_far: Flags, offer: &Offer) -> bool {
-    let image_format = so_far.images.filter(|_| so_far.include(Kind::Image));
-    let has_images = image_format.is_some_and(|format| (offer.count_images)(format).files > 0);
+    let has_images = || {
+        let mut groups = ImageGroup::ALL.into_iter();
+        so_far.include(Kind::Image)
+            && groups.any(|group| {
+                let format = so_far.image_format(group);
+                format.is_some_and(|format| (offer.count_images)(group, format).files > 0)
+            })
+    };
     let has_videos = || {
         let format = so_far.videos;
         format.is_some_and(|format| {
@@ -457,7 +489,7 @@ fn converts_something(so_far: Flags, offer: &Offer) -> bool {
         let kinds = [Kind::Image, Kind::Video];
         kinds.map(|kind| downloads(kind, so_far, offer).files) != [0, 0]
     };
-    has_images || has_downloads() || (has_videos_here(so_far, offer) && has_videos())
+    has_images() || has_downloads() || (has_videos_here(so_far, offer) && has_videos())
 }
 
 /// The formats that the installed tools can write, and why the others are left out.
@@ -701,26 +733,30 @@ mod tests {
         only: None,
         originals: None,
         subfolders: Subfolders::Included,
+        tiffs_and_bmps: None,
         videos: None,
     };
     const SOME: Tally = Tally {
         bytes: 5_000_000,
         files: 2,
     };
+    const NO_FILES: Tally = Tally { bytes: 0, files: 0 };
     const BOTH: Found = Found {
-        cloud_images: Tally { bytes: 0, files: 0 },
-        cloud_videos: Tally { bytes: 0, files: 0 },
+        cloud_images: NO_FILES,
+        cloud_tiffs_and_bmps: NO_FILES,
+        cloud_videos: NO_FILES,
         images: SOME,
+        tiffs_and_bmps: NO_FILES,
         videos: SOME,
     };
 
     fn offer(found: Found, exec: &Installed) -> Offer<'_> {
         Offer {
-            check_image_tools: &|_, _| Ok(()),
+            check_image_tools: &|_, _, _| Ok(()),
             check_video_tools: &|_| Ok(()),
-            count_images: &|_| SOME,
+            count_images: &|_, _| SOME,
             count_misnamed: &|_| Ok(Renamable::default()),
-            estimate_images: &|_, _, _| None,
+            estimate_images: &|_, _, _, _| None,
             exec,
             find_low_memory: &|_| None,
             found,
@@ -766,11 +802,22 @@ mod tests {
             videos: Some(VideoFormat::Av1),
             ..one_format
         };
+        let only_tiffs = Found {
+            images: NO_FILES,
+            tiffs_and_bmps: SOME,
+            ..BOTH
+        };
+        let format_for_tiffs = Flags {
+            images: None,
+            tiffs_and_bmps: Some(ImageFormat::Webp),
+            ..both_formats
+        };
         let is_asked = |found, flags| matches!(kinds(flags, &offer(found, &exec)), Next::Ask(_));
 
         assert!(is_asked(BOTH, NONE));
         assert!(is_asked(BOTH, one_format));
         assert!(!is_asked(BOTH, both_formats));
+        assert!(!is_asked(only_tiffs, format_for_tiffs));
         assert!(!is_asked(only_images, NONE));
     }
 
@@ -799,11 +846,14 @@ mod tests {
         assert!(matches!(videos(av1, &offer), Err(RunError::Tool(_))));
 
         let none = Offer {
-            check_image_tools: &|_, _| missing(Tool::Djxl),
+            check_image_tools: &|_, _, _| missing(Tool::Djxl),
             check_video_tools: &|_| missing(Tool::Ffmpeg),
             ..offer
         };
-        assert!(matches!(images(NONE, &none), Err(RunError::Tool(_))));
+        assert!(matches!(
+            images(ImageGroup::Others, NONE, &none),
+            Err(RunError::Tool(_))
+        ));
         let only_videos = Flags {
             only: Some(Only::Videos),
             ..NONE

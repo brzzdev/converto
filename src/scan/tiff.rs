@@ -3,8 +3,8 @@ use std::ops::{Range, RangeInclusive};
 
 use super::exif::{self, ByteOrder, ENTRY_LENGTH, EXIF, INTEROPERABILITY};
 use super::{
-    Contents, Coordinates, Dimensions, Extra, Format, Image, MetadataWithIptc, Orientation,
-    TiffProblem, colours_of, extra, icc, iptc, xmp,
+    Contents, Coordinates, Dimensions, Extra, Features, Format, Image, MetadataWithIptc,
+    Orientation, TiffProblem, colours_of, describes_rgb, extra, icc, iptc, xmp,
 };
 
 const SIGNATURES: [&[u8]; 4] = [b"II*\0", b"II+\0", b"MM\0*", b"MM\0+"];
@@ -444,12 +444,19 @@ impl<'a, R: Read + Seek> Tiff<'a, R> {
         let stored = self.stored_dimensions()?;
         require(stored.fit_in_ffmpeg(), TiffProblem::TooLarge)?;
         let stored_length = self.check_strips(stored, &pixels)?;
-        self.check_colours(pixels.profile_is_for)?;
+        let profile = self.check_colours(pixels.profile_is_for)?;
         let orientation = self.check_metadata()?;
         self.check_for_unlisted_pictures(stored_length)?;
         Ok(Image::Tiff {
-            bits_per_channel: pixels.bits_per_channel,
             dimensions: stored.displayed(orientation),
+            features: Features {
+                bits_per_channel: pixels.bits_per_channel,
+                loses_colours_as_webp: profile
+                    .as_deref()
+                    .is_some_and(|profile| !describes_rgb(profile)),
+                ..Features::PLAIN
+            },
+            has_risky_profile: profile.as_deref().is_some_and(icc::is_risky_in_jxl),
             orientation,
         })
     }
@@ -587,10 +594,12 @@ impl<'a, R: Read + Seek> Tiff<'a, R> {
         require(unused < stored_length, TiffProblem::Unusual)
     }
 
-    fn check_colours(&mut self, profile_is_for: Option<&[u8; 4]>) -> Reading<()> {
+    /// Gives the profile, if there is one.
+    fn check_colours(&mut self, profile_is_for: Option<&[u8; 4]>) -> Reading<Option<Vec<u8>>> {
         let Some(profile) = self.contents_of(PROFILE)? else {
             let are_usual = self.are_colours_usual()?;
-            return require(are_usual, TiffProblem::ColourDetails);
+            require(are_usual, TiffProblem::ColourDetails)?;
+            return Ok(None);
         };
         if icc::is_damaged(&profile) {
             return Err(Extra::DamagedProfile.into());
@@ -598,7 +607,7 @@ impl<'a, R: Read + Seek> Tiff<'a, R> {
         let describes_pixels =
             profile_is_for.is_some_and(|colours| colours_of(&profile) == Some(colours));
         require(describes_pixels, TiffProblem::ColourDetails)?;
-        require(!icc::is_risky_in_jxl(&profile), TiffProblem::Profile)
+        Ok(Some(profile))
     }
 
     /// Whether a picture without a profile looks as it would with nothing to say what its colours are.

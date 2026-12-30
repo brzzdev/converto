@@ -17,7 +17,6 @@ use crate::terminal::text::{Style, printable, width};
 const COUNT_COLUMNS: usize = 6;
 /// What a mark and a count take up, with the spaces between and after them.
 const BESIDE_COUNT: usize = 1 + 1 + COUNT_COLUMNS + 2;
-const EVERY_PIXEL: &str = "JPEG XL lossless, which keeps every pixel";
 const HIDDEN_DATA: &str = "a hidden data track, such as motion data";
 const MKV: &str = "MKV, which QuickTime can't open";
 const NOTHING_SAVED: &str = "Nothing saved";
@@ -125,10 +124,6 @@ impl FinishedRun {
                     file_name(result),
                     bytes(*result_size),
                 )];
-                if let Some(format) = side_effects.lossless_from {
-                    let format = describe_lossless(format, 1);
-                    sentences.push(format!("Like every {format}, it became {EVERY_PIXEL}."));
-                }
                 if side_effects.lost_hidden_data {
                     sentences.push(format!("It lost {HIDDEN_DATA}."));
                 }
@@ -203,8 +198,6 @@ struct FolderSummary<'a> {
     folder: &'a FoundFolder,
     /// Those whose reason to be skipped is one that the user can do something about.
     listed: BTreeMap<SkipReason, Vec<PathBuf>>,
-    /// How many results are lossless only because of each format that their originals had.
-    lossless: BTreeMap<Format, usize>,
     lost_folder: Option<&'a Path>,
     lost_hidden_data: usize,
     /// How many of the files left as they were have each extension that's wrong for what they really
@@ -250,7 +243,6 @@ impl<'a> FolderSummary<'a> {
             failed: Vec::new(),
             folder,
             listed: BTreeMap::new(),
-            lossless: BTreeMap::new(),
             lost_folder,
             lost_hidden_data: 0,
             misnamed: BTreeMap::new(),
@@ -284,9 +276,6 @@ impl<'a> FolderSummary<'a> {
                     ..
                 } => {
                     summary.became_mkv += usize::from(side_effects.became_mkv);
-                    if let Some(format) = side_effects.lossless_from {
-                        *summary.lossless.entry(format).or_default() += 1;
-                    }
                     summary.lost_hidden_data += usize::from(side_effects.lost_hidden_data);
                     let converted = summary.converted.get_or_insert(Converted {
                         files: 0,
@@ -422,10 +411,6 @@ impl<'a> FolderSummary<'a> {
         }
         page.leave_a_line();
         write_count(page, (Style::Green, "✓"), self.converted(), "converted");
-        for (&format, &count) in &self.lossless {
-            let originals = describe_lossless(format, count);
-            write_detail(page, count, &format!("{originals} became {EVERY_PIXEL}"));
-        }
         let videos = one_or_many(self.lost_hidden_data, "video", "videos");
         let lost = format!("{videos} lost {HIDDEN_DATA}");
         write_detail(page, self.lost_hidden_data, &lost);
@@ -781,7 +766,7 @@ const fn describe_skipped_bmp(reason: BmpReason) -> &'static str {
     match reason {
         BmpReason::Compression => "in BMP, compressed in a way that may not decode exactly",
         BmpReason::Decodings => "in BMP, which two decoders didn't both read the same way",
-        BmpReason::ForWebP => "in BMP, which converto can make into JPEG XL, but not WebP",
+        BmpReason::NoTools => "in BMP, for which `cjxl`, `djxl`, or `ffmpeg` is missing or too old",
         BmpReason::Opacity => "in BMP, with a fourth channel that may be opacity",
         BmpReason::SixteenBits => "in BMP, with 16 bits a pixel that may not decode exactly",
         BmpReason::TooLarge => "in BMP, with more pixels than ffmpeg can decode",
@@ -796,20 +781,15 @@ const fn describe_skipped_tiff(reason: TiffReason) -> &'static str {
         TiffReason::Compression => "in TIFF, compressed in a way that may not decode exactly",
         TiffReason::Decodings => "in TIFF, which two decoders didn't both read the same way",
         TiffReason::Details => "in TIFF, with details that converto may not be able to keep",
-        TiffReason::ForWebP => "in TIFF, which converto can make into JPEG XL, but not WebP",
         TiffReason::Layers => "in TIFF, with layers that would be lost",
         TiffReason::Levels => "in TIFF, with colours that aren't whole numbers of 8 or 16 bits",
+        TiffReason::NoTools => {
+            "in TIFF, for which `cjxl`, `djxl`, or `ffmpeg` is missing or too old"
+        }
         TiffReason::Pictures => "in TIFF, with several pages or pictures",
         TiffReason::Tiles => "in TIFF, stored in tiles that ffmpeg can decode wrongly",
         TiffReason::TooLarge => "in TIFF, with more pixels than ffmpeg can decode",
         TiffReason::Unusual => "in TIFF, stored in a way that may not decode exactly",
-    }
-}
-
-const fn describe_lossless(format: Format, count: usize) -> &'static str {
-    match format {
-        Format::Bmp => one_or_many(count, "BMP", "BMPs"),
-        _ => one_or_many(count, "TIFF", "TIFFs"),
     }
 }
 
@@ -974,6 +954,7 @@ mod tests {
                     mode: Mode::Fast,
                     originals: Originals::Trash,
                     subfolders: Subfolders::Included,
+                    tiffs_and_bmps: None,
                     videos: None,
                 },
                 closed_folders: 0,
@@ -1007,7 +988,6 @@ mod tests {
             side_effects: SideEffects {
                 became_mkv: true,
                 lost_hidden_data: true,
-                ..SideEffects::default()
             },
         };
         let mut run = folder_run([

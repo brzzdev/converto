@@ -23,7 +23,7 @@ _converto() {
 
     case "${cmd}" in
         converto)
-            opts="-h -V --cloud --dry-run --images --misnamed --mode --no-subfolders --only --originals --videos --help --version"
+            opts="-h -V --cloud --dry-run --images --misnamed --mode --no-subfolders --only --originals --tiffs-and-bmps --videos --help --version"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 1 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -51,6 +51,10 @@ _converto() {
                     ;;
                 --originals)
                     COMPREPLY=($(compgen -W "delete keep trash" -- "${cur}"))
+                    return 0
+                    ;;
+                --tiffs-and-bmps)
+                    COMPREPLY=($(compgen -W "jxl jxl-lossless webp" -- "${cur}"))
                     return 0
                     ;;
                 --videos)

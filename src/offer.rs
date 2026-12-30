@@ -6,7 +6,7 @@ use crate::exec::{Exec, Stop};
 use crate::memory::LowMemory;
 use crate::replace::{LeftBehind, Repair, WorkFolderError};
 use crate::run::RunError;
-use crate::scan::Kind;
+use crate::scan::{ImageGroup, Kind};
 use crate::tools::ToolError;
 
 /// Makes the choices of a run, some of which can depend on what was found.
@@ -71,19 +71,22 @@ impl<T: Choose + ?Sized> Choose for Box<T> {
     }
 }
 
-/// Estimates how much each of some formats would save on the images that were found, unless it's
-/// stopped before it has enough to go by. The number decides which images it tries.
-pub type EstimateImages<'a> = dyn Fn(&[ImageFormat], u64, &Stop) -> Option<Estimates> + Sync + 'a;
+/// Estimates how much each of some formats would save on the images of a group that were found, unless
+/// it's stopped before it has enough to go by. The number decides which images it tries.
+pub type EstimateImages<'a> =
+    dyn Fn(ImageGroup, &[ImageFormat], u64, &Stop) -> Option<Estimates> + Sync + 'a;
 
 /// What a run can do with its target.
 pub struct Offer<'a> {
-    /// Finds whether every tool that a format needs for these images is installed, given what
-    /// happens to those that are only in the cloud.
-    pub check_image_tools: &'a dyn Fn(ImageFormat, Option<Cloud>) -> Result<(), ToolError>,
+    /// Finds whether every tool that a format needs for the images of a group is installed, given
+    /// what happens to those that are only in the cloud.
+    pub check_image_tools:
+        &'a dyn Fn(ImageGroup, ImageFormat, Option<Cloud>) -> Result<(), ToolError>,
     /// Finds whether `ffmpeg` is installed and can write a format.
     pub check_video_tools: &'a dyn Fn(VideoFormat) -> Result<(), ToolError>,
-    /// Counts the images that a format would convert, leaving out those that are only in the cloud.
-    pub count_images: &'a dyn Fn(ImageFormat) -> Tally,
+    /// Counts the images of a group that a format would convert, leaving out those that are only in
+    /// the cloud.
+    pub count_images: &'a dyn Fn(ImageGroup, ImageFormat) -> Tally,
     /// Counts the files with the wrong extension that the choices so far could rename.
     pub count_misnamed: &'a dyn Fn(Flags) -> Result<Renamable, ToolError>,
     pub estimate_images: &'a EstimateImages<'a>,
@@ -120,8 +123,11 @@ pub struct Found {
     /// Those that are only in the cloud, going by their extensions. None if they'll be left there
     /// anyway.
     pub cloud_images: Tally,
+    pub cloud_tiffs_and_bmps: Tally,
     pub cloud_videos: Tally,
+    /// Apart from TIFFs and BMPs, as in the cloud.
     pub images: Tally,
+    pub tiffs_and_bmps: Tally,
     pub videos: Tally,
 }
 
@@ -129,7 +135,7 @@ impl Found {
     #[must_use]
     pub const fn tally(&self, kind: Kind) -> Tally {
         match kind {
-            Kind::Image => self.images,
+            Kind::Image => self.images.and(self.tiffs_and_bmps),
             Kind::Video => self.videos,
         }
     }
@@ -137,25 +143,46 @@ impl Found {
     #[must_use]
     pub const fn tally_in_cloud(&self, kind: Kind) -> Tally {
         match kind {
-            Kind::Image => self.cloud_images,
+            Kind::Image => self.cloud_images.and(self.cloud_tiffs_and_bmps),
             Kind::Video => self.cloud_videos,
+        }
+    }
+
+    #[must_use]
+    pub const fn tally_in_group(&self, group: ImageGroup) -> Tally {
+        match group {
+            ImageGroup::Others => self.images,
+            ImageGroup::TiffsAndBmps => self.tiffs_and_bmps,
+        }
+    }
+
+    #[must_use]
+    pub const fn tally_of_group_in_cloud(&self, group: ImageGroup) -> Tally {
+        match group {
+            ImageGroup::Others => self.cloud_images,
+            ImageGroup::TiffsAndBmps => self.cloud_tiffs_and_bmps,
         }
     }
 
     /// Leaves out the files that are only in the cloud.
     #[must_use]
     pub const fn bytes(&self) -> u64 {
-        self.images.bytes + self.videos.bytes
+        self.here().bytes
     }
 
     #[must_use]
     pub const fn in_cloud(&self) -> Tally {
-        self.cloud_images.and(self.cloud_videos)
+        let images = self.tally_in_cloud(Kind::Image);
+        images.and(self.cloud_videos)
     }
 
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.images.files + self.videos.files + self.in_cloud().files == 0
+        self.here().files + self.in_cloud().files == 0
+    }
+
+    const fn here(&self) -> Tally {
+        self.tally(Kind::Image).and(self.videos)
     }
 }
 

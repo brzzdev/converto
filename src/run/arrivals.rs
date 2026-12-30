@@ -177,6 +177,7 @@ mod tests {
         mode: Mode::Fast,
         originals: Originals::Keep,
         subfolders: Subfolders::Included,
+        tiffs_and_bmps: Some(ImageFormat::JxlLossless),
         videos: None,
     };
 

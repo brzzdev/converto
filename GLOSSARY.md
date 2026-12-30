@@ -33,8 +33,12 @@ The **Mode** that gives way to other work, so a **Run** takes longer.
 _Avoid_: Background, slow, low priority
 
 **Batch**:
-The **Originals** of one kind, images or videos, that a **Run** sets out to convert under the same choices. One that is **Skipped** later, such as for lack of disk space, stays in it. So does one that **Failed** because it couldn't be read.
-_Avoid_: Job, queue, group
+The **Originals** of one kind, images or videos, that a **Run** sets out to convert. One that is **Skipped** later, such as for lack of disk space, stays in it. So does one that **Failed** because it couldn't be read.
+_Avoid_: Job, queue
+
+**Image group**:
+The part of an image **Batch** that gets one format: either its TIFFs and BMPs, or all its other images.
+_Avoid_: Kind, category
 
 **Original**:
 A file that a **Run** sets out to convert.
@@ -49,7 +53,7 @@ How much smaller than its **Original** a **Result** must be. It's higher for som
 _Avoid_: Threshold, minimum
 
 **Estimate**:
-How much an image format would save on a **Batch**, worked out from part of its **Originals** before any is converted, and given as a range. There's none if the range is too wide to be useful.
+How much an image format would save on an **Image group**, worked out from part of its **Originals** before any is converted, and given as a range. There's none if the range is too wide to be useful.
 _Avoid_: Prediction, forecast
 
 **Replace**:

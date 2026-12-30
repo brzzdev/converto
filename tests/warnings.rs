@@ -104,7 +104,7 @@ fn no_tool_warns_about_how_converto_runs_it() {
     add_images(&folder);
     let exec = Talkative::default();
 
-    let estimates = measure_within(LONGEST_WAIT, &exec, &ImageFormat::OFFERED, &holiday);
+    let estimates = measure_within(LONGEST_WAIT, &exec, &ImageFormat::ALL, &holiday);
 
     assert!(estimates.is_some());
     exec.assert_none();
@@ -114,9 +114,12 @@ fn no_tool_warns_about_how_converto_runs_it() {
     for (images, videos, memory, encoded) in [
         ("jxl", "h265", PLENTY, 14),
         ("jxl-lossless", "av1", PLENTY, 13),
-        ("webp", "av1", little, 12),
+        ("webp", "av1", little, 14),
     ] {
-        let choices = format!("--images {images} --videos {videos} --originals keep --mode fast");
+        let choices = format!(
+            "--images {images} --tiffs-and-bmps {images} --videos {videos} --originals keep \
+             --mode fast"
+        );
 
         let events = run_with_memory(&exec, &holiday, &choices, memory).unwrap();
 

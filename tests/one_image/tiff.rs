@@ -12,9 +12,12 @@ use converto::plan::{BmpReason, SkipReason, TiffReason};
 use super::iptc::{
     CAPTION, DC, OTHER_CAPTION, PHOTOSHOP, RATING, expected, iptc_block, properties,
 };
-use super::{assert_skipped, converto_to, exif, metadata, run_with, xmp};
+use super::{
+    Decoded, MARKED, XMP, assert_skipped, converto_by_default, converto_to, exif, metadata,
+    run_with, xmp,
+};
 use crate::files::{Folder, cut_short, text};
-use crate::tools::tool;
+use crate::tools::{read, tool};
 
 /// A picture, with how `ffmpeg` names its channels in a TIFF and in a PAM.
 #[derive(Clone, Copy)]
@@ -39,7 +42,11 @@ pub const RGB: Picture = Picture {
     in_tiff: "rgb24",
     source: "color=s=320x240,format=gbrp,geq=r='mod(X,256)':g='Y':b='mod(X+Y,256)'",
 };
-const RGB_16: Picture = Picture {
+const RGB_WITH_MARK: Picture = Picture {
+    source: MARKED,
+    ..RGB
+};
+pub const RGB_16: Picture = Picture {
     in_pam: "rgb48be",
     in_tiff: "rgb48le",
     source: "color=s=320x240,format=gbrp16le,geq=r='X*200':g='Y*257':b='X+Y'",
@@ -110,6 +117,35 @@ impl Folder {
         ];
         self.generate(picture.source, &args, name)
     }
+}
+
+/// Makes a TIFF of the pixels of a PNG, with a profile, a camera's make, and XMP, turned by a tag.
+pub fn write_like(folder: &Folder, png: &Path, profile: &[u8], name: &str) {
+    const QUARTER_TURN: u16 = 6;
+
+    let path = folder.path(name);
+    let args = ["-i", png.to_str().unwrap(), "-compression_algo", "raw"];
+    tool("ffmpeg", &[&args[..], &["-update", "1"]].concat(), &path);
+    let mut contents = fs::read(&path).unwrap();
+    let mut changed = directory_at(&contents, number_at(&contents, 4));
+    changed.retain(|tag, _| {
+        ![
+            HORIZONTAL_RESOLUTION,
+            VERTICAL_RESOLUTION,
+            RESOLUTION_UNIT,
+            SOFTWARE,
+        ]
+        .contains(tag)
+    });
+    changed.extend(tags(&[
+        (MAKE, TEXT, b"Abc\0"),
+        (ORIENTATION, SHORT, &QUARTER_TURN.to_le_bytes()),
+        (XMP_PACKET, BYTES, XMP),
+        (PROFILE, ANYTHING, profile),
+    ]));
+    contents[..4].copy_from_slice(b"MM\0*");
+    append_first_directory(&mut contents, &changed, 0);
+    fs::write(path, contents).unwrap();
 }
 
 const fn length_of(kind: u16) -> usize {
@@ -257,7 +293,7 @@ pub fn pixels_of(pam: &Path) -> Vec<u8> {
 }
 
 #[test]
-fn ordinary_tiffs_become_jpeg_xls_with_exactly_the_same_pixels_but_not_webps() {
+fn ordinary_tiffs_become_jpeg_xls_with_exactly_the_same_pixels_unless_told_otherwise() {
     let folder = Folder::new();
 
     for (name, picture, compression) in [
@@ -269,27 +305,102 @@ fn ordinary_tiffs_become_jpeg_xls_with_exactly_the_same_pixels_but_not_webps() {
     ] {
         let original = folder.tiff(picture, compression, &format!("{name}.tif"));
         let expected = as_pam(&folder, picture);
-        for format in ["jxl", "jxl-lossless"] {
+
+        let output = converto_by_default(&original);
+
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let result = folder.path(&format!("{name} (converted).jxl"));
+        let decoded = folder.path("decoded.pam");
+        tool("djxl", &["--quiet", result.to_str().unwrap()], &decoded);
+        assert!(pixels_of(&decoded) == expected, "{name}");
+    }
+}
+
+/// How far apart the levels of two decoded pictures are, on average.
+pub fn difference(one: &[u8], other: &[u8]) -> f64 {
+    assert_eq!(one.len(), other.len());
+    let pairs = one.iter().zip(other);
+    let sum: u32 = pairs
+        .map(|(one, other)| u32::from(one.abs_diff(*other)))
+        .sum();
+    f64::from(sum) / f64::from(u32::try_from(one.len()).unwrap())
+}
+
+#[test]
+fn a_tiff_becomes_a_lossy_result_that_looks_the_same_if_a_format_for_it_is_chosen() {
+    const MOST_DIFFERENCE: f64 = 2.0;
+    /// Smooth, so that lossy encoding hardly changes it.
+    const SMOOTH: &str = "gradients=s=320x240:c0=0x204080:c1=0xC0A060:seed=7";
+
+    let folder = Folder::new();
+    let [deep, grey, rgb] = [RGB_16, GREY, RGB].map(|picture| Picture {
+        source: SMOOTH,
+        ..picture
+    });
+    for (name, picture) in [("grey", grey), ("rgb", rgb)] {
+        let original = folder.tiff(picture, "raw", &format!("{name}.tif"));
+        let ppm = folder.path("expected.ppm");
+        let args = ["-i", original.to_str().unwrap(), "-pix_fmt", "rgb24"];
+        tool("ffmpeg", &[&args[..], &["-update", "1"]].concat(), &ppm);
+        let expected = Decoded::from_ppm(&fs::read(&ppm).unwrap());
+        for format in ["jxl", "webp"] {
             let output = converto_to(format, &original);
 
             assert_eq!(output.status.code(), Some(0), "{output:?}");
-            let summary = text(&output.stdout);
-            let says_lossless = summary.contains("it became JPEG XL lossless");
-            assert_eq!(says_lossless, format == "jxl", "{name}: {summary}");
-            let result = folder.path(&format!("{name} (converted).jxl"));
-            let decoded = folder.path("decoded.pam");
-            tool("djxl", &["--quiet", result.to_str().unwrap()], &decoded);
-            assert!(pixels_of(&decoded) == expected, "{name} to {format}");
+            let result = folder.path(&format!("{name} (converted).{format}"));
+            if format == "jxl" {
+                let described = read(Command::new("jxlinfo").arg(&result));
+                assert!(described.contains("lossy"), "{name}: {described}");
+            }
+            let decoded = Decoded::new(&result);
+            assert_eq!(decoded.size(), expected.size());
+            let difference = difference(&decoded.pixels, &expected.pixels);
+            assert!(
+                difference < MOST_DIFFERENCE,
+                "{name} to {format}: {difference}"
+            );
             fs::remove_file(result).unwrap();
         }
-        assert_skipped(&folder, &format!("{name}.tif"), "webp", "but not a WebP");
+        fs::remove_file(ppm).unwrap();
     }
+
+    let deep = folder.tiff(deep, "raw", "deep.tif");
+    assert_skipped(&folder, "deep.tif", "webp", "more than the 8 bits");
+    assert_eq!(converto_to("jxl", &deep).status.code(), Some(0));
+    let result = folder.path("deep (converted).jxl");
+    let described = read(Command::new("jxlinfo").arg(result));
+    assert!(described.contains("lossy"), "{described}");
+    assert!(described.contains("16-bit"), "{described}");
+}
+
+#[test]
+fn a_tiff_becomes_a_webp_whatever_macos_makes_of_its_profile_in_a_jpeg_xl_unless_that_is_for_grey()
+{
+    let folder = Folder::new();
+    let mut for_printer = folder.profile("RGB_D65_DCI_Rel_SRG");
+    for_printer[12..16].copy_from_slice(b"prtr");
+    let for_grey = folder.profile("Gra_D65_Rel_g0.5");
+    for (name, picture, profile) in [
+        ("grey.tif", GREY, &for_grey),
+        ("printer.tif", RGB, &for_printer),
+    ] {
+        let mut contents = generated(&folder, picture, "raw");
+        change(&mut contents, tags(&[(PROFILE, ANYTHING, profile)]), 0);
+        fs::write(folder.path(name), contents).unwrap();
+    }
+
+    assert_skipped(&folder, "grey.tif", "webp", "its colours are described");
+    let output = converto_to("webp", &folder.path("printer.tif"));
+
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let result = folder.path("printer (converted).webp");
+    assert!(metadata(&result, "icc") == for_printer);
 }
 
 #[test]
 fn a_tiff_keeps_its_profile_date_place_captions_rotation_and_resolution() {
     let folder = Folder::new();
-    let original = folder.tiff(RGB, "deflate", "scan.tif");
+    let original = folder.tiff(RGB_WITH_MARK, "deflate", "scan.tif");
     let little = fs::read(&original).unwrap();
     let mut big = little.clone();
     make_big_endian(&mut big);
@@ -338,28 +449,33 @@ fn a_tiff_keeps_its_profile_date_place_captions_rotation_and_resolution() {
         change(&mut bytes, changes, 0);
         fs::write(&original, &bytes).unwrap();
 
-        let output = converto_to("jxl", &original);
+        for (format, extension) in [("jxl", "jxl"), ("jxl-lossless", "jxl"), ("webp", "webp")] {
+            let output = converto_to(format, &original);
 
-        assert_eq!(output.status.code(), Some(0), "{output:?}");
-        let result = folder.path("scan (converted).jxl");
-        let exif = metadata(&result, "exif");
-        assert_eq!(is_big(&exif), is_big(&bytes));
-        let mut found = directory_at(&exif, number_at(&exif, 4));
-        let mut directory = |tag| directory_at(&exif, number(&found.remove(&tag).unwrap().1));
-        assert_eq!(directory(EXIF), taken);
-        assert_eq!(directory(GPS), place);
-        // The picture has been turned instead.
-        let (_, orientation) = found.remove(&ORIENTATION).unwrap();
-        assert_eq!(orientation, [1, 0]);
-        assert_eq!(found, copied);
-        let xmp = expected(&[
-            (DC, "description", &["A kite"]),
-            (PHOTOSHOP, "Credit", &[credit]),
-            (PHOTOSHOP, "DateCreated", &[moment]),
-        ]);
-        assert_eq!(properties(&metadata(&result, "xmp")), xmp);
-        assert!(metadata(&result, "icc") == profile);
-        fs::remove_file(result).unwrap();
+            assert_eq!(output.status.code(), Some(0), "{output:?}");
+            let result = folder.path(&format!("scan (converted).{extension}"));
+            let decoded = Decoded::new(&result);
+            assert_eq!(decoded.size(), (240, 320), "{format}");
+            assert_eq!(decoded.red_corners(), ["top right"], "{format}");
+            let exif = metadata(&result, "exif");
+            assert_eq!(is_big(&exif), is_big(&bytes));
+            let mut found = directory_at(&exif, number_at(&exif, 4));
+            let mut directory = |tag| directory_at(&exif, number(&found.remove(&tag).unwrap().1));
+            assert_eq!(directory(EXIF), taken);
+            assert_eq!(directory(GPS), place);
+            // The picture has been turned instead.
+            let (_, orientation) = found.remove(&ORIENTATION).unwrap();
+            assert_eq!(orientation, [1, 0]);
+            assert_eq!(found, copied);
+            let xmp = expected(&[
+                (DC, "description", &["A kite"]),
+                (PHOTOSHOP, "Credit", &[credit]),
+                (PHOTOSHOP, "DateCreated", &[moment]),
+            ]);
+            assert_eq!(properties(&metadata(&result, "xmp")), xmp, "{format}");
+            assert!(metadata(&result, "icc") == profile, "{format}");
+            fs::remove_file(result).unwrap();
+        }
     }
 }
 

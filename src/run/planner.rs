@@ -7,13 +7,13 @@ use super::{files_in, linked_videos, live_photos};
 use crate::cli::{Choices, ImageFormat, VideoFormat};
 use crate::exec::Exec;
 use crate::plan::{
-    Around, Conversion, Destination, Namesakes, Plan, SkipReason, Taken, kind_to_download, plan,
-    would_read_video,
+    Around, BmpReason, Conversion, Destination, Namesakes, Plan, SkipReason, Taken, TiffReason,
+    kind_to_download, plan, would_read_video,
 };
 use crate::replace::WaitingRepair;
 use crate::scan::{
-    Container, Contents, Description, Image, Kind, READS_AT_ONCE, ScannedFile, Unread, Video,
-    describe_video, has_misread_date, kind_of_result,
+    Container, Contents, Description, Format, Image, ImageGroup, Kind, READS_AT_ONCE, ScannedFile,
+    Unread, Video, describe_video, has_misread_date, kind_of_result,
 };
 use crate::threads::{map_together, work_together};
 use crate::tools::ffmpeg::CREATION_TIME;
@@ -183,13 +183,59 @@ impl<'e, 'f, E: Exec> Planner<'e, 'f, E> {
                 .map(|heic| (heic.path.clone(), SkipReason::NoHeicDecoder))
                 .collect();
             // A problem with the tool itself is no reason to skip a file.
-            if heics.is_empty() || self.tools.decodes_heic().unwrap_or(true) {
+            let decodes_heics = heics.is_empty() || self.tools.decodes_heic().unwrap_or(true);
+            let without_tools = if choices.tiffs_and_bmps.is_none() {
+                self.tiffs_without_tools(&plan, choices)
+            } else {
+                Vec::new()
+            };
+            if decodes_heics && without_tools.is_empty() {
                 return plan;
             }
-            // Another file, even another HEIC, may now have the name that one of these would have
+            // Another file, even another of these, may now have the name that one of them would have
             // had.
-            left_alone.extend(heics);
+            left_alone.extend(without_tools);
+            if !decodes_heics {
+                left_alone.extend(heics);
+            }
         }
+    }
+
+    /// The TIFFs and BMPs in a plan, if a tool that they need is missing.
+    fn tiffs_without_tools(&self, plan: &Plan, choices: Choices) -> Vec<(PathBuf, SkipReason)> {
+        const GROUP: ImageGroup = ImageGroup::TiffsAndBmps;
+        let conversions = plan.conversions.iter();
+        let conversions: Vec<_> = conversions
+            .filter(|conversion| conversion.image.group() == GROUP)
+            .collect();
+        let downloads = plan.downloads.iter();
+        let downloads: Vec<_> = downloads
+            .filter(|file| file.likely_group() == GROUP)
+            .collect();
+        let format = choices.image_format(GROUP);
+        if format.is_none_or(|format| {
+            self.check_image_tools(&conversions, &downloads, format)
+                .is_ok()
+        }) {
+            return Vec::new();
+        }
+        conversions
+            .into_iter()
+            .map(|to| (&to.original, matches!(to.image, Image::Bmp { .. })))
+            .chain(
+                downloads
+                    .into_iter()
+                    .map(|file| (file, file.seems(Format::Bmp))),
+            )
+            .map(|(file, is_bmp)| {
+                let reason = if is_bmp {
+                    SkipReason::Bmp(BmpReason::NoTools)
+                } else {
+                    SkipReason::Tiff(TiffReason::NoTools)
+                };
+                (file.path.clone(), reason)
+            })
+            .collect()
     }
 
     /// Finds the kind of original that each file could be the result of. Leaves out any that can't be
@@ -270,11 +316,13 @@ impl<'e, 'f, E: Exec> Planner<'e, 'f, E> {
     /// they're downloaded.
     pub fn check_image_tools(
         &self,
-        conversions: &[Conversion],
-        downloads: &[ScannedFile],
+        conversions: &[&Conversion],
+        downloads: &[&ScannedFile],
         format: ImageFormat,
     ) -> Result<(), ToolError> {
-        if conversions.iter().any(is_heic) || downloads.iter().any(seems_heic) {
+        if conversions.iter().any(|image| is_heic(image))
+            || downloads.iter().any(|file| seems_heic(file))
+        {
             self.tools.decodes_heic()?;
         }
         self.tools.check_installed(&needed(conversions))?;
@@ -350,6 +398,7 @@ mod tests {
             mode: Mode::Fast,
             originals: Originals::Trash,
             subfolders: Subfolders::Included,
+            tiffs_and_bmps: Some(ImageFormat::JxlLossless),
             videos: None,
         };
         let folder = tempfile::tempdir().unwrap();

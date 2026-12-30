@@ -16,7 +16,7 @@ Below, an **original** is your file as it was, and a **result** is the new file 
 
 In short:
 
-- **Most conversions lose a little detail.** You may see a difference in some files, so look closely at a few before you get rid of any originals. Only JPEG XL lossless, which every BMP and TIFF becomes, keeps every pixel of your photos. Videos always lose something.
+- **Most conversions lose a little detail.** You may see a difference in some files, so look closely at a few before you get rid of any originals. Only JPEG XL lossless, which BMPs and TIFFs become unless you choose otherwise, keeps every pixel of your photos. Videos always lose something.
 - **The new files may not open everywhere.** JPEG XL, the usual choice for photos, doesn't open in many apps yet. WebP opens almost everywhere.
 - **Some details inside files are dropped**, such as comments. [What can be lost](#what-can-be-lost) lists them.
 - **Your originals go to the Trash** unless you choose otherwise. Don't store them there: some computers empty the Trash by themselves, often after 30 days.
@@ -109,9 +109,9 @@ converto also leaves a file alone if converting it would lose something that mat
 - **Motion photos**, which have a short video hidden inside, as some Android phones save.
 - **Photos that converto can't be sure of getting right**, because of unusual colours, details that disagree about which way up they go, captions with accents that it can't read safely, or captions and other details that are split up, stored twice with differences, or extremely long.
 - **Photos with some unusual colour profiles, unless you choose WebP.** Most are for printers. macOS can't open a JPEG XL that keeps one.
-- **TIFFs that aren't one ordinary picture.** converto skips those with several pages or pictures, layers, tiles, a JPEG inside, CMYK or other print colours, floating-point colours, or any extra channel except ordinary transparency in a colour picture. It also skips those with more than about 268 million pixels, and those with details that it can't be sure of keeping, such as places on a map (GeoTIFF) and the private data of most cameras. It skips colour ones with a printer's profile, or a profile with lookup tables, because macOS can't open some of their JPEG XLs.
+- **TIFFs that aren't one ordinary picture.** converto skips those with several pages or pictures, layers, tiles, a JPEG inside, CMYK or other print colours, floating-point colours, or any extra channel except ordinary transparency in a colour picture. It also skips those with more than about 268 million pixels, and those with details that it can't be sure of keeping, such as places on a map (GeoTIFF) and the private data of most cameras. It skips colour ones with a printer's profile, or a profile with lookup tables, unless they become WebPs, because macOS can't open some of their JPEG XLs.
 - **BMPs that converto can't be sure of decoding exactly.** It converts those with 24 bits a pixel, uncompressed ones with a palette, and the usual kind with 32 bits. It skips those with 16 bits a pixel, run-length encoding, a colour profile, an unusual order of colours, or a layout from OS/2, and any with a fourth channel that may be opacity or mean nothing. It also skips those with more than about 268 million pixels, and any that are even one byte shorter than they say.
-- **Every BMP and TIFF, if you choose WebP.**
+- **Photos with 16 bits a channel, if they'd become WebPs**, because a WebP can't hold them in full. Many scans saved as TIFFs are like that.
 - **Animated pictures** other than GIFs, and **HDR photos** if you choose WebP.
 - **WebP and most JPEG XL photos** that have already lost some detail to save space.
 - **Some unusual videos**, such as ProRes, HDR10+, 3D, and interlaced ones, which older camcorders and TV recordings use. Ordinary HDR, and the kind of Dolby Vision that iPhones record, are kept.
@@ -241,6 +241,7 @@ It then asks only the questions that matter for your files. Use the up and down 
 | What to convert | `--only` | Both, `images`, or `videos`. There's no option for both, but converto doesn't ask if you give both `--images` and `--videos` |
 | Files that are only in the cloud, on a Mac | `--cloud` | `leave` or `download`. converto doesn't remove the downloaded copies afterwards |
 | Format for photos | `--images` | `jxl`, `webp`, or `jxl-lossless`. See [Formats](#formats) |
+| Format for TIFFs and BMPs, which are asked about separately | `--tiffs-and-bmps` | `jxl-lossless`, `jxl`, or `webp`. See [TIFFs and BMPs](#tiffs-and-bmps) |
 | Format for videos | `--videos` | `h265` or `av1`. See [Formats](#formats) |
 | Originals | `--originals` | `trash`, `keep`, or `delete`. If the disk has no Trash, `keep` is highlighted. See [What happens to the originals](#what-happens-to-the-originals) |
 | Files with the [wrong extension](#wrong-extensions) | `--misnamed` | `leave` or `rename` |
@@ -250,7 +251,7 @@ Two more options are never asked about. `--no-subfolders` leaves out the folders
 
 **Deleting for good is never highlighted to begin with.** If a disk has no Trash and there's nowhere to keep the originals, the highlighted answer is to stop and leave everything as it is. If you go back, though, the answer you gave before is highlighted.
 
-While it asks about photos, converto tries a few of yours to estimate how much each format would save. If the files that were tried save very different amounts, converto leaves the estimate out. There's no estimate for videos.
+While it asks about photos, or about TIFFs and BMPs, converto tries a few of yours to estimate how much each format would save. If the files that were tried save very different amounts, converto leaves the estimate out. There's no estimate for videos.
 
 **Converting starts as soon as you answer the last question.** converto also prints your choices as a single command, so that you can run it again without being asked them.
 
@@ -271,8 +272,14 @@ Screenshots of text can be much smaller as either kind of JPEG XL with version 0
 
 converto reads these files:
 
-- **Photos:** JPEG, PNG, GIF, WebP, HEIC, JPEG XL, and ordinary BMP and TIFF. Animated GIFs become animated WebPs, whichever format you choose. BMPs and TIFFs become JPEG XL lossless with either kind of JPEG XL, because one is often the only full copy of a scan. With `webp`, they're skipped.
+- **Photos:** JPEG, PNG, GIF, WebP, HEIC, JPEG XL, and ordinary BMP and TIFF. Animated GIFs become animated WebPs, whichever format you choose. BMPs and TIFFs have [a question of their own](#tiffs-and-bmps).
 - **Videos:** MP4, MOV, MKV, WebM, AVI, WMV, FLV, 3GP, and MPEG. A video becomes an MP4 if that can hold everything in it, and Apple's own apps could play its sound. Otherwise it becomes an MKV, which QuickTime can't open. An MKV stays an MKV. Sound, subtitles, and cover art are copied unchanged.
+
+### TIFFs and BMPs
+
+A TIFF is often the only full copy of a scan or an edited photo. That's why converto asks about TIFFs and BMPs separately, and why the highlighted answer is JPEG XL lossless, which keeps every pixel. The other two save much more space, but lose a little detail. WebP also can't hold 16 bits a channel, so converto skips files like that if you choose it.
+
+converto asks only if it finds any that it can convert. `--images` doesn't apply to them. If nobody can answer and you leave out `--tiffs-and-bmps`, they become JPEG XL lossless. If you haven't chosen a format for them and a tool that they need is missing, they're skipped, and everything else is still converted.
 
 ### Fast and gentle
 
@@ -353,7 +360,7 @@ Otherwise, start in the folder you built converto in. If you downloaded it, use 
 
 ### Using it in a script
 
-In a script, nobody can answer questions, so `--images`, `--videos`, `--originals`, and `--mode` are required. With `--only`, leave out the option for the other kind. If some files are only in the cloud, `--cloud` is required too. A dry run doesn't need `--mode`. Files with the wrong extension keep their names unless you add `--misnamed rename`. For example:
+In a script, nobody can answer questions, so `--images`, `--videos`, `--originals`, and `--mode` are required. With `--only`, leave out the option for the other kind. If some files are only in the cloud, `--cloud` is required too. A dry run doesn't need `--mode`. TIFFs and BMPs become JPEG XL lossless unless you add `--tiffs-and-bmps`, and files with the wrong extension keep their names unless you add `--misnamed rename`. For example:
 
 ```sh
 converto ~/Pictures/Holiday --only images --images webp --originals keep --mode gentle

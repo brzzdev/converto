@@ -116,7 +116,18 @@ fn converto_to(format: &str, target: &Path) -> Output {
     Command::new(env!("CARGO_BIN_EXE_converto"))
         .arg(target)
         .args(CHOICES)
-        .args(["--images", format])
+        .args(["--images", format, "--tiffs-and-bmps", format])
+        .output()
+        .unwrap()
+}
+
+/// Converts a TIFF or BMP without choosing a format for it. The one for other images makes no
+/// difference.
+fn converto_by_default(original: &Path) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_converto"))
+        .arg(original)
+        .args(CHOICES)
+        .args(["--images", "webp"])
         .output()
         .unwrap()
 }
@@ -1685,6 +1696,14 @@ fn write_photos_with_gamma(folder: &Folder) {
         noisy_rows: 0,
     };
     let bare = bare.png(folder, &[]);
+    tiff::write_like(folder, &bare, &wide, "tiff.tif");
+    let bare_grey = Patches {
+        channels: 1,
+        largest: 255,
+        name: "bare grey",
+        noisy_rows: 0,
+    };
+    tiff::write_like(folder, &bare_grey.png(folder, &[]), &grey, "grey tiff.tif");
     let jpeg = folder.path("jpeg.jpg");
     let args = ["-i", bare.to_str().unwrap(), "-q:v", "1", "-update", "1"];
     tool("ffmpeg", &args, &jpeg);
@@ -1771,12 +1790,14 @@ fn a_photo_with_a_profile_that_macos_misreads_looks_the_same_as_a_jpeg_xl() {
     write_photos_with_gamma(&folder);
     for (original, channels) in [
         ("deep.png", 3),
+        ("grey tiff.tif", 3),
         ("grey.png", 3),
         ("heic.heic", 3),
         ("jpeg.jpg", 3),
         ("monitor.png", 3),
         ("png.png", 3),
         ("see-through.png", 4),
+        ("tiff.tif", 3),
         ("webp.webp", 3),
     ] {
         let output = converto(&folder.path(original));
@@ -1799,7 +1820,7 @@ fn a_photo_with_a_profile_that_macos_misreads_looks_the_same_as_a_jpeg_xl() {
                 assert_eq!(*alpha, f64::from(Patches::ALPHAS[number]), "{original}");
             }
             for (channel, level) in levels.iter().take(3).enumerate() {
-                let channel = if name == "grey" { 0 } else { channel };
+                let channel = if name.starts_with("grey") { 0 } else { channel };
                 let original_level = Patches::COLOURS[number][channel];
                 // Lossy encoding moves a dark level that's beside bright ones.
                 if original_level < 32 {
@@ -3570,7 +3591,14 @@ fn run_with(exec: &impl Exec, original: &Path) -> Result<Outcome, RunError> {
 }
 
 fn run_to(format: &str, exec: &impl Exec, original: &Path) -> Result<Outcome, RunError> {
-    let args = ["converto", original.to_str().unwrap(), "--images", format];
+    let args = [
+        "converto",
+        original.to_str().unwrap(),
+        "--images",
+        format,
+        "--tiffs-and-bmps",
+        format,
+    ];
     let cli = Cli::try_parse_from(args.into_iter().chain(CHOICES)).unwrap();
     let (events, received) = mpsc::channel();
     converto::run::run(
@@ -3839,6 +3867,7 @@ fn a_missing_tool_that_the_format_or_the_original_needs_stops_the_run() {
         (&still_gif, "webp", "gif2webp"),
         (&bmp, "jxl", "ffmpeg"),
         (&tiff, "jxl", "ffmpeg"),
+        (&tiff, "webp", "ffmpeg"),
         (&webp, "jxl", "dwebp"),
     ] {
         let error = run_to(format, &Without(tool), original).unwrap_err();

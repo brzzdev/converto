@@ -184,7 +184,7 @@ impl Start<'_> {
 
         let mut screen = io::stderr();
         let mut waiting = Region::default();
-        if can_draw && preview.listing.images.files > 0 {
+        if can_draw && preview.listing.has_images() {
             let lines = ["Trying a few images to see how much converting them saves".to_owned()];
             let _ = waiting.draw(&mut screen, &lines, Size::of(io::stderr()));
         }

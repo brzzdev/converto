@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use clap::error::ErrorKind;
 use clap::{CommandFactory, Error, Parser, ValueEnum};
 
-use crate::scan::{Kind, Subfolders};
+use crate::scan::{ImageGroup, Kind, Subfolders};
 
 mod asking;
 mod command;
@@ -29,7 +29,7 @@ pub struct Cli {
     #[arg(long)]
     pub dry_run: bool,
 
-    /// The format images become
+    /// The format images become, apart from TIFFs and BMPs
     #[arg(long, value_enum)]
     images: Option<ImageFormat>,
 
@@ -53,6 +53,10 @@ pub struct Cli {
     #[arg(long, value_enum)]
     originals: Option<Originals>,
 
+    /// The format TIFFs and BMPs become, which is jxl-lossless if it's left out
+    #[arg(long, value_enum)]
+    tiffs_and_bmps: Option<ImageFormat>,
+
     /// The format videos become
     #[arg(long, value_enum)]
     videos: Option<VideoFormat>,
@@ -72,8 +76,16 @@ pub enum ImageFormat {
 }
 
 impl ImageFormat {
-    /// In the order they're offered.
-    pub const OFFERED: [Self; 3] = [Self::Jxl, Self::Webp, Self::JxlLossless];
+    pub const ALL: [Self; 3] = [Self::Jxl, Self::JxlLossless, Self::Webp];
+
+    /// In the order they're offered, starting with the one to use if nobody is asked.
+    #[must_use]
+    pub const fn offered_for(group: ImageGroup) -> [Self; 3] {
+        match group {
+            ImageGroup::Others => [Self::Jxl, Self::Webp, Self::JxlLossless],
+            ImageGroup::TiffsAndBmps => [Self::JxlLossless, Self::Jxl, Self::Webp],
+        }
+    }
 }
 
 /// What happens to files that have the wrong extension and aren't converted.
@@ -125,11 +137,15 @@ impl VideoFormat {
 pub struct Choices {
     /// Nothing if it wasn't chosen, which is only fine if no file is only in the cloud.
     pub cloud: Option<Cloud>,
+    /// Apart from TIFFs and BMPs.
     pub images: Option<ImageFormat>,
     pub misnamed: Misnamed,
     pub mode: Mode,
     pub originals: Originals,
     pub subfolders: Subfolders,
+    /// Nothing if it wasn't chosen. They then get their default format, or are skipped if a tool that
+    /// it takes is missing.
+    pub tiffs_and_bmps: Option<ImageFormat>,
     pub videos: Option<VideoFormat>,
 }
 
@@ -141,18 +157,31 @@ impl Choices {
             Kind::Video => self.videos.is_some(),
         }
     }
+
+    /// Nothing if images are left out.
+    #[must_use]
+    pub fn image_format(&self, group: ImageGroup) -> Option<ImageFormat> {
+        let images = self.images?;
+        let [default, ..] = ImageFormat::offered_for(group);
+        Some(match group {
+            ImageGroup::Others => images,
+            ImageGroup::TiffsAndBmps => self.tiffs_and_bmps.unwrap_or(default),
+        })
+    }
 }
 
 /// The choices made so far, by flags and then by answers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Flags {
     pub cloud: Option<Cloud>,
+    /// Apart from TIFFs and BMPs.
     pub images: Option<ImageFormat>,
     pub misnamed: Option<Misnamed>,
     pub mode: Option<Mode>,
     pub only: Option<Only>,
     pub originals: Option<Originals>,
     pub subfolders: Subfolders,
+    pub tiffs_and_bmps: Option<ImageFormat>,
     pub videos: Option<VideoFormat>,
 }
 
@@ -165,7 +194,16 @@ impl Flags {
         }
     }
 
-    /// Fills in whatever is still open, which is only what makes no difference to the run.
+    #[must_use]
+    pub const fn image_format(&self, group: ImageGroup) -> Option<ImageFormat> {
+        match group {
+            ImageGroup::Others => self.images,
+            ImageGroup::TiffsAndBmps => self.tiffs_and_bmps,
+        }
+    }
+
+    /// Fills in whatever is still open, which is only what makes no difference to the run. The format
+    /// for TIFFs and BMPs can make one, so it stays open.
     #[must_use]
     pub fn settle(self) -> Choices {
         let has_images = self.include(Kind::Image);
@@ -177,6 +215,7 @@ impl Flags {
             mode: self.mode.unwrap_or_default(),
             originals: self.originals.unwrap_or(Originals::Keep),
             subfolders: self.subfolders,
+            tiffs_and_bmps: self.tiffs_and_bmps,
             videos: has_videos.then(|| self.videos.unwrap_or(VideoFormat::H265)),
         }
     }
@@ -196,6 +235,7 @@ impl From<Choices> for Flags {
             },
             originals: Some(choices.originals),
             subfolders: choices.subfolders,
+            tiffs_and_bmps: choices.tiffs_and_bmps,
             videos: choices.videos,
         }
     }
@@ -219,6 +259,7 @@ impl Cli {
             } else {
                 Subfolders::Included
             },
+            tiffs_and_bmps: self.tiffs_and_bmps,
             videos: self.videos,
         })
     }
@@ -242,6 +283,9 @@ impl Cli {
             }
             (Some(Only::Videos), Some(_), _) => {
                 Some("`--only videos` can't be used with `--images`")
+            }
+            (Some(Only::Videos), None, _) if self.tiffs_and_bmps.is_some() => {
+                Some("`--only videos` can't be used with `--tiffs-and-bmps`")
             }
             _ => None,
         }
@@ -294,6 +338,7 @@ mod tests {
                 mode: Mode::Fast,
                 originals: Originals::Keep,
                 subfolders: Subfolders::Included,
+                tiffs_and_bmps: None,
                 videos: None,
             })
         );
@@ -306,6 +351,7 @@ mod tests {
                 mode: Mode::Gentle,
                 originals: Originals::Trash,
                 subfolders: Subfolders::Included,
+                tiffs_and_bmps: None,
                 videos: Some(VideoFormat::Av1),
             })
         );
@@ -339,6 +385,10 @@ mod tests {
             ),
             (&format!("{complete} --only images"), ArgumentConflict),
             (&format!("{complete} --only videos"), ArgumentConflict),
+            (
+                "--only videos --tiffs-and-bmps jxl --videos h265 --originals keep --mode fast",
+                ArgumentConflict,
+            ),
         ] {
             assert_eq!(choices(flags), Err(refusal), "{flags}");
         }

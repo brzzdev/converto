@@ -136,6 +136,16 @@ impl ScannedFile {
             .any(|extension| self.has_extension(extension))
     }
 
+    /// The group that it would be in if it's an image, going by its extension alone.
+    #[must_use]
+    pub fn likely_group(&self) -> ImageGroup {
+        if self.seems(Format::Bmp) || self.seems(Format::Tiff) {
+            ImageGroup::TiffsAndBmps
+        } else {
+            ImageGroup::Others
+        }
+    }
+
     /// Whether its extension is enough to tell that converto can't convert it.
     #[must_use]
     pub fn has_unsupported_extension(&self) -> bool {
@@ -288,8 +298,6 @@ pub enum TiffProblem {
     Layers,
     /// Floating point, or anything else but whole numbers of 8 or 16 bits.
     Levels,
-    /// A colour profile that macOS may not open a JPEG XL with.
-    Profile,
     RawPhoto,
     SeveralPictures,
     Tiles,
@@ -388,8 +396,10 @@ pub enum Image {
         orientation: Orientation,
     },
     Tiff {
-        bits_per_channel: u32,
         dimensions: Dimensions,
+        features: Features,
+        /// Whether macOS may not open a JPEG XL with its colour profile.
+        has_risky_profile: bool,
         orientation: Orientation,
     },
     WebP {
@@ -402,6 +412,19 @@ pub enum Image {
 }
 
 impl Image {
+    #[must_use]
+    pub const fn group(&self) -> ImageGroup {
+        match self {
+            Self::Bmp { .. } | Self::Tiff { .. } => ImageGroup::TiffsAndBmps,
+            Self::Gif { .. }
+            | Self::Heic { .. }
+            | Self::Jpeg { .. }
+            | Self::JpegXl { .. }
+            | Self::Png { .. }
+            | Self::WebP { .. } => ImageGroup::Others,
+        }
+    }
+
     /// The size as displayed, after any rotation.
     #[must_use]
     pub const fn dimensions(&self) -> Dimensions {
@@ -447,13 +470,8 @@ impl Image {
             Self::Heic { features, .. }
             | Self::Jpeg { features, .. }
             | Self::JpegXl { features, .. }
-            | Self::Png { features, .. } => *features,
-            Self::Tiff {
-                bits_per_channel, ..
-            } => Features {
-                bits_per_channel: *bits_per_channel,
-                ..Features::PLAIN
-            },
+            | Self::Png { features, .. }
+            | Self::Tiff { features, .. } => *features,
             Self::WebP { extra, .. } => Features {
                 extra: *extra,
                 ..Features::PLAIN
@@ -841,6 +859,18 @@ pub struct AnimatedWebp {
 pub enum Kind {
     Image,
     Video,
+}
+
+/// Images that share a choice of format, in the order it's asked for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ImageGroup {
+    Others,
+    /// Often the only full copy of a scan, but large.
+    TiffsAndBmps,
+}
+
+impl ImageGroup {
+    pub const ALL: [Self; 2] = [Self::Others, Self::TiffsAndBmps];
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
