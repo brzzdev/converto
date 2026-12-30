@@ -14,7 +14,7 @@ use crate::tools::tool;
 
 pub const DC: &str = "http://purl.org/dc/elements/1.1/";
 const IPTC_CORE: &str = "http://iptc.org/std/Iptc4xmpCore/1.0/xmlns/";
-const PHOTOSHOP: &str = "http://ns.adobe.com/photoshop/1.0/";
+pub const PHOTOSHOP: &str = "http://ns.adobe.com/photoshop/1.0/";
 const TIFF: &str = "http://ns.adobe.com/tiff/1.0/";
 pub const XMP_BASIC: &str = "http://ns.adobe.com/xap/1.0/";
 

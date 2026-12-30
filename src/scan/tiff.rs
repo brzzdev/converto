@@ -1,7 +1,7 @@
 use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::{Range, RangeInclusive};
 
-use super::exif::{self, ByteOrder, ENTRY_LENGTH};
+use super::exif::{self, ByteOrder, ENTRY_LENGTH, EXIF, INTEROPERABILITY};
 use super::{
     Contents, Coordinates, Dimensions, Extra, Format, Image, MetadataWithIptc, Orientation,
     TiffProblem, colours_of, extra, icc, iptc, xmp,
@@ -38,12 +38,10 @@ const XMP: u16 = 700;
 const FIRST_PRIVATE_TAG: u16 = 0x8000;
 const IPTC: u16 = 33723;
 const PHOTOSHOP_RESOURCES: u16 = 34377;
-const EXIF: u16 = 34665;
 const PROFILE: u16 = 34675;
 const GPS: u16 = 34853;
 const CAMERA_DATA: u16 = 37500;
 const LAYERS: u16 = 37724;
-const INTEROPERABILITY: u16 = 40965;
 const DNG_VERSION: u16 = 50706;
 
 /// Those that say how the pixels are stored, or that a result keeps outside its EXIF data.
@@ -599,7 +597,8 @@ impl<'a, R: Read + Seek> Tiff<'a, R> {
         }
         let describes_pixels =
             profile_is_for.is_some_and(|colours| colours_of(&profile) == Some(colours));
-        require(describes_pixels, TiffProblem::ColourDetails)
+        require(describes_pixels, TiffProblem::ColourDetails)?;
+        require(!icc::is_risky_in_jxl(&profile), TiffProblem::Profile)
     }
 
     /// Whether a picture without a profile looks as it would with nothing to say what its colours are.
@@ -647,11 +646,9 @@ impl<'a, R: Read + Seek> Tiff<'a, R> {
             xmp, xmp_with_iptc, ..
         } = self.metadata()?;
         xmp_with_iptc?;
-        if let Some(xmp) = &xmp {
-            let block = self.contents_of(IPTC)?;
-            let differs = iptc::differs_from_xmp(&resources, block.as_deref(), xmp)?;
-            require(!differs, TiffProblem::Extra(Extra::IptcUnreadable))?;
-        }
+        let block = self.contents_of(IPTC)?;
+        let can_be_kept = iptc::can_all_be_in_xmp(&resources, block.as_deref(), xmp.as_deref())?;
+        require(can_be_kept, TiffProblem::Extra(Extra::IptcUnreadable))?;
         if let Some(extra) = xmp.as_deref().and_then(extra::in_xmp) {
             return Err(extra.into());
         }
@@ -712,6 +709,7 @@ impl<'a, R: Read + Seek> Tiff<'a, R> {
     fn copy(&mut self, mut entries: Vec<Entry>) -> Reading<Vec<Copied>> {
         entries.sort_by_key(|entry| entry.tag);
         let mut copied = Vec::new();
+        let mut length = 0;
         for entry in entries {
             let contents = if [EXIF, GPS, INTEROPERABILITY].contains(&entry.tag) {
                 self.copy_directory(entry)?
@@ -720,8 +718,12 @@ impl<'a, R: Read + Seek> Tiff<'a, R> {
                 require(!is_place, TiffProblem::Details)?;
                 CopiedContents::Value(self.contents(entry)?)
             };
-            if let (CAMERA_DATA, CopiedContents::Value(camera_data)) = (entry.tag, &contents) {
-                require(can_be_moved(camera_data), TiffProblem::Details)?;
+            if let CopiedContents::Value(value) = &contents {
+                // Tags that share a value could otherwise fill the memory with copies of it.
+                length += value.len() as u64;
+                require(length <= self.length, TiffProblem::Details)?;
+                let can_be_copied = entry.tag != CAMERA_DATA || can_be_moved(value);
+                require(can_be_copied, TiffProblem::Details)?;
             }
             copied.push(Copied { contents, entry });
         }

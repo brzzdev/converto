@@ -74,6 +74,18 @@ enum Form {
     Unordered,
 }
 
+impl Form {
+    /// Gives the numbers of the fields that XMP has room for only one value of.
+    fn single_fields(self, number: u8) -> impl Iterator<Item = u8> {
+        let numbers = match self {
+            Self::Ordered | Self::SubjectCodes | Self::Unordered => [None, None],
+            Self::DateAndTime { time } => [Some(number), Some(time)],
+            Self::AnyLanguage | Self::Genre | Self::Text => [Some(number), None],
+        };
+        numbers.into_iter().flatten()
+    }
+}
+
 /// Adds the fields that a photo has only as IPTC, among Photoshop's resources or in a block of its own,
 /// to its XMP. Gives nothing if there are none, or says what stops them from being added.
 pub fn add_to_xmp(
@@ -111,31 +123,45 @@ pub fn add_to_xmp(
     Ok((!properties.is_empty()).then(|| packet.with(&properties)))
 }
 
-/// Whether some IPTC says anything that the same field of the XMP leaves out.
-pub fn differs_from_xmp(resources: &[u8], block: Option<&[u8]>, xmp: &[u8]) -> Result<bool, Extra> {
-    /// The shortest limit that IPTC has for the length of a name. XMP can hold the rest of a longer one.
-    const SHORTEST_CUT: usize = 32;
-
+/// Whether the XMP of a result can say everything that some IPTC says in the fields that XMP has a place
+/// for. It can't if the original's XMP says something else, or if a field with one place repeats.
+pub fn can_all_be_in_xmp(
+    resources: &[u8],
+    block: Option<&[u8]>,
+    xmp: Option<&[u8]>,
+) -> Result<bool, Extra> {
     let iptc = Iptc::find(resources, block).ok_or(Extra::IptcUnreadable)?;
-    let Some(packet) = Packet::read(xmp) else {
-        return Ok(false);
-    };
+    let packet = xmp.and_then(Packet::read);
     for &(number, namespace, name, form) in &FIELDS {
-        let Some(in_xmp) = packet.texts(namespace, name) else {
+        if form
+            .single_fields(number)
+            .any(|number| iptc.has_several(number))
+        {
+            return Ok(false);
+        }
+        let texts = packet
+            .as_ref()
+            .and_then(|packet| packet.texts(namespace, name));
+        let Some(in_xmp) = texts else {
             continue;
         };
         let in_iptc = iptc.value(number, form)?;
         let mut in_iptc = in_iptc.iter().flat_map(Value::texts);
         let is_in_xmp = |text: &String| {
-            let can_be_cut = text.len() >= SHORTEST_CUT || matches!(form, Form::DateAndTime { .. });
-            let (text, mut in_xmp) = (text.trim(), in_xmp.iter().map(|text| text.trim()));
-            in_xmp.any(|found| found == text || (can_be_cut && found.starts_with(text)))
+            let mut in_xmp = in_xmp.iter().map(|text| text.trim());
+            match form {
+                // XMP can be more exact.
+                Form::DateAndTime { .. } => {
+                    in_xmp.any(|date| to_the_second(date).starts_with(text))
+                }
+                _ => in_xmp.any(|found| found == text.trim() || is_cut(text, found, number)),
+            }
         };
         if !in_iptc.all(is_in_xmp) {
-            return Ok(true);
+            return Ok(false);
         }
     }
-    Ok(false)
+    Ok(true)
 }
 
 /// Whether Photoshop's resources seem to have one with this number among them, readable or not.
@@ -206,6 +232,13 @@ impl<'a> Iptc<'a> {
             .filter(move |(found, _)| *found == field)
             .map(|(_, value)| without_padding(value))
             .filter(|value| !value.trim_ascii().is_empty())
+    }
+
+    /// Whether a field has values that differ.
+    fn has_several(&self, number: u8) -> bool {
+        let mut values = self.values([2, number]);
+        let first = values.next();
+        values.any(|value| Some(value) != first)
     }
 
     fn value(&self, number: u8, form: Form) -> Result<Option<Value>, Extra> {
@@ -342,6 +375,39 @@ fn date_in_xmp(date: &[u8], time: Option<&[u8]>) -> Result<Option<String>, Extra
             Some(format!("{year}-{month}-{day}{time}"))
         }
     })
+}
+
+/// Whether a text is the start of a longer one, as much as a field has room for.
+fn is_cut(text: &str, whole: &str, number: u8) -> bool {
+    let limit = match number {
+        15 | 100 => 3,
+        5 | 25 | 101 => 64,
+        116 => 128,
+        40 | 105 => 256,
+        120 => 2000,
+        _ => 32,
+    };
+    let rest = whole.strip_prefix(text);
+    let next = rest.and_then(|rest| rest.chars().next());
+    next.is_some_and(|next| text.len() + next.len_utf8() > limit)
+}
+
+/// Writes a date from XMP as `date_in_xmp` does.
+fn to_the_second(date: &str) -> String {
+    const LENGTH_WITHOUT_SECONDS: usize = 5;
+
+    let Some((day, time)) = date.split_once('T') else {
+        return date.to_owned();
+    };
+    let (clock, zone) = time.split_at(time.find(['+', '-', 'Z']).unwrap_or(time.len()));
+    let (clock, _) = clock.split_once('.').unwrap_or((clock, ""));
+    let seconds = if clock.len() == LENGTH_WITHOUT_SECONDS {
+        ":00"
+    } else {
+        ""
+    };
+    let zone = if zone == "Z" { "+00:00" } else { zone };
+    format!("{day}T{clock}{seconds}{zone}")
 }
 
 fn time_in_xmp(time: &[u8]) -> Option<String> {

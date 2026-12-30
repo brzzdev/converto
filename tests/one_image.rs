@@ -2352,7 +2352,7 @@ fn a_photo_whose_profile_macos_refuses_in_a_jpeg_xl_is_skipped() {
 
     for name in ["photo.jpg", "picture.png"] {
         for format in ["jxl", "jxl-lossless"] {
-            assert_skipped(&folder, name, format, "macOS can't open");
+            assert_skipped(&folder, name, format, "macOS may not open");
         }
     }
 
@@ -2364,7 +2364,7 @@ fn a_photo_whose_profile_macos_refuses_in_a_jpeg_xl_is_skipped() {
     let jpeg = folder.jpeg("2", "without-curve.jpg");
     insert_after_start(&jpeg, &profile_segment(&profile));
     let name = "without-curve.jpg";
-    assert_skipped(&folder, name, "jxl-lossless", "macOS can't open");
+    assert_skipped(&folder, name, "jxl-lossless", "macOS may not open");
 }
 
 #[test]

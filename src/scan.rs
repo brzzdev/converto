@@ -267,6 +267,8 @@ pub enum TiffProblem {
     Layers,
     /// Floating point, or anything else but whole numbers of 8 or 16 bits.
     Levels,
+    /// A colour profile that macOS may not open a JPEG XL with.
+    Profile,
     RawPhoto,
     SeveralPictures,
     Tiles,

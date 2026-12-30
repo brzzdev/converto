@@ -671,7 +671,7 @@ const fn describe_skipped(reason: SkipReason) -> &'static str {
             "that may be in a Live Photo, which only `ffprobe` can tell"
         }
         SkipReason::PremultipliedOpacity => "with colours already multiplied by their opacity",
-        SkipReason::ProfileForJxl => "with a colour profile that macOS can't open in JPEG XL",
+        SkipReason::ProfileForJxl => "with a colour profile that macOS may not open in JPEG XL",
         SkipReason::ResultDiffers => "with a result that may be out of date, listed above",
         SkipReason::ResultUnclear => "with a result that could be from another file, listed above",
         SkipReason::SeveralHardLinks => "with several hard links, so no space would be freed",

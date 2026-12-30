@@ -10,7 +10,7 @@ use converto::exec::{Ending, Exec, Installed};
 use converto::plan::{SkipReason, TiffReason};
 
 use super::iptc::{
-    CAPTION, DC, OTHER_CAPTION, RATING, XMP_BASIC, expected, iptc_block, properties,
+    CAPTION, DC, OTHER_CAPTION, PHOTOSHOP, RATING, expected, iptc_block, properties,
 };
 use super::{assert_skipped, converto_to, exif, metadata, run_with, xmp};
 use crate::files::{Folder, cut_short, text};
@@ -312,14 +312,25 @@ fn a_tiff_keeps_its_profile_date_place_captions_rotation_and_resolution() {
         (RESOLUTION_UNIT, SHORT, &[2, 0]),
         (SOFTWARE, TEXT, b"Scan\0"),
     ]);
+    // IPTC has no room for the end of the credit, or for part of a second.
+    let credit = "NASA, ESA, and the Hubble Heritage Team";
+    let moment = "2004-03-02T10:11:12.34+01:00";
+    let created =
+        format!("xmlns:p=\"{PHOTOSHOP}\" p:Credit=\"{credit}\" p:DateCreated=\"{moment}\"/>");
+    let iptc = iptc_block(&[
+        ([2, 55], b"20040302"),
+        ([2, 60], b"101112+0100"),
+        ([2, 110], &credit.as_bytes()[..32]),
+        ([2, CAPTION], b"A kite"),
+    ]);
     for mut bytes in [little, big] {
         let exif = append_directory(&mut bytes, &taken, 0);
         let gps = append_directory(&mut bytes, &place, 0);
         let mut changes = copied.clone();
         changes.extend(tags(&[
             (ORIENTATION, SHORT, &[6, 0]),
-            (XMP_PACKET, BYTES, &xmp(RATING)),
-            (IPTC, ANYTHING, &iptc_block(&[([2, CAPTION], b"A kite")])),
+            (XMP_PACKET, BYTES, &xmp(&created)),
+            (IPTC, ANYTHING, &iptc),
             (EXIF, LONG, &long(exif)),
             (PROFILE, ANYTHING, &profile),
             (GPS, LONG, &long(gps)),
@@ -341,11 +352,12 @@ fn a_tiff_keeps_its_profile_date_place_captions_rotation_and_resolution() {
         let (_, orientation) = found.remove(&ORIENTATION).unwrap();
         assert_eq!(orientation, [1, 0]);
         assert_eq!(found, copied);
-        let caption_and_rating = expected(&[
+        let xmp = expected(&[
             (DC, "description", &["A kite"]),
-            (XMP_BASIC, "Rating", &["3"]),
+            (PHOTOSHOP, "Credit", &[credit]),
+            (PHOTOSHOP, "DateCreated", &[moment]),
         ]);
-        assert_eq!(properties(&metadata(&result, "xmp")), caption_and_rating);
+        assert_eq!(properties(&metadata(&result, "xmp")), xmp);
         assert!(metadata(&result, "icc") == profile);
         fs::remove_file(result).unwrap();
     }
@@ -451,6 +463,7 @@ fn tiffs_that_may_not_decode_exactly_are_skipped_unchanged() {
 fn tiffs_whose_details_or_colours_cannot_all_be_kept_are_skipped_unchanged() {
     const COLOURS: &str = "its colours are described";
     const DETAILS: &str = "details that converto can't be sure of keeping";
+    const PROFILES: &str = "macOS may not open";
 
     let folder = Folder::new();
     let rgb = generated(&folder, RGB, "deflate");
@@ -463,17 +476,15 @@ fn tiffs_whose_details_or_colours_cannot_all_be_kept_are_skipped_unchanged() {
         .flat_map(u16::to_le_bytes)
         .collect();
 
+    let mut printers = folder.profile("RGB_D65_DCI_Rel_SRG");
+    let mut with_table = printers.clone();
+    printers[12..16].copy_from_slice(b"prtr");
+    let place = with_table.windows(4).position(|name| name == b"cprt");
+    with_table[place.unwrap()..][..4].copy_from_slice(b"gamt");
     let mut described = rgb.clone();
     let version = tags(&[(EXIF_VERSION, ANYTHING, b"0232")]);
     let details = append_directory(&mut described, &version, 0);
-    change(
-        &mut described,
-        tags(&[
-            (EXIF, LONG, &long(details)),
-            (XMP_PACKET, BYTES, &xmp(OTHER_CAPTION)),
-        ]),
-        0,
-    );
+    change(&mut described, tags(&[(EXIF, LONG, &long(details))]), 0);
     let mut labelled = rgb.clone();
     let label = tags(&[(COLOUR_SPACE, SHORT, &[2, 0])]);
     let label = append_directory(&mut labelled, &label, 0);
@@ -492,12 +503,6 @@ fn tiffs_whose_details_or_colours_cannot_all_be_kept_are_skipped_unchanged() {
             DETAILS,
         ),
         (
-            "captions.tif",
-            &described,
-            (IPTC, ANYTHING, &iptc_block(&[([2, CAPTION], b"A kite")])),
-            "can't be read or copied safely",
-        ),
-        (
             "labelled.tif",
             &labelled,
             (EXIF, LONG, &long(label)),
@@ -510,11 +515,58 @@ fn tiffs_whose_details_or_colours_cannot_all_be_kept_are_skipped_unchanged() {
             (PHOTOSHOP_RESOURCES, ANYTHING, &resources),
             DETAILS,
         ),
+        (
+            "printer.tif",
+            &rgb,
+            (PROFILE, ANYTHING, &printers),
+            PROFILES,
+        ),
+        (
+            "table.tif",
+            &rgb,
+            (PROFILE, ANYTHING, &with_table),
+            PROFILES,
+        ),
         ("utf-16.tif", &rgb, (XMP_PACKET, BYTES, &utf_16), DETAILS),
     ] {
         let mut contents = original.clone();
         change(&mut contents, tags(&[changes]), 0);
         assert_skipped_unchanged(&folder, name, &contents, reason);
+    }
+}
+
+#[test]
+fn tiffs_whose_iptc_says_more_than_a_result_would_are_skipped_unchanged() {
+    const LONGER_KEYWORD: &str = "xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\
+        <dc:subject><rdf:Bag><rdf:li>University of California, Berkeley Library</rdf:li></rdf:Bag>\
+        </dc:subject></rdf:Description>";
+
+    let folder = Folder::new();
+    let rgb = generated(&folder, RGB, "deflate");
+    for (name, fields, packet) in [
+        (
+            "captions.tif",
+            &[([2, CAPTION], &b"A kite"[..])][..],
+            OTHER_CAPTION,
+        ),
+        (
+            "job-titles.tif",
+            &[([2, 85], b"Staff"), ([2, 85], b"Freelance")],
+            RATING,
+        ),
+        (
+            "keywords.tif",
+            &[([2, 25], b"University of California, Berkeley")],
+            LONGER_KEYWORD,
+        ),
+    ] {
+        let mut contents = rgb.clone();
+        let changes = tags(&[
+            (IPTC, ANYTHING, &iptc_block(fields)),
+            (XMP_PACKET, BYTES, &xmp(packet)),
+        ]);
+        change(&mut contents, changes, 0);
+        assert_skipped_unchanged(&folder, name, &contents, "can't be read or copied safely");
     }
 }
 

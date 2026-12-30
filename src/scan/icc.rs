@@ -67,6 +67,21 @@ pub fn has_tables(profile: &[u8]) -> bool {
         .any(|name| tag(profile, *name).is_some())
 }
 
+/// Whether it's a printer's or another unusual kind, or has tables. macOS can't open a JPEG XL that keeps
+/// some of those.
+pub fn is_risky_in_jxl(profile: &[u8]) -> bool {
+    const TABLES: [&[u8]; 5] = [b"A2B", b"B2A", b"B2D", b"D2B", b"gamt"];
+    const USUAL_KINDS: [&[u8]; 2] = [b"mntr", b"scnr"];
+
+    let is_table = |name: [u8; 4]| TABLES.iter().any(|table| name.starts_with(table));
+    let has_tables =
+        tag_ranges(profile).is_none_or(|mut tags| tags.any(|(name, _)| is_table(name)));
+    has_tables
+        || !USUAL_KINDS
+            .iter()
+            .any(|kind| profile[12..].starts_with(kind))
+}
+
 /// Gives a profile that shows equal red, green, and blue as this one shows the same level of grey, or
 /// nothing if it isn't a sound profile that describes a device's grey with a curve alone.
 pub fn grey_as_rgb(profile: &[u8]) -> Option<Vec<u8>> {

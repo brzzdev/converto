@@ -416,8 +416,8 @@ fn has_orientation(encoded: &Path, expected: Orientation) -> io::Result<bool> {
     ))
 }
 
-/// Reads the pixels that a lossless JPEG XL should have, if its original is a PNG, TIFF, or WebP. They come
-/// from the original itself, so that nothing lost in making a copy goes unnoticed.
+/// Reads the pixels that a lossless JPEG XL should have, if its original is a PNG, TIFF, or WebP. They
+/// come from the original itself, so that nothing lost in making a copy goes unnoticed.
 pub fn expected_pixels(
     exec: &impl Exec,
     image: Image,

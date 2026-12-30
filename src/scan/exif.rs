@@ -4,7 +4,9 @@ use super::Orientation;
 
 pub const ENTRY_LENGTH: usize = 12;
 /// The tag that says where the directory of most details is.
-const EXIF: u16 = 0x8769;
+pub const EXIF: u16 = 0x8769;
+/// The tag that says where the directory about sharing files between devices is.
+pub const INTEROPERABILITY: u16 = 0xA005;
 /// The orientation tag, stored as one 16-bit number.
 const ORIENTATION: [u16; 2] = [0x0112, 3];
 
@@ -91,7 +93,6 @@ pub fn calibration(tiff: &[u8]) -> Calibration {
 pub fn says_adobe_rgb(tiff: &[u8]) -> bool {
     const COLOUR_SPACE: u16 = 0xA001;
     const ADOBE_RGB: u16 = 2;
-    const INTEROPERABILITY: u16 = 0xA005;
     const INDEX: u16 = 1;
     const ADOBE_RGB_INDEX: &[u8] = b"R03";
 

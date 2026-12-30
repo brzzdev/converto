@@ -471,7 +471,7 @@ pub enum SkipReason {
     PossibleLivePhotoWithoutFfprobe,
     #[error("its colours are stored already multiplied by their opacity, and would get darker")]
     PremultipliedOpacity,
-    #[error("it has a colour profile that macOS can't open in a JPEG XL")]
+    #[error("it has a colour profile that macOS may not open in a JPEG XL")]
     ProfileForJxl,
     #[error("its result has a different modification date, and may be out of date")]
     ResultDiffers,
@@ -639,6 +639,7 @@ impl From<TiffProblem> for SkipReason {
             }
             TiffProblem::Layers => Self::Tiff(TiffReason::Layers),
             TiffProblem::Levels => Self::Tiff(TiffReason::Levels),
+            TiffProblem::Profile => Self::ProfileForJxl,
             TiffProblem::RawPhoto => Self::UnsupportedImage,
             TiffProblem::SeveralPictures => Self::Tiff(TiffReason::Pictures),
             TiffProblem::Tiles => Self::Tiff(TiffReason::Tiles),
