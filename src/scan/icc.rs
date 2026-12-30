@@ -180,7 +180,10 @@ fn has_sound_tags(profile: &[u8]) -> bool {
             return false;
         };
         let channels = match &name {
-            b"bTRC" | b"gTRC" | b"kTRC" | b"rTRC" => return whole_curve(tag).is_some(),
+            // The first three are Apple's own.
+            b"aabg" | b"aagg" | b"aarg" | b"bTRC" | b"gTRC" | b"kTRC" | b"rTRC" => {
+                return whole_curve(tag).is_some();
+            }
             b"bXYZ" | b"gXYZ" | b"rXYZ" => return tag.len() >= LENGTH_OF_PRIMARY,
             b"cicp" => return tag.len() >= LENGTH_OF_NUMBERS,
             b"gamt" => [CONNECTING, 1],
@@ -198,10 +201,11 @@ fn has_known_conversion(profile: &[u8]) -> bool {
     let has = |names: &[[u8; 4]]| names.iter().all(|name| tag(profile, *name).is_some());
     let class = &profile[12..16];
     let connects_through = &profile[20..24];
+    if !matches!(connects_through, b"Lab " | b"XYZ ") {
+        return false;
+    }
     if !describes_rgb(profile) {
-        return matches!(class, b"mntr" | b"prtr" | b"scnr")
-            && matches!(connects_through, b"Lab " | b"XYZ ")
-            && has(&[*b"kTRC"]);
+        return matches!(class, b"mntr" | b"prtr" | b"scnr") && has(&[*b"kTRC"]);
     }
 
     let has_tables_both_ways = has(&[*b"A2B0", *b"B2A0"]);
