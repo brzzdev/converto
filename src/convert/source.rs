@@ -9,8 +9,8 @@ use crate::exec::Exec;
 use crate::plan::Conversion;
 use crate::replace::{Unfinished, WorkFolder};
 use crate::scan::{
-    self, Contents, Coordinates, Extra, Image, ImageColours, JpegMetadata, JxlColours, JxlCurve,
-    JxlReading, MetadataKind, MisreadCurve, Orientation, PngMetadata,
+    self, Contents, Coordinates, Extra, Image, ImageColours, JpegColours, JpegMetadata, JxlColours,
+    JxlCurve, JxlReading, MetadataKind, MisreadCurve, Orientation, PngMetadata,
 };
 use crate::tools::pam::{self, Comparison, Converter, ExactComparison, Measure};
 use crate::tools::{Tool, ToolFailure, heif, jxl, webp};
@@ -124,6 +124,14 @@ impl Source {
         });
         let mut colour_space = None;
         let mut converted = None;
+        // Neither a WebP nor a JPEG XL takes its colours from EXIF data.
+        let jpeg_with_profile = match conversion.image {
+            Image::Jpeg {
+                colours: JpegColours::AdobeRgb,
+                ..
+            } => Some(write(&scan::jpeg_with_adobe_rgb(original)?, work_folder)?),
+            _ => None,
+        };
         let (copy, mut metadata) = match (conversion.format, conversion.image) {
             // `gif2webp` finds the metadata by itself.
             _ if conversion.is_gif_to_webp() => (None, Vec::new()),
@@ -139,9 +147,12 @@ impl Source {
             }
             (_, Image::JpegXl { .. }) => prepare_jpeg_xl(exec, conversion, work_folder)?,
             (ImageFormat::Webp, Image::Jpeg { orientation, .. }) => {
-                let (copy, mut metadata) = turn_upright(exec, original, orientation, work_folder)?;
+                let jpeg = jpeg_with_profile
+                    .as_ref()
+                    .map_or(&**original, Unfinished::path);
+                let (copy, mut metadata) = turn_upright(exec, jpeg, orientation, work_folder)?;
                 add(&mut metadata, in_jpeg);
-                (copy, metadata)
+                (copy.or(jpeg_with_profile), metadata)
             }
             (ImageFormat::Webp, Image::Png { orientation, .. }) => {
                 let (copy, mut metadata) = turn_upright(exec, original, orientation, work_folder)?;
@@ -151,7 +162,7 @@ impl Source {
             (ImageFormat::Webp, Image::WebP { orientation, .. }) => {
                 turn_upright(exec, original, orientation, work_folder)?
             }
-            (ImageFormat::Jxl, Image::Jpeg { .. }) => (None, in_jpeg),
+            (ImageFormat::Jxl, Image::Jpeg { .. }) => (jpeg_with_profile, in_jpeg),
             (ImageFormat::Jxl | ImageFormat::JxlLossless, Image::WebP { .. }) => {
                 let png = work_folder.create_unfinished()?;
                 webp::decode_to_png(exec, original, png.path())?;
@@ -164,7 +175,7 @@ impl Source {
                 prepare_png(exec, conversion, jxl_reading, work_folder)?
             }
             // An exact repack keeps a JPEG's metadata by itself.
-            (ImageFormat::JxlLossless, Image::Jpeg { .. }) => (None, Vec::new()),
+            (ImageFormat::JxlLossless, Image::Jpeg { .. }) => (jpeg_with_profile, Vec::new()),
         };
 
         // No result needs the rotation. An app that follows it in a JPEG XL would turn a picture that
@@ -193,6 +204,10 @@ impl Source {
 
     pub fn path(&self) -> &Path {
         self.copy.as_ref().map_or(&self.original, Unfinished::path)
+    }
+
+    pub fn original(&self) -> &Path {
+        &self.original
     }
 
     pub const fn added_xmp(&self) -> Option<&AddedXmp> {

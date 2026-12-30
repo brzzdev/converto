@@ -61,6 +61,76 @@ pub fn names_live_photo(photo: &[u8]) -> bool {
         })
 }
 
+/// How EXIF data says that a picture's levels stand for colours, in hundred-thousandths.
+#[derive(Default)]
+pub struct Calibration {
+    pub gamma: Option<[u32; 1]>,
+    pub primaries: Option<[u32; 6]>,
+    pub white: Option<[u32; 2]>,
+}
+
+/// Reads each part only from the directory where macOS looks for it.
+pub fn calibration(tiff: &[u8]) -> Calibration {
+    const EXIF: u16 = 0x8769;
+    /// The types of number that say where another directory is.
+    const PLACES: [u16; 2] = [4, 13];
+    const GAMMA: u16 = 0xA500;
+    const PRIMARIES: u16 = 0x013F;
+    const WHITE: u16 = 0x013E;
+
+    let read = || {
+        let order = ByteOrder::of(tiff)?;
+        let first = usize::try_from(order.read_u32(tiff, 4)?).ok()?;
+        let exif = find_entries_in(tiff, order, first, EXIF)
+            .and_then(|mut entries| {
+                entries.find(|&entry| {
+                    PLACES
+                        .iter()
+                        .any(|&kind| has_form(tiff, order, entry, kind, 1))
+                })
+            })
+            .and_then(|entry| order.read_u32(tiff, entry + 8))
+            .and_then(|start| usize::try_from(start).ok());
+        Some(Calibration {
+            gamma: exif.and_then(|exif| read_fractions(tiff, order, exif, GAMMA)),
+            primaries: read_fractions(tiff, order, first, PRIMARIES),
+            white: read_fractions(tiff, order, first, WHITE),
+        })
+    };
+    read().unwrap_or_default()
+}
+
+fn has_form(tiff: &[u8], order: ByteOrder, entry: usize, kind: u16, count: usize) -> bool {
+    order.read_u16(tiff, entry + 2) == Some(kind)
+        && order.read_u32(tiff, entry + 4) == u32::try_from(count).ok()
+}
+
+/// Gives nothing for numbers that macOS ignores. It follows the last ones, if there are several.
+fn read_fractions<const N: usize>(
+    tiff: &[u8],
+    order: ByteOrder,
+    directory: usize,
+    tag: u16,
+) -> Option<[u32; N]> {
+    const FRACTION: u16 = 5;
+    const FRACTION_LENGTH: usize = 8;
+    const WHOLE: u64 = 100_000;
+
+    let entry = find_entries_in(tiff, order, directory, tag)?
+        .filter(|&entry| has_form(tiff, order, entry, FRACTION, N))
+        .last()?;
+    let start = usize::try_from(order.read_u32(tiff, entry + 8)?).ok()?;
+    let mut numbers = [0; N];
+    for (index, number) in numbers.iter_mut().enumerate() {
+        let start = start + index * FRACTION_LENGTH;
+        let above = u64::from(order.read_u32(tiff, start)?);
+        let below = u64::from(order.read_u32(tiff, start + 4)?);
+        let rounded = (above * WHOLE + below / 2).checked_div(below)?;
+        *number = u32::try_from(rounded).unwrap_or(u32::MAX);
+    }
+    numbers.iter().any(|&number| number > 0).then_some(numbers)
+}
+
 /// Whether this starts as EXIF data should.
 #[must_use]
 pub fn is_exif(tiff: &[u8]) -> bool {
@@ -78,10 +148,7 @@ fn orientation_values(tiff: &[u8]) -> Option<(ByteOrder, impl Iterator<Item = Ra
     let order = ByteOrder::of(tiff)?;
     let [tag, kind] = ORIENTATION;
     let values = find_entries(tiff, tag)?
-        .filter(move |entry| {
-            order.read_u16(tiff, entry + 2) == Some(kind)
-                && order.read_u32(tiff, entry + 4) == Some(1)
-        })
+        .filter(move |&entry| has_form(tiff, order, entry, kind, 1))
         .map(|entry| entry + 8..entry + 10);
     Some((order, values))
 }
@@ -90,6 +157,15 @@ fn orientation_values(tiff: &[u8]) -> Option<(ByteOrder, impl Iterator<Item = Ra
 pub fn find_entries(tiff: &[u8], tag: u16) -> Option<impl Iterator<Item = usize>> {
     let order = ByteOrder::of(tiff)?;
     let directory = usize::try_from(order.read_u32(tiff, 4)?).ok()?;
+    find_entries_in(tiff, order, directory, tag)
+}
+
+fn find_entries_in(
+    tiff: &[u8],
+    order: ByteOrder,
+    directory: usize,
+    tag: u16,
+) -> Option<impl Iterator<Item = usize>> {
     let entries = usize::from(order.read_u16(tiff, directory)?);
     let entries = (0..entries)
         .map(move |index| directory + 2 + index * ENTRY_LENGTH)

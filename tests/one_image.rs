@@ -1934,6 +1934,149 @@ fn a_photo_whose_profile_macos_draws_black_in_a_lossy_jpeg_xl_becomes_a_lossless
     assert!(described.contains("lossless"), "{described}");
 }
 
+/// EXIF data with a white of D65, some primary colours in hundredths, and a gamma in tenths.
+fn exif_with_colours(primaries: [u32; 6], gamma: u32) -> Vec<u8> {
+    let fractions = |numbers: &[u32], below: u32| {
+        let numbers = numbers.iter().flat_map(|&above| [above, below]);
+        numbers.flat_map(u32::to_be_bytes).collect::<Vec<_>>()
+    };
+    [
+        &b"MM\0*\0\0\0\x08\0\x03\
+            \x01\x3E\0\x05\0\0\0\x02\0\0\0\x44\
+            \x01\x3F\0\x05\0\0\0\x06\0\0\0\x54\
+            \x87\x69\0\x04\0\0\0\x01\0\0\0\x32\
+            \0\0\0\0\
+            \0\x01\
+            \xA5\0\0\x05\0\0\0\x01\0\0\0\x84\
+            \0\0\0\0"[..],
+        &fractions(&[313, 329], 1000),
+        &fractions(&primaries, 100),
+        &fractions(&[gamma], 10),
+    ]
+    .concat()
+}
+
+fn exif_segment(tiff: &[u8]) -> Vec<u8> {
+    jpeg_segment(0xE1, &[b"Exif\0\0", tiff])
+}
+
+/// macOS draws a JPEG like that in those colours, but no JPEG XL or WebP.
+#[test]
+fn a_jpeg_with_adobe_rgb_only_in_its_exif_data_keeps_its_colours() {
+    /// In 65,536ths, as an ICC profile gives green.
+    const GREEN: [i32; 3] = [0x348D, 0xA02C, 0x0F95];
+    const ROUNDING: u32 = 16;
+
+    let folder = Folder::new();
+    let original = folder.jpeg("2", "photo.jpg");
+    let exif = exif_with_colours([64, 33, 21, 71, 15, 6], 22);
+    insert_after_start(&original, &exif_segment(&exif));
+
+    for format in ["jxl", "jxl-lossless", "webp"] {
+        let output = converto_to(format, &original);
+        assert_eq!(output.status.code(), Some(0), "{format}: {output:?}");
+
+        let (extension, _) = format.split_once('-').unwrap_or((format, ""));
+        let result = folder.path(&format!("photo (converted).{extension}"));
+        let profile = metadata(&result, "icc");
+        let mut names = profile.windows(4);
+        let green = names.position(|name| name == b"gXYZ").unwrap();
+        let start = u32::from_be_bytes(*profile[green + 4..].first_chunk().unwrap()) as usize;
+        let (numbers, _) = profile[start + 8..][..12].as_chunks();
+        for (number, expected) in numbers.iter().zip(GREEN) {
+            let difference = i32::from_be_bytes(*number).abs_diff(expected);
+            assert!(difference <= ROUNDING, "{format}: {numbers:?}");
+        }
+        if format == "jxl-lossless" {
+            let restored = folder.path("restored.jpg");
+            tool("djxl", &["--quiet", result.to_str().unwrap()], &restored);
+            assert!(fs::read(restored).unwrap() == fs::read(&original).unwrap());
+        }
+        fs::remove_file(result).unwrap();
+    }
+}
+
+#[test]
+fn a_jpeg_with_other_colours_in_its_exif_data_or_xmp_is_skipped() {
+    const IN_XMP: &str = "xmlns:tiff=\"http://ns.adobe.com/tiff/1.0/\" \
+        xmlns:exifEX=\"http://cipa.jp/exif/1.0/\" exifEX:Gamma=\"22/10\">\
+        <tiff:WhitePoint><rdf:Seq><rdf:li>313/1000</rdf:li><rdf:li>329/1000</rdf:li></rdf:Seq>\
+        </tiff:WhitePoint><tiff:PrimaryChromaticities><rdf:Seq><rdf:li>64/100</rdf:li>\
+        <rdf:li>33/100</rdf:li><rdf:li>21/100</rdf:li><rdf:li>71/100</rdf:li>\
+        <rdf:li>15/100</rdf:li><rdf:li>6/100</rdf:li></rdf:Seq></tiff:PrimaryChromaticities>\
+        </rdf:Description>";
+
+    let folder = Folder::new();
+    let display_p3 = exif_segment(&exif_with_colours([68, 32, 26, 69, 15, 6], 22));
+    let gamma_of_1_8 = exif_segment(&exif_with_colours([64, 33, 30, 60, 15, 6], 18));
+    for (name, segment) in [
+        ("display-p3.jpg", display_p3),
+        ("gamma.jpg", gamma_of_1_8),
+        ("xmp.jpg", xmp_segment(IN_XMP)),
+    ] {
+        insert_after_start(&folder.jpeg("2", name), &segment);
+        for format in ["jxl", "jxl-lossless", "webp"] {
+            assert_skipped(&folder, name, format, "the chosen format can't store");
+        }
+    }
+}
+
+/// macOS draws a lossy JPEG XL that keeps a profile like that in other colours.
+#[test]
+fn a_photo_whose_profile_is_made_of_tables_never_becomes_a_lossy_jpeg_xl() {
+    const START_OF_TABLE: &[u8] = b"mft2\0\0\0\0\x03\x03\x02\0";
+    const IDENTITY: [u32; 9] = [0x1_0000, 0, 0, 0, 0x1_0000, 0, 0, 0, 0x1_0000];
+    const ENTRIES: &[u8] = &[0, 3, 0, 2];
+    /// In two straight parts, because `cjxl` has names for more usual ones.
+    const CURVE: [u8; 6] = [0, 0, 0x20, 0, 0xFF, 0xFF];
+    const LINES: &[u8] = &[0, 0, 0xFF, 0xFF, 0, 0, 0xFF, 0xFF, 0, 0, 0xFF, 0xFF];
+    /// What red, green, and blue add to a colour.
+    const PRIMARIES: [[u16; 3]; 3] = [
+        [0x37D0, 0x1C7A, 0x01C8],
+        [0x3150, 0x5BC0, 0x0C6E],
+        [0x1250, 0x07C2, 0x5B68],
+    ];
+
+    let folder = Folder::new();
+    let mut profile = folder.profile("RGB_D65_SRG_Rel_SRG");
+    leave_out_numbers(&mut profile);
+    let corners = (0..8).flat_map(|corner| {
+        let lit = move |primary: &usize| corner >> (2 - primary) & 1 == 1;
+        [0, 1, 2].map(|part| {
+            let lit = (0..3).filter(lit);
+            lit.map(|primary| PRIMARIES[primary][part]).sum::<u16>()
+        })
+    });
+    let corners: Vec<_> = corners.flat_map(u16::to_be_bytes).collect();
+    let identity = IDENTITY.map(u32::to_be_bytes);
+    let identity = identity.as_flattened();
+    let table = [
+        START_OF_TABLE,
+        identity,
+        ENTRIES,
+        &CURVE.repeat(3),
+        &corners,
+        LINES,
+    ]
+    .concat();
+    let mut names = profile.windows(4);
+    let copyright = names.position(|name| name == b"cprt").unwrap();
+    let place = [profile.len(), table.len()].map(|number| u32::try_from(number).unwrap());
+    let entry = [b"A2B0", place.map(u32::to_be_bytes).as_flattened()].concat();
+    profile[copyright..][..entry.len()].copy_from_slice(&entry);
+    profile.extend(table);
+    let length = u32::try_from(profile.len()).unwrap().to_be_bytes();
+    profile[..4].copy_from_slice(&length);
+    let jpeg = folder.jpeg("2", "photo.jpg");
+    insert_after_start(&jpeg, &profile_segment(&profile));
+
+    assert_eq!(converto(&jpeg).status.code(), Some(0));
+
+    let result = folder.path("photo (converted).jxl");
+    let described = read(Command::new("jxlinfo").arg(&result));
+    assert!(described.contains("lossless"), "{described}");
+}
+
 /// Only the colours of a JPEG XL whose primary colours have no name are drawn in the same way.
 #[test]
 fn a_png_with_a_profile_whose_dark_levels_macos_lightens_keeps_its_gamma() {

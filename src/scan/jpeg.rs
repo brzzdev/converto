@@ -1,8 +1,8 @@
 use std::io::{self, BufRead, ErrorKind, Read, Seek};
 
 use super::{
-    Dimensions, Extra, Features, Image, Ink, JpegMetadata, Orientation, describes_rgb, exif, extra,
-    iptc, mpf, xmp,
+    Coordinates, Dimensions, Extra, Features, Image, Ink, JpegColours, JpegMetadata, Orientation,
+    are_near, describes_rgb, exif, extra, iptc, mpf, xmp,
 };
 
 mod damage;
@@ -83,6 +83,16 @@ pub fn metadata_size(reader: &mut (impl BufRead + Seek)) -> io::Result<u64> {
         grown.len() - details.packets.first().map_or(0, Vec::len)
     });
     Ok(details.kept_size + added as u64)
+}
+
+pub fn with_profile(mut jpeg: Vec<u8>, profile: &[u8]) -> Vec<u8> {
+    const START_LENGTH: usize = 2;
+    const ONLY_PART: &[u8] = &[1];
+    let contents = [PROFILE_PREFIX, ONLY_PART, profile].concat();
+    let length = u16::try_from(contents.len() + 2).expect("the profile fits in one segment");
+    let segment = [&[0xFF, APP2], &length.to_be_bytes()[..], &contents].concat();
+    jpeg.splice(START_LENGTH..START_LENGTH, segment);
+    jpeg
 }
 
 fn skip_to_end_marker(reader: &mut (impl BufRead + Seek)) -> io::Result<()> {
@@ -172,6 +182,7 @@ fn read_segments_before_scan(reader: &mut (impl BufRead + Seek)) -> io::Result<O
     let mut extra = None;
     let mut frame = None;
     let mut has_grey_profile = false;
+    let mut has_profile = false;
     loop {
         let marker = next_marker(reader)?;
         if marker == END_OF_IMAGE {
@@ -186,6 +197,7 @@ fn read_segments_before_scan(reader: &mut (impl BufRead + Seek)) -> io::Result<O
                 extra = extra.max(extra_in_segment(marker, &segment));
                 if let Some([_count, profile @ ..]) = segment.strip_prefix(PROFILE_PREFIX) {
                     has_grey_profile = !describes_rgb(profile);
+                    has_profile = true;
                 }
             }
             // C4, C8, and CC share the frame headers' range but mean something else.
@@ -212,6 +224,11 @@ fn read_segments_before_scan(reader: &mut (impl BufRead + Seek)) -> io::Result<O
     let orientation = details.orientation().unwrap_or(Orientation::UPRIGHT);
     Ok(
         frame.map(|(stored, components, bits_per_channel)| Image::Jpeg {
+            colours: if has_profile || components != 3 {
+                JpegColours::AsUsual
+            } else {
+                details.colours()
+            },
             dimensions: stored.displayed(orientation),
             features: Features {
                 bits_per_channel,
@@ -271,6 +288,52 @@ impl Details {
             }
             _ => {}
         }
+    }
+
+    /// How macOS draws the picture if it has no profile.
+    fn colours(&self) -> JpegColours {
+        /// How far off macOS still takes them for ones that it knows, in hundred-thousandths.
+        const TOLERANCE: u32 = 10;
+        const TOLERANCE_OF_WHITE: u32 = 50;
+        const USUAL_GAMMA: u32 = 220_000;
+
+        let exif = self.exif.first();
+        let exif::Calibration {
+            gamma,
+            primaries,
+            white,
+        } = exif.map_or_else(Default::default, |exif| exif::calibration(exif));
+        let (Some(gamma), Some(primaries), Some(white)) = (gamma, primaries, white) else {
+            // It takes from the XMP whatever the EXIF data lacks, but goes by nothing less than all three.
+            let has_all = (gamma.is_some() || self.has_in_xmp("Gamma"))
+                && (primaries.is_some() || self.has_in_xmp("PrimaryChromaticities"))
+                && (white.is_some() || self.has_in_xmp("WhitePoint"));
+            return if has_all {
+                JpegColours::Other
+            } else {
+                JpegColours::AsUsual
+            };
+        };
+        let are_those_of = |known: Coordinates| {
+            are_near(&gamma, &[USUAL_GAMMA], TOLERANCE)
+                && are_near(&primaries, &known.primaries, TOLERANCE)
+                && are_near(&white, &known.white, TOLERANCE_OF_WHITE)
+        };
+        if are_those_of(Coordinates::ADOBE_RGB) {
+            JpegColours::AdobeRgb
+        } else if are_those_of(Coordinates::SRGB) {
+            JpegColours::AsUsual
+        } else {
+            JpegColours::Other
+        }
+    }
+
+    fn has_in_xmp(&self, name: &str) -> bool {
+        self.packets.iter().any(|packet| {
+            // In UTF-16, half the bytes are zeros.
+            let xmp = String::from_utf8_lossy(packet).replace('\0', "");
+            xmp.contains(name)
+        })
     }
 
     /// The rotation in the EXIF data, if it gives one.
