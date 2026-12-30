@@ -122,7 +122,7 @@ A result also has to save enough space. It must take up at most 90% of the origi
 ## Installing
 
 > [!NOTE]
-> converto hasn't been released yet, so the Homebrew and download steps below don't work. For now, you have to [build it from source](#build-from-source). It has also hardly been tried on real photos and videos from phones and cameras, so keep your originals.
+> converto hasn't been released yet, so the Homebrew and download steps below don't work. For now, you have to [build it from source](#build-from-source). It's also new, so keep your originals until you've checked the results.
 
 You need one of these:
 
@@ -260,7 +260,7 @@ A 4K video takes about 8 GB of memory to convert, and a 1080p one takes about 2.
 - **It leaves photos until the video is done**, if the video needs most of the memory.
 - **It warns you before it starts** if the largest video probably won't fit even so. It still converts the video, but that may be very slow. For a 4K video on a computer with 8 GB, choose AV1. converto can't warn you about videos that are still in the cloud.
 
-These figures come from a Mac with more memory. converto hasn't been tried with a 4K video on a computer with only 8 GB.
+These figures come from a Mac with more memory. On a virtual Mac with only 8 GB, a simple 4K video took about 4 GB in either format. A detailed one hasn't been tried there and may need much more, so AV1 is still the safer choice.
 
 ### Stopping and running again
 
@@ -280,7 +280,19 @@ Every change is tested on these systems:
 - Debian 13 on x86-64, with its own packages
 - Ubuntu 26.04 on arm64, with its own packages
 
-Any other Linux system on arm64 or x86-64 should work if its tools are new enough, but hasn't been tested. That includes the Fedora and Arch commands above.
+Before the first release, it was also tried on:
+
+- About 900 sample photos and 200 sample videos from the web, from many phones, cameras, and programs
+- Files that were only in iCloud Drive
+- A shared folder on a network, including when the connection was lost partway
+
+It hasn't been tried with:
+
+- A real USB stick
+- Cloud services other than iCloud Drive
+- Slow-motion or HDR videos straight from an iPhone
+
+Any other Linux system on arm64 or x86-64 should work if its tools are new enough, but hasn't been tested. On Fedora 44 (arm64) and Arch (x86-64), the commands above do install every tool that converto needs, but converto itself hasn't been run there.
 
 ### Tab completion
 
