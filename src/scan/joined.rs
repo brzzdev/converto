@@ -61,7 +61,9 @@ fn part_length(header: &[u8], container: Container) -> Option<u64> {
         }
         Container::Matroska | Container::WebM => {
             let mut rest = header;
-            let (_, size) = matroska::read_start(&mut rest).ok()?;
+            // Even an ID that's too long to be real, since a whole video can follow the damage.
+            matroska::read_number(&mut rest, matroska::LONGEST_NUMBER).ok()?;
+            let size = matroska::read_size(&mut rest).ok()?;
             let before_contents = u64::try_from(header.len() - rest.len()).ok()?;
             Some(before_contents.saturating_add(size.unwrap_or_default()))
         }

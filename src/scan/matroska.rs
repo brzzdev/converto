@@ -5,6 +5,8 @@ use flate2::Crc;
 
 use super::{Description, Language, Video};
 
+/// How many bytes a number can have.
+pub const LONGEST_NUMBER: u32 = 8;
 /// More than any real file takes to describe its tracks or chapters.
 const LARGEST_PART: u64 = 1 << 26;
 
@@ -424,20 +426,25 @@ fn elements(bytes: &[u8], within: Range<usize>) -> io::Result<Vec<Element>> {
 }
 
 /// Reads an element's ID, and its size unless that's left open, as in a live recording.
-pub fn read_start(file: &mut impl Read) -> io::Result<(u32, Option<u64>)> {
+fn read_start(file: &mut impl Read) -> io::Result<(u32, Option<u64>)> {
     const LONGEST_ID: u32 = 4;
 
     let (id, _) = read_number(file, LONGEST_ID)?;
-    let (size, bits) = read_number(file, u64::BITS / 8)?;
+    let id = u32::try_from(id).map_err(|_| malformed())?;
+    Ok((id, read_size(file)?))
+}
+
+/// Reads the size of an element, unless it's left open.
+pub fn read_size(file: &mut impl Read) -> io::Result<Option<u64>> {
+    let (size, bits) = read_number(file, LONGEST_NUMBER)?;
     let size = size & !(1 << bits);
     let is_open = size == (1 << bits) - 1;
-    let id = u32::try_from(id).map_err(|_| malformed())?;
-    Ok((id, (!is_open).then_some(size)))
+    Ok((!is_open).then_some(size))
 }
 
 /// Reads a number that starts with a mark of how many bytes it has, and gives how many bits come
 /// after the mark.
-fn read_number(file: &mut impl Read, longest: u32) -> io::Result<(u64, u32)> {
+pub fn read_number(file: &mut impl Read, longest: u32) -> io::Result<(u64, u32)> {
     let mut first = [0];
     file.read_exact(&mut first)?;
     let length = first[0].leading_zeros() + 1;
