@@ -1,5 +1,5 @@
 use std::io::{self, Read, Seek, SeekFrom};
-use std::ops::RangeInclusive;
+use std::ops::{Range, RangeInclusive};
 
 use super::exif::{ByteOrder, ENTRY_LENGTH};
 use super::{
@@ -106,7 +106,23 @@ const COPIED: [u16; 28] = [
     40095, // Subject, from Windows
 ];
 /// Those that the EXIF standard defines for each directory of its own.
-const EXIF_TAGS: RangeInclusive<u16> = 33434..=42240;
+const EXIF_TAGS: [RangeInclusive<u16>; 15] = [
+    33434..=33437,
+    34850..=34869,
+    36864..=36882,
+    37121..=37122,
+    37377..=37396,
+    CAMERA_DATA..=CAMERA_DATA,
+    37510..=37522,
+    37888..=37893,
+    40960..=INTEROPERABILITY,
+    41483..=41495,
+    41728..=41730,
+    41985..=41996,
+    42016..=42044,
+    42080..=42082,
+    42240..=42240,
+];
 const GPS_TAGS: RangeInclusive<u16> = 0..=31;
 const INTEROPERABILITY_TAGS: [u16; 5] = [1, 2, 4096, 4097, 4098];
 /// Those of photo editors, printing, and maps that never come from a raw photo.
@@ -299,6 +315,8 @@ struct Tiff<'a, R> {
     first: Directory,
     length: u64,
     order: ByteOrder,
+    /// Every part of the file that has been read, or holds the picture.
+    used: Vec<Range<u64>>,
 }
 
 impl<'a, R: Read + Seek> Tiff<'a, R> {
@@ -314,6 +332,7 @@ impl<'a, R: Read + Seek> Tiff<'a, R> {
             length,
             // Only until the header says.
             order: ByteOrder::Big,
+            used: Vec::new(),
         };
         let header = tiff.read(0, 8)?;
         // A BigTIFF is stored in another way.
@@ -324,10 +343,9 @@ impl<'a, R: Read + Seek> Tiff<'a, R> {
     }
 
     fn read(&mut self, start: u32, length: u64) -> Reading<Vec<u8>> {
-        let is_whole = u64::from(start)
-            .checked_add(length)
-            .is_some_and(|end| end <= self.length);
-        require(is_whole, TiffProblem::CutShort)?;
+        let part = u64::from(start)..u64::from(start).saturating_add(length);
+        require(part.end <= self.length, TiffProblem::CutShort)?;
+        self.used.push(part);
         self.file.seek(SeekFrom::Start(start.into()))?;
         let mut bytes = Vec::new();
         self.file.take(length).read_to_end(&mut bytes)?;
@@ -413,18 +431,15 @@ impl<'a, R: Read + Seek> Tiff<'a, R> {
     /// Accepts only what's known to be decoded exactly, and to keep every detail that matters.
     fn picture(&mut self) -> Reading<Image> {
         self.check_that_it_is_the_only_one()?;
-        let Pixels {
-            bits_per_channel,
-            profile_is_for,
-        } = self.pixels()?;
+        let pixels = self.pixels()?;
         let stored = self.stored_dimensions()?;
         require(is_small_enough(stored), TiffProblem::TooLarge)?;
-        let stored_length = self.check_strips(stored)?;
-        self.check_colours(profile_is_for)?;
+        let stored_length = self.check_strips(stored, &pixels)?;
+        self.check_colours(pixels.profile_is_for)?;
         let orientation = self.check_metadata()?;
         self.check_for_unlisted_pictures(stored_length)?;
         Ok(Image::Tiff {
-            bits_per_channel,
+            bits_per_channel: pixels.bits_per_channel,
             dimensions: stored.displayed(orientation),
             orientation,
         })
@@ -505,6 +520,8 @@ impl<'a, R: Read + Seek> Tiff<'a, R> {
         require(is_ordinary, TiffProblem::Unusual)?;
         Ok(Pixels {
             bits_per_channel,
+            bits_per_pixel: bits_per_channel * channels,
+            is_compressed: compression != NONE,
             profile_is_for,
         })
     }
@@ -518,8 +535,8 @@ impl<'a, R: Read + Seek> Tiff<'a, R> {
         Ok(dimensions)
     }
 
-    /// Gives how many bytes they take up together.
-    fn check_strips(&mut self, stored: Dimensions) -> Reading<u64> {
+    /// Gives how many bytes of them the picture takes up.
+    fn check_strips(&mut self, stored: Dimensions, pixels: &Pixels) -> Reading<u64> {
         let rows = self.number(ROWS_PER_STRIP)?.unwrap_or(stored.height);
         require(rows > 0, TiffProblem::Unusual)?;
         let count = stored.height.div_ceil(rows) as usize;
@@ -527,23 +544,37 @@ impl<'a, R: Read + Seek> Tiff<'a, R> {
         let lengths = self.numbers(STRIP_LENGTHS)?.unwrap_or_default();
         let has_every_strip = starts.len() == count && lengths.len() == count;
         require(has_every_strip, TiffProblem::Unusual)?;
-        let mut strips = starts.iter().zip(&lengths);
-        let end = self.length;
-        let are_whole = strips.all(|(&start, &length)| u64::from(start) + u64::from(length) <= end);
-        require(are_whole, TiffProblem::CutShort)?;
-        Ok(lengths.into_iter().map(u64::from).sum())
+
+        let row_length = u64::from(stored.width) * u64::from(pixels.bits_per_pixel / 8);
+        let mut rows_left = stored.height;
+        let mut stored_length = 0;
+        for (start, length) in starts.into_iter().zip(lengths) {
+            let (start, mut length) = (u64::from(start), u64::from(length));
+            require(start + length <= self.length, TiffProblem::CutShort)?;
+            let rows_here = rows.min(rows_left);
+            rows_left -= rows_here;
+            // Decoders pass over anything after the last row, whatever it is.
+            if !pixels.is_compressed {
+                length = length.min(row_length * u64::from(rows_here));
+            }
+            self.used.push(start..start + length);
+            stored_length += length;
+        }
+        Ok(stored_length)
     }
 
     /// Refuses a file with room for another picture that no directory lists, as some microscopes'
     /// software writes. Less than that can be what an editor no longer needs.
     fn check_for_unlisted_pictures(&mut self, stored_length: u64) -> Reading<()> {
-        let entries = self.first.entries.iter();
-        let values: u64 = entries
-            .filter_map(|entry| Some(kind::length(entry.kind)? * u64::from(entry.count)))
-            .sum();
-        let exif = self.exif()?.map_or(0, |exif| exif.len() as u64);
-        let unlisted = self.length.saturating_sub(stored_length + values + exif);
-        require(unlisted < stored_length, TiffProblem::Unusual)
+        self.used.sort_unstable_by_key(|part| part.start);
+        let mut unused = 0;
+        let mut end = 0;
+        for part in &self.used {
+            unused += part.start.saturating_sub(end);
+            end = end.max(part.end);
+        }
+        unused += self.length.saturating_sub(end);
+        require(unused < stored_length, TiffProblem::Unusual)
     }
 
     fn check_colours(&mut self, profile_is_for: Option<&[u8; 4]>) -> Reading<()> {
@@ -655,7 +686,7 @@ impl<'a, R: Read + Seek> Tiff<'a, R> {
         // Any other could say where something is in the file, or lead round in circles.
         let mut tags = directory.entries.iter().map(|entry| entry.tag);
         let is_defined = |tag| match entry.tag {
-            EXIF => EXIF_TAGS.contains(&tag) && ![EXIF, GPS].contains(&tag),
+            EXIF => tag != GPS && EXIF_TAGS.iter().any(|tags| tags.contains(&tag)),
             GPS => GPS_TAGS.contains(&tag),
             _ => INTEROPERABILITY_TAGS.contains(&tag),
         };
@@ -704,6 +735,8 @@ impl<'a, R: Read + Seek> Tiff<'a, R> {
 
 struct Pixels {
     bits_per_channel: u32,
+    bits_per_pixel: u32,
+    is_compressed: bool,
     /// The colours that a profile would have to be for, by the name that profiles give them.
     profile_is_for: Option<&'static [u8; 4]>,
 }

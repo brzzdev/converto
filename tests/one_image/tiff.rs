@@ -55,24 +55,36 @@ const SHORT: u16 = 3;
 const LONG: u16 = 4;
 const FRACTION: u16 = 5;
 const ANYTHING: u16 = 7;
+const DOUBLE: u16 = 12;
 
 const COMPRESSION: u16 = 259;
 const COLOURS: u16 = 262;
+const DESCRIPTION: u16 = 270;
 const MAKE: u16 = 271;
+const MODEL: u16 = 272;
 const ORIENTATION: u16 = 274;
 const STRIP_LENGTHS: u16 = 279;
 const HORIZONTAL_RESOLUTION: u16 = 282;
 const VERTICAL_RESOLUTION: u16 = 283;
+const RESOLUTION_UNIT: u16 = 296;
+const SOFTWARE: u16 = 305;
+const TILE_WIDTH: u16 = 322;
 const SMALLER_PICTURES: u16 = 330;
 const EXTRA_SAMPLES: u16 = 338;
 const SAMPLE_FORMAT: u16 = 339;
 const XMP_PACKET: u16 = 700;
+const MAP_SCALE: u16 = 33550;
 const IPTC: u16 = 33723;
 const EXIF: u16 = 34665;
 const PROFILE: u16 = 34675;
 const GPS: u16 = 34853;
+const DATE_TAKEN: u16 = 36867;
 const CAMERA_DATA: u16 = 37500;
 const LAYERS: u16 = 37724;
+const DNG_VERSION: u16 = 50706;
+
+const LATITUDE_REFERENCE: u16 = 1;
+const LATITUDE: u16 = 2;
 
 /// What a directory holds: the type and contents of each tag.
 type Tags = BTreeMap<u16, (u16, Vec<u8>)>;
@@ -99,7 +111,7 @@ const fn length_of(kind: u16) -> usize {
     match kind {
         SHORT => 2,
         LONG => 4,
-        FRACTION => 8,
+        DOUBLE | FRACTION => 8,
         _ => 1,
     }
 }
@@ -193,22 +205,24 @@ fn append_directory(tiff: &mut Vec<u8>, tags: &Tags, next: usize) -> usize {
     start
 }
 
+fn append_first_directory(tiff: &mut Vec<u8>, tags: &Tags, next: usize) {
+    let start = append_directory(tiff, tags, next);
+    let start = in_order_of(tiff, LONG, &long(start));
+    tiff[4..8].copy_from_slice(&start);
+}
+
 /// Gives a TIFF a new first directory, with these changes to its tags.
 fn change(tiff: &mut Vec<u8>, changes: Tags, next: usize) {
     let mut tags = directory_at(tiff, number_at(tiff, 4));
     tags.extend(changes);
-    let start = append_directory(tiff, &tags, next);
-    let start = in_order_of(tiff, LONG, &long(start));
-    tiff[4..8].copy_from_slice(&start);
+    append_first_directory(tiff, &tags, next);
 }
 
 /// Changes a TIFF from little-endian, if its levels are single bytes.
 fn make_big_endian(tiff: &mut Vec<u8>) {
     let tags = directory_at(tiff, number_at(tiff, 4));
     tiff[..4].copy_from_slice(b"MM\0*");
-    let start = append_directory(tiff, &tags, 0);
-    let start = in_order_of(tiff, LONG, &long(start));
-    tiff[4..8].copy_from_slice(&start);
+    append_first_directory(tiff, &tags, 0);
 }
 
 /// The pixels of a picture, in the same layout as `djxl` gives those of a result.
@@ -275,23 +289,23 @@ fn a_tiff_keeps_its_profile_date_place_captions_rotation_and_resolution() {
     let mut big = little.clone();
     make_big_endian(&mut big);
     let profile = folder.profile("RGB_D65_DCI_Rel_SRG");
-    let taken = tags(&[(36867, TEXT, b"2004:03:02 10:11:12\0")]);
+    let taken = tags(&[(DATE_TAKEN, TEXT, b"2004:03:02 10:11:12\0")]);
     let place = tags(&[
-        (1, TEXT, b"N\0"),
+        (LATITUDE_REFERENCE, TEXT, b"N\0"),
         (
-            2,
+            LATITUDE,
             FRACTION,
             &[54, 1, 29, 1, 10, 1].map(u32::to_le_bytes).concat(),
         ),
     ]);
     let copied = tags(&[
-        (270, TEXT, b"A kite\0"),
+        (DESCRIPTION, TEXT, b"A kite\0"),
         (MAKE, TEXT, b"Abc\0"),
-        (272, TEXT, b"Scanner 9000\0"),
+        (MODEL, TEXT, b"Scanner 9000\0"),
         (HORIZONTAL_RESOLUTION, FRACTION, &[88, 2, 0, 0, 1, 0, 0, 0]),
         (VERTICAL_RESOLUTION, FRACTION, &[88, 2, 0, 0, 1, 0, 0, 0]),
-        (296, SHORT, &[2, 0]),
-        (305, TEXT, b"Scan\0"),
+        (RESOLUTION_UNIT, SHORT, &[2, 0]),
+        (SOFTWARE, TEXT, b"Scan\0"),
     ]);
     for mut bytes in [little, big] {
         let exif = append_directory(&mut bytes, &taken, 0);
@@ -332,6 +346,17 @@ fn a_tiff_keeps_its_profile_date_place_captions_rotation_and_resolution() {
     }
 }
 
+fn assert_skipped_unchanged(folder: &Folder, name: &str, contents: &[u8], reason: &str) {
+    let path = folder.path(name);
+    fs::write(&path, contents).unwrap();
+    for format in ["jxl", "jxl-lossless"] {
+        assert_skipped(folder, name, format, reason);
+    }
+    assert!(fs::read(&path).unwrap() == contents, "{name}");
+    assert_eq!(folder.names(), [name]);
+    fs::remove_file(path).unwrap();
+}
+
 #[test]
 fn tiffs_that_would_lose_something_or_may_not_decode_exactly_are_skipped_unchanged() {
     const DETAILS: &str = "details that converto can't be sure of keeping";
@@ -339,15 +364,6 @@ fn tiffs_that_would_lose_something_or_may_not_decode_exactly_are_skipped_unchang
     const SEVERAL: &str = "several pages or pictures";
 
     let folder = Folder::new();
-    let assert_unchanged = |name: &str, contents: &[u8], reason: &str| {
-        fs::write(folder.path(name), contents).unwrap();
-        for format in ["jxl", "jxl-lossless"] {
-            assert_skipped(&folder, name, format, reason);
-        }
-        assert!(fs::read(folder.path(name)).unwrap() == contents, "{name}");
-        assert_eq!(folder.names(), [name]);
-        fs::remove_file(folder.path(name)).unwrap();
-    };
     let generated = |picture: Picture| {
         let path = folder.tiff(picture, "deflate", "photo.tif");
         let bytes = fs::read(&path).unwrap();
@@ -373,7 +389,12 @@ fn tiffs_that_would_lose_something_or_may_not_decode_exactly_are_skipped_unchang
             (COLOURS, SHORT, &[5, 0]),
             "CMYK or other colours",
         ),
-        ("dng.tif", &rgb, (50706, BYTES, &[1, 4, 0, 0]), "raw photo"),
+        (
+            "dng.tif",
+            &rgb,
+            (DNG_VERSION, BYTES, &[1, 4, 0, 0]),
+            "raw photo",
+        ),
         (
             "float.tif",
             &rgb,
@@ -392,7 +413,7 @@ fn tiffs_that_would_lose_something_or_may_not_decode_exactly_are_skipped_unchang
             (LAYERS, ANYTHING, b"Adobe Photoshop Document Data Block\0"),
             "layers",
         ),
-        ("map.tif", &rgb, (33550, 12, &[0; 24]), DETAILS),
+        ("map.tif", &rgb, (MAP_SCALE, DOUBLE, &[0; 24]), DETAILS),
         (
             "premultiplied.tif",
             &transparent,
@@ -405,7 +426,12 @@ fn tiffs_that_would_lose_something_or_may_not_decode_exactly_are_skipped_unchang
             (SMALLER_PICTURES, LONG, &[8, 0, 0, 0]),
             SEVERAL,
         ),
-        ("tiles.tif", &rgb, (322, SHORT, &[64, 0]), "stored in tiles"),
+        (
+            "tiles.tif",
+            &rgb,
+            (TILE_WIDTH, SHORT, &[64, 0]),
+            "stored in tiles",
+        ),
         (
             "unexplained.tif",
             &transparent,
@@ -416,22 +442,36 @@ fn tiffs_that_would_lose_something_or_may_not_decode_exactly_are_skipped_unchang
     ] {
         let mut contents = original.clone();
         change(&mut contents, tags(&[changes]), 0);
-        assert_unchanged(name, &contents, reason);
+        assert_skipped_unchanged(&folder, name, &contents, reason);
     }
+}
+
+#[test]
+fn a_tiff_with_another_picture_is_skipped_unchanged_even_if_it_lists_only_one() {
+    let folder = Folder::new();
+    let path = folder.tiff(RGB, "raw", "photo.tif");
+    let rgb = fs::read(&path).unwrap();
+    fs::remove_file(path).unwrap();
 
     let mut pages = rgb.clone();
     let page = directory_at(&pages, number_at(&pages, 4));
     let second = append_directory(&mut pages, &page, 0);
     change(&mut pages, Tags::new(), second);
-    assert_unchanged("pages.tif", &pages, SEVERAL);
+    assert_skipped_unchanged(&folder, "pages.tif", &pages, "several pages or pictures");
 
-    let mut stack = fs::read(folder.tiff(RGB, "raw", "stack.tif")).unwrap();
+    let mut stack = rgb;
     stack.extend(as_pam(&folder, RGB));
-    assert_unchanged(
-        "stack.tif",
-        &stack,
-        "stored in a way that converto can't be sure of",
+    let mut described = stack.clone();
+    let description = [b'a'; 4000];
+    change(
+        &mut described,
+        tags(&[(DESCRIPTION, TEXT, &description)]),
+        0,
     );
+    for contents in [stack, described] {
+        let reason = "can't be sure of decoding exactly";
+        assert_skipped_unchanged(&folder, "stack.tif", &contents, reason);
+    }
 }
 
 #[test]
