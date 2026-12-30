@@ -16,6 +16,7 @@ mod closed;
 mod container;
 mod exif;
 mod extra;
+mod format;
 mod gif;
 mod heic;
 pub(crate) mod hevc;
@@ -40,6 +41,7 @@ mod xmp;
 
 use closed::ClosedFolders;
 pub use exif::{is_exif, reset_orientation};
+pub use format::Format;
 pub use video::{
     AudioTrack, Colours, CoverArt, Description, DolbyVision, EditTimes, FrameKind, FrameTimes,
     Frames, Hidden, Language, MASTERING_DISPLAY, Rotation, STILL_HDR_DATA, Span, Storage,
@@ -112,6 +114,19 @@ impl ScannedFile {
         found.is_some_and(|found| found.eq_ignore_ascii_case(extension))
     }
 
+    /// What it really is, if its extension is a common one for something else.
+    #[must_use]
+    pub fn misnamed_format(&self) -> Option<Format> {
+        let format = self.contents.format()?;
+        let mut right = format
+            .usual_extension()
+            .into_iter()
+            .chain(format.other_extensions().iter().copied());
+        let is_misnamed = matches!(self.extension, Extension::Common(_))
+            && !right.any(|extension| self.has_extension(extension));
+        is_misnamed.then_some(format)
+    }
+
     /// Whether its extension is enough to tell that converto can't convert it.
     #[must_use]
     pub fn has_unsupported_extension(&self) -> bool {
@@ -136,7 +151,7 @@ impl ScannedFile {
             | Contents::AnimatedHeic
             | Contents::Unsupported
             | Contents::UnsupportedHeic
-            | Contents::UnsupportedImage => false,
+            | Contents::UnsupportedImage(_) => false,
             Contents::Damaged | Contents::Image(_) => kind == Kind::Image,
             Contents::Video(_) => kind == Kind::Video,
         };
@@ -177,7 +192,7 @@ pub enum Contents {
     /// One that the tools would change, or leave part of out.
     UnsupportedHeic,
     /// A raw photo, TIFF, BMP, or AVIF.
-    UnsupportedImage,
+    UnsupportedImage(Format),
     Video(Container),
 }
 
@@ -186,8 +201,34 @@ impl Contents {
     pub const fn is_picture(&self) -> bool {
         matches!(
             self,
-            Self::AnimatedHeic | Self::Image(_) | Self::UnsupportedHeic | Self::UnsupportedImage
+            Self::AnimatedHeic | Self::Image(_) | Self::UnsupportedHeic | Self::UnsupportedImage(_)
         )
+    }
+
+    const fn format(&self) -> Option<Format> {
+        Some(match self {
+            Self::AnimatedHeic | Self::UnsupportedHeic => Format::Heif,
+            Self::Damaged | Self::Unread(_) | Self::Unsupported => return None,
+            Self::Image(image) => match image {
+                Image::Gif { .. } => Format::Gif,
+                Image::Heic { .. } => Format::Heic,
+                Image::Jpeg { .. } => Format::Jpeg,
+                Image::JpegXl { .. } => Format::JpegXl,
+                Image::Png { .. } => Format::Png,
+                Image::WebP { .. } => Format::WebP,
+            },
+            Self::UnsupportedImage(format) => *format,
+            Self::Video(container) => match container {
+                Container::Asf => Format::Asf,
+                Container::Avi => Format::Avi,
+                Container::Flv => Format::Flv,
+                Container::Matroska => Format::Matroska,
+                Container::Mp4 => Format::Mp4,
+                Container::MpegPs => Format::MpegPs,
+                Container::MpegTs => Format::MpegTs,
+                Container::WebM => Format::WebM,
+            },
+        })
     }
 }
 
@@ -1304,8 +1345,8 @@ pub fn identify(path: &Path) -> io::Result<Contents> {
         png::read_header(&mut reader)?
     } else if webp::is_signature(&header) {
         webp::read_header(&mut reader)?
-    } else if unsupported::is_image(&header) {
-        return Ok(Contents::UnsupportedImage);
+    } else if let Some(format) = unsupported::identify(&header, &mut reader)? {
+        return Ok(Contents::UnsupportedImage(format));
     } else if brands(&header).iter().any(|&brand| heic::is_brand(brand)) {
         return heic::read_header(&mut reader);
     } else {

@@ -6,8 +6,8 @@ use super::summary::{
     NOTHING, not_opened, nothing_found, write_not_opened, write_unreadable_folders,
 };
 use super::{
-    describe_found, describe_left_behind, describe_low_memory, describe_low_space, file_name,
-    files, name_in, on_one_line,
+    describe_format, describe_found, describe_left_behind, describe_low_memory, describe_low_space,
+    file_name, files, name_in, on_one_line,
 };
 use crate::cli::Originals;
 use crate::cli::estimating::{Estimating, LITTLE_OR_NOTHING, Shown};
@@ -54,6 +54,12 @@ fn describe_fate(listing: &Listing, path: &Path, fate: &Fate) -> String {
         }
         None => file_name(path),
     };
+    let really = match fate {
+        Fate::Skip(reason) if *reason != SkipReason::AlreadyConverted => listing.misnamed.get(path),
+        _ => None,
+    };
+    let really = really.map(|format| format!(" (really {})", describe_format(*format, 1)));
+    let really = really.unwrap_or_default();
     let (what, why) = match fate {
         Fate::Become(result) => ("convert", format!(" → {}", name(result))),
         Fate::Download => ("download", ", and then convert if it can be".to_owned()),
@@ -61,7 +67,7 @@ fn describe_fate(listing: &Listing, path: &Path, fate: &Fate) -> String {
         Fate::Leave => ("leave", format!(", because {}", SkipReason::OnlyInCloud)),
         Fate::Skip(reason) => ("skip", format!(", because {reason}")),
     };
-    format!("would {what:8}  {}{why}", name(path))
+    format!("would {what:8}  {}{really}{why}", name(path))
 }
 
 /// Writes what the list adds up to, with an estimate if any images would be converted.

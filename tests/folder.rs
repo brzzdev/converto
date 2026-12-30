@@ -551,35 +551,121 @@ fn cloud_folders_work_as_targets_but_closed_folders_inside_them_are_left_alone()
     }
 }
 
+/// The start of a TIFF whose only directory has these tags, each with one 16-bit number.
+fn tiff_with(tags: &[(u16, u16)]) -> Vec<u8> {
+    let mut tiff = b"MM\0*\0\0\0\x08".to_vec();
+    tiff.extend(u16::try_from(tags.len()).unwrap().to_be_bytes());
+    for (tag, value) in tags {
+        tiff.extend(tag.to_be_bytes());
+        tiff.extend(b"\0\x03\0\0\0\x01");
+        tiff.extend(value.to_be_bytes());
+        tiff.extend(b"\0\0");
+    }
+    tiff.extend([0; 4]);
+    tiff
+}
+
 #[test]
-fn raw_photos_and_other_unsupported_images_are_counted_whatever_they_are_called() {
+fn unsupported_images_are_named_for_what_they_are_and_wrong_extensions_are_reported() {
+    const DNG_VERSION: (u16, u16) = (0xC612, 0x0104);
+    const LEAF: (u16, u16) = (34310, 0);
+    const MAKE: (u16, u16) = (0x010F, 0);
+    const RGB: (u16, u16) = (0x0106, 2);
+    const SENSOR_DATA: (u16, u16) = (0x0106, 32803);
+    const SMALLER_PICTURES: (u16, u16) = (0x014A, 0);
+    const CANON: &[u8] = b"\0\0\0\x18ftypcrx \0\0\0\x01crx isom";
+    const AVIF: &[u8] = b"\0\0\0\x1Cftypmif1\0\0\0\0mif1miafavif";
+    const WHY: &str =
+        "because it's a raw photo, TIFF, BMP, or AVIF, which converto can't convert\n";
+
     let folder = Folder::new();
+    let dng = tiff_with(&[RGB, DNG_VERSION]);
+    let camera = tiff_with(&[RGB, MAKE]);
+    let whole = tiff_with(&[RGB]);
+    fs::create_dir_all(folder.path("Holiday")).unwrap();
     for (name, contents) in [
-        ("canon.cr3", &b"\0\0\0\x18ftypcrx \0\0\0\x01crx isom"[..]),
-        ("canon.mp4", b"\0\0\0\x18ftypcrx \0\0\0\x01crx isom"),
+        ("canon.cr3", CANON),
+        ("canon.mp4", CANON),
+        ("cut.jpeg", &whole[..whole.len() - 8]),
+        ("dng.dng", &dng),
+        ("dng.jpeg", &dng),
+        ("dng.tif", &dng),
+        ("fuji.jpg", b"FUJIFILMCCD-RAW 0201"),
         ("fuji.raf", b"FUJIFILMCCD-RAW 0201"),
-        ("nikon.jpg", b"MM\0*\0\0\0\x08"),
-        ("nikon.nef", b"MM\0*\0\0\0\x08"),
-        ("photo.unknown", b"\0\0\0\x1Cftypmif1\0\0\0\0mif1miafavif"),
+        ("leaf.jpeg", &tiff_with(&[RGB, LEAF])),
+        ("nikon.jpeg", &tiff_with(&[RGB, SMALLER_PICTURES])),
+        ("nikon.nef", &camera),
+        ("other.JPEG", &dng),
+        ("pentax.jpeg", &tiff_with(&[SENSOR_DATA])),
+        ("photo.unknown", AVIF),
+        ("right.avif", AVIF),
+        ("scan.tif", &camera),
+        ("web.png", AVIF),
         // Neither is an image.
         ("BMW.txt", b"BMW is a maker of cars and motorcycles"),
         ("film.mp4", b"\0\0\0\x18ftypisom\0\0\0\0isommp42"),
+        ("notes.jpg", b"not a picture"),
     ] {
-        fs::create_dir_all(folder.path("Holiday")).unwrap();
         fs::write(folder.path("Holiday").join(name), contents).unwrap();
     }
-    let bmp = ["-frames:v", "1", "-c:v", "bmp", "-f", "image2"];
-    folder.generate(FLAT, &bmp, "Holiday/old.dib");
+    let picture = |codec| ["-frames:v", "1", "-c:v", codec, "-f", "image2"];
+    for name in ["old.bmp", "old.dib", "old.webp"] {
+        folder.generate(FLAT, &picture("bmp"), &format!("Holiday/{name}"));
+    }
+    for name in ["scan.jpeg", "whole.tif", "whole.tiff"] {
+        folder.generate(FLAT, &picture("tiff"), &format!("Holiday/{name}"));
+    }
+    // Its result has the right extension.
+    folder.png(DETAILED, "Holiday/beach.jpg");
+    let run = |target: &str, last: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_converto"))
+            .arg(folder.path(target))
+            .args("--only images --images jxl --originals keep".split(' '))
+            .args(last)
+            .output()
+            .unwrap();
+        text(&output.stdout).to_owned()
+    };
 
-    let output = Command::new(env!("CARGO_BIN_EXE_converto"))
-        .arg(folder.path("Holiday"))
-        .args("--only images --images jxl --originals keep --mode fast".split(' '))
-        .output()
-        .unwrap();
+    let listed = run("Holiday", &["--dry-run"]);
 
-    let summary = text(&output.stdout);
+    for file in [
+        "dng.jpeg (really .dng)",
+        "scan.jpeg (really .tif)",
+        "nikon.jpeg (really a TIFF or raw photo)",
+        "whole.tiff",
+        "dng.dng",
+    ] {
+        let line = format!("would skip      {file}, {WHY}");
+        assert!(listed.contains(&line), "{line}{listed}");
+    }
+    assert!(listed.contains("beach.jpg → beach.jxl\n"), "{listed}");
+
+    let single = run("Holiday/dng.jpeg", &["--mode", "fast"]);
     assert!(
-        summary.contains("7 in an unsupported format\n"),
+        single.ends_with("can't convert. Despite its name, it's really .dng.\n"),
+        "{single}"
+    );
+
+    let summary = run("Holiday", &["--mode", "fast"]);
+    assert!(
+        summary.ends_with(
+            "
+  ✓      1  converted
+  ○     24  skipped
+            23 in raw, TIFF, BMP, or AVIF, which converto can't convert
+            1 in an unsupported format
+
+  2 files named .jpeg are really .dng.
+  4 files named .jpeg are really TIFFs or raw photos.
+  1 file named .jpeg is really .tif.
+  1 file named .jpg is really .raf.
+  1 file named .mp4 is really a raw photo.
+  1 file named .png is really .avif.
+  1 file named .tif is really .dng.
+  1 file named .webp is really .bmp.
+"
+        ),
         "{summary}"
     );
 }

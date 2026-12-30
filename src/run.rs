@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 use std::sync::{Mutex, RwLock};
@@ -19,8 +20,8 @@ use crate::replace::{
 };
 use crate::report;
 use crate::scan::{
-    Extension, Kind, Location, READS_AT_ONCE, ScanError, Scanned, ScannedFile, ScannedFolder,
-    Target, UnreadableFile, UnreadableFolder, check_results,
+    Extension, Format, Kind, Location, READS_AT_ONCE, ScanError, Scanned, ScannedFile,
+    ScannedFolder, Target, UnreadableFile, UnreadableFolder, check_results,
 };
 use crate::space::{Disk, Space};
 use crate::threads::{cores, map_together, work_together};
@@ -57,6 +58,12 @@ pub enum Event {
     Interrupted(Interruption),
     /// Sent once a run is ready to convert.
     MemoryIsLow(LowMemory),
+    /// Sent before a file ends, if its extension is for another format than it's really in. It may
+    /// still be converted.
+    Misnamed {
+        format: Format,
+        path: PathBuf,
+    },
     /// Sent once a run is ready to convert, which it isn't if there's nothing to.
     Planned {
         /// The kinds with files that are only in the cloud, whose turns come after the others.
@@ -221,6 +228,7 @@ pub fn run(
         folder,
         mut location,
         low_memory,
+        misnamed,
         namesakes,
         mut plan,
         unreadable_files,
@@ -232,6 +240,8 @@ pub fn run(
     let (images, videos) = turns(plan);
     let planned = describe_batches(&images, &videos, &unreadable_files);
     let mut found: Vec<_> = folder.map(Event::FolderScanned).into_iter().collect();
+    let misnamed = misnamed.into_iter();
+    found.extend(misnamed.map(|(path, format)| Event::Misnamed { format, path }));
     found.extend(unreadable_files.into_iter().flat_map(fail_unread));
     found.extend(skipped.into_iter().map(|(path, reason)| Event::Ended {
         outcome: Outcome::Skipped(reason),
@@ -328,14 +338,22 @@ fn convert_all<E: Exec, T: Trash>(
             let path = path.clone();
             send(Event::Progressed { path, stage });
         };
+        let look = |file: &ScannedFile| {
+            if let Some(format) = file.misnamed_format() {
+                let path = file.path.clone();
+                send(Event::Misnamed { format, path });
+            }
+        };
         let is_here = !turn.is_download();
         let outcome = unless_interrupted(exec, location, || {
             let planned = match turn {
                 Turn::Convert(planned) => *planned,
-                Turn::Download(file) => match arrivals.bring(&shared.space, file, start, move_on) {
-                    Err(outcome) => return outcome,
-                    Ok(planned) => planned,
-                },
+                Turn::Download(file) => {
+                    match arrivals.bring(&shared.space, file, start, move_on, look) {
+                        Err(outcome) => return outcome,
+                        Ok(planned) => planned,
+                    }
+                }
             };
             // A download can turn out to be a video that was named as an image.
             let _only_video = matches!(planned, Planned::Video(_)).then(|| {
@@ -463,6 +481,8 @@ struct Prepared<'a, E> {
     folder: Option<FoundFolder>,
     location: Location,
     low_memory: Option<LowMemory>,
+    /// What each file with the wrong extension really is, whatever becomes of it.
+    misnamed: BTreeMap<PathBuf, Format>,
     namesakes: Namesakes,
     plan: Plan,
     unreadable_files: Vec<UnreadableFile>,
@@ -542,6 +562,10 @@ fn prepare<'a, E: Exec>(
         folder,
         location,
         low_memory,
+        misnamed: files
+            .iter()
+            .filter_map(|file| Some((file.path.clone(), file.misnamed_format()?)))
+            .collect(),
         namesakes,
         plan,
         unreadable_files: unreadable_files.unwrap_or_default(),

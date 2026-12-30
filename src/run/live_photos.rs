@@ -257,7 +257,7 @@ mod tests {
 
     use super::*;
     use crate::known_folder::Identity;
-    use crate::scan::Stamp;
+    use crate::scan::{Format, Stamp};
 
     const IN_CLOUD: Contents = Contents::Unread(Unread::OnlyInCloud);
 
@@ -281,7 +281,7 @@ mod tests {
 
     #[test]
     fn a_cloud_only_file_without_an_extension_could_be_either_half() {
-        let photo = Contents::UnsupportedImage;
+        let photo = Contents::UnsupportedImage(Format::Tiff);
         let video = Contents::Video(Container::Mp4);
 
         for (one, other, may_be_pair) in [

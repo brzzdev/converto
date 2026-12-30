@@ -69,13 +69,15 @@ impl<'a, E: Exec> Arrivals<'a, E> {
     }
 
     /// Downloads a file if there's room for it, or gives what became of it instead. Calls `start` once
-    /// there's room, or never will be, and again once the file has been downloaded.
+    /// there's room, or never will be, and again once the file has been downloaded, and `look` once it has
+    /// been read.
     pub fn bring(
         &self,
         space: &Space,
         file: ScannedFile,
         start: impl Fn(),
         move_on: impl Fn(Stage),
+        look: impl Fn(&ScannedFile),
     ) -> Result<Planned, Outcome> {
         let size = file.stamp.size;
         let set_aside = space
@@ -98,7 +100,7 @@ impl<'a, E: Exec> Arrivals<'a, E> {
         drop(set_aside);
         start();
 
-        let planned = self.plan(file);
+        let planned = self.plan(file, look);
         // An interruption stops the tools that planning goes by.
         if self.exec.interruption().is_some() {
             return Err(Outcome::NotReached);
@@ -106,13 +108,14 @@ impl<'a, E: Exec> Arrivals<'a, E> {
         planned
     }
 
-    fn plan(&self, scanned: ScannedFile) -> Result<Planned, Outcome> {
+    fn plan(&self, scanned: ScannedFile, look: impl Fn(&ScannedFile)) -> Result<Planned, Outcome> {
         let metadata = fs::symlink_metadata(&scanned.path).map_err(failed)?;
         // Another can have taken its place while it was downloaded.
         if !scanned.is_still(&metadata).map_err(failed)? {
             return Err(failed(FailedCheck::OriginalChanged));
         }
         let file = scan::read_file(scanned.path, &metadata).map_err(failed)?;
+        look(&file);
         let kind = match file.contents {
             Contents::Video(_) => Kind::Video,
             _ => Kind::Image,
@@ -197,7 +200,7 @@ mod tests {
                 contents: Contents::Unread(Unread::OnlyInCloud),
                 ..ScannedFile::read_again(path).unwrap()
             };
-            let planned = arrivals.bring(&space, file, || {}, |_| {});
+            let planned = arrivals.bring(&space, file, || {}, |_| {}, |_| {});
             planned.map(|planned| match planned {
                 Planned::Image(image) => image.result,
                 Planned::Video(video) => video.result,

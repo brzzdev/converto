@@ -57,6 +57,21 @@ impl Outcome {
             result_size,
         }
     }
+
+    /// Whether the file stays as it was, with no result that was kept from this run or an earlier one.
+    #[must_use]
+    pub const fn leaves_file_alone(&self) -> bool {
+        match self {
+            Self::Converted { .. }
+            | Self::Failed(
+                Failure::Check(FailedCheck::OriginalChanged)
+                | Failure::NotReplaced(ReplaceError::Displaced(_)),
+            )
+            | Self::NotReached
+            | Self::Skipped(SkipReason::AlreadyConverted) => false,
+            Self::Dropped { .. } | Self::Failed(_) | Self::Skipped(_) => true,
+        }
+    }
 }
 
 /// How far a file has got. An image says only that it's downloading.

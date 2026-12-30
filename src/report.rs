@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::Path;
 use std::sync::mpsc::Receiver;
@@ -10,7 +11,7 @@ use crate::memory::LowMemory;
 use crate::offer::{Found, LowSpace, Tally};
 use crate::replace::{InTrash, LeftBehind, Repair, WaitingRepair, WaitsFor};
 use crate::run::{Event, FoundFolder};
-use crate::scan::{Kind, Location};
+use crate::scan::{Format, Kind, Location};
 use crate::terminal::Clock;
 use crate::terminal::text::printable;
 
@@ -50,6 +51,7 @@ pub fn summarise(
     let mut ended = Vec::new();
     let mut interruption = None;
     let mut location: Option<Location> = None;
+    let mut misnamed = BTreeMap::new();
     let mut not_repaired = 0;
     let mut trash_risk = TrashRisk::default();
     let mut clock = None;
@@ -75,6 +77,7 @@ pub fn summarise(
             Event::Finished(known) => location = Some(known),
             Event::FolderScanned(found) => folder = Some(found),
             Event::Interrupted(cause) => interruption = Some(cause),
+            Event::Misnamed { format, path } => drop(misnamed.insert(path, format)),
             Event::Planned { .. } => clock = Some(Clock::start()),
             Event::Progressed { .. } | Event::Started { .. } => {}
             Event::Repaired(repair) => {
@@ -126,6 +129,7 @@ pub fn summarise(
         folder,
         interruption,
         lost_folder,
+        misnamed,
         time_taken,
         trash_risk,
     };
@@ -415,6 +419,19 @@ pub fn describe_low_space(low: &LowSpace) -> String {
         bytes(low.originals),
         bytes(low.free),
     )
+}
+
+/// Completes a sentence that starts with how many files are really something else.
+fn describe_format(format: Format, count: usize) -> String {
+    if let Some(extension) = format.usual_extension() {
+        return format!(".{extension}");
+    }
+    let (one, many) = match format {
+        Format::Mp4 => ("an MP4 or MOV", "MP4s or MOVs"),
+        Format::RawOrTiff => ("a TIFF or raw photo", "TIFFs or raw photos"),
+        _ => ("a raw photo", "raw photos"),
+    };
+    if count == 1 { one } else { many }.to_owned()
 }
 
 /// Counts some files, such as `12,480 images`.

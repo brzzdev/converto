@@ -5,13 +5,13 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::page::{Look, Mark, NARROWEST_FOR_TWO_SIDES, Page};
-use super::{bytes, file_name, grouped, kinds, length_of_time, name_in};
+use super::{bytes, describe_format, file_name, files, grouped, kinds, length_of_time, name_in};
 use crate::convert::{Failure, OriginalPlace, Outcome};
 use crate::exec::Interruption;
 use crate::plan::SkipReason;
 use crate::replace::{Displaced, ReplaceError};
 use crate::run::FoundFolder;
-use crate::scan::UnreadableFolder;
+use crate::scan::{Format, UnreadableFolder};
 use crate::terminal::text::{Style, printable, width};
 
 const COUNT_COLUMNS: usize = 6;
@@ -35,6 +35,8 @@ pub struct FinishedRun {
     /// The target's folder, if that or the target had disappeared by the end, or else the one for
     /// results if that had.
     pub lost_folder: Option<PathBuf>,
+    /// What each file with the wrong extension really was, whatever became of it.
+    pub misnamed: BTreeMap<PathBuf, Format>,
     /// Nothing if it didn't get as far as converting.
     pub time_taken: Option<Duration>,
     pub trash_risk: TrashRisk,
@@ -66,7 +68,12 @@ impl TrashRisk {
 }
 
 impl FinishedRun {
-    pub fn summary(self, look: Look) -> Vec<String> {
+    pub fn summary(mut self, look: Look) -> Vec<String> {
+        for (path, outcome) in &self.ended {
+            if !outcome.leaves_file_alone() {
+                self.misnamed.remove(path);
+            }
+        }
         let mut page = Page::new(look);
         if let Some(folder) = &self.folder {
             let summary = FolderSummary::new(
@@ -74,6 +81,7 @@ impl FinishedRun {
                 self.ended,
                 self.trash_risk,
                 self.lost_folder.as_deref(),
+                &self.misnamed,
             );
             summary.write(&mut page, self.interruption, self.time_taken);
         } else if let Some((path, outcome)) = self.ended.first() {
@@ -155,6 +163,10 @@ impl FinishedRun {
         };
         let cut_short = self.interruption.filter(|_| is_unfinished);
         let mut sentences = vec![reason];
+        if let Some(format) = self.misnamed.get(path) {
+            let format = describe_format(*format, 1);
+            sentences.push(format!("Despite its name, it's really {format}."));
+        }
         if let Some(cause) = cut_short {
             write_stopped(page, cause, path);
             sentences.insert(0, format!("{NOTHING_SAVED}."));
@@ -178,6 +190,8 @@ struct FolderSummary<'a> {
     listed: BTreeMap<SkipReason, Vec<PathBuf>>,
     lost_folder: Option<&'a Path>,
     lost_hidden_data: usize,
+    /// How many files have each extension that's wrong for the format they're really in.
+    misnamed: BTreeMap<(String, Format), usize>,
     not_reached: usize,
     /// Includes those that are listed.
     skipped: BTreeMap<SkipReason, usize>,
@@ -203,6 +217,7 @@ impl<'a> FolderSummary<'a> {
         mut ended: Vec<(PathBuf, Outcome)>,
         trash_risk: TrashRisk,
         lost_folder: Option<&'a Path>,
+        misnamed: &BTreeMap<PathBuf, Format>,
     ) -> Self {
         ended.sort_by(|(one, _), (other, _)| one.cmp(other));
         let mut summary = Self {
@@ -215,10 +230,16 @@ impl<'a> FolderSummary<'a> {
             listed: BTreeMap::new(),
             lost_folder,
             lost_hidden_data: 0,
+            misnamed: BTreeMap::new(),
             not_reached: 0,
             skipped: BTreeMap::new(),
             trash_risk,
         };
+        for (path, format) in misnamed {
+            let extension = path.extension().unwrap_or_default();
+            let extension = extension.to_string_lossy().to_lowercase();
+            *summary.misnamed.entry((extension, *format)).or_default() += 1;
+        }
         for (path, outcome) in ended {
             match outcome {
                 Outcome::Converted {
@@ -281,6 +302,7 @@ impl<'a> FolderSummary<'a> {
         }
         self.write_saving(page, time_taken);
         self.write_counts(page);
+        self.write_misnamed(page);
         // “This folder” would mean the last one named, which can be the one for results.
         let folder = match self.lost_folder {
             Some(lost) if lost != self.folder.path => {
@@ -381,6 +403,20 @@ impl<'a> FolderSummary<'a> {
         }
 
         write_not_opened(page, self.folder);
+    }
+
+    fn write_misnamed(&self, page: &mut Page) {
+        if self.misnamed.is_empty() {
+            return;
+        }
+        page.leave_a_line();
+        for ((extension, format), &count) in &self.misnamed {
+            let files = files(count, "file");
+            let are = one_or_many(count, "is", "are");
+            let format = describe_format(*format, count);
+            let line = format!("{files} named .{extension} {are} really {format}.");
+            page.say_wrapped(0, None, &line);
+        }
     }
 
     fn explain(
@@ -652,6 +688,7 @@ const fn describe_skipped(reason: SkipReason) -> &'static str {
         SkipReason::UnrestorableJpeg => "with a JPEG inside that can't be restored",
         SkipReason::Unsupported => "in an unsupported format",
         SkipReason::UnsupportedHeic => "that would look different, or lose some details",
+        SkipReason::UnsupportedImage => "in raw, TIFF, BMP, or AVIF, which converto can't convert",
         SkipReason::UnusualChapters => "with chapters that can't be copied, such as nested ones",
         SkipReason::UnusualSpeakers => "with audio for an unusual set of speakers",
         SkipReason::VideosLeftOut => "left out of this run, which only converts images",
@@ -828,6 +865,7 @@ mod tests {
             }),
             interruption: None,
             lost_folder: None,
+            misnamed: BTreeMap::new(),
             time_taken: Some(Duration::from_mins(123)),
             trash_risk: TrashRisk::default(),
         }
@@ -1129,6 +1167,7 @@ Stopped early, because converto was asked to quit
                 interruption,
                 lost_folder: (interruption == Some(Interruption::Lost(Watched::Target)))
                     .then(|| "/Holiday".into()),
+                misnamed: BTreeMap::new(),
                 time_taken: Some(Duration::from_secs(12)),
                 trash_risk,
             };

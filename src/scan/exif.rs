@@ -2,7 +2,7 @@ use std::ops::Range;
 
 use super::Orientation;
 
-const ENTRY_LENGTH: usize = 12;
+pub const ENTRY_LENGTH: usize = 12;
 /// The orientation tag, stored as one 16-bit number.
 const ORIENTATION: [u16; 2] = [0x0112, 3];
 
@@ -160,7 +160,7 @@ pub fn find_entries(tiff: &[u8], tag: u16) -> Option<impl Iterator<Item = usize>
     find_entries_in(tiff, order, directory, tag)
 }
 
-fn find_entries_in(
+pub fn find_entries_in(
     tiff: &[u8],
     order: ByteOrder,
     directory: usize,
