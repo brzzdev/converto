@@ -730,6 +730,57 @@ fn hdr_and_dolby_vision_survive_in_either_format() {
     }
 }
 
+/// The average brightness and colour of each quarter of every frame, out of 1023, as it's stored.
+fn stored_colours(video: &Path) -> Vec<u16> {
+    let raw = video.with_extension("yuv");
+    let filter = "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv,\
+        scale=2:2:flags=area,format=yuv444p10le";
+    let args = ["-y", "-i", video.to_str().unwrap(), "-vf", filter];
+    tool("ffmpeg", &args, &raw);
+    let bytes = fs::read(raw).unwrap();
+    let (levels, _) = bytes.as_chunks();
+    levels.iter().copied().map(u16::from_le_bytes).collect()
+}
+
+#[test]
+fn a_video_whose_first_frames_only_lack_a_label_is_labelled_throughout() {
+    let folder = Folder::new();
+    let label = ",setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv";
+    let [unlabelled, labelled] = ["", label].map(|label| {
+        let args = format!("-vf scale=640:640{label} {H264} -bf 0");
+        fs::read(folder.clip(&args, "clip.h264")).unwrap()
+    });
+    let stream = folder.path("clip.h264");
+    fs::write(&stream, [unlabelled, labelled].concat()).unwrap();
+    // Otherwise `ffmpeg` drops the second half's own label.
+    let original = folder.wrapped(&stream, "-tag:v avc3", "clip.mp4");
+    let labels = "frame=color_primaries,color_range,color_space,color_transfer";
+    let unlabelled = "color_range=unknown\ncolor_space=unknown\ncolor_primaries=unknown\n\
+        color_transfer=unknown\n";
+    let bt709 = "color_range=tv\ncolor_space=bt709\ncolor_primaries=bt709\ncolor_transfer=bt709\n";
+    assert_eq!(
+        probe(labels, &original),
+        [unlabelled.repeat(10), bt709.repeat(10)].concat()
+    );
+    let expected = stored_colours(&original);
+
+    for format in ["h265", "av1"] {
+        let output = converto(&original, format);
+
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let result = folder.path("clip (converted).mp4");
+        assert!(result.exists(), "{output:?}");
+        assert_eq!(probe(labels, &result), bt709.repeat(20), "{format}");
+        let colours = stored_colours(&result);
+        assert_eq!(colours.len(), expected.len(), "{format}");
+        let mut pairs = colours.iter().zip(&expected);
+        // Four are one step of the original's 8 bits.
+        let is_close = |(one, other): (&u16, &u16)| one.abs_diff(*other) <= 4;
+        assert!(pairs.all(is_close), "{format}: {colours:?} {expected:?}");
+        fs::remove_file(result).unwrap();
+    }
+}
+
 #[test]
 fn a_result_with_dolby_vision_data_missing_fails() {
     let folder = Folder::new();

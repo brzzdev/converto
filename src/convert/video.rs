@@ -290,8 +290,9 @@ fn read_original(
     }
     let colours = frames
         .kinds
-        .first()
-        .map_or_default(|kind| kind.storage.colours.clone())
+        .iter()
+        .map(|kind| kind.storage.colours.clone())
+        .fold(Colours::default(), Colours::or)
         .or(described.colours);
     let hdr_data = frames
         .kinds
