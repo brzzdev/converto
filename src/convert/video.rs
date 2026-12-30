@@ -190,7 +190,6 @@ fn side_effects(
         // An MP4 gets a new track for its timecode, so not every one is lost.
         lost_hidden_data: result
             .is_some_and(|result| result.hidden_tracks < original.hidden_tracks),
-        ..SideEffects::default()
     }
 }
 

@@ -16,11 +16,12 @@ _converto() {
     local context curcontext="$curcontext" state line
     _arguments "${_arguments_options[@]}" : \
 '--cloud=[Leave cloud-only files alone, or download them]:CLOUD:(download leave)' \
-'--images=[The format images become]:IMAGES:(jxl jxl-lossless webp)' \
+'--images=[The format images become, apart from TIFFs and BMPs]:IMAGES:(jxl jxl-lossless webp)' \
 '--misnamed=[Leave files with the wrong extension as they are, or rename those that aren'\''t converted]:MISNAMED:(leave rename)' \
 '--mode=[How the run shares the computer with other work]:MODE:(fast gentle)' \
 '--only=[Convert only images or only videos]:ONLY:(images videos)' \
 '--originals=[What happens to originals once their results are ready]:ORIGINALS:(delete keep trash)' \
+'--tiffs-and-bmps=[The format TIFFs and BMPs become, which is jxl-lossless if it'\''s left out]:TIFFS_AND_BMPS:(jxl jxl-lossless webp)' \
 '--videos=[The format videos become]:VIDEOS:(av1 h265)' \
 '--dry-run[Show what a run would do, without changing anything]' \
 '--no-subfolders[Leave out files in subfolders]' \

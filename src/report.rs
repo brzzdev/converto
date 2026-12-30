@@ -370,7 +370,7 @@ fn file_name(path: &Path) -> String {
 /// Says what was found, by the kinds that there are any of.
 #[must_use]
 pub fn describe_found(found: &Found) -> String {
-    let kinds = [(found.images, "image"), (found.videos, "video")];
+    let kinds = [(found.tally(Kind::Image), "image"), (found.videos, "video")];
     let described: Vec<_> = kinds
         .into_iter()
         .filter(|(tally, _)| tally.files > 0)

@@ -13,7 +13,7 @@ use crate::exec::Exec;
 use crate::plan::{Conversion, SkipReason, TiffReason};
 use crate::replace::{self, Opened, Removal, ReplaceError, Trash, Unfinished, WorkFolder};
 use crate::scan::{
-    self, BmpProblem, Compression, Contents, Dimensions, Format, Image, JxlReading, LostMetadata,
+    self, BmpProblem, Compression, Contents, Dimensions, Image, JxlReading, LostMetadata,
     MetadataKind, MetadataWithIptc, MisreadCurve, ProfileReading, ScannedFile, TiffProblem,
     UnclearRotation, Unread,
 };
@@ -100,8 +100,6 @@ pub enum OriginalPlace {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SideEffects {
     pub became_mkv: bool,
-    /// The original's format, if a result is lossless because of it rather than the chosen format.
-    pub lossless_from: Option<Format>,
     pub lost_hidden_data: bool,
 }
 
@@ -316,19 +314,8 @@ fn encode_and_check(
         encoded.file,
         opened,
         destination,
-        side_effects_of(image, format),
+        SideEffects::default(),
     )
-}
-
-fn side_effects_of(image: Image, format: ImageFormat) -> SideEffects {
-    SideEffects {
-        lossless_from: match (format, image) {
-            (ImageFormat::Jxl, Image::Bmp { .. }) => Some(Format::Bmp),
-            (ImageFormat::Jxl, Image::Tiff { .. }) => Some(Format::Tiff),
-            _ => None,
-        },
-        ..SideEffects::default()
-    }
 }
 
 /// Fails if an original has damage that the encoders can pass over without an error.

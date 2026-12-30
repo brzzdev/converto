@@ -14,6 +14,7 @@ use crate::cli::estimating::{Estimating, LITTLE_OR_NOTHING, Shown};
 use crate::estimate::Estimates;
 use crate::plan::SkipReason;
 use crate::run::{Fate, Listing, Notice};
+use crate::scan::ImageGroup;
 use crate::terminal::text::{Style, printable};
 
 #[must_use]
@@ -84,7 +85,7 @@ fn describe_fate(listing: &Listing, path: &Path, fate: &Fate) -> String {
 /// Writes what the list adds up to, with an estimate if any images would be converted.
 pub fn conclude(
     listing: &Listing,
-    estimates: Option<Estimates>,
+    estimates: [Option<Estimates>; ImageGroup::ALL.len()],
     look: Look,
     output: &mut impl Write,
 ) -> io::Result<()> {
@@ -102,8 +103,10 @@ pub fn conclude(
         let renamed = files(renamed, "file");
         page.say_wrapped(0, None, &format!("{renamed} would be renamed."));
     }
-    if listing.images.files > 0 {
-        page.say_wrapped(0, None, &describe_saving(listing, estimates));
+    for (group, estimates) in ImageGroup::ALL.into_iter().zip(estimates) {
+        if listing.images[group as usize].files > 0 {
+            page.say_wrapped(0, None, &describe_saving(listing, group, estimates));
+        }
     }
     if listing.videos > 0 {
         page.say_wrapped(0, None, "There's no estimate for videos.");
@@ -164,20 +167,24 @@ fn count(listing: &Listing) -> String {
     counts.join(", ")
 }
 
-fn describe_saving(listing: &Listing, estimates: Option<Estimates>) -> String {
-    let images = listing.images;
+fn describe_saving(listing: &Listing, group: ImageGroup, estimates: Option<Estimates>) -> String {
+    let images = listing.images[group as usize];
     let estimating = Estimating::Done(estimates);
     let about = estimating.describe(images);
-    let what = if images.files == 1 {
-        "the image"
-    } else {
-        "the images"
-    };
-    match listing
-        .choices
+    let is_only_group = listing
         .images
-        .and_then(|format| estimating.beside(format))
-    {
+        .iter()
+        .filter(|images| images.files > 0)
+        .count()
+        == 1;
+    let what = match (group, images.files) {
+        (_, 1) if is_only_group => "the image",
+        _ if is_only_group => "the images",
+        (ImageGroup::Others, _) => "the images apart from TIFFs and BMPs",
+        (ImageGroup::TiffsAndBmps, _) => "the TIFFs and BMPs",
+    };
+    let format = listing.choices.image_format(group);
+    match format.and_then(|format| estimating.beside(format)) {
         Some(Shown::Range { saving, size }) => {
             format!("Converting {what} {saving}, and leaves {size}. {about}")
         }

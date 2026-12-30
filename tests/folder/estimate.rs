@@ -17,7 +17,7 @@ use converto::memory::Memory;
 use converto::offer::{Choose, Offer};
 use converto::replace::SystemTrash;
 use converto::run::{RunError, run};
-use converto::scan::{Contents, Scanned, Subfolders, Target};
+use converto::scan::{Contents, ImageGroup, Scanned, Subfolders, Target};
 use rustix::process::Pid;
 
 use super::converto;
@@ -40,7 +40,8 @@ impl Choose for &mut Estimating<'_> {
     }
 
     fn choose(&mut self, offer: &Offer) -> Result<Option<Choices>, RunError> {
-        self.estimates = (offer.estimate_images)(&[ImageFormat::Jxl], SEED, self.stop);
+        self.estimates =
+            (offer.estimate_images)(ImageGroup::Others, &[ImageFormat::Jxl], SEED, self.stop);
         let is_interrupted = offer.exec.interruption().is_some();
         Ok((!is_interrupted).then_some(self.choices))
     }

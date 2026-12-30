@@ -6,7 +6,7 @@ use super::planner::Toolbox;
 use super::prospects::{candidates_among, count_candidates};
 use super::renames::{NameKept, preview_renames};
 use super::{
-    FoundFolder, Prepared, RunError, Setting, cores, find_after_repairs, find_removing,
+    Estimators, FoundFolder, Prepared, RunError, Setting, cores, find_after_repairs, find_removing,
     find_results, find_work_folder_places, images_at_once, may_need_repairs, prepare, target_file,
     unless_lost,
 };
@@ -18,14 +18,14 @@ use crate::known_folder::KnownFolder;
 use crate::measure::Estimator;
 use crate::memory::{LowMemory, Memory};
 use crate::offer::{Choose, Found, LowSpace, Purpose, Tally};
-use crate::plan::{Plan, SkipReason};
+use crate::plan::{Conversion, Plan, SkipReason};
 use crate::replace::{Claim, FindTrash, LeftBehind, WorkFolder, find_left_in};
-use crate::scan::{Format, Location};
+use crate::scan::{Format, ImageGroup, Location};
 use crate::space::{Disk, Room};
 
 /// What a run would do, and what it takes to estimate how much that saves.
 pub struct Preview<'a, E> {
-    estimator: Estimator<'a, E>,
+    estimators: Estimators<'a, E>,
     pub listing: Listing,
     location: Location,
 }
@@ -37,8 +37,8 @@ pub struct Listing {
     pub files: Vec<(PathBuf, Fate)>,
     /// Nothing if the target is a file.
     pub folder: Option<FoundFolder>,
-    /// The images that would be converted.
-    pub images: Tally,
+    /// The images of each group that would be converted, in the groups' order.
+    pub images: [Tally; ImageGroup::ALL.len()],
     /// What each file with the wrong extension really is, whatever would become of it.
     pub misnamed: BTreeMap<PathBuf, Format>,
     /// The name that each of those would get if it isn't converted, or why it would keep its own.
@@ -46,6 +46,13 @@ pub struct Listing {
     pub renames: BTreeMap<PathBuf, Result<PathBuf, NameKept>>,
     /// How many videos would be converted.
     pub videos: usize,
+}
+
+impl Listing {
+    #[must_use]
+    pub fn has_images(&self) -> bool {
+        self.images.iter().any(|images| images.files > 0)
+    }
 }
 
 /// What a run would do with a file, before it has tried to convert it.
@@ -71,12 +78,16 @@ pub enum Notice {
 }
 
 impl<E: Exec> Preview<'_, E> {
-    /// Estimates how much the images would shrink, unless that's known from making the choices. The
-    /// number decides which of them it tries.
-    pub fn estimate_images(&self, seed: u64) -> Result<Option<Estimates>, RunError> {
-        let format = self.listing.choices.images;
-        let estimates =
-            format.and_then(|format| self.estimator.estimate(&[format], seed, &Stop::default()));
+    /// Estimates how much each group of images would shrink, in the groups' order, unless that's
+    /// known from making the choices. The number decides which of them it tries.
+    pub fn estimate_images(
+        &self,
+        seed: u64,
+    ) -> Result<[Option<Estimates>; ImageGroup::ALL.len()], RunError> {
+        let estimates = ImageGroup::ALL.map(|group| {
+            let format = self.listing.choices.image_format(group)?;
+            self.estimators[group as usize].estimate(&[format], seed, &Stop::default())
+        });
         unless_lost(&self.location, Ok::<_, RunError>(estimates))
     }
 }
@@ -159,7 +170,7 @@ fn settle<'a, E: Exec>(exec: &'a E, prepared: Prepared<'a, E>) -> Preview<'a, E>
     let Prepared {
         choices,
         destination,
-        estimator,
+        estimators,
         folder,
         location,
         misnamed,
@@ -234,21 +245,15 @@ fn settle<'a, E: Exec>(exec: &'a E, prepared: Prepared<'a, E>) -> Preview<'a, E>
 
     conversions.retain(|image| fits(image.space_needed()));
     video_conversions.retain(|video| fits(video.space_needed()));
-    let converted = candidates_among(&conversions);
-    // Those that were tried while asking may include some that the chosen format leaves alone.
-    let tried = estimator.candidates().iter().map(|image| &image.path);
-    let was_asked_about = converted.iter().map(|image| &image.path).eq(tried);
-    let estimator = if was_asked_about {
-        estimator
-    } else {
-        Estimator::new(exec, images_at_once(cores()), converted)
-    };
+    let estimators = settle_estimators(exec, estimators, &conversions);
     Preview {
         listing: Listing {
             choices,
             files,
             folder,
-            images: count_candidates(estimator.candidates()),
+            images: estimators
+                .each_ref()
+                .map(|estimator| count_candidates(estimator.candidates())),
             misnamed: misnamed
                 .into_iter()
                 .filter_map(|file| file.misnamed_format().map(|format| (file.path, format)))
@@ -257,6 +262,24 @@ fn settle<'a, E: Exec>(exec: &'a E, prepared: Prepared<'a, E>) -> Preview<'a, E>
             videos: video_conversions.len(),
         },
         location,
-        estimator,
+        estimators,
     }
+}
+
+/// Gives each group's estimator the images that would be converted, unless it has them already.
+fn settle_estimators<'a, E: Exec>(
+    exec: &'a E,
+    mut estimators: Estimators<'a, E>,
+    conversions: &[Conversion],
+) -> Estimators<'a, E> {
+    for (group, estimator) in ImageGroup::ALL.into_iter().zip(&mut estimators) {
+        let images = conversions.iter();
+        let converted = candidates_among(images.filter(|image| image.image.group() == group));
+        // Those that were tried while asking may include some that the chosen format leaves alone.
+        let tried = estimator.candidates().iter().map(|image| &image.path);
+        if !converted.iter().map(|image| &image.path).eq(tried) {
+            *estimator = Estimator::new(exec, images_at_once(cores()), converted);
+        }
+    }
+    estimators
 }

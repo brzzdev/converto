@@ -65,7 +65,9 @@ enum Description {
 impl Description {
     fn of(image: Image, original: &Path) -> io::Result<Self> {
         let has_profile = match image {
-            Image::Gif { .. } | Image::Jpeg { .. } | Image::WebP { .. } => true,
+            Image::Gif { .. } | Image::Jpeg { .. } | Image::Tiff { .. } | Image::WebP { .. } => {
+                true
+            }
             Image::Heic { colours, .. } => colours == ImageColours::Profile,
             Image::JpegXl {
                 is_grey_with_transparency: true,
@@ -81,8 +83,8 @@ impl Description {
                 }
                 reading => reading == JxlReading::DependsOnProfile,
             },
-            // Only a lossy result would change how they're described.
-            Image::Bmp { .. } | Image::Tiff { .. } => false,
+            // One with a profile is skipped.
+            Image::Bmp { .. } => false,
         };
         Ok(if has_profile {
             Self::Profile
@@ -92,6 +94,7 @@ impl Description {
     }
 }
 
+#[derive(Clone)]
 pub struct AddedXmp {
     pub contents: Vec<u8>,
     /// Whether it replaces some that the original has.
@@ -182,13 +185,11 @@ impl Source {
                 colour_space = colour_space_of_png(jxl_reading);
                 prepare_png(exec, conversion, jxl_reading, work_folder)?
             }
-            (_, Image::Tiff { .. }) => {
-                let mut metadata = found_with_iptc;
-                let profile = scan::tiff_profile(original)??;
-                metadata.extend(profile.map(|profile| (MetadataKind::ColourProfile, profile)));
-                let picture = pam::read_tiff(original)?;
-                let copy = decode_checked(exec, Still::Tiff, original, picture, work_folder)?;
-                (Some(copy), metadata)
+            (_, Image::Tiff { orientation, .. }) => {
+                let (copy, mut metadata) =
+                    prepare_tiff(exec, conversion, orientation, work_folder)?;
+                add(&mut metadata, found_with_iptc);
+                (copy, metadata)
             }
             // An exact repack keeps a JPEG's metadata by itself.
             (ImageFormat::JxlLossless, Image::Jpeg { .. }) => (jpeg_with_profile, Vec::new()),
@@ -290,7 +291,7 @@ impl Source {
         let copying = Copying::FromCurve(curve);
         let (copy, metadata) = copy_as_rgb(exec, decodable, copying, work_folder)?;
         Ok(Self {
-            added_xmp: None,
+            added_xmp: self.added_xmp.clone(),
             colour_space: Some(jxl::colour_space_with_srgb_curve(&coordinates)),
             converted: Some(Converted {
                 coordinates,
@@ -563,6 +564,27 @@ fn prepare_bmp(
     Ok((Some(copy), list(scan::bmp_exif(original)??, None)))
 }
 
+fn prepare_tiff(
+    exec: &impl Exec,
+    conversion: &Conversion,
+    orientation: Orientation,
+    work_folder: &WorkFolder,
+) -> Result<Prepared, Failure> {
+    const UNREADABLE: SkipReason = SkipReason::Tiff(TiffReason::Decodings);
+
+    let original = &conversion.original.path;
+    let picture = pam::read_tiff(original)?;
+    let mut copy = decode_checked(exec, Still::Tiff, original, picture, work_folder)?;
+    if conversion.format == ImageFormat::Webp && orientation != Orientation::UPRIGHT {
+        let picture = Picture::parse(fs::read(copy.path())?);
+        let picture = picture.ok_or(Failure::Unsuitable(UNREADABLE))?;
+        copy = write_upright(&picture, orientation, work_folder)?;
+    }
+    let profile = scan::tiff_profile(original)??;
+    let profile = profile.map(|profile| (MetadataKind::ColourProfile, profile));
+    Ok((Some(copy), profile.into_iter().collect()))
+}
+
 /// Copies the pixels that `ffmpeg` finds, unless they differ from what another decoder found.
 fn decode_checked(
     exec: &impl Exec,
@@ -808,11 +830,18 @@ fn turn_upright(
         unturned.path(),
     )?;
     let picture = webp::decode_picture(exec, unturned.path())?;
+    let upright = write_upright(&picture, orientation, work_folder)?;
+    Ok((Some(upright), scan::webp_metadata(unturned.path())?))
+}
 
+fn write_upright(
+    picture: &Picture,
+    orientation: Orientation,
+    work_folder: &WorkFolder,
+) -> io::Result<Unfinished> {
     let upright = work_folder.create_unfinished()?;
     let mut output = BufWriter::new(File::create(upright.path())?);
     picture.write_upright(orientation, &mut output)?;
     output.flush()?;
-
-    Ok((Some(upright), scan::webp_metadata(unturned.path())?))
+    Ok(upright)
 }

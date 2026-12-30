@@ -6,13 +6,23 @@ use crate::exec::{Exec, Stop};
 use crate::memory::LowMemory;
 use crate::replace::{LeftBehind, Repair, WorkFolderError};
 use crate::run::RunError;
-use crate::scan::Kind;
+use crate::scan::{ImageGroup, Kind};
 use crate::tools::ToolError;
 
 /// Makes the choices of a run, some of which can depend on what was found.
 pub trait Choose {
     /// The choices that are made already.
     fn flags(&self) -> Flags;
+
+    /// The formats that it could still choose for the images of a group.
+    fn image_formats(&self, group: ImageGroup) -> Vec<ImageFormat> {
+        let flags = self.flags();
+        match flags.image_format(group) {
+            _ if !flags.include(Kind::Image) => Vec::new(),
+            Some(chosen) => vec![chosen],
+            None => ImageFormat::ALL.to_vec(),
+        }
+    }
 
     /// Called before anything else, if an earlier run left something. Checking it can take a while.
     fn show_repairing(&mut self) {}
@@ -36,18 +46,33 @@ impl Choose for Choices {
         (*self).into()
     }
 
+    fn image_formats(&self, group: ImageGroup) -> Vec<ImageFormat> {
+        self.image_format(group).into_iter().collect()
+    }
+
     fn choose(&mut self, offer: &Offer) -> Result<Option<Choices>, RunError> {
         let cloud = offer.found.in_cloud();
-        if self.cloud.is_none() && cloud.files > 0 {
-            return Err(RunError::CloudNotChosen(cloud));
+        if self.cloud.is_some() || cloud.files == 0 {
+            return Ok(Some(*self));
         }
-        Ok(Some(*self))
+        // TIFFs and BMPs never stop a run that says nothing of them.
+        if self.tiffs_and_bmps.is_none() && offer.found.cloud_tiffs_and_bmps == cloud {
+            return Ok(Some(Self {
+                cloud: Some(Cloud::Leave),
+                ..*self
+            }));
+        }
+        Err(RunError::CloudNotChosen(cloud))
     }
 }
 
 impl<T: Choose + ?Sized> Choose for Box<T> {
     fn flags(&self) -> Flags {
         (**self).flags()
+    }
+
+    fn image_formats(&self, group: ImageGroup) -> Vec<ImageFormat> {
+        (**self).image_formats(group)
     }
 
     fn show_repairing(&mut self) {
@@ -71,19 +96,22 @@ impl<T: Choose + ?Sized> Choose for Box<T> {
     }
 }
 
-/// Estimates how much each of some formats would save on the images that were found, unless it's
-/// stopped before it has enough to go by. The number decides which images it tries.
-pub type EstimateImages<'a> = dyn Fn(&[ImageFormat], u64, &Stop) -> Option<Estimates> + Sync + 'a;
+/// Estimates how much each of some formats would save on the images of a group that were found, unless
+/// it's stopped before it has enough to go by. The number decides which images it tries.
+pub type EstimateImages<'a> =
+    dyn Fn(ImageGroup, &[ImageFormat], u64, &Stop) -> Option<Estimates> + Sync + 'a;
 
 /// What a run can do with its target.
 pub struct Offer<'a> {
-    /// Finds whether every tool that a format needs for these images is installed, given what
-    /// happens to those that are only in the cloud.
-    pub check_image_tools: &'a dyn Fn(ImageFormat, Option<Cloud>) -> Result<(), ToolError>,
+    /// Finds whether every tool that a format needs for the images of a group is installed, given
+    /// what happens to those that are only in the cloud.
+    pub check_image_tools:
+        &'a dyn Fn(ImageGroup, ImageFormat, Option<Cloud>) -> Result<(), ToolError>,
     /// Finds whether `ffmpeg` is installed and can write a format.
     pub check_video_tools: &'a dyn Fn(VideoFormat) -> Result<(), ToolError>,
-    /// Counts the images that a format would convert, leaving out those that are only in the cloud.
-    pub count_images: &'a dyn Fn(ImageFormat) -> Tally,
+    /// Counts the images of a group that a format would convert, leaving out those that are only in
+    /// the cloud.
+    pub count_images: &'a dyn Fn(ImageGroup, ImageFormat) -> Tally,
     /// Counts the files with the wrong extension that the choices so far could rename.
     pub count_misnamed: &'a dyn Fn(Flags) -> Result<Renamable, ToolError>,
     pub estimate_images: &'a EstimateImages<'a>,
@@ -120,8 +148,11 @@ pub struct Found {
     /// Those that are only in the cloud, going by their extensions. None if they'll be left there
     /// anyway.
     pub cloud_images: Tally,
+    pub cloud_tiffs_and_bmps: Tally,
     pub cloud_videos: Tally,
+    /// Apart from TIFFs and BMPs, as in the cloud.
     pub images: Tally,
+    pub tiffs_and_bmps: Tally,
     pub videos: Tally,
 }
 
@@ -129,7 +160,7 @@ impl Found {
     #[must_use]
     pub const fn tally(&self, kind: Kind) -> Tally {
         match kind {
-            Kind::Image => self.images,
+            Kind::Image => self.images.and(self.tiffs_and_bmps),
             Kind::Video => self.videos,
         }
     }
@@ -137,25 +168,46 @@ impl Found {
     #[must_use]
     pub const fn tally_in_cloud(&self, kind: Kind) -> Tally {
         match kind {
-            Kind::Image => self.cloud_images,
+            Kind::Image => self.cloud_images.and(self.cloud_tiffs_and_bmps),
             Kind::Video => self.cloud_videos,
+        }
+    }
+
+    #[must_use]
+    pub const fn tally_in_group(&self, group: ImageGroup) -> Tally {
+        match group {
+            ImageGroup::Others => self.images,
+            ImageGroup::TiffsAndBmps => self.tiffs_and_bmps,
+        }
+    }
+
+    #[must_use]
+    pub const fn tally_of_group_in_cloud(&self, group: ImageGroup) -> Tally {
+        match group {
+            ImageGroup::Others => self.cloud_images,
+            ImageGroup::TiffsAndBmps => self.cloud_tiffs_and_bmps,
         }
     }
 
     /// Leaves out the files that are only in the cloud.
     #[must_use]
     pub const fn bytes(&self) -> u64 {
-        self.images.bytes + self.videos.bytes
+        self.here().bytes
     }
 
     #[must_use]
     pub const fn in_cloud(&self) -> Tally {
-        self.cloud_images.and(self.cloud_videos)
+        let images = self.tally_in_cloud(Kind::Image);
+        images.and(self.cloud_videos)
     }
 
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.images.files + self.videos.files + self.in_cloud().files == 0
+        self.here().files + self.in_cloud().files == 0
+    }
+
+    const fn here(&self) -> Tally {
+        self.tally(Kind::Image).and(self.videos)
     }
 }
 

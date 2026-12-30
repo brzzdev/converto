@@ -1,7 +1,15 @@
-use std::path::Path;
+use std::env;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use crate::files::text;
+
+pub fn installed(name: &str) -> PathBuf {
+    env::split_paths(&env::var_os("PATH").unwrap())
+        .map(|folder| folder.join(name))
+        .find(|path| path.is_file())
+        .unwrap_or_else(|| panic!("{name} is not installed"))
+}
 
 /// What tools print although nothing is wrong, without the part where `ffmpeg` names what printed it.
 const HARMLESS: &[&str] = &[

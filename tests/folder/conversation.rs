@@ -18,7 +18,9 @@ use converto::terminal::{Key, Keyboard, Press, release_on_panic};
 use super::interruption::{encoders_held, gives_way, hold_encoders, wait_until};
 use super::set_mode;
 use crate::files::{DETAILED, Folder};
+use crate::one_image::tiff;
 use crate::screen::{CTRL_C, DOWN, ENTER, LEFT, Screen};
+use crate::tools::installed;
 use crate::videos::{CLIP, H264};
 
 const WIDE: u16 = 200;
@@ -34,6 +36,16 @@ fn last_line_starting<'a>(text: &'a str, start: &str) -> &'a str {
     lines
         .find(|line| line.starts_with(start))
         .unwrap_or_else(|| panic!("no line starts with {start:?}:\n{text}"))
+}
+
+/// Runs a command that converto printed.
+fn pasted(command: &str) -> Command {
+    let mut pasted = Command::new("sh");
+    pasted.args(["-c", command]);
+    let program = Path::new(env!("CARGO_BIN_EXE_converto")).parent().unwrap();
+    let path = env::var("PATH").unwrap();
+    pasted.env("PATH", format!("{}:{path}", program.display()));
+    pasted
 }
 
 #[test]
@@ -81,11 +93,7 @@ fn the_answers_start_a_run_that_can_be_pasted_to_repeat_it_without_questions() {
     assert!(folder.path("Tom's holiday/beach.png").exists());
     assert!(folder.path("Tom's holiday (converted)/beach.webp").exists());
 
-    let mut pasted = Command::new("sh");
-    pasted.args(["-c", last_line_starting(&text, "converto ")]);
-    let program = Path::new(env!("CARGO_BIN_EXE_converto")).parent().unwrap();
-    let path = env::var("PATH").unwrap();
-    pasted.env("PATH", format!("{}:{path}", program.display()));
+    let pasted = pasted(last_line_starting(&text, "converto "));
     fs::remove_dir_all(folder.path("Tom's holiday (converted)")).unwrap();
     let mut screen = Screen::start(pasted, WIDE);
 
@@ -94,6 +102,108 @@ fn the_answers_start_a_run_that_can_be_pasted_to_repeat_it_without_questions() {
     assert!(text.contains("◇  Originals         Keep\n"), "{text}");
     assert!(!text.contains("--originals"), "{text}");
     assert!(folder.path("Tom's holiday (converted)/beach.webp").exists());
+}
+
+#[test]
+fn tiffs_and_bmps_are_asked_about_after_other_photos_and_a_pasted_command_repeats_both_answers() {
+    let folder = Folder::new();
+    folder.jpeg("2", "Holiday/beach.jpg");
+    folder.tiff(tiff::RGB, "raw", "Holiday/scan.tif");
+    folder.bmp("Holiday/logo.bmp");
+    let results = folder.path("Holiday (converted)");
+    let flags = "--originals keep --mode fast";
+    let mut screen = Screen::start(converto(&folder.path("Holiday"), flags), WIDE);
+
+    screen.wait_for("● JPEG XL");
+    screen.press(DOWN);
+    screen.wait_for("● WebP");
+    screen.press(ENTER);
+    screen.wait_for("Which format for TIFFs and BMPs?");
+    screen.wait_for("● JPEG XL lossless");
+    screen.wait_for("A rough estimate, from only a few images");
+    screen.press(ENTER);
+
+    assert!(screen.end().success(), "{}", screen.text());
+    let text = screen.text();
+    assert!(text.contains("◇  Image             WebP"), "{text}");
+    let answer = "◇  TIFFs and BMPs    JPEG XL lossless, saves";
+    assert!(text.contains(answer), "{text}");
+    let names = ["beach.webp", "logo.jxl", "scan.jxl"];
+    let contents = names.map(|name| fs::read(results.join(name)).unwrap());
+
+    fs::remove_dir_all(&results).unwrap();
+    let mut screen = Screen::start(pasted(last_line_starting(&text, "converto ")), WIDE);
+
+    assert!(screen.end().success(), "{}", screen.text());
+    let text = screen.text();
+    assert!(!text.contains("Which format"), "{text}");
+    let repeated = names.map(|name| fs::read(results.join(name)).unwrap());
+    assert!(repeated == contents, "{text}");
+}
+
+#[test]
+fn a_tiff_is_asked_about_even_if_another_photo_could_take_the_name_of_its_result() {
+    let folder = Folder::new();
+    folder.jpeg("2", "Holiday/beach.jpg");
+    folder.tiff(tiff::RGB_16, "raw", "Holiday/beach.tif");
+    fs::write(folder.path("Holiday/beach.tif.jxl"), "something else").unwrap();
+    let flags = "--originals trash --dry-run";
+    let mut screen = Screen::start(converto(&folder.path("Holiday"), flags), WIDE);
+
+    screen.wait_for("● JPEG XL");
+    screen.press(DOWN);
+    screen.wait_for("● WebP");
+    screen.press(ENTER);
+    screen.wait_for("● JPEG XL lossless");
+    screen.press(ENTER);
+
+    assert!(screen.end().success(), "{}", screen.text());
+    let text = screen.text();
+    let command = last_line_starting(&text, "converto ");
+    assert!(command.contains("--tiffs-and-bmps jxl-lossless"), "{text}");
+}
+
+#[test]
+fn a_tiff_or_bmp_without_a_chosen_format_never_stops_a_run_that_lacks_a_tool_for_it() {
+    let folder = Folder::new();
+    folder.jpeg("2", "Holiday/beach.jpg");
+    folder.tiff(tiff::RGB, "raw", "Holiday/scan.tif");
+    folder.bmp("Holiday/logo.bmp");
+    let results = folder.path("Holiday (converted)");
+    let flags = "--only images --images webp --originals keep --mode fast";
+    for (name, present) in [
+        (
+            "without ffmpeg",
+            ["cjxl", "cwebp", "djxl", "dwebp", "webpmux"],
+        ),
+        (
+            "without cjxl",
+            ["cwebp", "djxl", "dwebp", "ffmpeg", "webpmux"],
+        ),
+    ] {
+        let tools = folder.path(name);
+        fs::create_dir(&tools).unwrap();
+        for tool in present {
+            symlink(installed(tool), tools.join(tool)).unwrap();
+        }
+        let command = || {
+            let mut command = converto(&folder.path("Holiday"), flags);
+            command.env("PATH", &tools);
+            command
+        };
+
+        let output = command().output().unwrap();
+        assert!(output.status.success(), "{name}: {output:?}");
+        assert!(results.join("beach.webp").exists(), "{name}");
+        fs::remove_dir_all(&results).unwrap();
+
+        let mut screen = Screen::start(command(), WIDE);
+        assert!(screen.end().success(), "{name}: {}", screen.text());
+        let text = screen.text();
+        assert!(text.contains("2 in TIFF or BMP, with"), "{name}: {text}");
+        assert!(results.join("beach.webp").exists(), "{name}");
+        fs::remove_dir_all(&results).unwrap();
+    }
 }
 
 #[test]

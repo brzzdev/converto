@@ -7,7 +7,7 @@ use clap::ValueEnum;
 
 use super::Flags;
 use crate::offer::Found;
-use crate::scan::{Kind, Subfolders};
+use crate::scan::{ImageGroup, Kind, Subfolders};
 
 /// Writes a run as a command that a shell can take, which asks only for what its flags leave
 /// open on the same target.
@@ -25,6 +25,9 @@ pub fn command(target: &Path, flags: Flags, found: &Found) -> String {
     let images = settled.images;
     let images = images.filter(|_| flags.images.is_some() || needs(Kind::Image));
     add(&mut command, "images", images);
+    let tiffs = settled.image_format(ImageGroup::TiffsAndBmps);
+    let tiffs = tiffs.filter(|_| flags.tiffs_and_bmps.is_some() || found.tiffs_and_bmps.files > 0);
+    add(&mut command, "tiffs-and-bmps", tiffs);
     let videos = settled.videos;
     let videos = videos.filter(|_| flags.videos.is_some() || needs(Kind::Video));
     add(&mut command, "videos", videos);

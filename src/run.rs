@@ -19,8 +19,8 @@ use crate::replace::{
 };
 use crate::report;
 use crate::scan::{
-    Extension, Kind, Location, READS_AT_ONCE, ScanError, Scanned, ScannedFile, ScannedFolder,
-    Target, UnreadableFile, UnreadableFolder, check_results,
+    Extension, ImageGroup, Kind, Location, READS_AT_ONCE, ScanError, Scanned, ScannedFile,
+    ScannedFolder, Target, UnreadableFile, UnreadableFolder, check_results,
 };
 use crate::space::{Disk, Space};
 use crate::threads::{cores, map_together, work_together};
@@ -492,12 +492,15 @@ struct Setting<'a> {
     waiting_repairs: Vec<WaitingRepair>,
 }
 
+/// One for each group of images, in the same order.
+type Estimators<'a, E> = [Estimator<'a, E>; ImageGroup::ALL.len()];
+
 /// Everything that's settled before a run changes any file.
 struct Prepared<'a, E> {
     choices: Choices,
     destination: Destination,
-    /// Has every image that at least one of the choices would have converted.
-    estimator: Estimator<'a, E>,
+    /// Have every image that at least one of the choices would have converted.
+    estimators: Estimators<'a, E>,
     /// Nothing if the target is a file.
     folder: Option<FoundFolder>,
     location: Location,
@@ -557,7 +560,7 @@ fn prepare<'a, E: Exec>(
         removing,
     };
     let made = make_choices(choose, &planner, &places, &location, terms, on_found);
-    let Some((choices, estimator)) = unless_lost(&location, made)? else {
+    let Some((choices, estimators)) = unless_lost(&location, made)? else {
         return Ok(None);
     };
     exec.set_mode(choices.mode);
@@ -582,7 +585,7 @@ fn prepare<'a, E: Exec>(
     Ok(Some(Prepared {
         choices,
         destination,
-        estimator,
+        estimators,
         folder,
         location,
         low_memory,
@@ -613,7 +616,7 @@ fn make_choices<'a, E: Exec>(
     location: &Location,
     terms: Terms,
     on_found: impl FnOnce(Found, Option<LowSpace>),
-) -> Result<Option<(Choices, Estimator<'a, E>)>, RunError> {
+) -> Result<Option<(Choices, Estimators<'a, E>)>, RunError> {
     let Terms {
         keeping,
         memory,
@@ -629,16 +632,17 @@ fn make_choices<'a, E: Exec>(
         (None, _) => vec![Originals::Keep],
     };
     let destinations = ways.into_iter().map(|way| places.destination(way));
-    let prospects = Prospects::find(planner, flags, destinations.collect());
-    let estimator = Estimator::new(
-        planner.exec,
-        images_at_once(cores()),
-        prospects.candidates(),
-    );
+    let prospects = Prospects::find(planner, flags, destinations.collect(), |group| {
+        choose.image_formats(group)
+    });
+    let estimators = ImageGroup::ALL.map(|group| {
+        let images = prospects.candidates(group);
+        Estimator::new(planner.exec, images_at_once(cores()), images)
+    });
     let found = prospects.found();
     let count_misnamed = |flags| count_misnamed(planner, places, misnamed, flags);
     if found.is_empty() && (flags.misnamed.is_some() || count_misnamed(flags)?.files == 0) {
-        return Ok(Some((flags.settle(), estimator)));
+        return Ok(Some((flags.settle(), estimators)));
     }
     let downloads = match flags.cloud {
         Some(Cloud::Download) => found.in_cloud().bytes,
@@ -650,11 +654,15 @@ fn make_choices<'a, E: Exec>(
     }
 
     let choices = choose.choose(&Offer {
-        check_image_tools: &|format, cloud| prospects.check_image_tools(format, cloud),
+        check_image_tools: &|group, format, cloud| {
+            prospects.check_image_tools(group, format, cloud)
+        },
         check_video_tools: &|format| planner.check_video_tools(format),
-        count_images: &|format| prospects.count_images(format),
+        count_images: &|group, format| prospects.count_images(group, format),
         count_misnamed: &count_misnamed,
-        estimate_images: &|formats, seed, stop| estimator.estimate(formats, seed, stop),
+        estimate_images: &|group, formats, seed, stop| {
+            estimators[group as usize].estimate(formats, seed, stop)
+        },
         exec: planner.exec,
         find_low_memory: &|format| {
             find_low_memory(planner, memory, format, prospects.largest_video(format))
@@ -673,7 +681,7 @@ fn make_choices<'a, E: Exec>(
         results: &places.results,
         target: &location.path,
     })?;
-    Ok(choices.map(|choices| (choices, estimator)))
+    Ok(choices.map(|choices| (choices, estimators)))
 }
 
 fn count_misnamed<E: Exec>(
@@ -743,15 +751,13 @@ fn plan_with_tools<E: Exec>(
         planner.check_video_readers()?;
     }
     let plan = planner.plan(choices, destination, taken);
-    let downloads = plan.downloads.iter().cloned();
-    let (cloud_videos, cloud_images): (Vec<_>, Vec<_>) = downloads.partition(is_named_as_video);
     if let Some(format) = choices.videos
-        && !(plan.video_conversions.is_empty() && cloud_videos.is_empty())
+        && (!plan.video_conversions.is_empty() || plan.downloads.iter().any(is_named_as_video))
     {
         planner.check_video_tools(format)?;
     }
-    if let Some(format) = choices.images {
-        planner.check_image_tools(&plan.conversions, &cloud_images, format)?;
+    for group in ImageGroup::ALL {
+        planner.check_group_tools(&plan, choices, group)?;
     }
     Ok(plan)
 }

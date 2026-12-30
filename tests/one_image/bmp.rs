@@ -2,10 +2,10 @@ use std::fs;
 
 use super::tiff::{
     HORIZONTAL_RESOLUTION, RESOLUTION_UNIT, VERTICAL_RESOLUTION, assert_skipped_unchanged,
-    directory_at, number, number_at, pixels_of,
+    difference, directory_at, number, number_at, pixels_of,
 };
-use super::{assert_skipped, converto_to, metadata};
-use crate::files::{Folder, text};
+use super::{converto_by_default, converto_to, metadata};
+use crate::files::Folder;
 use crate::tools::tool;
 
 /// Neither is a multiple of 8, so that every kind of row ends with some padding.
@@ -135,7 +135,7 @@ fn pixels<const CHANNELS: usize>(colour: impl Fn(u32, u32) -> [u8; 4]) -> Vec<u8
 }
 
 #[test]
-fn ordinary_bmps_become_jpeg_xls_with_exactly_the_same_pixels_but_not_webps() {
+fn ordinary_bmps_become_jpeg_xls_with_exactly_the_same_pixels_unless_told_otherwise() {
     const COLOURS: u32 = 10;
 
     let folder = Folder::new();
@@ -193,20 +193,58 @@ fn ordinary_bmps_become_jpeg_xls_with_exactly_the_same_pixels_but_not_webps() {
     ] {
         let original = folder.path(&format!("{name}.bmp"));
         fs::write(&original, contents).unwrap();
-        for format in ["jxl", "jxl-lossless"] {
-            let output = converto_to(format, &original);
+        let output = converto_by_default(&original);
 
-            assert_eq!(output.status.code(), Some(0), "{output:?}");
-            let summary = text(&output.stdout);
-            let says_lossless = summary.contains("Like every BMP, it became JPEG XL lossless");
-            assert_eq!(says_lossless, format == "jxl", "{name}: {summary}");
-            let result = folder.path(&format!("{name} (converted).jxl"));
-            let decoded = folder.path("decoded.pam");
-            tool("djxl", &["--quiet", result.to_str().unwrap()], &decoded);
-            assert!(pixels_of(&decoded) == *expected, "{name} to {format}");
-            fs::remove_file(result).unwrap();
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let result = folder.path(&format!("{name} (converted).jxl"));
+        let decoded = folder.path("decoded.pam");
+        tool("djxl", &["--quiet", result.to_str().unwrap()], &decoded);
+        assert!(pixels_of(&decoded) == *expected, "{name}");
+    }
+}
+
+#[test]
+fn a_bmp_becomes_a_lossy_result_that_looks_the_same_if_a_format_for_it_is_chosen() {
+    const MOST_DIFFERENCE: f64 = 5.0;
+
+    let folder = Folder::new();
+    // Too irregular for a lossless result to be the smallest.
+    let grainy = |column: u32, row: u32| {
+        let place = column + row * WIDTH;
+        let grain =
+            u8::try_from(place.wrapping_mul(place).wrapping_mul(0x9E37_79B1) >> 28).unwrap();
+        let [red, green, blue, opacity] = colour(column, row);
+        [red + grain, green + grain, blue + grain, opacity]
+    };
+    let details = colour_details(HEADER_WITH_COLOURS, RED_LAST, SRGB);
+    let layout = [HEADER_WITH_COLOURS, 32, MASKS];
+    let contents = bmp(layout, &details, |column, row| packed(grainy(column, row)));
+    let original = folder.path("logo.bmp");
+    fs::write(&original, contents).unwrap();
+    let expected = pixels::<4>(grainy);
+
+    for format in ["jxl", "webp"] {
+        let output = converto_to(format, &original);
+
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let result = folder.path(&format!("logo (converted).{format}"));
+        let pam = folder.path("decoded.pam");
+        let name = result.to_str().unwrap();
+        if format == "jxl" {
+            tool("djxl", &["--quiet", name], &pam);
+        } else {
+            tool("dwebp", &["-quiet", "-pam", name, "-o"], &pam);
         }
-        assert_skipped(&folder, &format!("{name}.bmp"), "webp", "but not a WebP");
+        let decoded = pixels_of(&pam);
+        assert!(decoded != expected, "{format}");
+        let difference = difference(&decoded, &expected);
+        assert!(difference < MOST_DIFFERENCE, "{format}: {difference}");
+        let opacity = |pixels: &[u8]| -> Vec<u8> {
+            let pixels = pixels.as_chunks::<4>().0;
+            pixels.iter().map(|pixel| pixel[3]).collect()
+        };
+        assert!(opacity(&decoded) == opacity(&expected), "{format}");
+        fs::remove_file(result).unwrap();
     }
 }
 
