@@ -67,34 +67,15 @@ pub fn has_tables(profile: &[u8]) -> bool {
         .any(|name| tag(profile, *name).is_some())
 }
 
-/// Whether it's unusual, or is for RGB and has tables or is a printer's. macOS can't open a JPEG XL that
-/// keeps some of those.
+/// Whether macOS may not open a JPEG XL that keeps it, or it's for RGB and has tables.
 pub fn is_risky_in_jxl(profile: &[u8]) -> bool {
     const TABLES: [&[u8]; 5] = [b"A2B", b"B2A", b"B2D", b"D2B", b"gamt"];
-    /// What it's for, the colours that it describes, and those that it turns them into.
-    const USUAL_KINDS: [&[u8]; 8] = [
-        b"mntrGRAYLab ",
-        b"mntrGRAYXYZ ",
-        b"mntrRGB XYZ ",
-        b"prtrGRAYLab ",
-        b"prtrGRAYXYZ ",
-        b"scnrGRAYLab ",
-        b"scnrGRAYXYZ ",
-        b"scnrRGB XYZ ",
-    ];
-    const USUAL_VERSIONS: RangeInclusive<u8> = 2..=4;
-
-    let is_usual = USUAL_VERSIONS.contains(&profile[8])
-        && USUAL_KINDS
-            .iter()
-            .any(|kind| profile[12..].starts_with(kind));
+    if !can_be_kept_in_jxl(profile) {
+        return true;
+    }
     let is_table = |name: [u8; 4]| TABLES.iter().any(|table| name.starts_with(table));
-    let is_known_to_open = if describes_rgb(profile) {
-        tag_ranges(profile).is_some_and(|mut tags| !tags.any(|(name, _)| is_table(name)))
-    } else {
-        tag(profile, *b"kTRC").and_then(whole_curve).is_some()
-    };
-    !is_usual || !is_known_to_open
+    describes_rgb(profile)
+        && tag_ranges(profile).is_some_and(|mut tags| tags.any(|(name, _)| is_table(name)))
 }
 
 /// Gives a profile that shows equal red, green, and blue as this one shows the same level of grey, or
@@ -173,19 +154,70 @@ fn reading_of_curve(curve: &[u8], described: MisreadCurve) -> ProfileReading {
 
 /// Whether macOS opens a JPEG XL that keeps the profile. It opens a PNG with any of them.
 pub fn can_be_kept_in_jxl(profile: &[u8]) -> bool {
+    if is_damaged(profile) {
+        return false;
+    }
     let has_known_numbers = numbers(profile).is_none_or(|numbers| {
         matches!(numbers, [1 | 5 | 9 | 11 | 12, 1 | 6 | 8 | 13..=16 | 18, ..])
     });
-    let curves: &[_] = if describes_rgb(profile) {
-        &[*b"bTRC", *b"gTRC", *b"rTRC"]
-    } else {
-        &[*b"kTRC"]
+    let has_known_version = matches!(profile[8], 2 | 4);
+    has_known_numbers
+        && has_known_version
+        && has_sound_tags(profile)
+        && has_known_conversion(profile)
+}
+
+/// Whether each tag that macOS reads the colours from is whole, and each table says that it takes and
+/// gives as many numbers as its name calls for. In some printers' profiles, `gamt` doesn't.
+fn has_sound_tags(profile: &[u8]) -> bool {
+    /// How many numbers describe a colour apart from any device.
+    const CONNECTING: u8 = 3;
+    const LENGTH_OF_NUMBERS: usize = 12;
+    const LENGTH_OF_PRIMARY: usize = 20;
+    let device = if describes_rgb(profile) { 3 } else { 1 };
+    let is_sound = |(name, range): ([u8; 4], Range<usize>)| {
+        let Some(tag) = profile.get(range) else {
+            return false;
+        };
+        let channels = match &name {
+            // Apple's own curves, which macOS reads only in this form.
+            b"aabg" | b"aagg" | b"aarg" => {
+                return tag.starts_with(b"para") && whole_curve(tag).is_some();
+            }
+            b"bTRC" | b"gTRC" | b"kTRC" | b"rTRC" => return whole_curve(tag).is_some(),
+            b"bXYZ" | b"gXYZ" | b"rXYZ" => return tag.len() >= LENGTH_OF_PRIMARY,
+            b"cicp" => return tag.len() >= LENGTH_OF_NUMBERS,
+            b"gamt" => [CONNECTING, 1],
+            [b'A', b'2', b'B', _] => [device, CONNECTING],
+            [b'B', b'2', b'A', _] => [CONNECTING, device],
+            _ => return true,
+        };
+        tag.get(8..10) == Some(&channels)
     };
-    let has_curves = has_tables(profile)
-        || curves
-            .iter()
-            .all(|name| tag(profile, *name).and_then(whole_curve).is_some());
-    has_known_numbers && has_curves && !is_damaged(profile)
+    tag_ranges(profile).is_some_and(|mut tags| tags.all(is_sound))
+}
+
+/// Whether macOS can turn its levels into colours, and back again unless it's for a camera or scanner.
+fn has_known_conversion(profile: &[u8]) -> bool {
+    let has = |names: &[[u8; 4]]| names.iter().all(|name| tag(profile, *name).is_some());
+    let class = &profile[12..16];
+    let connects_through = &profile[20..24];
+    if !matches!(connects_through, b"Lab " | b"XYZ ") {
+        return false;
+    }
+    if !describes_rgb(profile) {
+        return matches!(class, b"mntr" | b"prtr" | b"scnr") && has(&[*b"kTRC"]);
+    }
+
+    let has_tables_both_ways = has(&[*b"A2B0", *b"B2A0"]);
+    let has_curves = connects_through == b"XYZ "
+        && has(&[*b"bTRC", *b"bXYZ", *b"gTRC", *b"gXYZ", *b"rTRC", *b"rXYZ"]);
+    match class {
+        b"mntr" => has_tables_both_ways || has_curves,
+        b"prtr" | b"spac" => has_tables_both_ways,
+        b"scnr" => has(&[*b"A2B0"]) || has_curves,
+        _ => false,
+    }
 }
 
 /// Those that H.273 gives to primary colours and brightness curves, if the profile has them.
