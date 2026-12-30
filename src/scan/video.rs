@@ -9,7 +9,8 @@ pub struct Video {
     /// The index of each attached file that isn't cover art, such as a font for subtitles.
     pub attachments: Vec<usize>,
     pub audio_tracks: Vec<AudioTrack>,
-    pub chapters: usize,
+    /// The name of each, which is empty if it has none.
+    pub chapters: Vec<String>,
     pub cover_art: Vec<CoverArt>,
     pub description: Description,
     /// Whether an edit starts partway through the chapters, which leaves one with no length.
@@ -26,6 +27,16 @@ pub struct Video {
     pub video_tracks: Vec<VideoTrack>,
 }
 
+impl Video {
+    /// The language of each track, in the order that a result has them.
+    pub fn languages(&self) -> impl Iterator<Item = &Language> {
+        let pictures = self.video_tracks.iter().map(|track| &track.language);
+        let sounds = self.audio_tracks.iter().map(|track| &track.language);
+        let subtitles = self.subtitle_tracks.iter().map(|track| &track.language);
+        pictures.chain(sounds).chain(subtitles)
+    }
+}
+
 /// Whether a container describes its tracks in a way that a result can keep.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Description {
@@ -38,10 +49,59 @@ pub enum Description {
     /// be lost.
     Edited,
     Encrypted,
+    /// It's played together with another file, which each finds by an ID.
+    Linked,
     #[default]
     Ordinary,
     /// Whole videos follow each other in one file, and `ffmpeg` can miss all but the first.
     SeveralVideos,
+    /// It has chapters that `ffmpeg` can't copy as they are.
+    UnusualChapters,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Language {
+    /// Such as `por`, if it's known.
+    pub code: Option<String>,
+    /// Such as `pt-BR`, if the container gives that too, or any other label that isn't a code.
+    pub in_full: Option<String>,
+}
+
+impl Language {
+    /// Reads a label that should be a code, but can be another.
+    #[must_use]
+    pub fn read(label: &[u8]) -> Self {
+        let code = read_label(label);
+        let in_full = code.clone().filter(|label| !is_code(label));
+        Self { code, in_full }
+    }
+
+    /// Reads a label in full, unless it only repeats the code.
+    pub fn add_in_full(&mut self, label: &[u8]) {
+        let label = read_label(label);
+        if label.is_some() && label != self.code {
+            self.in_full = label;
+        }
+    }
+
+    /// The code, unless it says nothing or an MP4 couldn't hold it.
+    #[must_use]
+    pub fn known_code(&self) -> Option<&String> {
+        let code = self.code.as_ref();
+        code.filter(|code| is_code(code) && *code != "und")
+    }
+}
+
+/// Reads any label, even one that doesn't follow the rules, such as `pt_BR`.
+fn read_label(label: &[u8]) -> Option<String> {
+    let end = label.iter().position(|byte| *byte == 0);
+    let label = String::from_utf8_lossy(&label[..end.unwrap_or(label.len())]);
+    let label = label.trim_end();
+    (!label.is_empty()).then(|| label.to_owned())
+}
+
+fn is_code(label: &str) -> bool {
+    label.len() == 3 && label.bytes().all(|byte| byte.is_ascii_lowercase())
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -49,6 +109,7 @@ pub struct AudioTrack {
     pub channels: Option<u32>,
     pub codec: Option<String>,
     pub index: usize,
+    pub language: Language,
     /// Which speaker each channel is for, such as `5.1`.
     pub layout: Option<String>,
     pub name: Option<String>,
@@ -81,6 +142,7 @@ pub struct CoverArt {
 pub struct SubtitleTrack {
     pub codec: Option<String>,
     pub index: usize,
+    pub language: Language,
     pub name: Option<String>,
     /// An MP4's own number for it.
     pub number: Option<u32>,
@@ -104,6 +166,7 @@ pub struct VideoTrack {
     pub index: usize,
     /// Whether the container says so. Some leave it to the picture.
     pub is_transparent: bool,
+    pub language: Language,
     pub name: Option<String>,
     /// An MP4's own number for it.
     pub number: Option<u32>,

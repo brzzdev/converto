@@ -7,6 +7,8 @@ use super::{
     H264, assert_skipped, change_last_edit, converto_with_tools_in, frame_times, hashes, insert,
     installed, probe, tools_without_ffmpeg, write_script,
 };
+#[cfg(target_os = "macos")]
+use crate::disk::Disk;
 use crate::files::{FLAT, Folder, text};
 use crate::tools::{report, tool};
 
@@ -192,6 +194,236 @@ fn an_mkv_keeps_every_track_chapter_cover_and_attachment() {
     }
 }
 
+fn element(id: &[u8], contents: &[u8]) -> Vec<u8> {
+    const EIGHT_BYTE_SIZE: u64 = 1 << 56;
+    let size = EIGHT_BYTE_SIZE | contents.len() as u64;
+    [id, &size.to_be_bytes(), contents].concat()
+}
+
+/// Generates an MKV with sets of chapters, which take the place of its tags.
+fn with_chapters(folder: &Folder, editions: &[&[u8]], name: &str) -> PathBuf {
+    const CHAPTERS: [u8; 4] = [0x10, 0x43, 0xA7, 0x70];
+    const PADDING: [u8; 1] = [0xEC];
+    const TAGS: [u8; 4] = [0x12, 0x54, 0xC3, 0x67];
+    let path = folder.path(name);
+    let comment = "x".repeat(1000);
+    generate(&format!("{CLIP} {H264} -metadata comment={comment}"), &path);
+    let mut bytes = fs::read(&path).unwrap();
+    // The index comes first.
+    let [indexed, tags, ..] = starts(&bytes, &TAGS)[..] else {
+        panic!("{name} has no tags");
+    };
+    bytes[indexed..indexed + 4].copy_from_slice(&CHAPTERS);
+    let size = u16::from_be_bytes(*bytes[tags + 4..].first_chunk().unwrap()) ^ 0x4000;
+    let end = tags + 6 + usize::from(size);
+    let editions: Vec<_> = editions
+        .iter()
+        .flat_map(|edition| element(&[0x45, 0xB9], edition))
+        .collect();
+    let chapters = element(&CHAPTERS, &editions);
+    let left = end - tags - chapters.len() - element(&PADDING, &[]).len();
+    let padding = element(&PADDING, &vec![0; left]);
+    bytes[tags..end].copy_from_slice(&[chapters, padding].concat());
+    fs::write(&path, bytes).unwrap();
+    path
+}
+
+/// Writes a chapter that starts a number of tenths of a second in, with any other details.
+fn chapter(number: u8, tenths: u32, details: &[u8]) -> Vec<u8> {
+    let start = (tenths * 100_000_000).to_be_bytes();
+    let known = [element(&[0x73, 0xC4], &[number]), element(&[0x91], &start)];
+    element(&[0xB6], &[&known.concat(), details].concat())
+}
+
+#[test]
+fn an_mkv_whose_chapters_would_change_is_skipped() {
+    const LINKED: [u8; 2] = [0x6E, 0x67];
+    let folder = Folder::new();
+    let [one, two] = [chapter(1, 0, &[]), chapter(2, 5, &[])];
+    let both = [&one[..], &two].concat();
+    let ordered = [element(&[0x45, 0xDD], &[1]), both.clone()].concat();
+    let backwards = [&one[..], &two, &chapter(3, 3, &[])].concat();
+    let names = ["One", "Un"].map(|name| element(&[0x80], &element(&[0x85], name.as_bytes())));
+    let editions: [(&str, &[&[u8]]); 7] = [
+        ("backwards", &[&backwards]),
+        ("hidden", &[&chapter(1, 0, &element(&[0x98], &[1]))]),
+        ("linked", &[&chapter(1, 0, &element(&LINKED, &[7; 16]))]),
+        ("named twice", &[&chapter(1, 0, &names.concat())]),
+        ("nested", &[&chapter(1, 0, &two)]),
+        ("ordered", &[&ordered]),
+        ("several", &[&one, &both]),
+    ];
+    for (name, editions) in editions {
+        with_chapters(&folder, editions, &format!("Clips/{name}.mkv"));
+    }
+
+    let reason = "7 with chapters that can't be copied, such as nested ones";
+    assert_skipped(&folder, &[reason]);
+}
+
+/// Generates an opening, and an episode that plays it.
+fn linked_videos(folder: &Folder) -> [PathBuf; 2] {
+    const ID: [u8; 3] = [0x73, 0xA4, 0x90];
+    let opening = folder.path("Clips/opening.mkv");
+    generate(&format!("{CLIP} {H264}"), &opening);
+    let bytes = fs::read(&opening).unwrap();
+    let id = bytes.windows(3).position(|bytes| bytes == ID).unwrap() + ID.len();
+    let linked = element(&[0x6E, 0x67], &bytes[id..id + 16]);
+    let episode = with_chapters(folder, &[&chapter(1, 0, &linked)], "Clips/episode.mkv");
+    [opening, episode]
+}
+
+#[test]
+fn an_mkv_that_another_one_plays_is_skipped() {
+    let folder = Folder::new();
+    let [opening, _] = linked_videos(&folder);
+
+    let alone = converto(&opening);
+
+    let reason = "another MKV is played together with it";
+    assert!(text(&alone.stdout).contains(reason), "{alone:?}");
+    let reason = "1 played together with another MKV, such as an opening";
+    assert_skipped(&folder, &[reason]);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn an_mkv_that_another_one_plays_is_skipped_on_a_disk_that_lists_its_name_differently() {
+    let folder = Folder::new();
+    let [opening, episode] = linked_videos(&folder);
+    let stick = folder.path("Stick");
+    let _disk = Disk::mount("ExFAT", &folder.path("stick.dmg"), &stick);
+    let accented = stick.join("g\u{e9}n\u{e9}rique.mkv");
+    fs::copy(opening, &accented).unwrap();
+    fs::copy(episode, stick.join("episode.mkv")).unwrap();
+
+    let output = converto(&accented);
+
+    let reason = "another MKV is played together with it";
+    assert!(text(&output.stdout).contains(reason), "{output:?}");
+}
+
+#[test]
+fn a_wmv_with_sound_tracks_that_only_a_region_could_tell_apart_is_skipped() {
+    let folder = Folder::new();
+    generate(
+        &format!(
+            "{CLIP} {SOUND} -map 0 -map 1 -map 1 -c:v wmv2 -q:v 1 -c:a wmav2 \
+             -metadata:s:a language=por"
+        ),
+        &folder.path("Clips/clip.wmv"),
+    );
+
+    assert_skipped(
+        &folder,
+        &["1 with sound tracks that may be in the same language"],
+    );
+}
+
+#[test]
+fn a_language_keeps_its_region_or_script_in_either_container() {
+    let folder = Folder::new();
+    let subtitles = subtitles(&folder);
+    // Turns each language that's written as both forms into one element for each.
+    let label = |video: &Path, languages: &[(&str, &str)]| {
+        let mut bytes = fs::read(video).unwrap();
+        for (code, in_full) in languages {
+            let joined = format!("{code}----{in_full}");
+            let start = bytes
+                .windows(joined.len())
+                .position(|bytes| bytes == joined.as_bytes());
+            let start = start.unwrap() - 4;
+            let both = mkv_language(code, in_full);
+            bytes[start..start + both.len()].copy_from_slice(&both);
+        }
+        fs::write(video, bytes).unwrap();
+    };
+    let has = |video: &str, label: &[u8]| {
+        let bytes = fs::read(folder.path(video)).unwrap();
+        bytes.windows(label.len()).any(|bytes| bytes == label)
+    };
+
+    let chinese = [("chi", "zh-Hant"), ("chi", "zh-Hans")];
+    let original = folder.path("film.mkv");
+    generate(
+        &format!(
+            "{CLIP} -i {} -map 0 -map 1 -map 1 -map 1 {H264} -write_crc32 0 \
+             -metadata:s:s:0 language=chi----zh-Hant -metadata:s:s:1 language=chi----zh-Hans \
+             -metadata:s:s:2 language=fil----fil -metadata:s:s:0 LANGUAGX=chi",
+            subtitles.display()
+        ),
+        &original,
+    );
+    label(&original, &chinese);
+    label(&original, &[("fil", "fil")]);
+    // `ffmpeg` can't write a tag with this name, which it reads in place of the language.
+    let mut bytes = fs::read(&original).unwrap();
+    let end_of_name = starts(&bytes, b"UAGX")[0];
+    bytes[end_of_name..end_of_name + 4].copy_from_slice(b"UAGE");
+    fs::write(&original, bytes).unwrap();
+    converto(&original);
+    for (code, in_full) in chinese {
+        let language = mkv_language(code, in_full);
+        assert!(has("film (converted).mkv", &language), "{in_full}");
+    }
+    let language = "stream_tags=language";
+    assert_eq!(
+        probe_tracks("s", language, &folder.path("film (converted).mkv")),
+        "TAG:language=chi\nTAG:language=chi\nTAG:language=fil\n"
+    );
+
+    let original = folder.path("clip.webm");
+    generate(
+        &format!(
+            "{CLIP} {SOUND} -map 0 -map 1 -map 1 -c:v libvpx -crf 4 -b:v 10M -c:a libopus \
+             -b:a 64k -write_crc32 0 -metadata:s:a:0 language=por----pt-BR \
+             -metadata:s:a:1 language=en_GB"
+        ),
+        &original,
+    );
+    label(&original, &[("por", "pt-BR")]);
+    converto(&original);
+    let mp4_language = b"\0\0\0\x12elng\0\0\0\0pt-BR\0";
+    assert!(has("clip (converted).mp4", mp4_language));
+    assert!(has(
+        "clip (converted).mp4",
+        b"\0\0\0\x12elng\0\0\0\0en_GB\0"
+    ));
+
+    // `ffmpeg` writes Apple's old code for traditional Chinese in a MOV.
+    let original = folder.path("old.mov");
+    generate(
+        &format!("{CLIP} {SOUND} {H264} -c:a aac -metadata:s:a:0 language=chi"),
+        &original,
+    );
+    converto(&original);
+    assert!(has(
+        "old (converted).mp4",
+        b"\0\0\0\x14elng\0\0\0\0zh-Hant\0"
+    ));
+
+    let original = folder.path("song.mp4");
+    generate(
+        &format!(
+            "{SOUND} {CLIP} {H264} -map 0 -map 1 -c:a libmp3lame -metadata:s:a:0 language=por"
+        ),
+        &original,
+    );
+    insert(&original, &["moov", "trak", "mdia"], mp4_language);
+    converto(&original);
+    let language = mkv_language("por", "pt-BR");
+    assert!(has("song (converted).mkv", &language));
+}
+
+/// Both forms of a track's language, as an MKV stores them.
+fn mkv_language(code: &str, in_full: &str) -> Vec<u8> {
+    let element = |id: u8, text: &str| {
+        let size = 0x80 | u8::try_from(text.len()).unwrap();
+        [&[0x22, 0xB5, id, size], text.as_bytes()].concat()
+    };
+    [element(0x9C, code), element(0x9D, in_full)].concat()
+}
+
 #[test]
 fn a_mov_keeps_its_subtitles_chapters_and_cover_art_in_either_container() {
     let folder = Folder::new();
@@ -308,7 +540,7 @@ fn streamed(folder: &Folder, brand: &str, name: &str) -> PathBuf {
     path
 }
 
-/// Finds where each box of a kind says so.
+/// Finds where each box or element of a kind says so.
 fn starts(bytes: &[u8], kind: &[u8]) -> Vec<usize> {
     let names = bytes.windows(4).enumerate();
     names

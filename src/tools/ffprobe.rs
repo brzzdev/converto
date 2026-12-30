@@ -12,7 +12,7 @@ use crate::check::SUBTITLE_TOLERANCE;
 use crate::exec::Exec;
 use crate::scan::{
     AudioTrack, Colours, Container, CoverArt, Dimensions, DolbyVision, FrameKind, FrameTimes,
-    Frames, Rotation, Span, Storage, SubtitleTrack, Text, Timeline, Video, VideoTrack,
+    Frames, Language, Rotation, Span, Storage, SubtitleTrack, Text, Timeline, Video, VideoTrack,
 };
 
 /// The type of the hidden track that an MP4 keeps its chapters' titles in.
@@ -41,11 +41,12 @@ const DOLBY_VISION: &str = "DOVI configuration record";
 /// How a square pixel is written, or one whose shape isn't known.
 const ORDINARY_PIXEL_SHAPES: [&str; 3] = ["0:1", "1:1", "N/A"];
 const WANTED: &str = "chapter=start_time\
+    :chapter_tags=title\
     :format_tags\
     :stream=channel_layout,channels,codec_name,codec_tag_string,codec_type,color_primaries,\
 color_range,color_space,color_transfer,field_order,height,id,index,pix_fmt,sample_aspect_ratio,sample_rate,width\
     :stream_disposition=attached_pic,timed_thumbnails\
-    :stream_tags=alpha_mode,creation_time,filename,mimetype,name,title\
+    :stream_tags=alpha_mode,creation_time,filename,language,mimetype,name,title\
     :stream_side_data=displaymatrix,dv_bl_signal_compatibility_id,dv_profile,el_present_flag,\
 side_data_type";
 const FRAMES: &str = "frame=best_effort_timestamp_time,color_primaries,color_range,color_space,\
@@ -492,6 +493,15 @@ struct Report {
 #[derive(Deserialize)]
 struct Chapter {
     start_time: String,
+    #[serde(default)]
+    tags: ChapterTags,
+}
+
+#[derive(Default, Deserialize)]
+struct ChapterTags {
+    /// An MKV's tag for a chapter is in capitals.
+    #[serde(alias = "TITLE", default)]
+    title: String,
 }
 
 #[derive(Default, Deserialize)]
@@ -541,12 +551,18 @@ struct StreamTags {
     alpha_mode: Option<String>,
     creation_time: Option<String>,
     filename: Option<String>,
+    language: Option<String>,
     mimetype: Option<String>,
     name: Option<String>,
     title: Option<String>,
 }
 
 impl StreamTags {
+    fn language(&self) -> Language {
+        let label = self.language.as_deref();
+        label.map_or_default(|label| Language::read(label.as_bytes()))
+    }
+
     /// An MP4 keeps a track's name apart from its title.
     fn track_name(self) -> Option<String> {
         self.name.or(self.title)
@@ -571,11 +587,15 @@ struct SideData {
 impl Report {
     fn into_video(self) -> Video {
         let mut video = Video {
-            chapters: self.chapters.len(),
             has_cut_chapters: self
                 .chapters
                 .iter()
                 .any(|chapter| chapter.start_time.starts_with('-')),
+            chapters: self
+                .chapters
+                .into_iter()
+                .map(|chapter| chapter.tags.title)
+                .collect(),
             tags: self.format.tags,
             track_count: self.streams.len(),
             ..Video::default()
@@ -597,7 +617,7 @@ impl Report {
                     video.audio_tracks.push(stream.into_audio_track());
                 }
                 Some("data") | None if stream.is_hidden_data() => video.hidden_tracks += 1,
-                Some("data") if video.chapters > 0 && stream.has_tag(CHAPTER_TITLES) => {
+                Some("data") if !video.chapters.is_empty() && stream.has_tag(CHAPTER_TITLES) => {
                     chapter_tracks += 1;
                 }
                 Some("subtitle") => video.subtitle_tracks.push(stream.into_subtitle_track()),
@@ -637,6 +657,7 @@ impl Stream {
             channels: self.channels,
             codec: self.codec_name,
             index: self.index,
+            language: self.tags.language(),
             layout: known(self.channel_layout),
             name: self.tags.track_name(),
             number: track_number(self.id.as_deref()),
@@ -658,6 +679,7 @@ impl Stream {
         SubtitleTrack {
             codec: self.codec_name,
             index: self.index,
+            language: self.tags.language(),
             name: self.tags.track_name(),
             number: track_number(self.id.as_deref()),
         }
@@ -690,6 +712,7 @@ impl Stream {
             field_order: self.field_order,
             is_transparent,
             index: self.index,
+            language: self.tags.language(),
             name: self.tags.track_name(),
             number: track_number(self.id.as_deref()),
             pixel_shape: unusual_pixel_shape(self.sample_aspect_ratio),

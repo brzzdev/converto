@@ -24,6 +24,7 @@ mod iptc;
 mod joined;
 mod jpeg;
 mod jxl;
+pub(crate) mod matroska;
 mod mov;
 pub(crate) mod mp4;
 mod mpf;
@@ -41,8 +42,8 @@ use closed::ClosedFolders;
 pub use exif::{is_exif, reset_orientation};
 pub use video::{
     AudioTrack, Colours, CoverArt, Description, DolbyVision, EditTimes, FrameKind, FrameTimes,
-    Frames, Hidden, MASTERING_DISPLAY, Rotation, STILL_HDR_DATA, Span, Storage, SubtitleTrack,
-    Text, Timeline, UPRIGHT, Video, VideoTrack,
+    Frames, Hidden, Language, MASTERING_DISPLAY, Rotation, STILL_HDR_DATA, Span, Storage,
+    SubtitleTrack, Text, Timeline, UPRIGHT, Video, VideoTrack,
 };
 pub use walk::{READS_AT_ONCE, RESULTS_SUFFIX, ScannedFolder, UnreadableFile, UnreadableFolder};
 pub use xmp::reset_orientation as reset_xmp_orientation;
@@ -1204,13 +1205,17 @@ pub fn webp_metadata(path: &Path) -> io::Result<Vec<(MetadataKind, Vec<u8>)>> {
     webp::read_metadata(&mut BufReader::new(File::open(path)?))
 }
 
-pub fn read_video_description(path: &Path, container: Container) -> io::Result<Description> {
+/// Fills in what `ffprobe` leaves out of a video, or doesn't warn about.
+pub fn describe_video(video: &mut Video, path: &Path, container: Container) -> io::Result<()> {
+    let file = &mut BufReader::new(File::open(path)?);
     match container {
-        Container::Mp4 => mp4::read_description(&mut BufReader::new(File::open(path)?)),
-        _ if joined::has_several_videos(File::open(path)?, container)? => {
-            Ok(Description::SeveralVideos)
+        Container::Mp4 => mp4::describe_video(video, file),
+        _ if joined::has_several_videos(&mut *file, container)? => {
+            video.description = Description::SeveralVideos;
+            Ok(())
         }
-        _ => Ok(Description::Ordinary),
+        Container::Matroska | Container::WebM => matroska::describe_video(video, file),
+        _ => Ok(()),
     }
 }
 

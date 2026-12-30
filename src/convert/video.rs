@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
-use std::fs;
+use std::fs::{self, File};
+use std::io;
 use std::ops::Range;
 use std::path::Path;
 use std::time::Duration;
@@ -16,6 +17,7 @@ use crate::memory::Encoder;
 use crate::plan::video::ResultContainer;
 use crate::plan::{self, SkipReason, VideoConversion};
 use crate::replace::{self, Opened, Removal, Trash, Unfinished, WorkFolder};
+use crate::scan::matroska::split_languages;
 use crate::scan::{self, Colours, Container, FrameTimes, ScannedFile, Timeline, Video, hevc};
 use crate::tools::ffmpeg::{self, Encoding, Picture, Request};
 use crate::tools::{ToolFailure, ffprobe};
@@ -123,9 +125,7 @@ fn encode_and_check(
         return Ok(Outcome::dropped(original_size, None));
     }
     move_on(Stage::Checking);
-    if result_container == ResultContainer::Mp4 {
-        add_details(&original.path, container, result, &video.tags)?;
-    }
+    complete(result, result_container, &original.path, container, &video)?;
     let result_size = fs::metadata(result)?.len();
     let Some(candidate) = Candidate::new(result, result_size, original_size, efficiency) else {
         return Ok(Outcome::dropped(original_size, Some(result_size)));
@@ -163,6 +163,22 @@ fn encode_and_check(
     )
 }
 
+/// Gives a result what `ffmpeg` can't write.
+fn complete(
+    result: &Path,
+    result_container: ResultContainer,
+    original: &Path,
+    container: Container,
+    video: &Video,
+) -> io::Result<()> {
+    match result_container {
+        ResultContainer::Mkv => {
+            split_languages(&mut File::options().read(true).write(true).open(result)?)
+        }
+        ResultContainer::Mp4 => add_details(original, container, result, video),
+    }
+}
+
 fn side_effects(
     container: Container,
     result_container: ResultContainer,
@@ -181,8 +197,9 @@ fn read_back(
     exec: &impl Exec,
     container: Container,
     result: &Path,
-) -> Result<(Video, Timeline), ToolFailure> {
-    let video = ffprobe::read(exec, container, result)?;
+) -> Result<(Video, Timeline), Failure> {
+    let mut video = ffprobe::read(exec, container, result)?;
+    scan::describe_video(&mut video, result, container)?;
     let timeline = ffprobe::read_timeline(exec, container, result, &video)?;
     Ok((video, timeline))
 }

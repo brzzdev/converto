@@ -3,7 +3,7 @@ use std::hash::Hash;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
-use super::{files_in, live_photos};
+use super::{files_in, linked_videos, live_photos};
 use crate::cli::{Choices, ImageFormat, VideoFormat};
 use crate::exec::Exec;
 use crate::plan::{
@@ -13,7 +13,7 @@ use crate::plan::{
 use crate::replace::WaitingRepair;
 use crate::scan::{
     Container, Contents, Description, Image, Kind, READS_AT_ONCE, ScannedFile, Unread, Video,
-    has_misread_date, kind_of_result, read_video_description,
+    describe_video, has_misread_date, kind_of_result,
 };
 use crate::threads::{map_together, work_together};
 use crate::tools::ffmpeg::CREATION_TIME;
@@ -241,9 +241,19 @@ impl<'e, 'f, E: Exec> Planner<'e, 'f, E> {
                 .collect()
         };
         let exec = self.exec;
+        let mkvs = unread.iter().filter_map(|(path, container)| {
+            matches!(container, Container::Matroska | Container::WebM).then_some(&**path)
+        });
+        let linked = linked_videos::find(mkvs, self.at_once);
         let read = Mutex::new(Vec::new());
         work_together(unread, self.at_once, |(path, container)| {
-            let video = read_video(exec, container, &path);
+            let mut video = read_video(exec, container, &path);
+            if let Some(video) = &mut video
+                && video.description == Description::Ordinary
+                && linked.contains(&path)
+            {
+                video.description = Description::Linked;
+            }
             let mut read = read.lock().expect("adding to a list doesn't panic");
             read.push((path, video));
         });
@@ -289,14 +299,11 @@ fn read_video(exec: &impl Exec, container: Container, path: &Path) -> Option<Vid
         return None;
     }
     let mut video = ffprobe::read(exec, container, path).ok()?;
-    let description = read_video_description(path, container).ok()?;
-    if description == Description::Ordinary && has_misread_date(path, container).ok()? {
+    describe_video(&mut video, path, container).ok()?;
+    if video.description == Description::Ordinary && has_misread_date(path, container).ok()? {
         video.tags.remove(CREATION_TIME);
     }
-    Some(Video {
-        description,
-        ..video
-    })
+    Some(video)
 }
 
 fn is_heic(conversion: &Conversion) -> bool {

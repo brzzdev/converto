@@ -136,6 +136,13 @@ fn check_tracks<'a>(
     {
         return Err(FailedCheck::CoverArt);
     }
+    let languages = |video: &'a Video| {
+        let languages = video.languages();
+        languages.map(|language| (language.known_code(), &language.in_full))
+    };
+    if !languages(original).eq(languages(result)) {
+        return Err(FailedCheck::Languages);
+    }
     if original.chapters != result.chapters {
         return Err(FailedCheck::Chapters);
     }
@@ -343,7 +350,7 @@ mod tests {
         let video = Video {
             attachments: vec![4],
             audio_tracks: vec![audio_track(1), audio_track(2)],
-            chapters: 2,
+            chapters: ["One", "Two"].map(str::to_owned).to_vec(),
             cover_art: vec![CoverArt {
                 codec: Some("png".to_owned()),
                 index: 5,
@@ -483,9 +490,15 @@ mod tests {
             changed(&|result, _| result.audio_tracks.truncate(1)),
             changed(&|result, _| result.audio_tracks[0].channels = Some(1)),
             changed(&|result, _| result.audio_tracks[0].layout = Some("mono".to_owned())),
-            changed(&|result, _| result.chapters = 1),
+            changed(&|result, _| result.chapters[1].clear()),
             changed(&|result, _| result.cover_art.clear()),
             changed(&|result, _| result.subtitle_tracks.clear()),
+            changed(&|result, _| {
+                result.subtitle_tracks[0].language.code = Some("por".to_owned());
+            }),
+            changed(&|result, _| {
+                result.subtitle_tracks[0].language.in_full = Some("pt-BR".to_owned());
+            }),
             changed(&|result, _| result.video_tracks.clear()),
             changed(&|result, _| result.video_tracks[0].dolby_vision = None),
             changed(&|result, _| result.video_tracks[0].rotation = None),
