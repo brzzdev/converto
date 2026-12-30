@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
 use std::ops::Range;
 
-use super::container::{self, identify};
-use super::{Container, Description, EditTimes};
+use super::container::identify;
+use super::{Description, EditTimes};
 
 const HEADER_LENGTH: u64 = 8;
 /// The most that a file can take to describe its tracks. A whole day of video needs less.
@@ -104,7 +104,7 @@ fn describe(file: &mut (impl Read + Seek)) -> io::Result<Description> {
     let mut is_encrypted = false;
     let mut is_in_fragments = false;
     let mut is_reshaped = false;
-    let has_several_videos = movies.len() > 1 || ends_with_another_video(file, &found)?;
+    let has_several_videos = movies.len() > 1 || has_another_video(file, &found)?;
     let mut has_samples = false;
     let mut are_edits_followed = true;
     for movie in movies {
@@ -289,16 +289,17 @@ fn check_boxes(file: &mut (impl Read + Seek), mut unchecked: Vec<Mp4Box>) -> io:
     Ok(())
 }
 
-/// Whether a video of another kind follows, which reads as a box of the wrong size.
-fn ends_with_another_video(file: &mut (impl Read + Seek), boxes: &[Mp4Box]) -> io::Result<bool> {
-    let Some(last) = boxes.last() else {
-        return Ok(false);
-    };
-    file.seek(SeekFrom::Start(last.start))?;
-    let mut header = Vec::new();
-    file.take(container::HEADER_LENGTH)
-        .read_to_end(&mut header)?;
-    Ok(identify(&header).is_some_and(|container| container != Container::Mp4))
+/// Whether a video of another kind follows, whose start reads as a box with an odd name.
+fn has_another_video(file: &mut (impl Read + Seek), boxes: &[Mp4Box]) -> io::Result<bool> {
+    // Any size could be the signature of another kind.
+    let is_ordinary = |found: &&Mp4Box| found.kind.iter().all(u8::is_ascii_graphic);
+    for found in boxes.iter().filter(|found| !is_ordinary(found)) {
+        file.seek(SeekFrom::Start(found.start))?;
+        if identify(&super::read_start(file)?).is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// What the formats of a track say about it.

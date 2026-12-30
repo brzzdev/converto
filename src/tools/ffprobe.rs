@@ -39,7 +39,7 @@ const HIDDEN_DATA_CODECS: [&str; 5] = ["dvd_nav_packet", "epg", "klv", "scte_35"
 const DISPLAY_MATRIX: &str = "Display Matrix";
 const DOLBY_VISION: &str = "DOVI configuration record";
 /// How a square pixel is written, or one whose shape isn't known.
-const ORDINARY_PIXEL_SHAPES: [&str; 2] = ["0:1", "1:1"];
+const ORDINARY_PIXEL_SHAPES: [&str; 3] = ["0:1", "1:1", "N/A"];
 const WANTED: &str = "chapter=start_time\
     :format_tags\
     :stream=channel_layout,channels,codec_name,codec_tag_string,codec_type,color_primaries,\
@@ -249,8 +249,8 @@ pub fn read_timeline(
     Ok(timeline)
 }
 
-/// Whether any of a track's sound can't be decoded without an error, apart from a packet at either end, since a
-/// recording can start or stop partway through one.
+/// Whether any of a track's sound can't be decoded without an error, apart from a packet at either
+/// end, since a recording can start or stop partway through one.
 pub fn has_damaged_sound(
     exec: &impl Exec,
     container: Container,

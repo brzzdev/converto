@@ -1,7 +1,7 @@
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 
-use super::Container;
-use super::container::{FLV_SIGNATURE, HEADER_LENGTH, identify};
+use super::container::{FLV_SIGNATURE, identify};
+use super::{Container, read_start};
 
 /// Whether another whole video follows the first. `ffmpeg` never gets to it, or goes by the first
 /// one's tracks. Leaves out MPEG, which is made to be joined.
@@ -10,10 +10,8 @@ pub fn has_several_videos(mut file: impl Read + Seek, container: Container) -> i
     file.rewind()?;
     let mut file = BufReader::new(file);
     let mut start = 0_u64;
-    let mut header = Vec::new();
     loop {
-        header.clear();
-        file.by_ref().take(HEADER_LENGTH).read_to_end(&mut header)?;
+        let header = read_start(&mut file)?;
         if start > 0 && identify(&header).is_some() {
             return Ok(true);
         }
@@ -29,18 +27,23 @@ pub fn has_several_videos(mut file: impl Read + Seek, container: Container) -> i
     }
 }
 
-/// How long one of the parts that a file is made of is, if it says.
+/// How long one of the parts that a file is made of is. Where a recording didn't know, gives how
+/// far in the parts of that part start.
 fn part_length(header: &[u8], container: Container) -> Option<u64> {
     match container {
         Container::Asf => {
             const LEAST: u64 = 24;
 
-            let length = u64::from_le_bytes(array(header, 16)?);
+            let length = u64::from_le_bytes(*header.get(16..)?.first_chunk()?);
             (length >= LEAST).then_some(length)
         }
         Container::Avi => {
-            let length = u64::from(u32::from_le_bytes(array(header, 4)?));
-            Some(8 + length.next_multiple_of(2))
+            const BEFORE_PARTS: u64 = 12;
+
+            match u32::from_le_bytes(*header.get(4..)?.first_chunk()?) {
+                u32::MAX => Some(BEFORE_PARTS),
+                length => Some(8 + u64::from(length).next_multiple_of(2)),
+            }
         }
         Container::Flv => {
             /// Follows the header and every tag.
@@ -48,37 +51,33 @@ fn part_length(header: &[u8], container: Container) -> Option<u64> {
             const TAG_HEADER_LENGTH: u64 = 11;
 
             if header.starts_with(FLV_SIGNATURE) {
-                let length = u32::from_be_bytes(array(header, 5)?);
+                let length = u32::from_be_bytes(*header.get(5..)?.first_chunk()?);
                 return Some(u64::from(length) + PREVIOUS_LENGTH);
             }
-            let [_, l1, l2, l3] = array(header, 0)?;
+            let [_, l1, l2, l3] = *header.first_chunk()?;
             let length = u32::from_be_bytes([0, l1, l2, l3]);
             Some(TAG_HEADER_LENGTH + u64::from(length) + PREVIOUS_LENGTH)
         }
         Container::Matroska | Container::WebM => {
-            let name_length = number_length(header, 0)?;
-            let length = number_length(header, name_length)?;
-            let bytes = header.get(name_length..name_length + length)?;
+            let name_length = number_length(header)?;
+            let after_name = header.get(name_length..)?;
+            let length = number_length(after_name)?;
+            let bytes = after_name.get(..length)?;
             let value = bytes
                 .iter()
                 .fold(0, |value, &byte| value << 8 | u64::from(byte));
-            let largest = (1 << (7 * length)) - 1;
-            // A live recording gives the largest, as it doesn't know.
-            let value = Some(value & largest).filter(|&value| value != largest)?;
-            Some(value + u64::try_from(name_length + length).ok()?)
+            let unknown = (1 << (7 * length)) - 1;
+            let value = Some(value & unknown).filter(|&value| value != unknown);
+            Some(u64::try_from(name_length + length).ok()? + value.unwrap_or_default())
         }
         Container::Mp4 | Container::MpegPs | Container::MpegTs => None,
     }
 }
 
 /// How many bytes a Matroska number takes up, from the zeros it starts with.
-fn number_length(header: &[u8], start: usize) -> Option<usize> {
-    let zeros = header.get(start)?.leading_zeros();
+fn number_length(header: &[u8]) -> Option<usize> {
+    let zeros = header.first()?.leading_zeros();
     usize::try_from(zeros + 1)
         .ok()
         .filter(|&length| length <= 8)
-}
-
-fn array<const N: usize>(header: &[u8], start: usize) -> Option<[u8; N]> {
-    header.get(start..start + N)?.try_into().ok()
 }

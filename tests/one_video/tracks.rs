@@ -619,7 +619,7 @@ fn subtitles_that_would_count_from_the_wrong_time_are_skipped() {
     fs::create_dir(folder.path("Clips")).unwrap();
     fs::write(folder.path("Clips/late.mp4"), bytes).unwrap();
 
-    let reason = "1 with subtitles that count their times from before the video starts";
+    let reason = "1 with subtitles timed from before the video starts";
     assert_skipped(&folder, &[reason]);
 }
 

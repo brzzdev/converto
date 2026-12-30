@@ -642,9 +642,7 @@ const fn describe_skipped(reason: SkipReason) -> &'static str {
         SkipReason::SubtitleLength => {
             "with subtitles that the installed ffmpeg can't time, but a newer one might"
         }
-        SkipReason::SubtitleTimes => {
-            "with subtitles that count their times from before the video starts"
-        }
+        SkipReason::SubtitleTimes => "with subtitles timed from before the video starts",
         SkipReason::TooDeepForWebP => "with more than the 8 bits a channel that a WebP can store",
         SkipReason::TooLargeForWebP => "over 16,383 pixels a side, the most a WebP can store",
         SkipReason::TooPrecise => "with colours more precise than converto can keep",

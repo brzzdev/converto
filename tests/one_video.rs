@@ -910,6 +910,8 @@ fn a_file_with_several_videos_in_it_is_skipped() {
         (H264, "flv"),
         (H264, "mkv"),
         (H264, "mp4"),
+        // Doesn't say how long it is, as when a recording is streamed.
+        (&format!("{H264} -live 1"), "live.mkv"),
         ("-c:v wmv2 -q:v 1", "wmv"),
         (
             "-c:v libx264 -crf 1 -pix_fmt yuv420p -movflags empty_moov+frag_keyframe",
@@ -921,10 +923,11 @@ fn a_file_with_several_videos_in_it_is_skipped() {
     }
 
     let mut mixed = fs::read(folder.clip(H264, "first.mp4")).unwrap();
-    mixed.extend(fs::read(folder.clip(H264, "second.flv")).unwrap());
+    let mpeg = "-c:v mpeg2video -maxrate 9M -bufsize 1835k -threads 1";
+    mixed.extend(fs::read(folder.clip(mpeg, "second.mpg")).unwrap());
     fs::write(folder.path("Clips/mixed.mp4"), mixed).unwrap();
 
-    let reason = "7 with several videos in one file, where ffmpeg can miss some";
+    let reason = "8 with several videos in one file, where ffmpeg can miss some";
     assert_skipped(&folder, &[reason]);
 }
 
