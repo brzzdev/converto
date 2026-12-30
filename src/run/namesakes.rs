@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::fs;
+use std::fs::{self, Metadata};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -20,10 +20,17 @@ pub fn find(files: &[ScannedFile]) -> Namesakes {
         .flat_map(list)
         .filter(|path| !scanned.contains(path.as_path()))
         .filter(|path| namesakes.share_a_name_with(path) && !is_among(files, path))
-        .filter_map(|path| ScannedFile::read_again(path).ok())
         .collect();
-    for file in &others {
-        namesakes.add(file);
+    for path in others {
+        if let Ok(file) = ScannedFile::read_again(path.clone()) {
+            namesakes.add(&file);
+            continue;
+        }
+        let metadata = fs::symlink_metadata(&path).ok();
+        let metadata = metadata.filter(Metadata::is_file);
+        if let Some(modified) = metadata.and_then(|metadata| metadata.modified().ok()) {
+            namesakes.add_unopened(&path, modified);
+        }
     }
     namesakes
 }

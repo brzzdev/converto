@@ -111,24 +111,30 @@ impl ScannedFile {
     /// Whether its extension is enough to tell that converto can't convert it.
     #[must_use]
     pub fn has_unsupported_extension(&self) -> bool {
-        let extension = self.path.extension();
-        extension.is_some_and(|extension| is_among(extension, &UNSUPPORTED_EXTENSIONS))
+        has_unsupported_extension(&self.path)
     }
 
     /// Whether an earlier run could have converted it as this kind, even if none would now.
     #[must_use]
     pub fn could_have_result(&self, kind: Kind) -> bool {
         let could_be = match self.contents {
-            Contents::Damaged | Contents::Image(_) => kind == Kind::Image,
-            Contents::Unread(_) => match self.extension {
-                Extension::Common(named) => named == kind && !self.has_unsupported_extension(),
-                Extension::Missing | Extension::Unfamiliar => true,
-            },
-            Contents::Video(_) => kind == Kind::Video,
-            Contents::AnimatedHeic
+            Contents::Unread(_) => return could_have_result_by_name(&self.path, kind),
+            Contents::Image(
+                Image::JpegXl {
+                    compression: Compression::Lossy,
+                    ..
+                }
+                | Image::WebP {
+                    compression: Compression::Lossy,
+                    ..
+                },
+            )
+            | Contents::AnimatedHeic
             | Contents::Unsupported
             | Contents::UnsupportedHeic
             | Contents::UnsupportedImage => false,
+            Contents::Damaged | Contents::Image(_) => kind == Kind::Image,
+            Contents::Video(_) => kind == Kind::Video,
         };
         could_be && self.extension != Extension::Unfamiliar
     }
@@ -709,6 +715,11 @@ impl Extension {
     }
 }
 
+fn has_unsupported_extension(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| is_among(extension, &UNSUPPORTED_EXTENSIONS))
+}
+
 fn has_audio_extension(path: &Path) -> bool {
     path.extension()
         .is_some_and(|extension| is_among(extension, &AUDIO_EXTENSIONS))
@@ -983,13 +994,12 @@ pub fn kind_of_result(path: &Path) -> io::Result<Option<Kind>> {
             .then_some(Kind::Image)
             .or(is_video.then_some(Kind::Video)));
     }
-    let header = read_start(&mut File::open(path)?)?;
-    if jxl::is_signature(&header) || webp::is_signature(&header) {
-        return Ok(Some(Kind::Image));
-    }
-    Ok(match container::identify(&header) {
-        Some(Container::Matroska) => Some(Kind::Video),
-        Some(Container::Mp4) if mp4::is_mp4(&header) => Some(Kind::Video),
+    Ok(match identify(path)? {
+        Contents::Image(Image::JpegXl { .. } | Image::WebP { .. }) => Some(Kind::Image),
+        Contents::Video(Container::Matroska) => Some(Kind::Video),
+        Contents::Video(Container::Mp4) => {
+            mp4::is_from_ffmpeg(&mut File::open(path)?)?.then_some(Kind::Video)
+        }
         _ => None,
     })
 }
@@ -1000,6 +1010,16 @@ fn read_start(file: &mut impl Read) -> io::Result<Vec<u8>> {
     file.take(container::HEADER_LENGTH as u64)
         .read_to_end(&mut start)?;
     Ok(start)
+}
+
+/// Whether an earlier run could have converted a file as this kind, going only by its name.
+#[must_use]
+pub fn could_have_result_by_name(path: &Path, kind: Kind) -> bool {
+    match Extension::of(path) {
+        Extension::Common(named) => named == kind && !has_unsupported_extension(path),
+        Extension::Missing => true,
+        Extension::Unfamiliar => false,
+    }
 }
 
 /// Reads a whole JPEG for anything besides its main picture and thumbnails, because its header

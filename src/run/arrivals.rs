@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 use super::plan_with_tools;
 use super::planner::{Planner, Toolbox};
@@ -17,7 +17,7 @@ pub struct Arrivals<'a, E> {
     choices: Choices,
     destination: &'a Destination,
     pub exec: &'a E,
-    namesakes: Arc<Namesakes>,
+    namesakes: &'a Namesakes,
     /// On the disk that files download to, which can be another than the results go on.
     room: Space<'a>,
     taken: Mutex<Taken>,
@@ -50,7 +50,7 @@ impl<'a, E: Exec> Arrivals<'a, E> {
         tools: &'a Toolbox<'a, E>,
         choices: Choices,
         destination: &'a Destination,
-        namesakes: Arc<Namesakes>,
+        namesakes: &'a Namesakes,
         taken: Taken,
     ) -> Self {
         Self {
@@ -113,7 +113,7 @@ impl<'a, E: Exec> Arrivals<'a, E> {
             _ => Kind::Image,
         };
         let files = [file];
-        let planner = Planner::new(self.tools, &files, 1, Arc::clone(&self.namesakes));
+        let planner = Planner::new(self.tools, &files, 1, self.namesakes);
         let mut taken = self.taken.lock().expect("planning doesn't panic");
         let mut plan =
             plan_with_tools(&planner, self.choices, self.destination, &taken).map_err(failed)?;
@@ -176,13 +176,8 @@ mod tests {
         let exec = Installed::default();
         let tools = Toolbox::new(&exec);
         let space = Space::new(folder);
-        let arrivals = Arrivals::new(
-            &tools,
-            CHOICES,
-            &destination,
-            Arc::default(),
-            Taken::default(),
-        );
+        let namesakes = Namesakes::default();
+        let arrivals = Arrivals::new(&tools, CHOICES, &destination, &namesakes, Taken::default());
         let bring = |&(name, contents): &(&str, &[u8])| {
             let path = folder.join(name);
             fs::write(&path, contents).unwrap();

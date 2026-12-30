@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Mutex, RwLock};
 use std::{fs, io, mem, thread};
 
 use thiserror::Error;
@@ -255,7 +255,7 @@ pub fn run(
     send(planned);
     found.into_iter().for_each(send);
     let shared = Shared::new(memory, destination.folder());
-    let arrivals = Arrivals::new(&tools, choices, &destination, namesakes, taken);
+    let arrivals = Arrivals::new(&tools, choices, &destination, &namesakes, taken);
     convert_all(
         &arrivals,
         &location,
@@ -462,7 +462,7 @@ struct Prepared<'a, E> {
     folder: Option<FoundFolder>,
     location: Location,
     low_memory: Option<LowMemory>,
-    namesakes: Arc<Namesakes>,
+    namesakes: Namesakes,
     plan: Plan,
     unreadable_files: Vec<UnreadableFile>,
 }
@@ -502,8 +502,8 @@ fn prepare<'a, E: Exec>(
         results,
     };
     let known_results = find_results(known_results, flags.originals, &places.results);
-    let namesakes = Arc::new(namesakes::find(&files));
-    let planner = Planner::new(tools, &files, cores(), Arc::clone(&namesakes));
+    let namesakes = namesakes::find(&files);
+    let planner = Planner::new(tools, &files, cores(), &namesakes);
     let planner = planner.around(&waiting_repairs);
     let terms = Terms {
         keeping: check_keeping(flags.originals, &files, &places, home),

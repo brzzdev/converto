@@ -54,10 +54,21 @@ pub fn is_video(signature: &[u8]) -> bool {
     })
 }
 
-/// Whether a video is an MP4 or similar, and not a MOV.
-pub fn is_mp4(signature: &[u8]) -> bool {
-    const MOV_BRAND: &[u8] = b"qt  ";
-    signature.get(4..8) == Some(b"ftyp") && signature.get(8..12) != Some(MOV_BRAND)
+/// Whether a file is what `ffmpeg` writes as an MP4, with a picture in it. MOV and 3GP have other
+/// brands.
+pub fn is_from_ffmpeg(file: &mut (impl Read + Seek)) -> io::Result<bool> {
+    let [_, _, _, _, kind @ ..] = read_array::<12>(file)?;
+    if !kind.starts_with(b"ftypiso") {
+        return Ok(false);
+    }
+    for movie in all_of(b"moov", boxes(file)?) {
+        for track in at_path(file, movie, &[b"trak"])? {
+            if handler(file, track)? == Some(PICTURE) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Whether the last of the picture and sound is missing.

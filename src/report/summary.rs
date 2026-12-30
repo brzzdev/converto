@@ -174,9 +174,9 @@ struct FolderSummary<'a> {
     dropped: Vec<DroppedFile>,
     failed: Vec<(PathBuf, Failure)>,
     folder: &'a FoundFolder,
-    lost_folder: Option<&'a Path>,
     /// Those whose reason to be skipped is one that the user can do something about.
     listed: BTreeMap<SkipReason, Vec<PathBuf>>,
+    lost_folder: Option<&'a Path>,
     lost_hidden_data: usize,
     not_reached: usize,
     /// Includes those that are listed.
@@ -550,7 +550,7 @@ const fn title_of_skipped(reason: SkipReason, count: usize) -> Option<&'static s
             "Skipped, but their results may be out of date",
         )),
         SkipReason::ResultUnclear => {
-            Some("Skipped, because a result could be from another file with the same name and date")
+            Some("Skipped, because a result could be from another file with the same name")
         }
         _ => None,
     }

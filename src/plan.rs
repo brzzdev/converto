@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -10,6 +10,7 @@ use crate::cli::{Choices, Cloud, ImageFormat, VideoFormat};
 use crate::scan::{
     Compression, Container, Contents, Dimensions, Extension, Extra, Image, ImageColours, Ink,
     JxlReading, Kind, Motion, Orientation, RESULTS_SUFFIX, Range, ScannedFile, Unread, Video,
+    could_have_result_by_name,
 };
 use crate::tools::{jxl, webp};
 
@@ -56,8 +57,8 @@ impl Taken {
         }
     }
 
-    fn is_free_for(&self, original: &ScannedFile, name: &Name) -> bool {
-        self.0.get(name).is_none_or(|other| *other == original.path)
+    fn is_free_for(&self, original: &Path, name: &Name) -> bool {
+        self.0.get(name).is_none_or(|other| other == original)
     }
 }
 
@@ -68,14 +69,29 @@ pub struct Namesakes(HashMap<Name, Vec<(PathBuf, SystemTime)>>);
 
 impl Namesakes {
     pub fn add(&mut self, file: &ScannedFile) {
+        let could_have_result = |kind| file.could_have_result(kind);
+        self.insert(&file.path, file.stamp.modified, could_have_result);
+    }
+
+    /// Adds a file that couldn't be opened, but may still have been converted before.
+    pub fn add_unopened(&mut self, path: &Path, modified: SystemTime) {
+        let could_have_result = |kind| could_have_result_by_name(path, kind);
+        self.insert(path, modified, could_have_result);
+    }
+
+    fn insert(
+        &mut self,
+        path: &Path,
+        modified: SystemTime,
+        could_have_result: impl Fn(Kind) -> bool,
+    ) {
         for kind in [Kind::Image, Kind::Video] {
-            if !file.could_have_result(kind) {
+            if !could_have_result(kind) {
                 continue;
             }
-            for name in own_names(&file.path) {
-                let namesakes = self.0.entry(name_beside(&file.path, kind, &name));
-                let original = (file.path.clone(), file.stamp.modified);
-                namesakes.or_default().push(original);
+            for name in own_names(path) {
+                let namesakes = self.0.entry(name_beside(path, kind, &name));
+                namesakes.or_default().push((path.to_owned(), modified));
             }
         }
     }
@@ -89,18 +105,16 @@ impl Namesakes {
         })
     }
 
-    /// The dates of the other originals that a result with one of an original's names could be from.
-    fn dates_of_others(
+    /// The other originals that a result with one of an original's names could be from.
+    fn others(
         &self,
-        original: &ScannedFile,
+        original: &Path,
         kind: Kind,
         name: &OsStr,
-    ) -> impl Iterator<Item = SystemTime> {
-        let namesakes = self.0.get(&name_beside(&original.path, kind, name));
+    ) -> impl Iterator<Item = &(PathBuf, SystemTime)> {
+        let namesakes = self.0.get(&name_beside(original, kind, name));
         let others = namesakes.into_iter().flatten();
-        others
-            .filter(|(path, _)| *path != original.path)
-            .map(|&(_, modified)| modified)
+        others.filter(move |(path, _)| path != original)
     }
 }
 
@@ -445,7 +459,7 @@ pub enum SkipReason {
     ProfileForJxl,
     #[error("its result has a different modification date, and may be out of date")]
     ResultDiffers,
-    #[error("a result already there could be from this file or another with its name and date")]
+    #[error("a result already there could be from this file or another with its name")]
     ResultUnclear,
     #[error("it has several hard links, so converting it would free no space")]
     SeveralHardLinks,
@@ -513,6 +527,13 @@ impl SkipReason {
 }
 
 impl SkipReason {
+    const fn is_damage(self) -> bool {
+        matches!(
+            self,
+            Self::Damaged | Self::DamagedJpeg | Self::UndecodableVideo | Self::UnreadableVideo
+        )
+    }
+
     #[must_use]
     pub const fn left_out(kind: Kind) -> Self {
         match kind {
@@ -559,29 +580,33 @@ pub fn plan(
     };
     let mut plan = Plan::default();
     let mut accepted = Vec::new();
+    let mut refused = Vec::new();
     for file in files {
         if !destination.is_for_one_file() && !is_considered(&file, choices) {
             continue;
         }
-        let left_alone = left_alone.get(&file.path).copied();
-        let decided =
-            left_alone.map_or_else(|| accept(&file, choices, destination, &mut read_video), Err);
-        match decided {
+        if let Some(&reason) = left_alone.get(&file.path) {
+            plan.skipped.push((file.path, reason));
+            continue;
+        }
+        match accept(&file, choices, destination, &mut read_video) {
             Ok(as_what) => accepted.push((file, as_what)),
-            Err(reason) => plan.skipped.push((file.path, reason)),
+            Err(reason) => refused.push((file, reason)),
         }
     }
-    names.results = identify_results(names.find_earlier_files(&accepted));
-    // Every file goes by one sign before any goes by the next, so that a result keeps its original
-    // whatever other files come and go.
-    for sign in [Sign::SameDate, Sign::Here, Sign::InCloud] {
-        accepted.retain(|(file, as_what)| {
-            let reason = names.find_earlier_result(file, as_what, sign);
-            let skipped = reason.map(|reason| (file.path.clone(), reason));
-            plan.skipped.extend(skipped);
-            reason.is_none()
-        });
+    let accepted_files = accepted.iter().map(|(file, _)| file);
+    let considered = accepted_files.chain(refused.iter().map(|(file, _)| file));
+    names.results = identify_results(names.find_earlier_files(considered));
+    for (file, reason) in refused {
+        let reason = names.find_edit(&file, choices, reason).unwrap_or(reason);
+        plan.skipped.push((file.path, reason));
     }
+    accepted.retain(|(file, as_what)| {
+        let reason = names.find_earlier_result(file, as_what.kind());
+        let skipped = reason.map(|reason| (file.path.clone(), reason));
+        plan.skipped.extend(skipped);
+        reason.is_none()
+    });
     // A file that's only in the cloud gets a name even if it's left there, or another could have a
     // different name once it's downloaded.
     for (file, as_what) in accepted {
@@ -711,17 +736,6 @@ fn is_considered(file: &ScannedFile, choices: Choices) -> bool {
     }
 }
 
-/// What tells that an earlier run made a result from an original, from the surest to the weakest.
-#[derive(Clone, Copy)]
-enum Sign {
-    /// It has a name of the original, and its date.
-    SameDate,
-    /// It has a name of an original that's here, but the date of none.
-    Here,
-    /// It has a name of an original that's only in the cloud, but the date of none.
-    InCloud,
-}
-
 struct Names<'a, List> {
     destination: &'a Destination,
     earlier: HashMap<PathBuf, HashMap<OsString, Vec<EarlierFile>>>,
@@ -734,12 +748,15 @@ struct Names<'a, List> {
 
 impl<List: FnMut(&Path) -> Vec<EarlierFile>> Names<'_, List> {
     /// Lists the files already there that could be results of some originals, going by their names.
-    fn find_earlier_files(&mut self, accepted: &[(ScannedFile, Accepted)]) -> Vec<PathBuf> {
+    fn find_earlier_files<'f>(
+        &mut self,
+        originals: impl Iterator<Item = &'f ScannedFile>,
+    ) -> Vec<PathBuf> {
         if matches!(self.destination, Destination::InPlace { .. }) {
             return Vec::new();
         }
-        let mut found = Vec::new();
-        for (original, _) in accepted {
+        let mut found = HashSet::new();
+        for original in originals {
             let folder = self.destination.folder_for(&original.path);
             for own_name in own_names(&original.path) {
                 let name = self.destination.name_result(&own_name);
@@ -747,27 +764,33 @@ impl<List: FnMut(&Path) -> Vec<EarlierFile>> Names<'_, List> {
                 found.extend(files.map(|file| folder.join(&file.name)));
             }
         }
-        found
+        found.into_iter().collect()
     }
 
     /// Gives the reason to skip an original that an earlier run seems to have converted.
-    fn find_earlier_result(
-        &mut self,
-        original: &ScannedFile,
-        as_what: &Accepted,
-        sign: Sign,
-    ) -> Option<SkipReason> {
+    fn find_earlier_result(&mut self, original: &ScannedFile, kind: Kind) -> Option<SkipReason> {
         if matches!(self.destination, Destination::InPlace { .. }) {
             return None;
         }
-        let kind = as_what.kind();
-        let is_download = matches!(as_what, Accepted::Download(_));
-        match sign {
-            Sign::SameDate => self.find_same_date(original, kind),
-            Sign::Here if !is_download => self.claim_other_date(original, kind),
-            Sign::InCloud if is_download => self.claim_other_date(original, kind),
-            Sign::Here | Sign::InCloud => None,
+        self.find_same_date(original, kind)
+            .or_else(|| self.find_other_date(original, kind))
+    }
+
+    /// Gives a better reason to skip a file that can't be converted, if it could be before an edit.
+    fn find_edit(
+        &mut self,
+        file: &ScannedFile,
+        choices: Choices,
+        reason: SkipReason,
+    ) -> Option<SkipReason> {
+        if reason.is_damage() {
+            return None;
         }
+        [Kind::Image, Kind::Video]
+            .into_iter()
+            .filter(|&kind| choices.include(kind) && file.could_have_result(kind))
+            .filter_map(|kind| self.find_earlier_result(file, kind))
+            .find(|&found| found == SkipReason::ResultDiffers)
     }
 
     fn find_same_date(&mut self, original: &ScannedFile, kind: Kind) -> Option<SkipReason> {
@@ -775,13 +798,13 @@ impl<List: FnMut(&Path) -> Vec<EarlierFile>> Names<'_, List> {
         let mut unclear = None;
         for own_name in own_names(&original.path) {
             if !self
-                .earlier_dates(original, kind, &own_name)
+                .earlier_dates(&original.path, kind, &own_name)
                 .contains(&modified)
             {
                 continue;
             }
-            let mut others = self.namesakes.dates_of_others(original, kind, &own_name);
-            if !others.any(|other| other == modified) {
+            let mut others = self.namesakes.others(&original.path, kind, &own_name);
+            if !others.any(|(_, other)| *other == modified) {
                 return Some(SkipReason::AlreadyConverted);
             }
             unclear = Some(SkipReason::ResultUnclear);
@@ -789,31 +812,33 @@ impl<List: FnMut(&Path) -> Vec<EarlierFile>> Names<'_, List> {
         unclear
     }
 
-    /// Gives an original a result that has the date of no original, and that no other has been given.
-    fn claim_other_date(&mut self, original: &ScannedFile, kind: Kind) -> Option<SkipReason> {
+    /// Looks for a result that has the date of no original, as after its own was edited.
+    fn find_other_date(&mut self, original: &ScannedFile, kind: Kind) -> Option<SkipReason> {
+        let namesakes = self.namesakes;
         // The longer name says more about whose result it is.
         for own_name in own_names(&original.path).into_iter().rev() {
-            let mut dates = self.earlier_dates(original, kind, &own_name);
-            for other in self.namesakes.dates_of_others(original, kind, &own_name) {
-                dates.retain(|date| *date != other);
+            let mut dates = self.earlier_dates(&original.path, kind, &own_name);
+            let others = || namesakes.others(&original.path, kind, &own_name);
+            dates.retain(|date| others().all(|(_, other)| other != date));
+            if dates.is_empty() {
+                continue;
             }
-            if !dates.is_empty() {
-                let (.., taken) = self.place(original, kind, &own_name);
-                self.taken.0.insert(taken, original.path.clone());
-                return Some(SkipReason::ResultDiffers);
-            }
+            let is_only_from_this = others().all(|(path, modified)| {
+                let mut names = own_names(path).into_iter();
+                names.any(|name| self.earlier_dates(path, kind, &name).contains(modified))
+            });
+            return Some(if is_only_from_this {
+                SkipReason::ResultDiffers
+            } else {
+                SkipReason::ResultUnclear
+            });
         }
         None
     }
 
     /// Where a result named after an original would go, its name there, and how that's looked up.
-    fn place(
-        &self,
-        original: &ScannedFile,
-        kind: Kind,
-        own_name: &OsStr,
-    ) -> (PathBuf, OsString, Name) {
-        let folder = self.destination.folder_for(&original.path);
+    fn place(&self, original: &Path, kind: Kind, own_name: &OsStr) -> (PathBuf, OsString, Name) {
+        let folder = self.destination.folder_for(original);
         let name = self.destination.name_result(own_name);
         let taken = (folder.clone(), kind, comparable(&name));
         (folder, name, taken)
@@ -821,12 +846,7 @@ impl<List: FnMut(&Path) -> Vec<EarlierFile>> Names<'_, List> {
 
     /// The dates of the results already there that are named after an original, unless another has
     /// been given that name.
-    fn earlier_dates(
-        &mut self,
-        original: &ScannedFile,
-        kind: Kind,
-        own_name: &OsStr,
-    ) -> Vec<SystemTime> {
+    fn earlier_dates(&mut self, original: &Path, kind: Kind, own_name: &OsStr) -> Vec<SystemTime> {
         let (folder, name, taken) = self.place(original, kind, own_name);
         if !self.taken.is_free_for(original, &taken) {
             return Vec::new();
@@ -850,15 +870,17 @@ impl<List: FnMut(&Path) -> Vec<EarlierFile>> Names<'_, List> {
         let mut own_names = own_names(&original.path);
         // A name that another original could have given it wouldn't tell a later run whose it is.
         own_names.sort_by_key(|own_name| {
-            let mut others = self.namesakes.dates_of_others(original, kind, own_name);
+            let mut others = self.namesakes.others(&original.path, kind, own_name);
             others.next().is_some()
         });
         for own_name in own_names {
-            let (folder, mut name, taken) = self.place(original, kind, &own_name);
+            let (folder, mut name, taken) = self.place(&original.path, kind, &own_name);
             let is_there = |file: &EarlierFile| has_extension(&file.name, extension);
-            if !self.taken.is_free_for(original, &taken)
+            if !self.taken.is_free_for(&original.path, &taken)
                 || self.earlier_files(&folder, &name).iter().any(is_there)
-                || !self.earlier_dates(original, kind, &own_name).is_empty()
+                || !self
+                    .earlier_dates(&original.path, kind, &own_name)
+                    .is_empty()
             {
                 continue;
             }
@@ -886,7 +908,7 @@ impl<List: FnMut(&Path) -> Vec<EarlierFile>> Names<'_, List> {
             name.push(".");
             name.push(extension);
             let taken = (folder.to_owned(), kind, comparable(&name));
-            if !has_other && self.taken.is_free_for(original, &taken) {
+            if !has_other && self.taken.is_free_for(&original.path, &taken) {
                 self.taken.0.insert(taken, original.path.clone());
                 return Ok(folder.join(name));
             }
@@ -1116,6 +1138,17 @@ mod tests {
         subfolders: Subfolders::Included,
         videos: None,
     };
+    const ANIMATED: Contents = Contents::Image(Image::Png {
+        dimensions: Dimensions {
+            height: 1,
+            width: 1,
+        },
+        features: Features::PLAIN,
+        has_needless_numbers: false,
+        jxl_reading: JxlReading::ReadProperly,
+        motion: Motion::Animated,
+        orientation: Orientation::UPRIGHT,
+    });
     const IN_CLOUD: Contents = Contents::Unread(Unread::OnlyInCloud);
     const PNG: Contents = Contents::Image(Image::Png {
         dimensions: Dimensions {
@@ -1139,6 +1172,12 @@ mod tests {
                 size: 1,
             },
         }
+    }
+
+    fn dated(name: &str, contents: Contents, modified: SystemTime) -> ScannedFile {
+        let mut file = file(name, contents, Extension::of(Path::new(name)));
+        file.stamp.modified = modified;
+        file
     }
 
     fn plan_folder(files: Vec<ScannedFile>) -> Plan {
@@ -1484,12 +1523,13 @@ mod tests {
         // Each has the ages of its files and results, and what's expected of the files in turn. None
         // stands for one that isn't skipped.
         for (originals, results, expected) in [
-            // The photo was edited, and the cloud's is new.
+            // Either could have been edited, or be new.
             (
                 [("a.heic", IN_CLOUD, 1), ("a.jpg", PNG, 9)],
                 [("a.jxl", 2), ("other.jxl", 0)],
-                [None, Some(DIFFERS)],
+                [Some(UNCLEAR), Some(UNCLEAR)],
             ),
+            // The photo was edited, and the cloud's is new.
             (
                 [("a.heic", IN_CLOUD, 1), ("a.jpg", PNG, 9)],
                 [("a.jpg.jxl", 2), ("other.jxl", 0)],
@@ -1529,6 +1569,12 @@ mod tests {
                 [("a.jxl", 2), ("other.jxl", 0)],
                 [None, Some(SkipReason::Damaged)],
             ),
+            // An edit animated the first, so it can't be converted again.
+            (
+                [("a.jpg", ANIMATED, 9), ("other.png", PNG, 2)],
+                [("a.jxl", 1), ("other.jxl", 2)],
+                [Some(DIFFERS), Some(ALREADY)],
+            ),
             // A raw photo never has a result.
             (
                 [("a.dng", Contents::UnsupportedImage, 1), ("a.jpg", PNG, 1)],
@@ -1554,11 +1600,7 @@ mod tests {
                 [Some(ALREADY), Some(ALREADY)],
             ),
         ] {
-            let files = originals.map(|(name, contents, age)| {
-                let mut file = file(name, contents, Extension::of(Path::new(name)));
-                file.stamp.modified = date(age);
-                file
-            });
+            let files = originals.map(|(name, contents, age)| dated(name, contents, date(age)));
             let list = |_: &Path| {
                 let results = results.iter().map(|&(name, age)| EarlierFile {
                     modified: date(age),
@@ -1567,13 +1609,8 @@ mod tests {
                 results.collect()
             };
             let paths = files.clone().map(|file| file.path);
-            let plan = plan_simply(
-                files.to_vec(),
-                choices,
-                &destination,
-                &BTreeMap::new(),
-                list,
-            );
+            let left_alone = BTreeMap::new();
+            let plan = plan_simply(files.to_vec(), choices, &destination, &left_alone, list);
             let reason = |path: &PathBuf| {
                 let mut skipped = plan.skipped.iter();
                 skipped.find_map(|(skipped, reason)| (skipped == path).then_some(*reason))

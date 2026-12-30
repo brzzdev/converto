@@ -75,7 +75,7 @@ fn chapters(folder: &Folder) -> PathBuf {
 fn every_container_becomes_an_mp4_unless_its_audio_needs_an_mkv() {
     let folder = Folder::new();
     let clips = [
-        ("3gp", H264, "-c:a aac", "clip.mp4"),
+        ("3gp", H264, "-c:a aac", "clip.3gp.mp4"),
         (
             "avi",
             "-c:v mpeg4 -q:v 1 -bf 2 -threads 1",

@@ -657,7 +657,7 @@ fn hdr_and_dolby_vision_survive_in_either_format() {
     );
     // As on many discs.
     let unknown_light = HDR10_DETAILS.replace("1000,400", "0,0");
-    let unknown_light = folder.hdr_clip(PQ, &unknown_light, [&[], &[]], "light.mp4");
+    let unknown_light = folder.hdr_clip(PQ, &unknown_light, [&[], &[]], "unlit.mp4");
     let unknown_light = folder.remuxed(&unknown_light, "light.mkv");
     let light_levels = [
         "max_average=400",

@@ -70,6 +70,8 @@ fn only_a_file_in_a_format_that_results_have_counts_as_one() {
         for (contents, extension, result) in [
             (&b""[..], "jxl", "IMG_1.png"),
             (b"not a picture", "jxl", "IMG_1.png"),
+            // Only the start of one.
+            (b"\xff\x0a", "jxl", "IMG_1.png"),
             (b"<x:xmpmeta/>", "xmp", "IMG_1"),
             (&fs::read(&photo).unwrap(), "png", "IMG_1"),
             (&fs::read(&movie).unwrap(), "mov", "IMG_1"),
@@ -86,6 +88,29 @@ fn only_a_file_in_a_format_that_results_have_counts_as_one() {
             assert_eq!(text(&listed.stdout), expected, "{other:?}");
             fs::remove_file(other).unwrap();
         }
+    }
+
+    let clip = folder.generate(CLIP, &h264, "Clips/clip.mov");
+    let modified = fs::metadata(&clip).unwrap().modified().unwrap();
+    let whole = folder.generate(CLIP, &h264, "whole.mp4");
+    let sound = "-f lavfi -i sine=duration=1 -map 1 -c:a aac";
+    let sound: Vec<_> = sound.split(' ').collect();
+    let whole = fs::read(whole).unwrap();
+    for contents in [
+        &whole[..whole.len() / 2],
+        &fs::read(folder.generate(CLIP, &h264, "phone.3gp")).unwrap(),
+        &fs::read(folder.generate(CLIP, &sound, "sound.mp4")).unwrap(),
+    ] {
+        let other = folder.path("Clips (converted)/clip.mp4");
+        fs::create_dir_all(other.parent().unwrap()).unwrap();
+        fs::write(&other, contents).unwrap();
+        let file = File::options().write(true).open(&other).unwrap();
+        file.set_modified(modified).unwrap();
+
+        let listed = dry_run(&folder.path("Clips"), KEEP);
+
+        let expected = "would convert   clip.mov → clip.mov.mp4\n";
+        assert_eq!(text(&listed.stdout), expected);
     }
 
     // The date is the link's own.

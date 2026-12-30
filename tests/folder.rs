@@ -248,7 +248,7 @@ fn photos_with_the_same_name_and_date_never_count_as_converted_because_of_one_re
         add(&second);
         let before = tree(&singles);
 
-        for (_, single) in [&first, &second] {
+        let assert_unclear = |single: &Path| {
             let output = Command::new(env!("CARGO_BIN_EXE_converto"))
                 .arg(single)
                 .args(CHOICES.split(' '))
@@ -259,7 +259,12 @@ fn photos_with_the_same_name_and_date_never_count_as_converted_because_of_one_re
                 summary.contains("could be from this file or another"),
                 "{summary}"
             );
-        }
+        };
+        assert_unclear(&first.1);
+        assert_unclear(&second.1);
+        // One that can't be opened may be the one that was converted.
+        set_mode(&first.1, 0o000);
+        assert_unclear(&second.1);
         assert_eq!(tree(&singles), before);
         fs::remove_dir_all(&singles).unwrap();
         fs::create_dir(&singles).unwrap();

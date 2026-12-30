@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard};
 
 use super::{files_in, live_photos};
 use crate::cli::{Choices, ImageFormat, VideoFormat};
@@ -92,7 +92,7 @@ pub struct Planner<'e, 'f, E> {
     files: &'f [ScannedFile],
     /// Files that are, or could be, half of a Live Photo, and any that a waiting repair may need.
     left_alone: BTreeMap<PathBuf, SkipReason>,
-    namesakes: Arc<Namesakes>,
+    namesakes: &'f Namesakes,
     /// Where a waiting repair may still put a file.
     reserved: Vec<PathBuf>,
     /// The kind of original that each earlier result could be from, or nothing if it isn't one.
@@ -109,7 +109,7 @@ impl<'e, 'f, E: Exec> Planner<'e, 'f, E> {
         tools: &'f Toolbox<'e, E>,
         files: &'f [ScannedFile],
         at_once: usize,
-        namesakes: Arc<Namesakes>,
+        namesakes: &'f Namesakes,
     ) -> Self {
         let exec = tools.exec;
         Self {
@@ -168,7 +168,7 @@ impl<'e, 'f, E: Exec> Planner<'e, 'f, E> {
                 destination,
                 Around {
                     left_alone: &left_alone,
-                    namesakes: &self.namesakes,
+                    namesakes: self.namesakes,
                     taken: taken.clone(),
                 },
                 files_in,
@@ -392,7 +392,8 @@ mod tests {
                 root: folder.to_owned(),
                 waits_for: WaitsFor::Download(vec![folder.join(".converto/1-0/result")]),
             };
-            let planner = Planner::new(&tools, &files, 1, Arc::default()).around(&[waiting]);
+            let namesakes = Namesakes::default();
+            let planner = Planner::new(&tools, &files, 1, &namesakes).around(&[waiting]);
             let plan = planner.plan(choices, destination, &Taken::default());
 
             let result = |file: &ScannedFile| {
