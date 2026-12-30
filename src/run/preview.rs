@@ -39,6 +39,8 @@ pub struct Listing {
     pub folder: Option<FoundFolder>,
     /// The images of each group that would be converted, in the groups' order.
     pub images: [Tally; ImageGroup::ALL.len()],
+    /// Whether any TIFF or BMP would become lossless only because nobody chose a format for it.
+    pub lossless_by_default: bool,
     /// What each file with the wrong extension really is, whatever would become of it.
     pub misnamed: BTreeMap<PathBuf, Format>,
     /// The name that each of those would get if it isn't converted, or why it would keep its own.
@@ -214,6 +216,7 @@ fn settle<'a, E: Exec>(exec: &'a E, prepared: Prepared<'a, E>) -> Preview<'a, E>
     });
     // Each one stays, so there's less room for the next.
     let mut downloaded: u64 = 0;
+    let mut lossless_by_default = false;
     let downloads = downloads.into_iter().map(|file| {
         let fits = fits(space_needed(&file).saturating_add(downloaded))
             && has_room(
@@ -224,6 +227,7 @@ fn settle<'a, E: Exec>(exec: &'a E, prepared: Prepared<'a, E>) -> Preview<'a, E>
             return (file.path, Fate::Skip(SkipReason::NoRoom));
         }
         downloaded += file.stamp.size;
+        lossless_by_default |= choices.leaves_format_unchosen(file.likely_group());
         (file.path, Fate::Download)
     });
     let skipped = skipped.into_iter().map(|(path, reason)| {
@@ -244,6 +248,7 @@ fn settle<'a, E: Exec>(exec: &'a E, prepared: Prepared<'a, E>) -> Preview<'a, E>
     files.sort_by(|(one, _), (other, _)| one.cmp(other));
 
     conversions.retain(|image| fits(image.space_needed()));
+    lossless_by_default |= conversions.iter().any(|image| image.is_format_unchosen);
     video_conversions.retain(|video| fits(video.space_needed()));
     let estimators = settle_estimators(exec, estimators, &conversions);
     Preview {
@@ -254,6 +259,7 @@ fn settle<'a, E: Exec>(exec: &'a E, prepared: Prepared<'a, E>) -> Preview<'a, E>
             images: estimators
                 .each_ref()
                 .map(|estimator| count_candidates(estimator.candidates())),
+            lossless_by_default,
             misnamed: misnamed
                 .into_iter()
                 .filter_map(|file| file.misnamed_format().map(|format| (file.path, format)))

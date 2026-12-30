@@ -100,6 +100,8 @@ pub enum OriginalPlace {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SideEffects {
     pub became_mkv: bool,
+    /// Whether a result is lossless only because nobody chose a format for it.
+    pub lossless_by_default: bool,
     pub lost_hidden_data: bool,
 }
 
@@ -227,6 +229,7 @@ fn encode_and_check(
     let Conversion {
         format,
         image,
+        is_format_unchosen,
         original,
         result: destination,
     } = conversion;
@@ -314,8 +317,15 @@ fn encode_and_check(
         encoded.file,
         opened,
         destination,
-        SideEffects::default(),
+        side_effects(is_format_unchosen),
     )
+}
+
+fn side_effects(is_format_unchosen: bool) -> SideEffects {
+    SideEffects {
+        lossless_by_default: is_format_unchosen,
+        ..SideEffects::default()
+    }
 }
 
 /// Fails if an original has damage that the encoders can pass over without an error.

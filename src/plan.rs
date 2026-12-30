@@ -178,9 +178,10 @@ impl Accepted {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Conversion {
-    /// The format that was chosen, which isn't always the one it becomes.
+    /// Not always the one it becomes.
     pub format: ImageFormat,
     pub image: Image,
+    pub is_format_unchosen: bool,
     pub original: ScannedFile,
     pub result: PathBuf,
 }
@@ -571,6 +572,10 @@ pub enum BmpReason {
 /// Why a TIFF is skipped, as the end of a sentence that has already said it's one.
 #[derive(Clone, Copy, Debug, Eq, Error, Ord, PartialEq, PartialOrd)]
 pub enum TiffReason {
+    #[error(
+        "whose captions or other details differ between IPTC and XMP, and only those in XMP would be kept"
+    )]
+    CaptionsDiffer,
     #[error("with extra channels, or opacity that converto can't be sure of keeping")]
     Channels,
     #[error("in CMYK or other colours that converto can't convert")]
@@ -708,6 +713,7 @@ impl From<BmpProblem> for SkipReason {
 impl From<TiffProblem> for SkipReason {
     fn from(problem: TiffProblem) -> Self {
         match problem {
+            TiffProblem::CaptionsDiffer => Self::Tiff(TiffReason::CaptionsDiffer),
             TiffProblem::Channels => Self::Tiff(TiffReason::Channels),
             TiffProblem::ColourDetails => Self::ColoursUnsupported,
             TiffProblem::Colours => Self::Tiff(TiffReason::Colours),
@@ -807,6 +813,7 @@ pub fn plan(
                         plan.conversions.push(Conversion {
                             format,
                             image,
+                            is_format_unchosen: choices.leaves_format_unchosen(image.group()),
                             original: file,
                             result,
                         });
@@ -1489,6 +1496,7 @@ mod tests {
             let conversion = Conversion {
                 format,
                 image,
+                is_format_unchosen: false,
                 original,
                 result: PathBuf::new(),
             };

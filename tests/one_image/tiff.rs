@@ -694,34 +694,50 @@ fn tiffs_whose_details_or_colours_cannot_all_be_kept_are_skipped_unchanged() {
 
 #[test]
 fn tiffs_whose_iptc_says_more_than_a_result_would_are_skipped_unchanged() {
+    const DIFFERS: &str = "differ between IPTC and XMP";
     const LONGER_KEYWORD: &str = "xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\
         <dc:subject><rdf:Bag><rdf:li>University of California, Berkeley <!---->Library</rdf:li></rdf:Bag>\
         </dc:subject></rdf:Description>";
+    const UNREADABLE: &str = "can't be read or copied safely";
 
     let folder = Folder::new();
     let rgb = generated(&folder, RGB, "deflate");
-    for (name, fields, packet) in [
+    for (name, fields, packet, reason) in [
         (
             "captions.tif",
             &[([2, CAPTION], &b"A kite"[..])][..],
             OTHER_CAPTION,
+            DIFFERS,
+        ),
+        (
+            "caption-and-its-writers.tif",
+            &[
+                ([2, CAPTION], b"A kite"),
+                ([2, 122], b"Abc"),
+                ([2, 122], b"Def"),
+            ],
+            OTHER_CAPTION,
+            UNREADABLE,
         ),
         (
             "job-titles.tif",
             &[([2, 85], b"Staff"), ([2, 85], b"Freelance")],
             RATING,
+            UNREADABLE,
         ),
         (
             "keywords.tif",
             &[([2, 25], b"University of California, Berkeley")],
             LONGER_KEYWORD,
+            DIFFERS,
         ),
         (
             "part-of-keyword.tif",
             &[([2, 25], b"Library")],
             LONGER_KEYWORD,
+            DIFFERS,
         ),
-        ("time.tif", &[([2, 60], b"101112+0100")], RATING),
+        ("time.tif", &[([2, 60], b"101112+0100")], RATING, UNREADABLE),
     ] {
         let mut contents = rgb.clone();
         let changes = tags(&[
@@ -729,7 +745,7 @@ fn tiffs_whose_iptc_says_more_than_a_result_would_are_skipped_unchanged() {
             (XMP_PACKET, BYTES, &xmp(packet)),
         ]);
         change(&mut contents, changes, 0);
-        assert_skipped_unchanged(&folder, name, &contents, "can't be read or copied safely");
+        assert_skipped_unchanged(&folder, name, &contents, reason);
     }
 }
 

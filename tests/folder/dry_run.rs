@@ -6,6 +6,7 @@ use std::process::{Command, Output};
 
 use super::{set_mode, tree};
 use crate::files::{DETAILED, Folder, cut_short, text};
+use crate::one_image::tiff;
 use crate::screen::{DOWN, ENTER, Screen};
 use crate::videos::{CLIP, H264};
 
@@ -174,6 +175,49 @@ would fail      locked.png, because a file couldn't be read or written: \
             "film.mp4"
         ]
     );
+}
+
+#[test]
+fn tiffs_and_bmps_that_become_lossless_without_being_asked_to_are_explained() {
+    const WHY: &str = "because `--tiffs-and-bmps` wasn't given";
+
+    let folder = Folder::new();
+    folder.jpeg("2", "Holiday/beach.jpg");
+    folder.jpeg("2", "Photos/beach.jpg");
+    folder.bmp("Holiday/logo.bmp");
+    folder.tiff(tiff::RGB, "raw", "Holiday/scan.tif");
+    let scan = folder.tiff(tiff::RGB, "raw", "scan.tif");
+    let holiday = folder.path("Holiday");
+    let chosen = format!("{KEEP} --tiffs-and-bmps jxl-lossless");
+
+    let unexplained = [
+        dry_run(&folder.path("Photos"), KEEP),
+        dry_run(&holiday, &chosen),
+    ];
+    for output in unexplained {
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        assert!(!text(&output.stderr).contains(WHY), "{output:?}");
+    }
+    let previewed = dry_run(&holiday, KEEP);
+    let rest = text(&previewed.stderr);
+    let would = "TIFFs and BMPs would become JPEG XL lossless, which keeps every pixel, ";
+    assert!(rest.contains(&format!("{would}{WHY}.\n")), "{rest}");
+
+    let run = |target: &Path, flags: &str| {
+        let mut command = converto(target, &format!("{flags} --mode fast"));
+        let output = command.output().unwrap();
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        text(&output.stdout).to_owned()
+    };
+    let summary = run(&holiday, KEEP);
+    let became = "2 TIFFs and BMPs became JPEG XL lossless, which keeps every pixel, ";
+    assert!(summary.contains(&format!("{became}{WHY}\n")), "{summary}");
+    let summary = run(&scan, KEEP);
+    let is = "It's JPEG XL lossless, which keeps every pixel, ";
+    assert!(summary.contains(&format!("{is}{WHY}.")), "{summary}");
+    fs::remove_dir_all(folder.path("Holiday (converted)")).unwrap();
+    let summary = run(&holiday, &chosen);
+    assert!(!summary.contains(WHY), "{summary}");
 }
 
 #[test]

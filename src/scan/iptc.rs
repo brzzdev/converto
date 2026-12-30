@@ -123,27 +123,28 @@ pub fn add_to_xmp(
     Ok((!properties.is_empty()).then(|| packet.with(&properties)))
 }
 
-/// Whether the XMP of a result can say everything that some IPTC says in the fields that XMP has a place
-/// for. It can't if the original's XMP says something else, or if a field with one place repeats.
-pub fn can_all_be_in_xmp(
+/// Whether an original's XMP leaves out nothing that its IPTC says in the fields that both have. Fails if
+/// the IPTC says something that XMP has no way to, such as with a field that repeats but has one place.
+pub fn agrees_with_xmp(
     resources: &[u8],
     block: Option<&[u8]>,
     xmp: Option<&[u8]>,
 ) -> Result<bool, Extra> {
     let iptc = Iptc::find(resources, block).ok_or(Extra::IptcUnreadable)?;
     let packet = xmp.and_then(Packet::read);
+    let mut agrees = true;
     for &(number, namespace, name, form) in &FIELDS {
         if form
             .single_fields(number)
             .any(|number| iptc.has_several(number))
         {
-            return Ok(false);
+            return Err(Extra::IptcUnreadable);
         }
         let in_iptc = iptc.value(number, form)?;
         if let Form::DateAndTime { time } = form
             && !iptc.is_all_in(in_iptc.as_ref(), number, time)
         {
-            return Ok(false);
+            return Err(Extra::IptcUnreadable);
         }
         let texts = packet
             .as_ref()
@@ -162,11 +163,9 @@ pub fn can_all_be_in_xmp(
                 _ => in_xmp.any(|found| found == text.trim() || is_cut(text, found, number)),
             }
         };
-        if !in_iptc.all(is_in_xmp) {
-            return Ok(false);
-        }
+        agrees &= in_iptc.all(is_in_xmp);
     }
-    Ok(true)
+    Ok(agrees)
 }
 
 /// Whether Photoshop's resources seem to have one with this number among them, readable or not.

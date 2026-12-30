@@ -18,6 +18,8 @@ const COUNT_COLUMNS: usize = 6;
 /// What a mark and a count take up, with the spaces between and after them.
 const BESIDE_COUNT: usize = 1 + 1 + COUNT_COLUMNS + 2;
 const HIDDEN_DATA: &str = "a hidden data track, such as motion data";
+pub const LOSSLESS_BY_DEFAULT: &str =
+    "JPEG XL lossless, which keeps every pixel, because `--tiffs-and-bmps` wasn't given";
 const MKV: &str = "MKV, which QuickTime can't open";
 const NOTHING_SAVED: &str = "Nothing saved";
 
@@ -124,6 +126,9 @@ impl FinishedRun {
                     file_name(result),
                     bytes(*result_size),
                 )];
+                if side_effects.lossless_by_default {
+                    sentences.push(format!("It's {LOSSLESS_BY_DEFAULT}."));
+                }
                 if side_effects.lost_hidden_data {
                     sentences.push(format!("It lost {HIDDEN_DATA}."));
                 }
@@ -198,6 +203,7 @@ struct FolderSummary<'a> {
     folder: &'a FoundFolder,
     /// Those whose reason to be skipped is one that the user can do something about.
     listed: BTreeMap<SkipReason, Vec<PathBuf>>,
+    lossless_by_default: usize,
     lost_folder: Option<&'a Path>,
     lost_hidden_data: usize,
     /// How many of the files left as they were have each extension that's wrong for what they really
@@ -243,6 +249,7 @@ impl<'a> FolderSummary<'a> {
             failed: Vec::new(),
             folder,
             listed: BTreeMap::new(),
+            lossless_by_default: 0,
             lost_folder,
             lost_hidden_data: 0,
             misnamed: BTreeMap::new(),
@@ -276,6 +283,7 @@ impl<'a> FolderSummary<'a> {
                     ..
                 } => {
                     summary.became_mkv += usize::from(side_effects.became_mkv);
+                    summary.lossless_by_default += usize::from(side_effects.lossless_by_default);
                     summary.lost_hidden_data += usize::from(side_effects.lost_hidden_data);
                     let converted = summary.converted.get_or_insert(Converted {
                         files: 0,
@@ -411,6 +419,9 @@ impl<'a> FolderSummary<'a> {
         }
         page.leave_a_line();
         write_count(page, (Style::Green, "✓"), self.converted(), "converted");
+        let pictures = one_or_many(self.lossless_by_default, "TIFF or BMP", "TIFFs and BMPs");
+        let became = format!("{pictures} became {LOSSLESS_BY_DEFAULT}");
+        write_detail(page, self.lossless_by_default, &became);
         let videos = one_or_many(self.lost_hidden_data, "video", "videos");
         let lost = format!("{videos} lost {HIDDEN_DATA}");
         write_detail(page, self.lost_hidden_data, &lost);
@@ -776,6 +787,9 @@ const fn describe_skipped_bmp(reason: BmpReason) -> &'static str {
 
 const fn describe_skipped_tiff(reason: TiffReason) -> &'static str {
     match reason {
+        TiffReason::CaptionsDiffer => {
+            "in TIFF, with captions or other details that differ between IPTC and XMP"
+        }
         TiffReason::Channels => "in TIFF, with extra channels or unusual opacity",
         TiffReason::Colours => "in TIFF, in CMYK or other colours converto can't convert",
         TiffReason::Compression => "in TIFF, compressed in a way that may not decode exactly",
@@ -984,6 +998,7 @@ mod tests {
             result_size: 1_000_000,
             side_effects: SideEffects {
                 became_mkv: true,
+                lossless_by_default: false,
                 lost_hidden_data: true,
             },
         };

@@ -167,6 +167,11 @@ impl Choices {
             ImageGroup::TiffsAndBmps => self.tiffs_and_bmps.unwrap_or(default),
         })
     }
+
+    #[must_use]
+    pub const fn leaves_format_unchosen(&self, group: ImageGroup) -> bool {
+        matches!(group, ImageGroup::TiffsAndBmps) && self.tiffs_and_bmps.is_none()
+    }
 }
 
 /// The choices made so far, by flags and then by answers.
