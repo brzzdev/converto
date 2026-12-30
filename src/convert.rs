@@ -228,8 +228,8 @@ fn encode_and_check(
     let is_gif_to_webp = conversion.is_gif_to_webp();
     let Conversion {
         format,
-        has_default_format,
         image,
+        is_format_unchosen,
         original,
         result: destination,
     } = conversion;
@@ -317,13 +317,13 @@ fn encode_and_check(
         encoded.file,
         opened,
         destination,
-        side_effects(has_default_format),
+        side_effects(is_format_unchosen),
     )
 }
 
-fn side_effects(has_default_format: bool) -> SideEffects {
+fn side_effects(is_format_unchosen: bool) -> SideEffects {
     SideEffects {
-        lossless_by_default: has_default_format,
+        lossless_by_default: is_format_unchosen,
         ..SideEffects::default()
     }
 }

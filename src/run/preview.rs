@@ -227,7 +227,7 @@ fn settle<'a, E: Exec>(exec: &'a E, prepared: Prepared<'a, E>) -> Preview<'a, E>
             return (file.path, Fate::Skip(SkipReason::NoRoom));
         }
         downloaded += file.stamp.size;
-        lossless_by_default |= choices.uses_default_format(file.likely_group());
+        lossless_by_default |= choices.leaves_format_unchosen(file.likely_group());
         (file.path, Fate::Download)
     });
     let skipped = skipped.into_iter().map(|(path, reason)| {
@@ -248,7 +248,7 @@ fn settle<'a, E: Exec>(exec: &'a E, prepared: Prepared<'a, E>) -> Preview<'a, E>
     files.sort_by(|(one, _), (other, _)| one.cmp(other));
 
     conversions.retain(|image| fits(image.space_needed()));
-    lossless_by_default |= conversions.iter().any(|image| image.has_default_format);
+    lossless_by_default |= conversions.iter().any(|image| image.is_format_unchosen);
     video_conversions.retain(|video| fits(video.space_needed()));
     let estimators = settle_estimators(exec, estimators, &conversions);
     Preview {

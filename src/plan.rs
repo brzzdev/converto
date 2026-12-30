@@ -180,9 +180,8 @@ impl Accepted {
 pub struct Conversion {
     /// The format that was chosen, which isn't always the one it becomes.
     pub format: ImageFormat,
-    /// Whether nobody chose the format.
-    pub has_default_format: bool,
     pub image: Image,
+    pub is_format_unchosen: bool,
     pub original: ScannedFile,
     pub result: PathBuf,
 }
@@ -813,8 +812,8 @@ pub fn plan(
                     Ok(result) => {
                         plan.conversions.push(Conversion {
                             format,
-                            has_default_format: choices.uses_default_format(image.group()),
                             image,
+                            is_format_unchosen: choices.leaves_format_unchosen(image.group()),
                             original: file,
                             result,
                         });
@@ -1496,8 +1495,8 @@ mod tests {
             original.stamp.size = ORIGINAL;
             let conversion = Conversion {
                 format,
-                has_default_format: false,
                 image,
+                is_format_unchosen: false,
                 original,
                 result: PathBuf::new(),
             };

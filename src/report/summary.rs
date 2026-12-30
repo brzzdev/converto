@@ -787,7 +787,9 @@ const fn describe_skipped_bmp(reason: BmpReason) -> &'static str {
 
 const fn describe_skipped_tiff(reason: TiffReason) -> &'static str {
     match reason {
-        TiffReason::CaptionsDiffer => "in TIFF, with captions that differ between IPTC and XMP",
+        TiffReason::CaptionsDiffer => {
+            "in TIFF, with captions or other details that differ between IPTC and XMP"
+        }
         TiffReason::Channels => "in TIFF, with extra channels or unusual opacity",
         TiffReason::Colours => "in TIFF, in CMYK or other colours converto can't convert",
         TiffReason::Compression => "in TIFF, compressed in a way that may not decode exactly",
