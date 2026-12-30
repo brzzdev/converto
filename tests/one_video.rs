@@ -747,7 +747,7 @@ fn a_video_whose_first_frames_only_lack_a_label_is_labelled_throughout() {
     let folder = Folder::new();
     let label = ",setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv";
     let [unlabelled, labelled] = ["", label].map(|label| {
-        let args = format!("-vf scale=640:640{label} {H264} -bf 0");
+        let args = format!("-vf scale=1280:720{label} {H264} -bf 0");
         fs::read(folder.clip(&args, "clip.h264")).unwrap()
     });
     let stream = folder.path("clip.h264");

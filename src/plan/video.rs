@@ -384,8 +384,10 @@ fn accept_changes(kinds: &BTreeSet<FrameKind>, container: &Storage) -> Result<()
         .chain(&container.hdr_details)
         .any(|(name, value)| !are_close(name, details.entry(name).or_insert(value), value));
     let only_lack_labels = || {
-        let mut sizes = kinds.iter().map(|kind| kind.dimensions);
-        sizes.all(looks_like_bt709_without_a_label) && are_bt709_or_unlabelled(&colours, container)
+        let size = kinds.first().map(|kind| kind.dimensions);
+        details.is_empty()
+            && size.is_some_and(looks_like_bt709_without_a_label)
+            && are_bt709_or_unlabelled(&colours, &container.colours)
     };
     if colours.len() > 1 && !only_lack_labels() || have_other_colours || have_other_details {
         return Err(SkipReason::ColoursDiffer);
@@ -394,36 +396,30 @@ fn accept_changes(kinds: &BTreeSet<FrameKind>, container: &Storage) -> Result<()
 }
 
 /// Whether players show a picture of this size as BT.709 if it doesn't say what its colours are.
-/// Some take a smaller one as BT.601, and a larger one as BT.2020.
 fn looks_like_bt709_without_a_label(Dimensions { height, width }: Dimensions) -> bool {
-    const LARGEST_AS_BT601: u32 = 576;
+    const SMALLEST_AS_BT709: u32 = 720;
     const SMALLEST_AS_BT2020: u32 = 3840;
     const FEWEST_PIXELS_AS_BT2020: u64 = 3840 * 1634;
 
-    height.min(width) > LARGEST_AS_BT601
+    height.min(width) >= SMALLEST_AS_BT709
         && height.max(width) < SMALLEST_AS_BT2020
         && u64::from(height) * u64::from(width) < FEWEST_PIXELS_AS_BT2020
 }
 
 /// Whether each description is of BT.709 in full or doesn't say, and nothing contradicts that.
-fn are_bt709_or_unlabelled(colours: &BTreeSet<&Colours>, container: &Storage) -> bool {
-    let unlabelled = Colours {
+fn are_bt709_or_unlabelled(colours: &BTreeSet<&Colours>, container: &Colours) -> bool {
+    let [unlabelled, bt709] = [None, Some("bt709")].map(|label| Colours {
+        matrix: label.map(str::to_owned),
+        primaries: label.map(str::to_owned),
         range: Some("tv".to_owned()),
-        ..Colours::default()
-    };
-    let bt709 = || Some("bt709".to_owned());
-    let labelled = Colours {
-        matrix: bt709(),
-        primaries: bt709(),
-        transfer: bt709(),
-        ..unlabelled.clone()
-    };
-    let is_either = |colours: &&Colours| {
+        transfer: label.map(str::to_owned),
+    });
+    let is_either = |&colours: &&Colours| {
         // A range that isn't given is this one too.
-        let colours = (*colours).clone().or(unlabelled.clone());
-        colours == labelled || colours == unlabelled
+        let colours = colours.clone().or(unlabelled.clone());
+        colours == bt709 || colours == unlabelled
     };
-    !container.colours.disagree_with(&labelled) && colours.iter().all(is_either)
+    !container.disagree_with(&bt709) && colours.iter().all(is_either)
 }
 
 /// Whether two numbers such as `34000/50000` differ by no more than AV1 rounds them. All but the
@@ -598,70 +594,68 @@ mod tests {
 
     #[test]
     fn frames_without_a_label_only_count_as_bt709_where_players_agree() {
-        let colours = |label: &str, range: &str| {
+        let storage = |label: &str, range: &str| {
             let known = |value: &str| (!value.is_empty()).then(|| value.to_owned());
-            Colours {
-                matrix: known(label),
-                primaries: known(label),
-                range: known(range),
-                transfer: known(label),
+            Storage {
+                colours: Colours {
+                    matrix: known(label),
+                    primaries: known(label),
+                    range: known(range),
+                    transfer: known(label),
+                },
+                pixel_format: known("yuv420p"),
+                ..Storage::default()
             }
         };
-        let accepts = |[width, height]: [u32; 2], frames: &[&Colours], container: &Colours| {
+        let accepts = |[width, height]: [u32; 2], frames: &[&Storage], container: &Storage| {
             let dimensions = Dimensions { height, width };
             let track = VideoTrack {
                 dimensions: Some(dimensions),
                 ..VideoTrack::default()
             };
-            let storage = |colours: &Colours| Storage {
-                colours: colours.clone(),
-                pixel_format: Some("yuv420p".to_owned()),
-                ..Storage::default()
-            };
-            let kind = |colours: &&Colours| FrameKind {
+            let kind = |storage: &&Storage| FrameKind {
                 dimensions,
                 is_interlaced: false,
                 pixel_shape: None,
                 rotation: None,
-                storage: storage(colours),
+                storage: (*storage).clone(),
             };
             let kinds = frames.iter().map(kind).collect();
-            accept_frames(&track, &kinds, &storage(container), VideoFormat::H265).is_ok()
+            accept_frames(&track, &kinds, container, VideoFormat::H265).is_ok()
         };
-        let unlabelled = &colours("", "");
-        let bt709 = &colours("bt709", "tv");
-        let bt601 = &colours("smpte170m", "tv");
+        let unlabelled = &storage("", "");
+        let bt709 = &storage("bt709", "tv");
+        let bt601 = &storage("smpte170m", "tv");
         let hd = [1920, 1080];
 
-        for size in [hd, [1080, 1920], [577, 577], [3839, 1600]] {
+        for size in [hd, [1080, 1920], [720, 720], [3839, 1600]] {
             assert!(accepts(size, &[unlabelled, bt709], unlabelled), "{size:?}");
         }
         for size in [
             [640, 480],
-            [1024, 576],
-            [1280, 576],
-            [576, 1024],
+            [1280, 718],
+            [718, 1280],
             [3840, 1600],
             [1600, 3840],
             [2560, 2560],
         ] {
             assert!(!accepts(size, &[unlabelled, bt709], unlabelled), "{size:?}");
         }
-        let hdr = Colours {
-            transfer: Some("smpte2084".to_owned()),
-            ..colours("bt2020", "tv")
-        };
-        let partly_labelled = Colours {
-            primaries: None,
-            ..bt709.clone()
-        };
+        let mut hdr = storage("bt2020", "tv");
+        hdr.colours.transfer = Some("smpte2084".to_owned());
+        let mut partly_labelled = bt709.clone();
+        partly_labelled.colours.primaries = None;
+        let mut with_hdr_details = bt709.clone();
+        let light_level = ("max_content".to_owned(), "1000".to_owned());
+        with_hdr_details.hdr_details.extend([light_level]);
         for frames in [
             &[unlabelled, bt601][..],
             &[bt601, bt709],
             &[unlabelled, bt601, bt709],
             &[unlabelled, &hdr],
-            &[unlabelled, &colours("bt709", "pc")],
-            &[&colours("", "pc"), bt709],
+            &[unlabelled, &with_hdr_details],
+            &[unlabelled, &storage("bt709", "pc")],
+            &[&storage("", "pc"), bt709],
             &[&partly_labelled, bt709],
         ] {
             assert!(!accepts(hd, frames, unlabelled), "{frames:?}");
