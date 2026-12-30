@@ -1,8 +1,8 @@
 use std::io::{self, BufRead, ErrorKind, Read, Seek};
 
 use super::{
-    Dimensions, Extra, Features, Image, Ink, JpegMetadata, MetadataKind, Orientation,
-    describes_rgb, exif, extra, iptc, mpf, xmp,
+    Dimensions, Extra, Features, Image, Ink, JpegMetadata, Orientation, describes_rgb, exif, extra,
+    iptc, mpf, xmp,
 };
 
 mod damage;
@@ -71,7 +71,7 @@ pub fn read_metadata(
     }
     Ok(JpegMetadata {
         xmp_with_iptc: details.xmp_with_iptc(),
-        late: details.late,
+        exif: details.exif.into_iter().next(),
         xmp: details.packets.into_iter().next(),
     })
 }
@@ -98,14 +98,14 @@ fn find_extra(reader: &mut (impl BufRead + Seek)) -> io::Result<Option<Extra>> {
     let mut details = Details::default();
     let mut extra = None;
     let mut thumbnails = Vec::new();
-    let mut followed = None;
+    let mut before_scan = None;
     loop {
         let marker = next_marker(reader)?;
         if marker == END_OF_IMAGE {
             break;
         }
         if marker == START_OF_SCAN {
-            followed.get_or_insert(details.orientation().unwrap_or(Orientation::UPRIGHT));
+            before_scan.get_or_insert((details.orientation(), details.packets.len()));
         }
         let length = segment_length(reader)?;
         if !matches!(marker, APP1..=APP3 | APP13) {
@@ -139,10 +139,13 @@ fn find_extra(reader: &mut (impl BufRead + Seek)) -> io::Result<Option<Extra>> {
         thumbnails.iter().any(|range| range.contains(&position))
     });
     // Apps look for a rotation only before the pixels, but `cjxl` follows one that comes later.
-    let orientation = details.orientation().unwrap_or(Orientation::UPRIGHT);
-    let has_late_rotation = followed.is_some_and(|followed| followed != orientation);
+    let has_late_rotation = before_scan.is_some_and(|(followed, packets)| {
+        followed.unwrap_or(Orientation::UPRIGHT)
+            != details.orientation().unwrap_or(Orientation::UPRIGHT)
+            || details.is_turned_by_xmp(packets)
+    });
     let late_rotation = has_late_rotation.then_some(Extra::UnclearRotation);
-    let extra = extra.max(after_end).max(details.second_packet());
+    let extra = extra.max(after_end).max(details.extended_metadata());
     Ok(extra.max(late_rotation))
 }
 
@@ -151,7 +154,7 @@ fn extra_in_segment(marker: u8, segment: &[u8]) -> Option<Extra> {
         |prefixes: &[&[u8]]| prefixes.iter().any(|prefix| segment.starts_with(prefix));
     match marker {
         APP1 if starts_with_any(&THERMAL_PREFIXES) => Some(Extra::Picture),
-        APP1 if segment.starts_with(EXTENDED_XMP_PREFIX) => Some(Extra::ExtendedXmp),
+        APP1 if segment.starts_with(EXTENDED_XMP_PREFIX) => Some(Extra::ExtendedMetadata),
         APP1 => extra::in_xmp(segment.strip_prefix(XMP_PREFIX)?),
         APP2 if segment.starts_with(GAIN_MAP_PREFIX) => Some(Extra::Picture),
         APP2 => {
@@ -203,13 +206,11 @@ fn read_segments_before_scan(reader: &mut (impl BufRead + Seek)) -> io::Result<O
         }
     }
 
-    let extra = extra.max(details.second_packet());
+    let extra = extra.max(details.extended_metadata());
     let extra = extra.max(details.xmp_with_iptc().err());
-    let orientation = details.orientation();
-    let is_unclear = |packet: &Vec<u8>| xmp::makes_rotation_unclear(packet, orientation);
-    let is_unclear = details.packets.iter().any(is_unclear);
+    let is_unclear = details.is_turned_by_xmp(0);
     let extra = extra.max(is_unclear.then_some(Extra::UnclearRotation));
-    let orientation = orientation.unwrap_or(Orientation::UPRIGHT);
+    let orientation = details.orientation().unwrap_or(Orientation::UPRIGHT);
     Ok(
         frame.map(|(stored, components, bits_per_channel)| Image::Jpeg {
             dimensions: stored.displayed(orientation),
@@ -232,12 +233,10 @@ fn read_segments_before_scan(reader: &mut (impl BufRead + Seek)) -> io::Result<O
 /// What a JPEG's segments say about its picture, as far as a result can keep it.
 #[derive(Default)]
 struct Details {
-    /// The first there is.
-    exif: Option<Vec<u8>>,
+    /// Up to two different ones. There should be only one.
+    exif: Vec<Vec<u8>>,
     /// How much there is of the metadata that every result keeps.
     kept_size: u64,
-    /// The EXIF data and the first packet of XMP, if they come after the start of the pixels.
-    late: Vec<(MetadataKind, Vec<u8>)>,
     /// Up to two different packets of XMP. There should be only one.
     packets: Vec<Vec<u8>>,
     /// Joined, because one that's too long for a segment carries on in the next.
@@ -255,12 +254,14 @@ impl Details {
         }
         match marker {
             APP1 => {
-                let exif = segment.strip_prefix(exif::PREFIX).map(<[u8]>::to_vec);
-                self.exif = self.exif.take().or(exif);
-                if self.packets.len() < 2 {
-                    let packet = segment.strip_prefix(XMP_PREFIX).map(<[u8]>::to_vec);
-                    self.packets
-                        .extend(packet.filter(|packet| !self.packets.contains(packet)));
+                for (prefix, found) in [
+                    (exif::PREFIX, &mut self.exif),
+                    (XMP_PREFIX, &mut self.packets),
+                ] {
+                    let contents = segment.strip_prefix(prefix).map(<[u8]>::to_vec);
+                    if found.len() < 2 {
+                        found.extend(contents.filter(|contents| !found.contains(contents)));
+                    }
                 }
             }
             APP13 => {
@@ -275,12 +276,20 @@ impl Details {
     /// The rotation in the EXIF data, if it gives one.
     fn orientation(&self) -> Option<Orientation> {
         // Only in a JPEG does macOS follow a rotation tag that's missing the padding at its end.
-        let tiff = [self.exif.as_deref()?, &[0; 2]].concat();
+        let tiff = [&self.exif.first()?[..], &[0; 2]].concat();
         exif::has_orientation(&tiff).then(|| exif::orientation(&tiff))
     }
 
-    fn second_packet(&self) -> Option<Extra> {
-        (self.packets.len() > 1).then_some(Extra::ExtendedXmp)
+    /// Whether any packet of XMP from the one at an index on could turn the picture. Apps follow EXIF
+    /// data instead, if that gives a rotation.
+    fn is_turned_by_xmp(&self, start: usize) -> bool {
+        let mut packets = self.packets.iter().skip(start);
+        self.orientation().is_none()
+            && packets.any(|packet| xmp::orientation(packet) != Some(Orientation::UPRIGHT))
+    }
+
+    fn extended_metadata(&self) -> Option<Extra> {
+        (self.exif.len() > 1 || self.packets.len() > 1).then_some(Extra::ExtendedMetadata)
     }
 
     fn xmp_with_iptc(&self) -> Result<Option<Vec<u8>>, Extra> {
@@ -290,14 +299,10 @@ impl Details {
 
 fn read_details(reader: &mut (impl BufRead + Seek)) -> io::Result<Details> {
     let mut details = Details::default();
-    let mut has_early = None;
     loop {
         let marker = next_marker(reader)?;
         if marker == END_OF_IMAGE {
-            break;
-        }
-        if marker == START_OF_SCAN {
-            has_early.get_or_insert((details.exif.is_some(), !details.packets.is_empty()));
+            return Ok(details);
         }
         let length = segment_length(reader)?;
         if [APP1, APP2, APP13].contains(&marker) {
@@ -306,19 +311,6 @@ fn read_details(reader: &mut (impl BufRead + Seek)) -> io::Result<Details> {
             reader.seek_relative(length)?;
         }
     }
-
-    let (has_early_exif, has_early_xmp) = has_early.unwrap_or_default();
-    if let Some(exif) = &details.exif
-        && !has_early_exif
-    {
-        details.late.push((MetadataKind::Exif, exif.clone()));
-    }
-    if let Some(xmp) = details.packets.first()
-        && !has_early_xmp
-    {
-        details.late.push((MetadataKind::Xmp, xmp.clone()));
-    }
-    Ok(details)
 }
 
 /// Finds the next marker that isn't a restart marker, passing over any image data before it.

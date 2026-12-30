@@ -433,8 +433,8 @@ pub enum SkipReason {
     IptcUnreadable,
     #[error("it's half of a Live Photo, whose two files belong together")]
     LivePhoto,
-    #[error("it has XMP metadata that converto can't keep in this format")]
-    LostXmp,
+    #[error("it has EXIF or XMP data that converto can't keep in this format")]
+    LostMetadata,
     #[error("it has no extension")]
     MissingExtension,
     #[error("it's a motion photo, and its video would be lost")]
@@ -519,12 +519,11 @@ impl SkipReason {
     pub const fn for_extra(extra: Extra, format: ImageFormat) -> Option<Self> {
         match (extra, format) {
             (
-                Extra::ExtendedXmp | Extra::IptcEncoding | Extra::IptcUnreadable,
+                Extra::ExtendedMetadata | Extra::IptcEncoding | Extra::IptcUnreadable,
                 ImageFormat::JxlLossless,
             ) => None,
-            (Extra::ExtendedXmp, ImageFormat::Jxl | ImageFormat::Webp) | (Extra::LostXmp, _) => {
-                Some(Self::LostXmp)
-            }
+            (Extra::ExtendedMetadata, ImageFormat::Jxl | ImageFormat::Webp)
+            | (Extra::LostXmp, _) => Some(Self::LostMetadata),
             (Extra::IptcEncoding, ImageFormat::Jxl | ImageFormat::Webp) => Some(Self::IptcEncoding),
             (Extra::IptcUnreadable, ImageFormat::Jxl | ImageFormat::Webp) => {
                 Some(Self::IptcUnreadable)

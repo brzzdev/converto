@@ -689,8 +689,10 @@ fn a_still_gif_with_a_transparent_margin_becomes_a_webp() {
 #[test]
 fn every_route_keeps_metadata_and_turns_a_rotated_picture_upright() {
     const QUARTER_TURN: u8 = 6;
-    const TURNED: &str = "xmlns:tiff=\"http://ns.adobe.com/tiff/1.0/\" tiff:Orientation=\"6\"/>";
-    const UPRIGHT: &str = "xmlns:tiff=\"http://ns.adobe.com/tiff/1.0/\" tiff:Orientation=\"1\"/>";
+    // Photoshop also lists the metadata of the pictures that were pasted into this one.
+    const TURNED: &str = "xmlns:tiff=\"http://ns.adobe.com/tiff/1.0/\" tiff:Orientation=\"6\">\
+        <xmpMM:Pantry xmlns:xmpMM=\"http://ns.adobe.com/xap/1.0/mm/\"><rdf:Bag>\
+        <rdf:li tiff:Orientation=\"3\"/></rdf:Bag></xmpMM:Pantry></rdf:Description>";
 
     let folder = Folder::new();
     let path = |name: &str| folder.path(name).to_str().unwrap().to_owned();
@@ -780,8 +782,12 @@ fn every_route_keeps_metadata_and_turns_a_rotated_picture_upright() {
         assert_eq!(metadata(&result, "icc"), profile, "{route}");
         // The JPEG couldn't be restored exactly if its XMP changed.
         let is_exact_repack = route == "jpeg.jpg to jxl-lossless";
-        let expected = xmp(if is_exact_repack { TURNED } else { UPRIGHT });
-        assert_eq!(metadata(&result, "xmp"), expected, "{route}");
+        let expected = if is_exact_repack {
+            TURNED.to_owned()
+        } else {
+            TURNED.replace("\"6\"", "\"1\"").replace("\"3\"", "\"1\"")
+        };
+        assert_eq!(metadata(&result, "xmp"), xmp(&expected), "{route}");
         fs::remove_file(result).unwrap();
     }
 }
@@ -2551,7 +2557,7 @@ fn a_jpeg_with_more_xmp_than_one_segment_holds_converts_only_if_all_of_it_is_kep
             &folder,
             "described.jpg",
             format,
-            "XMP metadata that converto can't keep",
+            "XMP data that converto can't keep",
         );
     }
 
@@ -2567,7 +2573,7 @@ fn a_jpeg_with_more_xmp_than_one_segment_holds_converts_only_if_all_of_it_is_kep
             &folder,
             "described (converted).jxl",
             format,
-            "XMP metadata that converto can't keep",
+            "XMP data that converto can't keep",
         );
     }
 }
@@ -2576,8 +2582,10 @@ fn a_jpeg_with_more_xmp_than_one_segment_holds_converts_only_if_all_of_it_is_kep
 fn details_in_unusual_places_are_kept_or_the_photo_is_skipped() {
     /// More than macOS and the encoders read of XMP by themselves.
     const LONG: usize = 8_500_000;
-    const LOST: &str = "XMP metadata that converto can't keep";
+    const LOST: &str = "XMP data that converto can't keep";
     const TOO_LONG: usize = 32_000_000;
+    const TURNED: &str = "xmlns:t=\"http://ns.adobe.com/tiff/1.0/\" t:Orientation=\"6\"/>";
+    const UNCLEAR: &str = "isn't clear about its rotation";
     const UPRIGHT: u8 = 1;
 
     let folder = Folder::new();
@@ -2610,6 +2618,14 @@ fn details_in_unusual_places_are_kept_or_the_photo_is_skipped() {
     let turned = folder.jpeg("2", "turned-late.jpg");
     let late_exif = jpeg_segment(0xE1, &[b"Exif\0\0", &exif(3)]);
     insert_at(before_end, &turned, &late_exif);
+    let turned_by_xmp = folder.jpeg("2", "turned-late-by-xmp.jpg");
+    insert_at(before_end, &turned_by_xmp, &xmp_segment(TURNED));
+    let turned_png = folder.png(DETAILED, "turned-late-by-xmp.png");
+    append_xmp(&turned_png, &xmp(TURNED));
+    let two_exifs = folder.jpeg("2", "two-exifs.jpg");
+    for tag in [UPRIGHT, 0] {
+        insert_after_start(&two_exifs, &jpeg_segment(0xE1, &[b"Exif\0\0", &exif(tag)]));
+    }
     let two_packets = folder.jpeg("2", "two-packets.jpg");
     insert_after_start(&two_packets, &xmp_segment("dc:description=\"Kite\"/>"));
     insert_after_start(&two_packets, &xmp_segment("xmp:Rating=\"3\"/>"));
@@ -2644,11 +2660,18 @@ fn details_in_unusual_places_are_kept_or_the_photo_is_skipped() {
     for (name, formats, reason) in [
         ("too-long.png", &["jxl", "jxl-lossless", "webp"][..], LOST),
         ("too-long-uncompressed.png", &["jxl"], LOST),
+        ("turned-late.jpg", &["jxl", "jxl-lossless", "webp"], UNCLEAR),
         (
-            "turned-late.jpg",
+            "turned-late-by-xmp.jpg",
             &["jxl", "jxl-lossless", "webp"],
-            "isn't clear about its rotation",
+            UNCLEAR,
         ),
+        (
+            "turned-late-by-xmp.png",
+            &["jxl", "jxl-lossless", "webp"],
+            UNCLEAR,
+        ),
+        ("two-exifs.jpg", &["jxl", "webp"], LOST),
         ("two-packets.jpg", &["jxl", "webp"], LOST),
     ] {
         for format in formats {

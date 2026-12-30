@@ -109,17 +109,16 @@ impl Source {
         work_folder: &WorkFolder,
     ) -> Result<Self, Failure> {
         let original = &conversion.original.path;
-        let (late_metadata, original_xmp, xmp_with_iptc) = jpeg_metadata
-            .map_or((Vec::new(), None, Ok(None)), |found| {
-                (found.late, found.xmp, found.xmp_with_iptc)
-            });
-        let mut added_xmp = xmp_with_iptc.ok().flatten().map(|contents| AddedXmp {
-            contents,
-            replaces_original: original_xmp.is_some(),
+        let (in_jpeg, xmp_with_iptc) = jpeg_metadata.map_or((Vec::new(), None), |found| {
+            let exif = found.exif.map(|exif| (MetadataKind::Exif, exif));
+            let xmp = found.xmp.map(|xmp| (MetadataKind::Xmp, xmp));
+            let metadata = exif.into_iter().chain(xmp).collect();
+            (metadata, found.xmp_with_iptc.ok().flatten())
         });
-        if let Some(added) = &mut added_xmp {
-            reset_xmp_orientation(&mut added.contents)?;
-        }
+        let mut added_xmp = xmp_with_iptc.map(|contents| AddedXmp {
+            contents,
+            replaces_original: in_jpeg.iter().any(|(kind, _)| *kind == MetadataKind::Xmp),
+        });
         let mut colour_space = None;
         let mut converted = None;
         let (copy, mut metadata) = match (conversion.format, conversion.image) {
@@ -138,7 +137,7 @@ impl Source {
             (_, Image::JpegXl { .. }) => prepare_jpeg_xl(exec, conversion, work_folder)?,
             (ImageFormat::Webp, Image::Jpeg { orientation, .. }) => {
                 let (copy, mut metadata) = turn_upright(exec, original, orientation, work_folder)?;
-                add(&mut metadata, late_metadata);
+                add(&mut metadata, in_jpeg);
                 (copy, metadata)
             }
             (ImageFormat::Webp, Image::Png { orientation, .. }) => {
@@ -149,14 +148,7 @@ impl Source {
             (ImageFormat::Webp, Image::WebP { orientation, .. }) => {
                 turn_upright(exec, original, orientation, work_folder)?
             }
-            (ImageFormat::Jxl, Image::Jpeg { .. }) => {
-                let mut metadata = late_metadata;
-                add(
-                    &mut metadata,
-                    original_xmp.map(|xmp| (MetadataKind::Xmp, xmp)),
-                );
-                (None, metadata)
-            }
+            (ImageFormat::Jxl, Image::Jpeg { .. }) => (None, in_jpeg),
             (ImageFormat::Jxl | ImageFormat::JxlLossless, Image::WebP { .. }) => {
                 let png = work_folder.create_unfinished()?;
                 webp::decode_to_png(exec, original, png.path())?;
@@ -172,13 +164,17 @@ impl Source {
             (ImageFormat::JxlLossless, Image::Jpeg { .. }) => (None, Vec::new()),
         };
 
-        if let Some(AddedXmp { contents, .. }) = &added_xmp {
-            add(&mut metadata, [(MetadataKind::Xmp, contents.clone())]);
-        }
+        metadata.retain(|(_, contents)| !contents.is_empty());
+        // No result needs the rotation. An app that follows it in a JPEG XL would turn a picture that
+        // `djxl` or macOS has already turned.
         for (kind, contents) in &mut metadata {
             if *kind == MetadataKind::Xmp {
-                reset_xmp_orientation(contents)?;
+                scan::reset_xmp_orientation(contents)?;
             }
+        }
+        if let Some(AddedXmp { contents, .. }) = &mut added_xmp {
+            scan::reset_xmp_orientation(contents)?;
+            add(&mut metadata, [(MetadataKind::Xmp, contents.clone())]);
         }
 
         Ok(Self {
@@ -418,15 +414,6 @@ pub fn expected_pixels(
         _ => return Ok(None),
     };
     Ok(Some(ExactComparison::new(picture, orientation, curve)))
-}
-
-/// No result needs the rotation. An app that follows it in a JPEG XL would turn a picture that `djxl`
-/// or macOS has already turned.
-fn reset_xmp_orientation(xmp: &mut [u8]) -> Result<(), Failure> {
-    if !scan::reset_xmp_orientation(xmp) {
-        return Err(FailedCheck::Turned.into());
-    }
-    Ok(())
 }
 
 fn write_each(

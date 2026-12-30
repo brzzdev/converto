@@ -2,7 +2,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 
 use super::{
     AnimatedWebp, Animation, Compression, Dimensions, Extra, Image, MetadataKind, Motion,
-    Orientation, exif, read_array, xmp,
+    Orientation, UnclearRotation, exif, read_array, xmp,
 };
 
 const LOSSLESS_SIGNATURE: u8 = 0x2F;
@@ -56,9 +56,11 @@ pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>>
         orientation = exif::has_orientation(tiff).then(|| exif::orientation(tiff));
     }
     let mut extra = None;
-    for chunk in chunks.iter().filter(|chunk| chunk.kind == *b"XMP ") {
-        if xmp::makes_rotation_unclear(&chunk.read(reader)?, orientation) {
-            extra = Some(Extra::UnclearRotation);
+    if orientation.is_none() {
+        for chunk in chunks.iter().filter(|chunk| chunk.kind == *b"XMP ") {
+            if xmp::orientation(&chunk.read(reader)?) != Some(Orientation::UPRIGHT) {
+                extra = Some(Extra::UnclearRotation);
+            }
         }
     }
     let orientation = orientation.unwrap_or(Orientation::UPRIGHT);
@@ -146,7 +148,9 @@ pub fn read_metadata(reader: &mut (impl Read + Seek)) -> io::Result<Vec<(Metadat
     Ok(found)
 }
 
-pub fn reset_orientation(file: &mut (impl Read + Seek + Write)) -> io::Result<()> {
+pub fn reset_orientation(
+    file: &mut (impl Read + Seek + Write),
+) -> io::Result<Result<(), UnclearRotation>> {
     for chunk in read_chunks(file)? {
         if ![*b"EXIF", *b"XMP "].contains(&chunk.kind) {
             continue;
@@ -156,12 +160,15 @@ pub fn reset_orientation(file: &mut (impl Read + Seek + Write)) -> io::Result<()
             let tiff = contents.len() - without_prefix(&contents).len();
             exif::reset_orientation(&mut contents[tiff..]);
         } else {
-            xmp::reset_orientation(&mut contents);
+            let reset = xmp::reset_orientation(&mut contents);
+            if reset.is_err() {
+                return Ok(reset);
+            }
         }
         file.seek(SeekFrom::Start(chunk.start))?;
         file.write_all(&contents)?;
     }
-    Ok(())
+    Ok(Ok(()))
 }
 
 fn without_prefix(exif: &[u8]) -> &[u8] {

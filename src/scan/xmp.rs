@@ -3,7 +3,7 @@ use std::ops::Range;
 
 use roxmltree::{Document, Node};
 
-use super::{Orientation, extra};
+use super::{Orientation, UnclearRotation, extra};
 
 pub const EMPTY: &[u8] = b"<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\
     <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"/></x:xmpmeta>";
@@ -169,26 +169,22 @@ pub fn orientation(xmp: &[u8]) -> Option<Orientation> {
     found.all(|next| next == Some(first)).then_some(first)
 }
 
-/// Whether apps could turn a picture by its XMP in another way than its EXIF data says. All of them
-/// follow the EXIF data of a JPEG or WebP, if that gives a rotation.
-pub fn makes_rotation_unclear(xmp: &[u8], in_exif: Option<Orientation>) -> bool {
-    orientation(xmp).is_none_or(|in_xmp| in_exif.is_none() && in_xmp != Orientation::UPRIGHT)
-}
-
-/// Changes every rotation that's clear to say that the picture is upright.
-pub fn reset_orientation(xmp: &mut [u8]) {
+/// Changes every rotation to say that the picture is upright.
+pub fn reset_orientation(xmp: &mut [u8]) -> Result<(), UnclearRotation> {
     for end in ORIENTATION.len()..xmp.len() {
         let (before, after) = xmp.split_at_mut(end);
         if !before.ends_with(ORIENTATION.as_bytes()) {
             continue;
         }
-        let is_before_value = |byte: &&u8| byte.is_ascii_whitespace() || b"=\"'>".contains(byte);
-        let start = after.iter().take_while(is_before_value).count();
-        if let [tag @ b'2'..=b'8', next, ..] = &mut after[start..]
-            && !next.is_ascii_digit()
+        if let [b'=', b'"' | b'\'', tag @ b'2'..=b'8', b'"' | b'\'', ..]
+        | [b'>', tag @ b'2'..=b'8', b'<', ..] = after
         {
             *tag = b'1';
         }
+    }
+    match orientation(xmp) {
+        Some(Orientation::UPRIGHT) => Ok(()),
+        _ => Err(UnclearRotation),
     }
 }
 

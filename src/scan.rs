@@ -618,13 +618,12 @@ impl Features {
 /// more last.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Extra {
-    /// XMP that isn't in a JPEG's main packet.
-    ExtendedXmp,
+    /// EXIF data or XMP in a JPEG that isn't in the first segment of its kind.
+    ExtendedMetadata,
     /// IPTC text that isn't known to be ASCII or UTF-8, and isn't in the XMP.
     IptcEncoding,
     /// IPTC that can't be read, or can't be added to the XMP.
     IptcUnreadable,
-    /// See [`LostXmp`].
     LostXmp,
     Picture,
     /// Metadata that only some apps would turn the picture by.
@@ -804,8 +803,7 @@ pub enum MetadataKind {
 
 /// What an encoder could pass over in a JPEG.
 pub struct JpegMetadata {
-    /// The EXIF data and XMP, if they come after the start of the pixels.
-    pub late: Vec<(MetadataKind, Vec<u8>)>,
+    pub exif: Option<Vec<u8>>,
     pub xmp: Option<Vec<u8>>,
     /// The same XMP with the fields that only the JPEG's IPTC has, if there are any, or what stops
     /// them from being added.
@@ -819,9 +817,12 @@ pub struct PngMetadata {
 }
 
 /// XMP in a PNG that's too long, can't be read, or differs from that in another chunk.
-#[derive(Clone, Copy, Debug, Error)]
-#[error("it has XMP metadata that converto can't keep")]
+#[derive(Clone, Copy, Debug)]
 pub struct LostXmp;
+
+/// XMP that could still turn a picture that's upright.
+#[derive(Clone, Copy, Debug)]
+pub struct UnclearRotation;
 
 /// What changes when a file is written to.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1092,16 +1093,13 @@ pub fn png_metadata(path: &Path) -> io::Result<PngMetadata> {
 }
 
 /// Changes every rotation in a WebP to say that the picture is upright.
-pub fn reset_webp_orientation(path: &Path) -> io::Result<()> {
+pub fn reset_webp_orientation(path: &Path) -> io::Result<Result<(), UnclearRotation>> {
     webp::reset_orientation(&mut File::options().read(true).write(true).open(path)?)
 }
 
-/// Changes every rotation in some XMP to say that the picture is upright. Fails if there's one that
-/// can't be read.
-#[must_use]
-pub fn reset_xmp_orientation(xmp: &mut [u8]) -> bool {
-    xmp::reset_orientation(xmp);
-    !xmp::makes_rotation_unclear(xmp, None)
+/// Changes every rotation in some XMP to say that the picture is upright.
+pub fn reset_xmp_orientation(xmp: &mut [u8]) -> Result<(), UnclearRotation> {
+    xmp::reset_orientation(xmp)
 }
 
 /// How many bytes hold metadata that every result keeps, in an original or in the PNG that a HEIC was

@@ -13,7 +13,7 @@ use crate::plan::{Conversion, SkipReason};
 use crate::replace::{self, Opened, Removal, ReplaceError, Trash, Unfinished, WorkFolder};
 use crate::scan::{
     self, Compression, Contents, Dimensions, Image, JpegMetadata, JxlReading, LostXmp,
-    MetadataKind, MisreadCurve, ProfileReading, ScannedFile, Unread,
+    MetadataKind, MisreadCurve, ProfileReading, ScannedFile, UnclearRotation, Unread,
 };
 use crate::tools::download::NotDownloaded;
 use crate::tools::{self, ToolError, ToolFailure, gif, jxl, pam, webp};
@@ -97,8 +97,6 @@ pub enum Failure {
     #[error("its colour profile for grey can't become one for RGB, which its transparency needs")]
     GreyProfile,
     #[error(transparent)]
-    LostXmp(#[from] LostXmp),
-    #[error(transparent)]
     NotDownloaded(#[from] NotDownloaded),
     #[error("the result couldn't be put in place: {0}")]
     NotPutInPlace(io::Error),
@@ -110,6 +108,21 @@ pub enum Failure {
     Tool(#[from] ToolFailure),
     #[error(transparent)]
     ToolUnusable(#[from] ToolError),
+    /// Becomes [`Outcome::Skipped`].
+    #[error(transparent)]
+    Unsuitable(SkipReason),
+}
+
+impl From<LostXmp> for Failure {
+    fn from(LostXmp: LostXmp) -> Self {
+        Self::Unsuitable(SkipReason::LostMetadata)
+    }
+}
+
+impl From<UnclearRotation> for Failure {
+    fn from(UnclearRotation: UnclearRotation) -> Self {
+        Self::Unsuitable(SkipReason::UnclearRotation)
+    }
 }
 
 impl From<DecodingError> for Failure {
@@ -143,7 +156,10 @@ pub fn convert(
         patch_searches,
         reason_since,
     )
-    .unwrap_or_else(Outcome::Failed)
+    .unwrap_or_else(|failure| match failure {
+        Failure::Unsuitable(reason) => skipped_unless_interrupted(exec, reason),
+        failure => Outcome::Failed(failure),
+    })
 }
 
 fn encode_and_check(
@@ -486,7 +502,7 @@ fn encode_smallest(
             gif::Encoding::candidates(format),
             |encoding, file| {
                 gif::encode_as_webp(exec, encoding, source.path(), file.path())?;
-                scan::reset_webp_orientation(file.path())?;
+                scan::reset_webp_orientation(file.path())??;
                 Ok(Some(Attempt::from_source(file)))
             },
             |file| {
@@ -544,7 +560,7 @@ fn encode_smallest(
                     source.metadata(),
                     file.path(),
                 )?;
-                scan::reset_webp_orientation(file.path())?;
+                scan::reset_webp_orientation(file.path())??;
                 Ok(Some(Attempt::from_source(file)))
             },
             |_| Ok(()),

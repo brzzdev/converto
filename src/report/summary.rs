@@ -604,7 +604,7 @@ const fn describe_skipped(reason: SkipReason) -> &'static str {
             "with an IPTC caption or other details that can't be read or copied safely"
         }
         SkipReason::LivePhoto => "in a Live Photo, whose two files belong together",
-        SkipReason::LostXmp => "with XMP metadata that converto can't keep in this format",
+        SkipReason::LostMetadata => "with EXIF or XMP data that converto can't keep in this format",
         SkipReason::MissingExtension => "with no extension",
         SkipReason::MotionPhoto => "with a motion photo's video, which would be lost",
         SkipReason::NamesTaken => "with no free name for a result",
