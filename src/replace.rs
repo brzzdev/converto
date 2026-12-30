@@ -34,6 +34,9 @@ use slot::{
 };
 pub use trash::{FindTrash, SystemTrash, Trash};
 
+/// Where macOS keeps the extended attributes of Finder's file on disks that have none, such as exFAT.
+const FINDER_FILE_ATTRIBUTES_NAME: &str = "._.DS_Store";
+const FINDER_FILE_NAME: &str = ".DS_Store";
 const LOCK_ATTEMPTS: u32 = 100;
 const LOCK_NAME: &str = "lock";
 const LOCK_WAIT: Duration = Duration::from_millis(10);
@@ -95,7 +98,8 @@ impl Drop for Claim {
 }
 
 /// The hidden folder where results are built, which only one run can use at a time. Dropping it
-/// removes it if it's empty, and its parent too if that was created with it.
+/// removes it if nothing but Finder's own file is left in it, and its parent too if that was created
+/// with it and is empty.
 #[derive(Debug)]
 pub struct WorkFolder {
     files_named: AtomicUsize,
@@ -206,6 +210,11 @@ impl Drop for WorkFolder {
         let _ = fs::remove_file(self.path.join(LOCK_NAME));
         // NFS keeps a deleted file in its folder until it's closed.
         drop(self.lock.take());
+        if has_only_finder_file(&self.path).unwrap_or(false) {
+            for name in [FINDER_FILE_NAME, FINDER_FILE_ATTRIBUTES_NAME] {
+                let _ = fs::remove_file(self.path.join(name));
+            }
+        }
         remove_if_empty(&self.path);
         if self.parent_is_new {
             remove_if_empty(&self.parent);
@@ -1215,6 +1224,21 @@ fn is_locked(lock: &File) -> bool {
 
 fn remove_if_empty(folder: &Path) {
     let _ = fs::remove_dir(folder);
+}
+
+fn has_only_finder_file(folder: &Path) -> io::Result<bool> {
+    let mut has_finder_file = false;
+    for entry in fs::read_dir(folder)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let is_finder_file = name == FINDER_FILE_NAME;
+        let is_expected = is_finder_file || name == FINDER_FILE_ATTRIBUTES_NAME;
+        if !is_expected || !entry.file_type()?.is_file() {
+            return Ok(false);
+        }
+        has_finder_file |= is_finder_file;
+    }
+    Ok(has_finder_file)
 }
 
 fn create_folder(path: &Path) -> io::Result<()> {

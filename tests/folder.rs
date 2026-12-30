@@ -373,6 +373,71 @@ fn a_second_run_cannot_use_the_same_work_folder() {
 }
 
 #[test]
+fn a_work_folder_left_with_only_finders_file_is_removed_and_with_anything_else_is_kept() {
+    type Leave = fn(&Path);
+    let cases: [(&str, Leave, &[&str]); 5] = [
+        (
+            "only Finder's file",
+            |file| fs::write(file, "Finder's").unwrap(),
+            &[],
+        ),
+        (
+            "Finder's file as macOS stores it on exFAT",
+            |file| {
+                fs::write(file, "Finder's").unwrap();
+                fs::write(file.with_file_name("._.DS_Store"), "its attributes").unwrap();
+            },
+            &[],
+        ),
+        (
+            "another file too",
+            |file| {
+                fs::write(file, "Finder's").unwrap();
+                fs::write(file.with_file_name(".other"), "someone else's").unwrap();
+            },
+            &[".converto/.DS_Store", ".converto/.other"],
+        ),
+        (
+            "a folder with its name",
+            |file| {
+                fs::create_dir(file).unwrap();
+                fs::write(file.join("other"), "someone else's").unwrap();
+            },
+            &[".converto/.DS_Store/other"],
+        ),
+        (
+            "a link with its name",
+            |file| symlink("nowhere", file).unwrap(),
+            &[".converto/.DS_Store"],
+        ),
+    ];
+    for (case, leave, kept) in cases {
+        let folder = Folder::new();
+        folder.png(DETAILED, "Holiday/beach.png");
+        let holiday = folder.path("Holiday");
+        let results = folder.path("Holiday (converted)");
+        fs::create_dir_all(results.join(".converto")).unwrap();
+        leave(&results.join(".converto/.DS_Store"));
+        let before = dry_run::state(folder.0.path());
+
+        let previewed = converto_with(&holiday, &["--dry-run"]);
+
+        assert_eq!(previewed.status.code(), Some(0), "{case}: {previewed:?}");
+        assert_eq!(dry_run::state(folder.0.path()), before, "{case}");
+
+        let output = converto(&holiday);
+
+        assert_eq!(output.status.code(), Some(0), "{case}: {output:?}");
+        assert_eq!(tree(&results), [kept, &["beach.jxl"]].concat(), "{case}");
+        assert_eq!(
+            results.join(".converto").exists(),
+            !kept.is_empty(),
+            "{case}"
+        );
+    }
+}
+
+#[test]
 fn the_results_of_a_private_folder_stay_private() {
     let folder = Folder::new();
     let beach = folder.png(DETAILED, "Holiday/private/beach.png");
