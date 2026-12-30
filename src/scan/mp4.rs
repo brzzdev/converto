@@ -3,7 +3,7 @@ use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
 use std::ops::Range;
 
 use super::container::identify;
-use super::{Description, EditTimes};
+use super::{Container, Description, EditTimes};
 
 const HEADER_LENGTH: u64 = 8;
 /// The most that a file can take to describe its tracks. A whole day of video needs less.
@@ -22,6 +22,12 @@ pub const SOUND: [u8; 4] = *b"soun";
 
 /// What the first box can be in a MOV file from before there were brands.
 const UNBRANDED_BOXES: [&[u8]; 6] = [b"free", b"mdat", b"moov", b"pnot", b"skip", b"wide"];
+
+/// What else a whole MP4 or MOV can be made of.
+const OTHER_BOXES: [[u8; 4]; 12] = [
+    *b"emsg", *b"ftyp", *b"meta", *b"mfra", *b"moof", *b"pdin", *b"prft", *b"sidx", *b"ssix",
+    *b"styp", *b"udta", *b"uuid",
+];
 
 /// The brands of MP4 and MOV video. Photos, music, and raw photos have others.
 const VIDEO_BRANDS: [&[u8]; 24] = [
@@ -289,13 +295,16 @@ fn check_boxes(file: &mut (impl Read + Seek), mut unchecked: Vec<Mp4Box>) -> io:
     Ok(())
 }
 
-/// Whether a video of another kind follows, whose start reads as a box with an odd name.
+/// Whether a video of another kind follows, whose start reads as a box.
 fn has_another_video(file: &mut (impl Read + Seek), boxes: &[Mp4Box]) -> io::Result<bool> {
-    // Any size could be the signature of another kind.
-    let is_ordinary = |found: &&Mp4Box| found.kind.iter().all(u8::is_ascii_graphic);
-    for found in boxes.iter().filter(|found| !is_ordinary(found)) {
+    for found in boxes {
+        // A box of 442 bytes starts with the signature of an MPEG.
+        if OTHER_BOXES.contains(&found.kind) {
+            continue;
+        }
         file.seek(SeekFrom::Start(found.start))?;
-        if identify(&super::read_start(file)?).is_some() {
+        let kind = identify(&super::read_start(file)?);
+        if kind.is_some_and(|kind| kind != Container::Mp4) {
             return Ok(true);
         }
     }

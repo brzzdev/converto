@@ -40,8 +40,9 @@ fn part_length(header: &[u8], container: Container) -> Option<u64> {
         Container::Avi => {
             const BEFORE_PARTS: u64 = 12;
 
+            let holds_parts = header.starts_with(b"RIFF") || header.starts_with(b"LIST");
             match u32::from_le_bytes(*header.get(4..)?.first_chunk()?) {
-                u32::MAX => Some(BEFORE_PARTS),
+                0 | u32::MAX if holds_parts => Some(BEFORE_PARTS),
                 length => Some(8 + u64::from(length).next_multiple_of(2)),
             }
         }
@@ -67,8 +68,9 @@ fn part_length(header: &[u8], container: Container) -> Option<u64> {
                 .iter()
                 .fold(0, |value, &byte| value << 8 | u64::from(byte));
             let unknown = (1 << (7 * length)) - 1;
-            let value = Some(value & unknown).filter(|&value| value != unknown);
-            Some(u64::try_from(name_length + length).ok()? + value.unwrap_or_default())
+            let value = value & unknown;
+            let after_header = if value == unknown { 0 } else { value };
+            Some(u64::try_from(name_length + length).ok()? + after_header)
         }
         Container::Mp4 | Container::MpegPs | Container::MpegTs => None,
     }

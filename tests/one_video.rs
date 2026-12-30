@@ -922,12 +922,19 @@ fn a_file_with_several_videos_in_it_is_skipped() {
         fs::write(&video, fs::read(&video).unwrap().repeat(2)).unwrap();
     }
 
+    let mut streamed = fs::read(folder.clip(H264, "streamed.avi")).unwrap();
+    let frames = streamed.windows(4).position(|name| name == b"movi");
+    for length in [4, frames.unwrap() - 4] {
+        streamed[length..length + 4].fill(0xFF);
+    }
+    fs::write(folder.path("Clips/streamed.avi"), streamed.repeat(2)).unwrap();
+
     let mut mixed = fs::read(folder.clip(H264, "first.mp4")).unwrap();
     let mpeg = "-c:v mpeg2video -maxrate 9M -bufsize 1835k -threads 1";
     mixed.extend(fs::read(folder.clip(mpeg, "second.mpg")).unwrap());
     fs::write(folder.path("Clips/mixed.mp4"), mixed).unwrap();
 
-    let reason = "8 with several videos in one file, where ffmpeg can miss some";
+    let reason = "9 with several videos in one file, where ffmpeg can miss some";
     assert_skipped(&folder, &[reason]);
 }
 
