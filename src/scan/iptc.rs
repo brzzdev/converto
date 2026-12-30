@@ -139,13 +139,18 @@ pub fn can_all_be_in_xmp(
         {
             return Ok(false);
         }
+        let in_iptc = iptc.value(number, form)?;
+        if let Form::DateAndTime { time } = form
+            && !iptc.is_all_in(in_iptc.as_ref(), number, time)
+        {
+            return Ok(false);
+        }
         let texts = packet
             .as_ref()
             .and_then(|packet| packet.texts(namespace, name));
         let Some(in_xmp) = texts else {
             continue;
         };
-        let in_iptc = iptc.value(number, form)?;
         let mut in_iptc = in_iptc.iter().flat_map(Value::texts);
         let is_in_xmp = |text: &String| {
             let mut in_xmp = in_xmp.iter().map(|text| text.trim());
@@ -239,6 +244,16 @@ impl<'a> Iptc<'a> {
         let mut values = self.values([2, number]);
         let first = values.next();
         values.any(|value| Some(value) != first)
+    }
+
+    /// Whether the form that XMP uses for a date and time has all of both.
+    fn is_all_in(&self, moment: Option<&Value>, date: u8, time: u8) -> bool {
+        let moment = moment.and_then(|moment| moment.texts().first());
+        let moment = moment.map_or("", String::as_str);
+        let (day, clock) = moment.split_once('T').unwrap_or((moment, ""));
+        let day = format!("{:0<8}", day.replace('-', ""));
+        let has_time = self.values([2, time]).next().is_some();
+        self.values([2, date]).all(|date| date == day.as_bytes()) && has_time != clock.is_empty()
     }
 
     fn value(&self, number: u8, form: Form) -> Result<Option<Value>, Extra> {
@@ -389,7 +404,7 @@ fn is_cut(text: &str, whole: &str, number: u8) -> bool {
     };
     let rest = whole.strip_prefix(text);
     let next = rest.and_then(|rest| rest.chars().next());
-    next.is_some_and(|next| text.len() + next.len_utf8() > limit)
+    text.len() <= limit && next.is_some_and(|next| text.len() + next.len_utf8() > limit)
 }
 
 /// Writes a date from XMP as `date_in_xmp` does.

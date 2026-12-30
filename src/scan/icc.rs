@@ -67,19 +67,27 @@ pub fn has_tables(profile: &[u8]) -> bool {
         .any(|name| tag(profile, *name).is_some())
 }
 
-/// Whether it's a printer's or another unusual kind, or has tables. macOS can't open a JPEG XL that keeps
-/// some of those.
+/// Whether it's a printer's or unusual in another way, or has tables. macOS can't open a JPEG XL that
+/// keeps some of those.
 pub fn is_risky_in_jxl(profile: &[u8]) -> bool {
     const TABLES: [&[u8]; 5] = [b"A2B", b"B2A", b"B2D", b"D2B", b"gamt"];
-    const USUAL_KINDS: [&[u8]; 2] = [b"mntr", b"scnr"];
+    /// What it's for, the colours that it describes, and those that it turns them into.
+    const USUAL_KINDS: [&[u8]; 6] = [
+        b"mntrGRAYLab ",
+        b"mntrGRAYXYZ ",
+        b"mntrRGB XYZ ",
+        b"scnrGRAYLab ",
+        b"scnrGRAYXYZ ",
+        b"scnrRGB XYZ ",
+    ];
+    const USUAL_VERSIONS: RangeInclusive<u8> = 2..=4;
 
-    let is_table = |name: [u8; 4]| TABLES.iter().any(|table| name.starts_with(table));
-    let has_tables =
-        tag_ranges(profile).is_none_or(|mut tags| tags.any(|(name, _)| is_table(name)));
-    has_tables
-        || !USUAL_KINDS
+    let is_usual = USUAL_VERSIONS.contains(&profile[8])
+        && USUAL_KINDS
             .iter()
-            .any(|kind| profile[12..].starts_with(kind))
+            .any(|kind| profile[12..].starts_with(kind));
+    let is_table = |name: [u8; 4]| TABLES.iter().any(|table| name.starts_with(table));
+    !is_usual || tag_ranges(profile).is_none_or(|mut tags| tags.any(|(name, _)| is_table(name)))
 }
 
 /// Gives a profile that shows equal red, green, and blue as this one shows the same level of grey, or

@@ -538,7 +538,7 @@ fn tiffs_whose_details_or_colours_cannot_all_be_kept_are_skipped_unchanged() {
 #[test]
 fn tiffs_whose_iptc_says_more_than_a_result_would_are_skipped_unchanged() {
     const LONGER_KEYWORD: &str = "xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\
-        <dc:subject><rdf:Bag><rdf:li>University of California, Berkeley Library</rdf:li></rdf:Bag>\
+        <dc:subject><rdf:Bag><rdf:li>University of California, Berkeley <!---->Library</rdf:li></rdf:Bag>\
         </dc:subject></rdf:Description>";
 
     let folder = Folder::new();
@@ -559,6 +559,12 @@ fn tiffs_whose_iptc_says_more_than_a_result_would_are_skipped_unchanged() {
             &[([2, 25], b"University of California, Berkeley")],
             LONGER_KEYWORD,
         ),
+        (
+            "part-of-keyword.tif",
+            &[([2, 25], b"Library")],
+            LONGER_KEYWORD,
+        ),
+        ("time.tif", &[([2, 60], b"101112+0100")], RATING),
     ] {
         let mut contents = rgb.clone();
         let changes = tags(&[

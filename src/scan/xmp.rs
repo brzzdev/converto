@@ -120,9 +120,13 @@ impl<'a> Packet<'a> {
                 .filter(Node::is_element)
                 .map(|property| {
                     let name = property.tag_name();
-                    let texts = property.descendants().filter(Node::is_text);
-                    let texts = texts.filter_map(|node| node.text().map(str::to_owned));
-                    (name.namespace(), name.name(), texts.collect())
+                    let is_item = |node: &Node| node.has_tag_name((RDF, "li"));
+                    let items = property.descendants().filter(is_item);
+                    let mut texts: Vec<_> = items.map(whole_text).collect();
+                    if texts.is_empty() {
+                        texts.push(whole_text(property));
+                    }
+                    (name.namespace(), name.name(), texts)
                 });
             let found = attributes.chain(elements);
             properties.extend(found.map(|(namespace, name, texts)| {
@@ -166,6 +170,12 @@ impl<'a> Packet<'a> {
             .concat()
             .into_bytes()
     }
+}
+
+/// Joins the parts that a comment splits a text into.
+fn whole_text(node: Node) -> String {
+    let texts = node.descendants().filter(Node::is_text);
+    texts.filter_map(|text| text.text()).collect()
 }
 
 /// Reads the rotation, which is upright if there's none. Gives nothing if it's unclear.
