@@ -251,7 +251,7 @@ impl Neighbours {
     }
 
     /// Whether another file has the same name apart from the extension, or one of the two names is the
-    /// other with more after it, as in `photo.jpeg.xmp`. What comes after the new name counts too.
+    /// other with more after it, as in `photo.jpeg.xmp`. What goes with the new name counts too.
     fn have_companion(&mut self, file: &ScannedFile, new_name: &Path) -> io::Result<bool> {
         let folder = file.path.parent().unwrap_or(&file.path);
         if !self.0.contains_key(folder) {
@@ -259,40 +259,40 @@ impl Neighbours {
             self.0.insert(folder.to_owned(), names);
         }
         let written = file.path.file_name().unwrap_or_default();
+        let photos = [written, new_name.file_name().unwrap_or_default()];
         // Finder tags are in this file on some disks, and only macOS moves it with the other.
         if cfg!(target_os = "linux") {
-            let mut attributes = OsString::from("._");
-            attributes.push(written);
-            if fs::symlink_metadata(file.path.with_file_name(attributes)).is_ok() {
-                return Ok(true);
+            for photo in photos {
+                let mut attributes = OsString::from("._");
+                attributes.push(photo);
+                if fs::symlink_metadata(file.path.with_file_name(attributes)).is_ok() {
+                    return Ok(true);
+                }
             }
         }
 
-        let name = comparable(written);
-        if takeout_details(written).any(|details| self.has(folder, details)) {
+        let originals: Vec<_> = photos.into_iter().filter_map(unedited).collect();
+        let mut described = photos
+            .into_iter()
+            .chain(originals.iter().map(OsString::as_os_str));
+        if described.any(|photo| takeout_details(photo).any(|details| self.has(folder, details))) {
             return Ok(true);
         }
-        let (base, extension) = name.rsplit_once('.').unwrap_or((&name, ""));
+        let names = photos.map(comparable);
+        let originals: Vec<_> = originals.iter().map(|name| comparable(name)).collect();
+        let (base, _) = split_extension(&names[0]);
         let stem = without_suffix(base);
-        let new_extension = comparable(new_name.extension().unwrap_or_default());
-        let endings = [extension, &new_extension].map(|extension| format!(".{extension}."));
-        // Takeout puts the number of `photo(1).jpeg` later, as in `photo.jpeg(1).json`.
-        let numbered = split_number(base)
-            .map(|(title, number)| (title, format!("{title}.{extension}"), number));
-        let start = numbered.as_ref().map_or(stem, |(title, ..)| title);
+        let (shortest, _) = split_extension(originals.first().unwrap_or(&names[0]));
+        let start = without_suffix(split_number(shortest).map_or(shortest, |(title, _)| title));
         let alike = self.0[folder]
             .range((start.to_owned(), OsString::new())..)
             .take_while(|(other, _)| other.starts_with(start));
         for (other, written_other) in alike {
-            let has_number = numbered.as_ref().is_some_and(|(_, unnumbered, number)| {
-                let rest = other.strip_prefix(unnumbered.as_str());
-                rest.is_some_and(|rest| rest.contains(number))
-            });
-            let is_longer = other.strip_prefix(base).is_some_and(|rest| {
-                let rest = without_version(rest);
-                endings.iter().any(|ending| rest.starts_with(ending))
-            });
-            let goes_with = stem_of(other) == stem || other == base || is_longer || has_number;
+            let goes_with = stem_of(other) == stem
+                || other == base
+                || names.iter().any(|name| extends(other, name))
+                || split_extension(other).1 == ".JSON"
+                    && originals.iter().any(|name| extends(other, name));
             if goes_with
                 && written_other != written
                 // A disk can list a file in another case or form of Unicode than it was given in.
@@ -324,6 +324,39 @@ fn takeout_details(photo: &OsStr) -> impl Iterator<Item = String> {
         let cut: String = name.chars().take(TAKEOUT_NAME_LENGTH).collect();
         comparable(format!("{cut}{number}.json").as_ref())
     })
+}
+
+/// Gives the name that the details from Google Takeout of a copy edited in Google Photos go by, as in
+/// `photo(1).jpeg` for `photo-edited(1).jpeg`. The word is in the language of the account, and it's cut
+/// short in a long name.
+fn unedited(copy: &OsStr) -> Option<OsString> {
+    let copy = copy.to_string_lossy();
+    let (base, extension) = split_extension(&copy);
+    let (title, number) = split_number(base).unwrap_or((base, ""));
+    let (title, word) = title.rsplit_once('-')?;
+    let is_word = !word.contains(|character: char| character.is_ascii_digit());
+    is_word.then(|| format!("{title}{number}{extension}").into())
+}
+
+/// Whether one name is another with more after it, as in `photo.jpeg.xmp`.
+fn extends(longer: &str, name: &str) -> bool {
+    let (base, extension) = split_extension(name);
+    let is_longer = longer.strip_prefix(base).is_some_and(|rest| {
+        let rest = without_version(rest).strip_prefix(extension);
+        rest.is_some_and(|rest| rest.starts_with('.'))
+    });
+    // Takeout puts the number of `photo(1).jpeg` later, as in `photo.jpeg(1).json`.
+    let has_number = split_number(base).is_some_and(|(title, number)| {
+        let rest = longer.strip_prefix(title);
+        let rest = rest.and_then(|rest| rest.strip_prefix(extension));
+        rest.is_some_and(|rest| rest.contains(number))
+    });
+    is_longer || has_number
+}
+
+/// Splits a name before the dot of its extension.
+fn split_extension(name: &str) -> (&str, &str) {
+    name.split_at(name.rfind('.').unwrap_or(name.len()))
 }
 
 /// Gives what a name has in common with that of the other half of a Live Photo.
