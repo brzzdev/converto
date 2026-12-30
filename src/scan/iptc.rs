@@ -71,10 +71,14 @@ enum Form {
     Unordered,
 }
 
-/// Adds the fields that a JPEG has only as IPTC to its XMP. Gives nothing if there are none, or says
-/// what stops them from being added.
-pub fn add_to_xmp(resources: &[u8], packets: &[Vec<u8>]) -> Result<Option<Vec<u8>>, Extra> {
-    let iptc = Iptc::find(resources).ok_or(Extra::IptcUnreadable)?;
+/// Adds the fields that a photo has only as IPTC, among Photoshop's resources or in a block of its own,
+/// to its XMP. Gives nothing if there are none, or says what stops them from being added.
+pub fn add_to_xmp(
+    resources: &[u8],
+    block: Option<&[u8]>,
+    packets: &[Vec<u8>],
+) -> Result<Option<Vec<u8>>, Extra> {
+    let iptc = Iptc::find(resources, block).ok_or(Extra::IptcUnreadable)?;
     let mut fields = FIELDS
         .iter()
         .filter(|(number, ..)| iptc.values([2, *number]).next().is_some())
@@ -104,7 +108,7 @@ pub fn add_to_xmp(resources: &[u8], packets: &[Vec<u8>]) -> Result<Option<Vec<u8
     Ok((!properties.is_empty()).then(|| packet.with(&properties)))
 }
 
-/// Whether a JPEG's resources seem to have IPTC among them, readable or not.
+/// Whether Photoshop's resources seem to have IPTC among them, readable or not.
 fn is_in(resources: &[u8]) -> bool {
     const START: &[u8] = b"8BIM\x04\x04";
     resources.windows(START.len()).any(|bytes| bytes == START)
@@ -124,14 +128,15 @@ struct Iptc<'a> {
 }
 
 impl<'a> Iptc<'a> {
-    /// Looks through the resources that Photoshop defined for a JPEG. Gives nothing if there's IPTC
-    /// that can't be read.
-    fn find(resources: &'a [u8]) -> Option<Self> {
-        if !is_in(resources) {
-            return Some(Self::default());
-        }
-        let mut blocks = read_blocks(resources)?;
-        blocks.dedup();
+    /// Gives nothing if there's IPTC that can't be read, or two blocks that differ.
+    fn find(resources: &'a [u8], block: Option<&'a [u8]>) -> Option<Self> {
+        let mut blocks = if is_in(resources) {
+            read_blocks(resources)?
+        } else {
+            Vec::new()
+        };
+        blocks.extend(block);
+        blocks.dedup_by_key(|block| without_padding(block));
         match blocks[..] {
             [] => Some(Self::default()),
             [block] => Self::read(block),
@@ -169,10 +174,7 @@ impl<'a> Iptc<'a> {
         self.fields
             .iter()
             .filter(move |(found, _)| *found == field)
-            .map(|(_, value)| {
-                let last = value.iter().rposition(|&byte| byte != 0);
-                &value[..last.map_or(0, |last| last + 1)]
-            })
+            .map(|(_, value)| without_padding(value))
             .filter(|value| !value.trim_ascii().is_empty())
     }
 
@@ -224,7 +226,7 @@ impl<'a> Iptc<'a> {
     }
 }
 
-/// Finds every block of IPTC among a JPEG's resources, which each have a kind, a number, a name, and
+/// Finds every block of IPTC among Photoshop's resources, which each have a kind, a number, a name, and
 /// contents, padded to an even length.
 fn read_blocks(mut resources: &[u8]) -> Option<Vec<&[u8]>> {
     const IPTC: [u8; 2] = [0x04, 0x04];
@@ -252,6 +254,11 @@ fn read_blocks(mut resources: &[u8]) -> Option<Vec<&[u8]>> {
 
 fn is_padding(bytes: &[u8]) -> bool {
     bytes.iter().all(|&byte| byte == 0)
+}
+
+fn without_padding(bytes: &[u8]) -> &[u8] {
+    let last = bytes.iter().rposition(|&byte| byte != 0);
+    &bytes[..last.map_or(0, |last| last + 1)]
 }
 
 fn decode(value: &[u8], encoding: Encoding) -> Result<String, Extra> {

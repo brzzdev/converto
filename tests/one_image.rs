@@ -30,6 +30,8 @@ use crate::tools::{read, report, tool};
 
 #[path = "one_image/iptc.rs"]
 pub mod iptc;
+#[path = "one_image/tiff.rs"]
+pub mod tiff;
 
 const CHOICES: [&str; 6] = ["--only", "images", "--originals", "keep", "--mode", "fast"];
 
@@ -3766,6 +3768,7 @@ fn a_missing_tool_that_the_format_or_the_original_needs_stops_the_run() {
     let jxl = folder.path("photo.jxl");
     tool("cjxl", &["--quiet", "-d", "0", "-e", "1", name], &jxl);
     let heic = folder.heic(&[], &[&png], "photo.heic");
+    let tiff = folder.tiff(tiff::RGB, "deflate", "photo.tif");
     let names = folder.names();
 
     for (original, format, tool) in [
@@ -3778,6 +3781,7 @@ fn a_missing_tool_that_the_format_or_the_original_needs_stops_the_run() {
         (&png, "webp", "cwebp"),
         (&png, "webp", "webpmux"),
         (&still_gif, "webp", "gif2webp"),
+        (&tiff, "jxl", "ffmpeg"),
         (&webp, "jxl", "dwebp"),
     ] {
         let error = run_to(format, &Without(tool), original).unwrap_err();

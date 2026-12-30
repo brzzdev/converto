@@ -5,15 +5,17 @@ use std::time::Duration;
 
 use png::DecodingError;
 use thiserror::Error;
+use tiff::TiffError;
 
 use crate::check::{Animations, Candidate, Checked, Efficiency, Facts, FailedCheck, Likeness};
 use crate::cli::ImageFormat;
 use crate::exec::Exec;
-use crate::plan::{Conversion, SkipReason};
+use crate::plan::{Conversion, SkipReason, TiffReason};
 use crate::replace::{self, Opened, Removal, ReplaceError, Trash, Unfinished, WorkFolder};
 use crate::scan::{
-    self, Compression, Contents, Dimensions, Image, JpegMetadata, JxlReading, LostMetadata,
-    MetadataKind, MisreadCurve, ProfileReading, ScannedFile, UnclearRotation, Unread,
+    self, Compression, Contents, Dimensions, Image, JxlReading, LostMetadata, MetadataKind,
+    MetadataWithIptc, MisreadCurve, ProfileReading, ScannedFile, TiffProblem, UnclearRotation,
+    Unread,
 };
 use crate::tools::download::NotDownloaded;
 use crate::tools::{self, ToolError, ToolFailure, gif, jxl, pam, webp};
@@ -98,6 +100,8 @@ pub enum OriginalPlace {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SideEffects {
     pub became_mkv: bool,
+    /// Whether a TIFF stayed lossless although the chosen format usually isn't.
+    pub is_lossless_tiff: bool,
     pub lost_hidden_data: bool,
 }
 
@@ -130,6 +134,21 @@ pub enum Failure {
 impl From<LostMetadata> for Failure {
     fn from(LostMetadata: LostMetadata) -> Self {
         Self::Unsuitable(SkipReason::LostMetadata)
+    }
+}
+
+impl From<TiffError> for Failure {
+    fn from(error: TiffError) -> Self {
+        match error {
+            TiffError::IoError(source) if source.raw_os_error().is_some() => Self::File(source),
+            _ => Self::Unsuitable(SkipReason::Tiff(TiffReason::Decodings)),
+        }
+    }
+}
+
+impl From<TiffProblem> for Failure {
+    fn from(problem: TiffProblem) -> Self {
+        Self::Unsuitable(problem.into())
     }
 }
 
@@ -188,13 +207,13 @@ fn encode_and_check(
         Err(unread) => return Ok(Outcome::Skipped(unread.into())),
         Ok(opened) => opened,
     };
-    let jpeg_metadata = match read_jpeg(exec, &conversion, work_folder)? {
+    let with_iptc = match read_jpeg_or_tiff(exec, &conversion, work_folder)? {
         Err(reason) => return Ok(Outcome::Skipped(reason)),
         Ok(metadata) => metadata,
     };
     find_damage(conversion.image, &conversion.original.path)?;
     let original_checksum = removal.map(|_| opened.checksum()).transpose()?;
-    let source = Source::prepare(exec, &conversion, jpeg_metadata, work_folder)?;
+    let source = Source::prepare(exec, &conversion, with_iptc, work_folder)?;
     let encoded = encode_smallest(exec, &conversion, &source, work_folder, patch_searches)?;
     let is_gif_to_webp = conversion.is_gif_to_webp();
     let Conversion {
@@ -251,6 +270,7 @@ fn encode_and_check(
         | Image::Heic { .. }
         | Image::JpegXl { .. }
         | Image::Png { .. }
+        | Image::Tiff { .. }
         | Image::WebP { .. } => true,
     };
     let attributes_copied = finish_writing(&original.path, result)?;
@@ -285,8 +305,15 @@ fn encode_and_check(
         encoded.file,
         opened,
         destination,
-        SideEffects::default(),
+        side_effects_of(image, format),
     )
+}
+
+fn side_effects_of(image: Image, format: ImageFormat) -> SideEffects {
+    SideEffects {
+        is_lossless_tiff: matches!(image, Image::Tiff { .. }) && format == ImageFormat::Jxl,
+        ..SideEffects::default()
+    }
 }
 
 /// Fails if an original has damage that the encoders can pass over without an error.
@@ -385,13 +412,13 @@ fn put_in_place(
     })
 }
 
-/// Reads all of a JPEG, or of the one that a JPEG XL was repacked from. Gives its metadata, or a reason
-/// to skip the original that its header didn't show.
-fn read_jpeg(
+/// Reads all of a JPEG, or of the one that a JPEG XL was repacked from, or the metadata of a TIFF. Gives
+/// its metadata, or a reason to skip the original that its header didn't show.
+fn read_jpeg_or_tiff(
     exec: &impl Exec,
     conversion: &Conversion,
     work_folder: &WorkFolder,
-) -> Result<Result<Option<JpegMetadata>, SkipReason>, Failure> {
+) -> Result<Result<Option<MetadataWithIptc>, SkipReason>, Failure> {
     let original = &conversion.original.path;
     let (extra, metadata) = match conversion.image {
         Image::Jpeg { .. } => (scan::jpeg_extra(original)?, scan::jpeg_metadata(original)?),
@@ -419,6 +446,7 @@ fn read_jpeg(
                 scan::repacked_jpeg_metadata(jpeg.path(), original)?,
             )
         }
+        Image::Tiff { .. } => return Ok(Ok(Some(scan::tiff_metadata(original)??))),
         Image::Gif { .. }
         | Image::Heic { .. }
         | Image::JpegXl { .. }

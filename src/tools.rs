@@ -117,7 +117,10 @@ impl Tool {
             | Self::Gif2webp
             | Self::HeifDec
             | Self::Webpmux => "",
-            Self::Ffmpeg | Self::Ffprobe => " Or leave videos out with `--only images`.",
+            Self::Ffmpeg => {
+                " Or leave videos out with `--only images`, and TIFFs with `--images webp`."
+            }
+            Self::Ffprobe => " Or leave videos out with `--only images`.",
         }
     }
 
@@ -217,6 +220,9 @@ pub fn needed(conversions: &[Conversion]) -> Vec<Tool> {
     if any(Conversion::is_gif_to_webp) {
         tools.push(Tool::Gif2webp);
     }
+    if any(|to| matches!(to.image, Image::Tiff { .. })) {
+        tools.push(Tool::Ffmpeg);
+    }
     tools
 }
 
@@ -237,6 +243,9 @@ pub fn needed_after_download(images: &[ScannedFile], format: ImageFormat) -> Vec
     }
     if any("gif") {
         tools.push(Tool::Gif2webp);
+    }
+    if images.iter().any(ScannedFile::seems_tiff) {
+        tools.push(Tool::Ffmpeg);
     }
     tools
 }

@@ -15,7 +15,7 @@ use crate::folder::interruption::LONGEST_WAIT;
 use crate::folder::{PLENTY, run_with_memory};
 use crate::one_image::iptc::{self, CITY, iptc_segment};
 use crate::one_image::{
-    exif, insert_png_chunk, jpeg_segment, leave_out_numbers, png_profile, profile_segment,
+    exif, insert_png_chunk, jpeg_segment, leave_out_numbers, png_profile, profile_segment, tiff,
 };
 use crate::one_video::HLG;
 use crate::tools::{tool, warnings};
@@ -112,8 +112,8 @@ fn no_tool_warns_about_how_converto_runs_it() {
     add_videos(&folder);
     let little = Memory { installed: 1 << 28 };
     for (images, videos, memory, encoded) in [
-        ("jxl", "h265", PLENTY, 12),
-        ("jxl-lossless", "av1", PLENTY, 11),
+        ("jxl", "h265", PLENTY, 13),
+        ("jxl-lossless", "av1", PLENTY, 12),
         ("webp", "av1", little, 12),
     ] {
         let choices = format!("--images {images} --videos {videos} --originals keep --mode fast");
@@ -158,6 +158,7 @@ fn add_images(folder: &Folder) {
     let jpeg = jpeg.to_str().unwrap();
     folder.generate(CLIP, &[], "Holiday/gif.gif");
     folder.generate(DETAILED, &["-frames:v", "1"], "Holiday/still.gif");
+    folder.tiff(tiff::RGB, "deflate", "Holiday/tiff.tif");
     let path = |name: &str| folder.path(&format!("Holiday/{name}"));
     tool("cjxl", &["--quiet", "-d", "0", png], &path("jxl.jxl"));
     tool(

@@ -5,6 +5,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use super::ffprobe::{self, EMPTY_TEXT, MP4_TEXT};
+use super::sample::{Sample, Sampler};
 use super::{
     Lines, Tool, ToolError, ToolFailure, refuse_errors, run, run_and_read_errors, run_until,
     run_without_errors,
@@ -437,6 +438,33 @@ fn add_mp4_flags(command: &mut Command, video: &Video, format: VideoFormat) {
         }
     }
     command.args(["-f", "mp4"]);
+}
+
+/// Decodes the pixels as they're stored, whatever the rotation tag says.
+pub fn decode_tiff(
+    exec: &impl Exec,
+    tiff: &Path,
+    on_pam: &mut dyn FnMut(&[u8]),
+) -> Result<(), ToolFailure> {
+    run_without_errors(exec, Tool::Ffmpeg, decoding_tiff_to_pam(tiff), on_pam)
+}
+
+pub fn decode_tiff_sample(
+    sampler: &Sampler<'_, impl Exec>,
+    tiff: Sample<'_>,
+    on_pam: &mut dyn FnMut(&[u8]),
+) -> Result<(), ToolFailure> {
+    let (name, input) = tiff.name_and_input();
+    sampler.run(Tool::Ffmpeg, decoding_tiff_to_pam(name), input, on_pam)
+}
+
+fn decoding_tiff_to_pam(tiff: &Path) -> Command {
+    let mut command = strict_command();
+    command
+        .args(["-noautorotate", "-f", "tiff_pipe", "-i"])
+        .arg(tiff)
+        .args(["-c:v", "pam", "-f", "image2pipe", "-"]);
+    command
 }
 
 /// Refuses damage, which is otherwise let through without an error if it's only a wrong checksum in

@@ -1,0 +1,430 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::ops::ControlFlow;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use converto::convert::Outcome;
+use converto::exec::{Ending, Exec, Installed};
+use converto::plan::{SkipReason, TiffReason};
+
+use super::iptc::{CAPTION, DC, RATING, XMP_BASIC, expected, iptc_block, properties};
+use super::{assert_skipped, converto_to, metadata, run_with, xmp};
+use crate::files::{Folder, cut_short, text};
+use crate::tools::tool;
+
+/// A picture, with how `ffmpeg` names its channels in a TIFF and in a PAM.
+#[derive(Clone, Copy)]
+pub struct Picture {
+    in_pam: &'static str,
+    in_tiff: &'static str,
+    source: &'static str,
+}
+
+const GREY: Picture = Picture {
+    in_pam: "gray",
+    in_tiff: "gray",
+    source: "color=s=320x240,format=gray,geq=lum='mod(X+Y,256)'",
+};
+const GREY_16: Picture = Picture {
+    in_pam: "gray16be",
+    in_tiff: "gray16le",
+    source: "color=s=320x240,format=gray16le,geq=lum='X*200+Y'",
+};
+pub const RGB: Picture = Picture {
+    in_pam: "rgb24",
+    in_tiff: "rgb24",
+    source: "color=s=320x240,format=gbrp,geq=r='mod(X,256)':g='Y':b='mod(X+Y,256)'",
+};
+const RGB_16: Picture = Picture {
+    in_pam: "rgb48be",
+    in_tiff: "rgb48le",
+    source: "color=s=320x240,format=gbrp16le,geq=r='X*200':g='Y*257':b='X+Y'",
+};
+/// Its first column has colours that nobody can see.
+const TRANSPARENT: Picture = Picture {
+    in_pam: "rgba",
+    in_tiff: "rgba",
+    source: "color=s=320x240,format=rgba,geq=r='mod(X,256)':g='Y':b='mod(X+Y,256)':a='mod(X,256)'",
+};
+
+const BYTES: u16 = 1;
+const TEXT: u16 = 2;
+const SHORT: u16 = 3;
+const LONG: u16 = 4;
+const FRACTION: u16 = 5;
+const ANYTHING: u16 = 7;
+
+const COMPRESSION: u16 = 259;
+const COLOURS: u16 = 262;
+const MAKE: u16 = 271;
+const ORIENTATION: u16 = 274;
+const STRIP_LENGTHS: u16 = 279;
+const HORIZONTAL_RESOLUTION: u16 = 282;
+const VERTICAL_RESOLUTION: u16 = 283;
+const SMALLER_PICTURES: u16 = 330;
+const EXTRA_SAMPLES: u16 = 338;
+const SAMPLE_FORMAT: u16 = 339;
+const XMP_PACKET: u16 = 700;
+const IPTC: u16 = 33723;
+const EXIF: u16 = 34665;
+const PROFILE: u16 = 34675;
+const GPS: u16 = 34853;
+const CAMERA_DATA: u16 = 37500;
+const LAYERS: u16 = 37724;
+
+/// What a directory holds: the type and contents of each tag.
+type Tags = BTreeMap<u16, (u16, Vec<u8>)>;
+
+impl Folder {
+    pub fn tiff(&self, picture: Picture, compression: &str, name: &str) -> PathBuf {
+        let args = [
+            "-frames:v",
+            "1",
+            "-c:v",
+            "tiff",
+            "-pix_fmt",
+            picture.in_tiff,
+            "-compression_algo",
+            compression,
+            "-f",
+            "image2",
+        ];
+        self.generate(picture.source, &args, name)
+    }
+}
+
+const fn length_of(kind: u16) -> usize {
+    match kind {
+        SHORT => 2,
+        LONG => 4,
+        FRACTION => 8,
+        _ => 1,
+    }
+}
+
+fn tags(changes: &[(u16, u16, &[u8])]) -> Tags {
+    let changes = changes.iter();
+    changes
+        .map(|&(tag, kind, contents)| (tag, (kind, contents.to_vec())))
+        .collect()
+}
+
+fn number_at(tiff: &[u8], place: usize) -> usize {
+    let bytes = tiff[place..][..4].try_into().unwrap();
+    u32::from_le_bytes(bytes) as usize
+}
+
+fn long(number: usize) -> [u8; 4] {
+    u32::try_from(number).unwrap().to_le_bytes()
+}
+
+/// Reads one directory of a little-endian TIFF, or of EXIF data that's stored in the same way.
+fn directory_at(tiff: &[u8], start: usize) -> Tags {
+    let short_at = |place: usize| u16::from_le_bytes(tiff[place..][..2].try_into().unwrap());
+    let entries = (0..usize::from(short_at(start))).map(|index| start + 2 + index * 12);
+    entries
+        .map(|entry| {
+            let kind = short_at(entry + 2);
+            let length = number_at(tiff, entry + 4) * length_of(kind);
+            let place = if length > 4 {
+                number_at(tiff, entry + 8)
+            } else {
+                entry + 8
+            };
+            (short_at(entry), (kind, tiff[place..][..length].to_vec()))
+        })
+        .collect()
+}
+
+/// Adds a directory to the end of a TIFF, and gives its place.
+fn append_directory(tiff: &mut Vec<u8>, tags: &Tags, next: usize) -> usize {
+    tiff.resize(tiff.len().next_multiple_of(2), 0);
+    let start = tiff.len();
+    let mut values = Vec::new();
+    tiff.extend(u16::try_from(tags.len()).unwrap().to_le_bytes());
+    for (tag, (kind, contents)) in tags {
+        let mut value = contents.clone();
+        if contents.len() > 4 {
+            value = long(start + 2 + tags.len() * 12 + 4 + values.len()).to_vec();
+            values.extend(contents);
+            values.resize(values.len().next_multiple_of(2), 0);
+        }
+        value.resize(4, 0);
+        tiff.extend(tag.to_le_bytes());
+        tiff.extend(kind.to_le_bytes());
+        tiff.extend(long(contents.len() / length_of(*kind)));
+        tiff.extend(value);
+    }
+    tiff.extend(long(next));
+    tiff.extend(values);
+    start
+}
+
+/// Gives a TIFF a new first directory, with these changes to its tags.
+fn change(tiff: &mut Vec<u8>, changes: Tags, next: usize) {
+    let mut tags = directory_at(tiff, number_at(tiff, 4));
+    tags.extend(changes);
+    let start = append_directory(tiff, &tags, next);
+    tiff[4..8].copy_from_slice(&long(start));
+}
+
+/// The pixels of a picture, in the same layout as `djxl` gives those of a result.
+fn as_pam(folder: &Folder, picture: Picture) -> Vec<u8> {
+    let args = [
+        "-frames:v",
+        "1",
+        "-c:v",
+        "pam",
+        "-pix_fmt",
+        picture.in_pam,
+        "-f",
+        "image2",
+    ];
+    let pam = folder.generate(picture.source, &args, "expected.pam");
+    let pixels = pixels_of(&pam);
+    fs::remove_file(pam).unwrap();
+    pixels
+}
+
+fn pixels_of(pam: &Path) -> Vec<u8> {
+    const END_OF_HEADER: &[u8] = b"ENDHDR\n";
+    let bytes = fs::read(pam).unwrap();
+    let mut start = bytes.windows(END_OF_HEADER.len());
+    let start = start.position(|bytes| bytes == END_OF_HEADER).unwrap();
+    bytes[start + END_OF_HEADER.len()..].to_vec()
+}
+
+#[test]
+fn ordinary_tiffs_become_jpeg_xls_with_exactly_the_same_pixels_but_not_webps() {
+    let folder = Folder::new();
+
+    for (name, picture, compression) in [
+        ("grey", GREY, "packbits"),
+        ("grey-16", GREY_16, "raw"),
+        ("rgb", RGB, "raw"),
+        ("rgb-16", RGB_16, "deflate"),
+        ("transparent", TRANSPARENT, "lzw"),
+    ] {
+        let original = folder.tiff(picture, compression, &format!("{name}.tif"));
+        let expected = as_pam(&folder, picture);
+        for format in ["jxl", "jxl-lossless"] {
+            let output = converto_to(format, &original);
+
+            assert_eq!(output.status.code(), Some(0), "{output:?}");
+            let summary = text(&output.stdout);
+            let says_lossless = summary.contains("it became JPEG XL lossless");
+            assert_eq!(says_lossless, format == "jxl", "{name}: {summary}");
+            let result = folder.path(&format!("{name} (converted).jxl"));
+            let decoded = folder.path("decoded.pam");
+            tool("djxl", &["--quiet", result.to_str().unwrap()], &decoded);
+            assert!(pixels_of(&decoded) == expected, "{name} to {format}");
+            fs::remove_file(result).unwrap();
+        }
+        assert_skipped(&folder, &format!("{name}.tif"), "webp", "but not a WebP");
+    }
+}
+
+#[test]
+fn a_tiff_keeps_its_profile_date_place_captions_rotation_and_resolution() {
+    let folder = Folder::new();
+    let original = folder.tiff(RGB, "deflate", "scan.tif");
+    let profile = folder.profile("RGB_D65_DCI_Rel_SRG");
+    let taken = tags(&[(36867, TEXT, b"2004:03:02 10:11:12\0")]);
+    let place = tags(&[
+        (1, TEXT, b"N\0"),
+        (
+            2,
+            FRACTION,
+            &[54, 1, 29, 1, 10, 1].map(u32::to_le_bytes).concat(),
+        ),
+    ]);
+    let copied = tags(&[
+        (270, TEXT, b"A kite\0"),
+        (MAKE, TEXT, b"Abc\0"),
+        (272, TEXT, b"Scanner 9000\0"),
+        (HORIZONTAL_RESOLUTION, FRACTION, &[88, 2, 0, 0, 1, 0, 0, 0]),
+        (VERTICAL_RESOLUTION, FRACTION, &[88, 2, 0, 0, 1, 0, 0, 0]),
+        (296, SHORT, &[2, 0]),
+        (305, TEXT, b"Scan\0"),
+    ]);
+    let mut bytes = fs::read(&original).unwrap();
+    let exif = append_directory(&mut bytes, &taken, 0);
+    let gps = append_directory(&mut bytes, &place, 0);
+    let mut changes = copied.clone();
+    changes.extend(tags(&[
+        (ORIENTATION, SHORT, &[6, 0]),
+        (XMP_PACKET, BYTES, &xmp(RATING)),
+        (IPTC, ANYTHING, &iptc_block(&[([2, CAPTION], b"A kite")])),
+        (EXIF, LONG, &long(exif)),
+        (PROFILE, ANYTHING, &profile),
+        (GPS, LONG, &long(gps)),
+    ]));
+    change(&mut bytes, changes, 0);
+    fs::write(&original, bytes).unwrap();
+
+    let output = converto_to("jxl", &original);
+
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let result = folder.path("scan (converted).jxl");
+    let exif = metadata(&result, "exif");
+    let mut found = directory_at(&exif, number_at(&exif, 4));
+    let mut directory = |tag| directory_at(&exif, number_at(&found.remove(&tag).unwrap().1, 0));
+    assert_eq!(directory(EXIF), taken);
+    assert_eq!(directory(GPS), place);
+    // The picture has been turned instead.
+    let (_, orientation) = found.remove(&ORIENTATION).unwrap();
+    assert_eq!(orientation, [1, 0]);
+    assert_eq!(found, copied);
+    let caption_and_rating = expected(&[
+        (DC, "description", &["A kite"]),
+        (XMP_BASIC, "Rating", &["3"]),
+    ]);
+    assert_eq!(properties(&metadata(&result, "xmp")), caption_and_rating);
+    assert!(metadata(&result, "icc") == profile);
+}
+
+#[test]
+fn tiffs_that_would_lose_something_or_may_not_decode_exactly_are_skipped_unchanged() {
+    const DETAILS: &str = "details that converto can't be sure of keeping";
+    const EXTRA_CHANNELS: &str = "extra channels, or opacity";
+    const SEVERAL: &str = "several pages or pictures";
+
+    let folder = Folder::new();
+    let assert_unchanged = |name: &str, contents: &[u8], reason: &str| {
+        fs::write(folder.path(name), contents).unwrap();
+        for format in ["jxl", "jxl-lossless"] {
+            assert_skipped(&folder, name, format, reason);
+        }
+        assert!(fs::read(folder.path(name)).unwrap() == contents, "{name}");
+        assert_eq!(folder.names(), [name]);
+        fs::remove_file(folder.path(name)).unwrap();
+    };
+    let generated = |picture: Picture| {
+        let path = folder.tiff(picture, "deflate", "photo.tif");
+        let bytes = fs::read(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        bytes
+    };
+    let [rgb, transparent] = [RGB, TRANSPARENT].map(generated);
+
+    for (name, original, changes, reason) in [
+        (
+            "camera.tif",
+            &rgb,
+            (CAMERA_DATA, ANYTHING, &b"Abc\0\x01\x02"[..]),
+            DETAILS,
+        ),
+        (
+            "cmyk.tif",
+            &transparent,
+            (COLOURS, SHORT, &[5, 0]),
+            "CMYK or other colours",
+        ),
+        ("dng.tif", &rgb, (50706, BYTES, &[1, 4, 0, 0]), "raw photo"),
+        (
+            "float.tif",
+            &rgb,
+            (SAMPLE_FORMAT, SHORT, &[3, 0, 3, 0, 3, 0]),
+            "whole numbers",
+        ),
+        (
+            "jpeg-inside.tif",
+            &rgb,
+            (COMPRESSION, SHORT, &[7, 0]),
+            "a JPEG inside",
+        ),
+        (
+            "layers.tif",
+            &rgb,
+            (LAYERS, ANYTHING, b"Adobe Photoshop Document Data Block\0"),
+            "layers",
+        ),
+        ("map.tif", &rgb, (33550, 12, &[0; 24]), DETAILS),
+        (
+            "premultiplied.tif",
+            &transparent,
+            (EXTRA_SAMPLES, SHORT, &[1, 0]),
+            EXTRA_CHANNELS,
+        ),
+        (
+            "smaller.tif",
+            &rgb,
+            (SMALLER_PICTURES, LONG, &[8, 0, 0, 0]),
+            SEVERAL,
+        ),
+        ("tiles.tif", &rgb, (322, SHORT, &[64, 0]), "stored in tiles"),
+        (
+            "unexplained.tif",
+            &transparent,
+            (EXTRA_SAMPLES, SHORT, &[0, 0]),
+            EXTRA_CHANNELS,
+        ),
+    ] {
+        let mut contents = original.clone();
+        change(&mut contents, tags(&[changes]), 0);
+        assert_unchanged(name, &contents, reason);
+    }
+
+    let mut pages = rgb.clone();
+    let page = directory_at(&pages, number_at(&pages, 4));
+    let second = append_directory(&mut pages, &page, 0);
+    change(&mut pages, Tags::new(), second);
+    assert_unchanged("pages.tif", &pages, SEVERAL);
+}
+
+#[test]
+fn a_tiff_that_is_cut_short_is_never_replaced() {
+    let folder = Folder::new();
+    let original = folder.tiff(RGB, "deflate", "scan.tif");
+    let whole = fs::read(&original).unwrap();
+    cut_short(&original);
+    assert_skipped(&folder, "scan.tif", "jxl", "damaged");
+
+    let (_, length) = &directory_at(&whole, number_at(&whole, 4))[&STRIP_LENGTHS];
+    let half = long(number_at(length, 0) / 2);
+    let mut without_half = whole;
+    change(&mut without_half, tags(&[(STRIP_LENGTHS, LONG, &half)]), 0);
+    fs::write(&original, without_half).unwrap();
+    assert_skipped(&folder, "scan.tif", "jxl", "it may be damaged");
+}
+
+/// Runs the real tools, except that `ffmpeg` gives one level that's wrong.
+struct Misreading;
+
+impl Exec for Misreading {
+    fn run(
+        &self,
+        command: Command,
+        on_output: &mut dyn FnMut(&[u8]) -> ControlFlow<()>,
+    ) -> io::Result<Ending> {
+        let is_decoding = command.get_args().any(|arg| arg == "tiff_pipe");
+        if !is_decoding {
+            return Installed::default().run(command, on_output);
+        }
+        let mut output = Vec::new();
+        let ending = Installed::default().run(command, &mut |bytes| {
+            output.extend(bytes);
+            ControlFlow::Continue(())
+        })?;
+        *output.last_mut().unwrap() ^= 1;
+        let _ = on_output(&output);
+        Ok(ending)
+    }
+}
+
+#[test]
+fn a_tiff_whose_two_decoders_disagree_is_skipped() {
+    let folder = Folder::new();
+    let original = folder.tiff(RGB, "deflate", "scan.tif");
+
+    let outcome = run_with(&Misreading, &original).unwrap();
+
+    let reason = SkipReason::Tiff(TiffReason::Decodings);
+    assert!(
+        matches!(outcome, Outcome::Skipped(found) if found == reason),
+        "{outcome:?}"
+    );
+    assert_eq!(folder.names(), ["scan.tif"]);
+}

@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::pam::Cutter;
 pub use super::pam::Tiles;
-use super::{Tool, ToolFailure, conclude, gif, heif, jxl, webp};
+use super::{Tool, ToolFailure, conclude, ffmpeg, gif, heif, jxl, webp};
 use crate::cli::ImageFormat;
 use crate::exec::{Exec, Stop};
 use crate::plan::becomes_webp;
@@ -115,6 +115,10 @@ impl<E: Exec> Sampler<'_, E> {
             Image::JpegXl { .. } => {
                 jxl::decode_sample(self, pixels, on_pam)?;
                 Tool::Djxl
+            }
+            Image::Tiff { .. } => {
+                ffmpeg::decode_tiff_sample(self, pixels, on_pam)?;
+                Tool::Ffmpeg
             }
             Image::WebP { .. } => {
                 webp::decode_sample(self, pixels, on_pam)?;

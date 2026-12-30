@@ -1,8 +1,8 @@
 use std::io::{self, BufRead, ErrorKind, Read, Seek};
 
 use super::{
-    Coordinates, Dimensions, Extra, Features, Image, Ink, JpegColours, JpegMetadata, Orientation,
-    are_near, describes_rgb, exif, extra, icc, iptc, mpf, xmp,
+    Coordinates, Dimensions, Extra, Features, Image, Ink, JpegColours, MetadataWithIptc,
+    Orientation, are_near, describes_rgb, exif, extra, icc, iptc, mpf, xmp,
 };
 
 mod damage;
@@ -55,7 +55,7 @@ pub fn reaches_end_marker(reader: &mut (impl BufRead + Seek)) -> io::Result<bool
 pub fn read_metadata(
     reader: &mut (impl BufRead + Seek),
     packets_in_jxl: Vec<Option<Vec<u8>>>,
-) -> io::Result<JpegMetadata> {
+) -> io::Result<MetadataWithIptc> {
     let mut details = none_if_cut_short(read_details(reader).map(Some))?.unwrap_or_default();
     let keeps_own = match packets_in_jxl[..] {
         [] => true,
@@ -68,7 +68,7 @@ pub fn read_metadata(
         let packets = packets_in_jxl.into_iter().map(Option::unwrap_or_default);
         details.packets = packets.collect();
     }
-    Ok(JpegMetadata {
+    Ok(MetadataWithIptc {
         xmp_with_iptc: details.xmp_with_iptc(),
         exif: details.exif.into_iter().next(),
         xmp: details.packets.into_iter().next(),
@@ -371,7 +371,7 @@ impl Details {
     }
 
     fn xmp_with_iptc(&self) -> Result<Option<Vec<u8>>, Extra> {
-        iptc::add_to_xmp(&self.photoshop_resources, &self.packets)
+        iptc::add_to_xmp(&self.photoshop_resources, None, &self.packets)
     }
 }
 
