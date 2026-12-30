@@ -559,15 +559,8 @@ struct StreamTags {
 
 impl StreamTags {
     fn language(&self) -> Language {
-        let is_code = |label: &&String| {
-            label.len() == 3 && label.bytes().all(|byte| byte.is_ascii_lowercase())
-        };
-        // An MP4 can't hold any other label in place of a code.
-        let label = self.language.as_ref().filter(|label| !is_code(label));
-        Language {
-            code: self.language.clone(),
-            in_full: label.and_then(|label| Language::read_in_full(label.as_bytes())),
-        }
+        let label = self.language.as_deref();
+        label.map_or_default(|label| Language::read(label.as_bytes()))
     }
 
     /// An MP4 keeps a track's name apart from its title.

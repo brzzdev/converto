@@ -8,12 +8,16 @@ use crate::scan::matroska::{Links, read_links};
 use crate::scan::{Container, Contents, Extension, Kind};
 use crate::threads::map_together;
 
-/// Finds the MKVs that another one refers to, in each folder that has some of the given videos. Leaves
+/// Finds which of some videos an MKV in the same folder refers to, going by every file there. Leaves
 /// out any that can't be read, or are only in the cloud.
 pub fn find<'a>(videos: impl Iterator<Item = &'a Path>, at_once: usize) -> HashSet<PathBuf> {
-    let folders: BTreeSet<_> = videos.filter_map(Path::parent).collect();
-    let neighbours = folders.into_iter().flat_map(videos_in).collect();
-    let found = map_together(neighbours, at_once, |video: PathBuf| {
+    // A disk can list a video in another case or form of Unicode than the target was given in, so
+    // both of its paths count.
+    let mut paths: BTreeSet<_> = videos.map(Path::to_owned).collect();
+    let folders: BTreeSet<_> = paths.iter().filter_map(|video| video.parent()).collect();
+    let listed: Vec<_> = folders.into_iter().flat_map(videos_in).collect();
+    paths.extend(listed);
+    let found = map_together(paths.into_iter().collect(), at_once, |video| {
         let is_mkv = matches!(
             look_inside(&video),
             Some(Contents::Video(Container::Matroska | Container::WebM))

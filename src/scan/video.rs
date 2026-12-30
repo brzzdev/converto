@@ -68,14 +68,40 @@ pub struct Language {
 }
 
 impl Language {
-    /// Reads a label in full, even one that doesn't follow the rules, such as `pt_BR`.
+    /// Reads a label that should be a code, but can be another.
     #[must_use]
-    pub fn read_in_full(label: &[u8]) -> Option<String> {
-        let end = label.iter().position(|byte| *byte == 0);
-        let label = String::from_utf8_lossy(&label[..end.unwrap_or(label.len())]);
-        let label = label.trim_end();
-        (!label.is_empty()).then(|| label.to_owned())
+    pub fn read(label: &[u8]) -> Self {
+        let code = read_label(label);
+        let in_full = code.clone().filter(|label| !is_code(label));
+        Self { code, in_full }
     }
+
+    /// Reads a label in full, unless it only repeats the code.
+    pub fn add_in_full(&mut self, label: &[u8]) {
+        let label = read_label(label);
+        if label.is_some() && label != self.code {
+            self.in_full = label;
+        }
+    }
+
+    /// The code, unless it says nothing or an MP4 couldn't hold it.
+    #[must_use]
+    pub fn known_code(&self) -> Option<&String> {
+        let code = self.code.as_ref();
+        code.filter(|code| is_code(code) && *code != "und")
+    }
+}
+
+/// Reads any label, even one that doesn't follow the rules, such as `pt_BR`.
+fn read_label(label: &[u8]) -> Option<String> {
+    let end = label.iter().position(|byte| *byte == 0);
+    let label = String::from_utf8_lossy(&label[..end.unwrap_or(label.len())]);
+    let label = label.trim_end();
+    (!label.is_empty()).then(|| label.to_owned())
+}
+
+fn is_code(label: &str) -> bool {
+    label.len() == 3 && label.bytes().all(|byte| byte.is_ascii_lowercase())
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]

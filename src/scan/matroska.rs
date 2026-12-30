@@ -43,6 +43,8 @@ const TRACK: u32 = 0xAE;
 const TRACK_KIND: u32 = 0x83;
 const TRACKS: u32 = 0x1654_AE6B;
 
+/// Text that goes with a picture, such as descriptions, which `ffprobe` calls subtitles.
+const METADATA: u64 = 33;
 const PICTURE: u64 = 1;
 const SOUND: u64 = 2;
 const SUBTITLES: u64 = 17;
@@ -117,10 +119,8 @@ fn describe(video: &mut Video, file: &mut (impl Read + Seek)) -> io::Result<()> 
             video.unidentified_tracks += 1;
             continue;
         }
-        for (language, (_, in_full)) in tracks.into_iter().zip(found) {
-            if in_full.is_some() {
-                language.in_full.clone_from(in_full);
-            }
+        for (language, (_, found)) in tracks.into_iter().zip(found) {
+            language.clone_from(found);
         }
     }
     Ok(())
@@ -130,10 +130,14 @@ pub fn read_links(file: &mut (impl Read + Seek)) -> io::Result<Links> {
     links(&read_parts(file)?)
 }
 
-/// Both forms of a language as one, since `ffmpeg` can't write the full one apart.
+/// Both forms of a language as one if they differ, since `ffmpeg` can't write the full one apart.
 pub fn join_language(language: &Language) -> Option<String> {
-    let in_full = language.in_full.as_ref()?;
-    let code = language.code.as_deref().unwrap_or("und");
+    let Language { code, in_full } = language;
+    if in_full.is_none() || in_full == code {
+        return code.clone();
+    }
+    let in_full = in_full.as_ref()?;
+    let code = code.as_deref().unwrap_or("und");
     Some(format!("{code}{BETWEEN_LANGUAGES}{in_full}"))
 }
 
@@ -182,8 +186,11 @@ pub fn split_languages(file: &mut (impl Read + Seek + Write)) -> io::Result<()> 
     Ok(())
 }
 
-/// Finds the kind of each track, and its language in full if the file gives that.
-fn languages(parts: &[Part]) -> io::Result<Vec<(u64, Option<String>)>> {
+/// Finds the kind and language of each track. `ffprobe` can give a tag in place of the language.
+fn languages(parts: &[Part]) -> io::Result<Vec<(u64, Language)>> {
+    /// What a track is in if it doesn't say.
+    const DEFAULT: &[u8] = b"eng";
+
     let mut languages = Vec::new();
     for part in parts.iter().filter(|part| part.id == TRACKS) {
         for track in part.at_path(&[TRACK])? {
@@ -192,10 +199,15 @@ fn languages(parts: &[Part]) -> io::Result<Vec<(u64, Option<String>)>> {
                 let detail = details.iter().find(|detail| detail.id == id)?;
                 Some(&part.contents[detail.contents.clone()])
             };
-            languages.push((
-                find(TRACK_KIND).map_or_default(number),
-                find(LANGUAGE_IN_FULL).and_then(Language::read_in_full),
-            ));
+            let kind = match find(TRACK_KIND).map_or_default(number) {
+                METADATA => SUBTITLES,
+                kind => kind,
+            };
+            let mut language = Language::read(find(LANGUAGE).unwrap_or(DEFAULT));
+            if let Some(in_full) = find(LANGUAGE_IN_FULL) {
+                language.add_in_full(in_full);
+            }
+            languages.push((kind, language));
         }
     }
     Ok(languages)

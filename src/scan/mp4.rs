@@ -3,7 +3,7 @@ use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
 use std::ops::Range;
 
 use super::container::identify;
-use super::{Description, EditTimes, Language, Video};
+use super::{Description, EditTimes, Video};
 
 const HEADER_LENGTH: u64 = 8;
 /// The most that a file can take to describe its tracks. A whole day of video needs less.
@@ -102,20 +102,22 @@ pub fn describe_video(video: &mut Video, file: &mut (impl Read + Seek)) -> io::R
         .chain(video_tracks.map(|track| (track.number, &mut track.language)))
     {
         if let Some(in_full) = number.and_then(|number| languages.get(&number)) {
-            language.in_full = Some(in_full.clone());
+            language.add_in_full(in_full);
         }
     }
     Ok(())
 }
 
 /// Finds the language of each track that has one in full, by the track's number.
-fn read_languages(file: &mut (impl Read + Seek)) -> io::Result<BTreeMap<u32, String>> {
+fn read_languages(file: &mut (impl Read + Seek)) -> io::Result<BTreeMap<u32, Vec<u8>>> {
     const VERSION_LENGTH: usize = 4;
-    /// Apple's old codes for languages that `ffprobe` doesn't give, or not in full.
-    const MACINTOSH: [(u16, &str); 23] = [
+    /// Apple's old codes for languages that `ffprobe` doesn't give, or not in full, or gets wrong.
+    const MACINTOSH: [(u16, &str); 25] = [
+        (5, "sv"),
         (19, "zh-Hant"),
         (33, "zh-Hans"),
         (34, "nl-BE"),
+        (35, "ga"),
         (49, "az-Cyrl"),
         (50, "az-Arab"),
         (57, "mn-Mong"),
@@ -151,15 +153,13 @@ fn read_languages(file: &mut (impl Read + Seek)) -> io::Result<BTreeMap<u32, Str
                 let code = contents.get(start..).and_then(<[u8]>::first_chunk);
                 let code = code.map(|code| u16::from_be_bytes(*code));
                 if let Some((_, language)) = MACINTOSH.iter().find(|(old, _)| code == Some(*old)) {
-                    languages.insert(number, (*language).to_owned());
+                    languages.insert(number, language.as_bytes().to_owned());
                 }
             }
             for language in at_path(file, track, &[b"mdia", b"elng"])? {
                 let contents = read_contents(file, language)?;
                 let label = contents.get(VERSION_LENGTH..).unwrap_or_default();
-                if let Some(language) = Language::read_in_full(label) {
-                    languages.insert(number, language);
-                }
+                languages.insert(number, label.to_owned());
             }
         }
     }

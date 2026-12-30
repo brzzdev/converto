@@ -136,8 +136,11 @@ fn check_tracks<'a>(
     {
         return Err(FailedCheck::CoverArt);
     }
-    let in_full = |video: &'a Video| video.languages().map(|language| &language.in_full);
-    if !in_full(original).eq(in_full(result)) {
+    let languages = |video: &'a Video| {
+        let languages = video.languages();
+        languages.map(|language| (language.known_code(), &language.in_full))
+    };
+    if !languages(original).eq(languages(result)) {
         return Err(FailedCheck::Languages);
     }
     if original.chapters != result.chapters {
@@ -490,6 +493,9 @@ mod tests {
             changed(&|result, _| result.chapters[1].clear()),
             changed(&|result, _| result.cover_art.clear()),
             changed(&|result, _| result.subtitle_tracks.clear()),
+            changed(&|result, _| {
+                result.subtitle_tracks[0].language.code = Some("por".to_owned());
+            }),
             changed(&|result, _| {
                 result.subtitle_tracks[0].language.in_full = Some("pt-BR".to_owned());
             }),

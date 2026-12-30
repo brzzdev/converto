@@ -7,6 +7,8 @@ use super::{
     H264, assert_skipped, change_last_edit, converto_with_tools_in, frame_times, hashes, insert,
     installed, probe, tools_without_ffmpeg, write_script,
 };
+#[cfg(target_os = "macos")]
+use crate::disk::Disk;
 use crate::files::{FLAT, Folder, text};
 use crate::tools::{report, tool};
 
@@ -259,16 +261,22 @@ fn an_mkv_whose_chapters_would_change_is_skipped() {
     assert_skipped(&folder, &[reason]);
 }
 
-#[test]
-fn an_mkv_that_another_one_plays_is_skipped() {
+/// Generates an opening, and an episode that plays it.
+fn linked_videos(folder: &Folder) -> [PathBuf; 2] {
     const ID: [u8; 3] = [0x73, 0xA4, 0x90];
-    let folder = Folder::new();
     let opening = folder.path("Clips/opening.mkv");
     generate(&format!("{CLIP} {H264}"), &opening);
     let bytes = fs::read(&opening).unwrap();
     let id = bytes.windows(3).position(|bytes| bytes == ID).unwrap() + ID.len();
     let linked = element(&[0x6E, 0x67], &bytes[id..id + 16]);
-    with_chapters(&folder, &[&chapter(1, 0, &linked)], "Clips/episode.mkv");
+    let episode = with_chapters(folder, &[&chapter(1, 0, &linked)], "Clips/episode.mkv");
+    [opening, episode]
+}
+
+#[test]
+fn an_mkv_that_another_one_plays_is_skipped() {
+    let folder = Folder::new();
+    let [opening, _] = linked_videos(&folder);
 
     let alone = converto(&opening);
 
@@ -276,6 +284,23 @@ fn an_mkv_that_another_one_plays_is_skipped() {
     assert!(text(&alone.stdout).contains(reason), "{alone:?}");
     let reason = "1 played together with another MKV, such as an opening";
     assert_skipped(&folder, &[reason]);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn an_mkv_that_another_one_plays_is_skipped_on_a_disk_that_lists_its_name_differently() {
+    let folder = Folder::new();
+    let [opening, episode] = linked_videos(&folder);
+    let stick = folder.path("Stick");
+    let _disk = Disk::mount("ExFAT", &folder.path("stick.dmg"), &stick);
+    let accented = stick.join("g\u{e9}n\u{e9}rique.mkv");
+    fs::copy(opening, &accented).unwrap();
+    fs::copy(episode, stick.join("episode.mkv")).unwrap();
+
+    let output = converto(&accented);
+
+    let reason = "another MKV is played together with it";
+    assert!(text(&output.stdout).contains(reason), "{output:?}");
 }
 
 #[test]
@@ -322,13 +347,15 @@ fn a_language_keeps_its_region_or_script_in_either_container() {
     let original = folder.path("film.mkv");
     generate(
         &format!(
-            "{CLIP} -i {} -map 0 -map 1 -map 1 {H264} -write_crc32 0 \
-             -metadata:s:s:0 language=chi----zh-Hant -metadata:s:s:1 language=chi----zh-Hans",
+            "{CLIP} -i {} -map 0 -map 1 -map 1 -map 1 {H264} -write_crc32 0 \
+             -metadata:s:s:0 language=chi----zh-Hant -metadata:s:s:1 language=chi----zh-Hans \
+             -metadata:s:s:2 language=fil----fil",
             subtitles.display()
         ),
         &original,
     );
     label(&original, &chinese);
+    label(&original, &[("fil", "fil")]);
     converto(&original);
     for (code, in_full) in chinese {
         let language = mkv_language(code, in_full);
@@ -337,7 +364,7 @@ fn a_language_keeps_its_region_or_script_in_either_container() {
     let language = "stream_tags=language";
     assert_eq!(
         probe_tracks("s", language, &folder.path("film (converted).mkv")),
-        "TAG:language=chi\nTAG:language=chi\n"
+        "TAG:language=chi\nTAG:language=chi\nTAG:language=fil\n"
     );
 
     let original = folder.path("clip.webm");
