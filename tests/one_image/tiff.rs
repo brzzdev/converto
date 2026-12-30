@@ -13,8 +13,8 @@ use super::iptc::{
     CAPTION, DC, OTHER_CAPTION, PHOTOSHOP, RATING, expected, iptc_block, properties,
 };
 use super::{
-    Decoded, MARKED, XMP, assert_skipped, converto_by_default, converto_to, exif, metadata,
-    run_with, xmp,
+    Decoded, MARKED, assert_skipped, converto_by_default, converto_to, exif, metadata, run_with,
+    xmp,
 };
 use crate::files::{Folder, cut_short, text};
 use crate::tools::{read, tool};
@@ -119,7 +119,8 @@ impl Folder {
     }
 }
 
-/// Makes a TIFF of the pixels of a PNG, with a profile, a camera's make, and XMP, turned by a tag.
+/// Makes a TIFF of the pixels of a PNG, with a profile, a camera's make, and a caption that only IPTC
+/// has, turned by a tag.
 pub fn write_like(folder: &Folder, png: &Path, profile: &[u8], name: &str) {
     const QUARTER_TURN: u16 = 6;
 
@@ -140,7 +141,7 @@ pub fn write_like(folder: &Folder, png: &Path, profile: &[u8], name: &str) {
     changed.extend(tags(&[
         (MAKE, TEXT, b"Abc\0"),
         (ORIENTATION, SHORT, &QUARTER_TURN.to_le_bytes()),
-        (XMP_PACKET, BYTES, XMP),
+        (IPTC, ANYTHING, &iptc_block(&[([2, CAPTION], b"A kite")])),
         (PROFILE, ANYTHING, profile),
     ]));
     contents[..4].copy_from_slice(b"MM\0*");

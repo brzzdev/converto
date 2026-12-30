@@ -143,8 +143,7 @@ pub struct Choices {
     pub mode: Mode,
     pub originals: Originals,
     pub subfolders: Subfolders,
-    /// Nothing if it wasn't chosen. They then get their default format, or are skipped if a tool that
-    /// it takes is missing.
+    /// Nothing if it wasn't chosen.
     pub tiffs_and_bmps: Option<ImageFormat>,
     pub videos: Option<VideoFormat>,
 }
@@ -202,15 +201,16 @@ impl Flags {
         }
     }
 
-    /// Fills in whatever is still open, which is only what makes no difference to the run. The format
-    /// for TIFFs and BMPs can make one, so it stays open.
+    /// Fills in whatever is still open, which is only what makes no difference to the run, unless a
+    /// file named as a TIFF or BMP turns out to be another kind of image once it's downloaded. That
+    /// must not become lossy. The format for TIFFs and BMPs can make a difference, so it stays open.
     #[must_use]
     pub fn settle(self) -> Choices {
         let has_images = self.include(Kind::Image);
         let has_videos = self.include(Kind::Video);
         Choices {
             cloud: self.cloud,
-            images: has_images.then(|| self.images.unwrap_or(ImageFormat::Jxl)),
+            images: has_images.then(|| self.images.unwrap_or(ImageFormat::JxlLossless)),
             misnamed: self.misnamed.unwrap_or_default(),
             mode: self.mode.unwrap_or_default(),
             originals: self.originals.unwrap_or(Originals::Keep),

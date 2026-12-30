@@ -1809,7 +1809,13 @@ fn a_photo_with_a_profile_that_macos_misreads_looks_the_same_as_a_jpeg_xl() {
         assert!(described.contains("lossy"), "{original}: {described}");
         assert!(names_srgb_curve(&described), "{original}: {described}");
         assert_eq!(metadata(&result, "exif"), exif(1), "{original}");
-        assert_eq!(metadata(&result, "xmp"), XMP, "{original}");
+        let xmp = metadata(&result, "xmp");
+        if name.ends_with("tiff") {
+            let caption = iptc::expected(&[(iptc::DC, "description", &["A kite"])]);
+            assert_eq!(iptc::properties(&xmp), caption, "{original}");
+        } else {
+            assert_eq!(xmp, XMP, "{original}");
+        }
 
         for (number, levels) in Patches::from_result(&result, u16::MAX)
             .into_iter()
