@@ -73,13 +73,13 @@ impl<'a, E: Exec> Arrivals<'a, E> {
     pub fn bring(
         &self,
         space: &Space,
-        file: &ScannedFile,
+        file: ScannedFile,
         start: impl Fn(),
         move_on: impl Fn(Stage),
     ) -> Result<Planned, Outcome> {
         let size = file.stamp.size;
         let set_aside = space
-            .set_aside(space_needed(file))
+            .set_aside(space_needed(&file))
             .and_then(|space| Some((space, self.room.set_aside(size)?)));
         start();
         if self.exec.interruption().is_some() {
@@ -106,13 +106,13 @@ impl<'a, E: Exec> Arrivals<'a, E> {
         planned
     }
 
-    fn plan(&self, scanned: &ScannedFile) -> Result<Planned, Outcome> {
+    fn plan(&self, scanned: ScannedFile) -> Result<Planned, Outcome> {
         let metadata = fs::symlink_metadata(&scanned.path).map_err(failed)?;
         // Another can have taken its place while it was downloaded.
         if !scanned.is_still(&metadata).map_err(failed)? {
             return Err(failed(FailedCheck::OriginalChanged));
         }
-        let file = scan::read_file(scanned.path.clone(), &metadata).map_err(failed)?;
+        let file = scan::read_file(scanned.path, &metadata).map_err(failed)?;
         let kind = match file.contents {
             Contents::Video(_) => Kind::Video,
             _ => Kind::Image,
@@ -197,7 +197,7 @@ mod tests {
                 contents: Contents::Unread(Unread::OnlyInCloud),
                 ..ScannedFile::read_again(path).unwrap()
             };
-            let planned = arrivals.bring(&space, &file, || {}, |_| {});
+            let planned = arrivals.bring(&space, file, || {}, |_| {});
             planned.map(|planned| match planned {
                 Planned::Image(image) => image.result,
                 Planned::Video(video) => video.result,
