@@ -105,7 +105,7 @@ converto also leaves a file alone if converting it would lose something that mat
 
 - **Photos that hold more than one picture**, such as brightness data for HDR screens or depth data from portrait mode. Many photos from recent phones do.
 - **Motion photos**, which have a short video hidden inside, as some Android phones save.
-- **Photos that converto can't be sure of getting right**, because of unusual colours, details that disagree about which way up they go, captions with accents that it can't read safely, or captions and other details that are split up or extremely long.
+- **Photos that converto can't be sure of getting right**, because of unusual colours, details that disagree about which way up they go, captions with accents that it can't read safely, or captions and other details that are split up, stored twice with differences, or extremely long.
 - **Animated pictures** other than GIFs, and **HDR photos** if you choose WebP.
 - **WebP and most JPEG XL photos** that have already lost some detail to save space.
 - **Some unusual videos**, such as ProRes, HDR10+, 3D, and interlaced ones, which older camcorders and TV recordings use. Ordinary HDR, and the kind of Dolby Vision that iPhones record, are kept.
@@ -268,7 +268,7 @@ These figures come from a Mac with more memory. converto hasn't been tried with 
 - **converto tries to keep a Mac awake while it converts files.** It still sleeps if you close the lid. Linux may go to sleep if it's set to.
 - **Run the same command again to do the rest.** If you didn't keep the originals, converto passes over most converted photos, but tries videos again. It converts a video a second time only if that halves its size, which loses a little more detail. It also tries files again if they didn't shrink enough last time.
 - **If you kept the originals**, converto passes over the ones it has already converted, even if you've edited them since. The summary then lists those by name, because their results may be out of date. Don't delete an original that you've edited. To convert it again, or to try another format, move the earlier results somewhere else first.
-- **If two originals have the same name**, such as `IMG_1.png` and `IMG_1.jpg`, their results are called `IMG_1.png.jxl` and `IMG_1.jpg.jxl`. If you add one after the other was converted, converto goes by their dates to tell whose result `IMG_1.jxl` is. If it can't tell, it skips both and lists them in the summary, until you move that result somewhere else.
+- **If two originals have the same name**, such as `IMG_1.jpg` and `IMG_1.png`, their results are called `IMG_1.jpg.jxl` and `IMG_1.png.jxl` if you keep the originals. If you don't, they're called `IMG_1.jxl` and `IMG_1.png.jxl`. If you add one after the other was converted, converto goes by their dates to tell whose result `IMG_1.jxl` is. If it can't tell, it skips both and lists them in the summary, until you move that result somewhere else.
 
 ## More details
 

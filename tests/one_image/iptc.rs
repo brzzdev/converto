@@ -6,8 +6,8 @@ use converto::check::FailedCheck;
 use converto::convert::{Failure, Outcome};
 
 use super::{
-    DamagedAfterEncoding, XMP, append, assert_skipped, converto_to, exif, insert_at, jpeg_segment,
-    metadata, run_with, xmp_segment,
+    DamagedAfterEncoding, XMP, append_box, assert_skipped, converto_to, exif, insert_at,
+    jpeg_segment, metadata, run_with, xmp_segment,
 };
 use crate::files::Folder;
 use crate::tools::tool;
@@ -103,11 +103,6 @@ fn repack(jpeg: &Path) -> PathBuf {
     let args = ["--quiet", "-j", "1", "-d", "0", jpeg.to_str().unwrap()];
     tool("cjxl", &args, &repacked);
     repacked
-}
-
-fn append_box(jxl: &Path, kind: [u8; 4], contents: &[u8]) {
-    let length = u32::try_from(8 + contents.len()).unwrap().to_be_bytes();
-    append(jxl, &[&length, &kind, contents].concat());
 }
 
 fn assert_restores(jxl: &Path, original: &Path) {
@@ -334,15 +329,8 @@ fn a_jpeg_whose_iptc_cannot_be_copied_safely_is_skipped_with_a_reason() {
     let hidden = repack(&captioned);
     // An empty Brotli stream.
     append_box(&hidden, *b"brob", b"xml \x06");
-    let rated = folder.jpeg("2", "rated.jpg");
-    insert(&rated, &caption);
-    insert(&rated, &xmp_segment(RATING));
-    let doubled = repack(&rated);
-    append_box(&doubled, *b"xml ", XMP);
-    for repacked in [hidden, doubled] {
-        let name = repacked.file_name().unwrap().to_str().unwrap();
-        assert_skipped(&folder, name, "webp", UNREADABLE);
-    }
+    let name = hidden.file_name().unwrap().to_str().unwrap();
+    assert_skipped(&folder, name, "webp", UNREADABLE);
 }
 
 #[test]

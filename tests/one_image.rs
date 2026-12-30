@@ -207,16 +207,16 @@ fn metadata(result: &Path, kind: &str) -> Vec<u8> {
         .to_vec()
 }
 
-/// Reads the XMP of a JPEG XL when it's too long for `cwebp`, from the lines of hexadecimal digits that
-/// `djxl` writes in a PNG.
-fn long_xmp(jxl: &Path) -> Vec<u8> {
-    const KEYWORD: &[u8] = b"Raw profile type xmp\0\0";
+/// Reads the EXIF data or XMP of a JPEG XL when it's too long for `cwebp`, from the lines of hexadecimal
+/// digits that `djxl` writes in a PNG.
+fn long_metadata(jxl: &Path, kind: &str) -> Vec<u8> {
+    let keyword = format!("Raw profile type {kind}\0\0").into_bytes();
     let png = jxl.with_extension("png");
     tool("djxl", &["--quiet", jxl.to_str().unwrap()], &png);
     let bytes = fs::read(&png).unwrap();
     fs::remove_file(png).unwrap();
-    let mut chunk = bytes.windows(KEYWORD.len());
-    let start = chunk.position(|bytes| bytes == KEYWORD).unwrap() + KEYWORD.len();
+    let mut chunk = bytes.windows(keyword.len());
+    let start = chunk.position(|bytes| bytes == keyword).unwrap() + keyword.len();
     let mut profile = String::new();
     let mut decoder = ZlibDecoder::new(&bytes[start..]);
     decoder.read_to_string(&mut profile).unwrap();
@@ -370,8 +370,11 @@ fn zlib(contents: &[u8]) -> Vec<u8> {
 
 /// EXIF data as `ImageMagick` wrote it in a PNG before there was a chunk for it.
 fn exif_as_text(tiff: &[u8]) -> Vec<u8> {
+    as_text(&[b"Exif\0\0", tiff].concat())
+}
+
+fn as_text(contents: &[u8]) -> Vec<u8> {
     const DIGITS_PER_LINE: usize = 72;
-    let contents = [b"Exif\0\0", tiff].concat();
     let mut text = format!("\nexif\n{:8}", contents.len());
     for (index, byte) in contents.iter().enumerate() {
         if index * 2 % DIGITS_PER_LINE == 0 {
@@ -396,6 +399,11 @@ fn append(path: &Path, contents: &[u8]) {
     let mut bytes = fs::read(path).unwrap();
     bytes.extend(contents);
     fs::write(path, bytes).unwrap();
+}
+
+fn append_box(jxl: &Path, kind: [u8; 4], contents: &[u8]) {
+    let length = u32::try_from(8 + contents.len()).unwrap().to_be_bytes();
+    append(jxl, &[&length, &kind, contents].concat());
 }
 
 fn insert_after_start(jpeg: &Path, segment: &[u8]) {
@@ -851,10 +859,6 @@ fn a_png_with_unusual_exif_data_is_turned_as_macos_shows_it() {
     let rotated_exif = exif(HALF_TURN);
     let rotated_text = exif_as_text(&rotated_exif);
     let own_chunk = |tag| png_chunk(b"eXIf", &exif(tag));
-    let mut cut = exif_compressed_text_chunk(&exif_as_text(&exif(HALF_TURN)));
-    cut.1.truncate(40);
-    let without_rotation = exif_as_text(b"MM\0*\0\0\0\x08\0\0\0\0\0\0");
-    let without_rotation = chunk(exif_compressed_text_chunk(&without_rotation));
     let oversized = [exif_as_text(&exif(HALF_TURN)), vec![b'\n'; 8_000_000]].concat();
     let oversized = chunk(exif_compressed_text_chunk(&oversized));
     let without_exif = chunk(exif_compressed_text_chunk(&exif_as_text(b"not EXIF")));
@@ -870,7 +874,6 @@ fn a_png_with_unusual_exif_data_is_turned_as_macos_shows_it() {
     let cut_tag = png_chunk(b"eXIf", &rotated_exif[..rotated_exif.len() - 5]);
 
     let cases = [
-        ("cut", chunk(cut), vec![], "top left"),
         ("cut in its own chunk", cut_tag, vec![], "top left"),
         ("from ExifTool", from_exiftool, vec![], "top left"),
         ("from ImageMagick", from_imagemagick, vec![], "top left"),
@@ -900,12 +903,6 @@ fn a_png_with_unusual_exif_data_is_turned_as_macos_shows_it() {
         (
             "text without EXIF",
             [without_exif, own_chunk(HALF_TURN)].concat(),
-            vec![],
-            "bottom right",
-        ),
-        (
-            "text without a rotation",
-            [without_rotation, own_chunk(HALF_TURN)].concat(),
             vec![],
             "bottom right",
         ),
@@ -2647,7 +2644,7 @@ fn details_in_unusual_places_are_kept_or_the_photo_is_skipped() {
         let result = folder.path(&format!("{stem} (converted).{extension}"));
         assert!(result.exists(), "{name} to {format}: {output:?}");
         let xmp = if name == "long.png" {
-            long_xmp(&result)
+            long_metadata(&result, "xmp")
         } else {
             metadata(&result, "xmp")
         };
@@ -2676,6 +2673,113 @@ fn details_in_unusual_places_are_kept_or_the_photo_is_skipped() {
     ] {
         for format in formats {
             assert_skipped(&folder, name, format, reason);
+        }
+    }
+}
+
+#[test]
+fn metadata_held_twice_or_as_long_text_is_kept_or_the_photo_is_skipped() {
+    const LOST: &str = "EXIF or XMP data that converto can't keep";
+    /// More than macOS and the encoders read by themselves, once it's written as digits.
+    const LONG: usize = 4_200_000;
+    const TOO_LONG: usize = 32_000_000;
+
+    let folder = Folder::new();
+    let caption = xmp("dc:description=\"Kite\"/>");
+    let exif_data = exif(1);
+    let edited = [&exif_data[..], b"edited"].concat();
+    let long = [&exif_data[..], &vec![0; LONG]].concat();
+    let too_long = [exif_as_text(&exif_data), vec![b'\n'; TOO_LONG]].concat();
+    let text = exif_compressed_text_chunk(&exif_as_text(&exif_data));
+    let mut cut = text.clone();
+    cut.1.truncate(40);
+    let app1 = |keyword: &[u8], prefix: &[u8], contents: &[u8]| {
+        let text = as_text(&[prefix, contents].concat());
+        (&b"tEXt"[..], [keyword, &text].concat())
+    };
+    let in_app1 = vec![
+        app1(b"Raw profile type APP1\0", b"Exif\0\0", &exif_data),
+        app1(
+            b"Raw profile type app1\0",
+            b"http://ns.adobe.com/xap/1.0/\0",
+            &caption,
+        ),
+    ];
+    let own_chunk = |tiff: &[u8]| (&b"eXIf"[..], tiff.to_vec());
+    for (name, chunks) in [
+        ("app1.png", in_app1),
+        ("cut.png", vec![cut]),
+        ("different.png", vec![text.clone(), own_chunk(&edited)]),
+        (
+            "long.png",
+            vec![exif_compressed_text_chunk(&exif_as_text(&long))],
+        ),
+        (
+            "prefixed.png",
+            vec![own_chunk(&[b"Exif\0\0", &exif_data[..]].concat())],
+        ),
+        ("same.png", vec![text, own_chunk(&exif_data)]),
+        ("too-long.png", vec![exif_compressed_text_chunk(&too_long)]),
+    ] {
+        let png = folder.png(DETAILED, name);
+        for (kind, contents) in chunks {
+            insert_png_chunk(&png, kind, &contents);
+        }
+    }
+    let picture = folder.png(DETAILED, "picture.png");
+    let args = ["--quiet", "-d", "0", "--container=1"];
+    let args = [&args[..], &[picture.to_str().unwrap()]].concat();
+    let exif_box = |tiff: &[u8]| [&[0; 4], tiff].concat();
+    for (name, kind, boxes) in [
+        (
+            "two-exifs.jxl",
+            *b"Exif",
+            [exif_box(&exif_data), exif_box(&edited)],
+        ),
+        (
+            "two-packets.jxl",
+            *b"xml ",
+            [caption.clone(), xmp("xmp:Rating=\"3\"/>")],
+        ),
+    ] {
+        tool("cjxl", &args, &folder.path(name));
+        for contents in boxes {
+            append_box(&folder.path(name), kind, &contents);
+        }
+    }
+
+    for (name, format) in [
+        ("app1.png", "jxl"),
+        ("app1.png", "webp"),
+        // Any WebP would be larger than this PNG, because it can't compress EXIF data.
+        ("long.png", "jxl"),
+        ("prefixed.png", "jxl"),
+        ("same.png", "jxl"),
+        ("same.png", "webp"),
+    ] {
+        let output = converto_to(format, &folder.path(name));
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let result = folder.path(&name.replace(".png", &format!(" (converted).{format}")));
+        assert!(result.exists(), "{name} to {format}: {output:?}");
+        if name == "long.png" {
+            assert!(long_metadata(&result, "exif").ends_with(&long));
+        } else {
+            assert_eq!(metadata(&result, "exif"), exif_data, "{name} to {format}");
+        }
+        if name == "app1.png" {
+            assert_eq!(metadata(&result, "xmp"), caption, "{format}");
+        }
+        fs::remove_file(result).unwrap();
+    }
+    for name in [
+        "cut.png",
+        "different.png",
+        "too-long.png",
+        "two-exifs.jxl",
+        "two-packets.jxl",
+    ] {
+        for format in ["jxl", "webp"] {
+            assert_skipped(&folder, name, format, LOST);
         }
     }
 }
