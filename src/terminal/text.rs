@@ -154,10 +154,23 @@ pub fn fit(name: &str, columns: usize) -> String {
     format!("{start}…{end}")
 }
 
-/// Replaces characters in a name that would move the cursor or change the terminal.
+/// Replaces characters in a name that would move the cursor, change the terminal, or reorder text.
 #[must_use]
 pub fn printable(name: &str) -> String {
-    name.replace(char::is_control, "\u{fffd}")
+    name.replace(is_unprintable, "\u{fffd}")
+}
+
+#[must_use]
+pub fn is_unprintable(character: char) -> bool {
+    character.is_control() || reorders_text(character)
+}
+
+/// Whether Unicode gives it the property `Bidi_Control`.
+const fn reorders_text(character: char) -> bool {
+    matches!(
+        character,
+        '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+    )
 }
 
 #[cfg(test)]
@@ -175,6 +188,8 @@ mod tests {
             wrap("two\nlines\x1b[2J", 16),
             ["two\u{fffd}lines\u{fffd}[2J"]
         );
+        // Shown as it is, the end of this one would read `exe.jpg`.
+        assert_eq!(printable("beach\u{202e}gpj.exe"), "beach\u{fffd}gpj.exe");
 
         for (name, columns, fitted) in [
             ("IMG_1.jpg", 9, "IMG_1.jpg"),

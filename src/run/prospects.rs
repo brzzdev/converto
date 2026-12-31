@@ -194,6 +194,11 @@ impl<'a, E: Exec> Prospects<'a, E> {
         count(&sizes(conversions.map(|conversion| &conversion.original)))
     }
 
+    pub fn converts_marked_results(&self, format: ImageFormat) -> bool {
+        let mut conversions = self.images_for(ImageGroup::TiffsAndBmps, format);
+        conversions.any(|to| to.image.is_marked())
+    }
+
     /// Finds the videos that any of these formats would convert, whether or not `ffmpeg` can write
     /// them.
     pub fn read_videos(&self, formats: &[VideoFormat]) -> Result<Tally, ToolError> {

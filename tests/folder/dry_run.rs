@@ -160,7 +160,10 @@ would fail      locked.png, because a file couldn't be read or written: \
         let totals = "4 files would be converted, 1 file would be skipped, 1 file would fail\n";
         assert!(rest.contains(totals), "{rest}");
         assert!(rest.contains("Converting the images saves"), "{rest}");
-        assert!(rest.contains("There's no estimate for videos"), "{rest}");
+        assert!(
+            rest.contains("There's no estimate for the video."),
+            "{rest}"
+        );
         assert!(rest.contains("can't tell which results will be too large"));
     }
 
@@ -218,6 +221,29 @@ fn tiffs_and_bmps_that_become_lossless_without_being_asked_to_are_explained() {
     fs::remove_dir_all(folder.path("Holiday (converted)")).unwrap();
     let summary = run(&holiday, &chosen);
     assert!(!summary.contains(WHY), "{summary}");
+}
+
+#[test]
+fn a_dry_run_counts_one_file_as_one_and_names_no_tiffs_if_only_their_results_are_there() {
+    let folder = Folder::new();
+    folder.png(DETAILED, "Holiday/beach.png");
+    let scan = folder.tiff(tiff::RGB, "raw", "scan.tif");
+    let made = converto(&scan, &format!("{KEEP} --mode fast"));
+    assert!({ made }.output().unwrap().status.success());
+    let result = folder.path("scan (converted).jxl");
+    fs::rename(result, folder.path("Holiday/scan.jxl")).unwrap();
+
+    let flags = format!("{KEEP} --tiffs-and-bmps jxl");
+    let previewed = dry_run(&folder.path("Holiday"), &flags);
+
+    let rest = text(&previewed.stderr);
+    let marked = "the lossless JPEG XL made from a TIFF or BMP";
+    for line in [
+        format!("  Converting the image apart from {marked} saves"),
+        format!("  Converting {marked} saves"),
+    ] {
+        assert!(rest.contains(&line), "{line:?} isn't in:\n{rest}");
+    }
 }
 
 #[test]

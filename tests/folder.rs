@@ -20,6 +20,7 @@ use converto::scan::Kind;
 use crate::files::{DETAILED, FLAT, Folder, cut_short, text};
 use crate::live_photos::{IDENTIFIER, live_photo_video};
 use crate::missing::Without;
+use crate::one_image::tiff;
 use crate::tools::{read, tool};
 use crate::videos::{CLIP, H264};
 
@@ -526,6 +527,42 @@ fn hidden_linked_and_closed_items_and_repositories_are_left_alone() {
         )),
         "{summary}"
     );
+}
+
+#[test]
+fn a_folder_with_only_hard_linked_photos_says_why_they_are_left_alone() {
+    let folder = Folder::new();
+    let beach = folder.png(DETAILED, "Holiday/beach.png");
+    fs::hard_link(&beach, folder.path("beach.png")).unwrap();
+    fs::hard_link(&beach, folder.path("Holiday/pier.avif")).unwrap();
+    let why = "No images or videos here, apart from 1 that would free no space, because it has more than \
+        one name on the disk";
+
+    let output = converto(&folder.path("Holiday"));
+    let previewed = converto_with(&folder.path("Holiday"), &["--dry-run"]);
+
+    assert!(text(&output.stdout).contains(why), "{output:?}");
+    assert!(text(&previewed.stderr).contains(why), "{previewed:?}");
+}
+
+#[test]
+fn a_tool_that_starts_but_cannot_decode_is_named_as_the_problem() {
+    let folder = Folder::new();
+    folder.bmp("Holiday/logo.bmp");
+    folder.tiff(tiff::RGB, "raw", "Holiday/scan.tif");
+    let broken = "case \"$*\" in *_pipe*) echo 'no such library' >&2; exit 1;; esac";
+
+    let output = Command::new(env!("CARGO_BIN_EXE_converto"))
+        .arg(folder.path("Holiday"))
+        .args(CHOICES.split(' '))
+        .env("PATH", path_with_tools_after(broken, &["ffmpeg"], &folder))
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let failed = "`ffmpeg` gave an error: no such library\n";
+    let summary = text(&output.stdout);
+    assert_eq!(summary.matches(failed).count(), 2, "{summary}");
 }
 
 #[test]

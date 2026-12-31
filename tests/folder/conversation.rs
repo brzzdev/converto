@@ -19,7 +19,7 @@ use super::interruption::{encoders_held, gives_way, hold_encoders, wait_until};
 use super::set_mode;
 use crate::files::{DETAILED, Folder};
 use crate::one_image::tiff;
-use crate::screen::{CTRL_C, DOWN, ENTER, LEFT, Screen};
+use crate::screen::{CTRL_C, DOWN, ENTER, LEFT, Screen, UP};
 use crate::tools::installed;
 use crate::videos::{CLIP, H264};
 
@@ -216,6 +216,54 @@ fn a_tiff_or_bmp_without_a_chosen_format_never_stops_a_run_that_lacks_a_tool_for
         assert!(text.contains("2 in TIFF or BMP, with"), "{name}: {text}");
         assert!(results.join("beach.webp").exists(), "{name}");
         fs::remove_dir_all(&results).unwrap();
+    }
+}
+
+#[test]
+fn the_highlighted_answer_stays_in_sight_in_a_small_window() {
+    let folder = Folder::new();
+    folder.png(DETAILED, "Holiday/beach.png");
+    folder.png(DETAILED, "Holiday/pier.jpg");
+    folder.bmp("Holiday/logo.bmp");
+    let scan = folder.bmp("scan.bmp");
+    let made = converto(
+        &scan,
+        "--only images --images jxl --originals keep --mode fast",
+    );
+    assert!({ made }.output().unwrap().status.success());
+    let result = folder.path("scan (converted).jxl");
+    fs::rename(result, folder.path("Holiday/scan.jxl")).unwrap();
+    let h264: Vec<_> = H264.split(' ').collect();
+    folder.generate(CLIP, &h264, "Holiday/party.mp4");
+    for (columns, rows) in [(80, 8), (40, 12)] {
+        let command = converto(&folder.path("Holiday"), "");
+        let mut screen = Screen::start_in_window(command, columns, rows);
+        for answers in [
+            &["Images and videos", "Only images", "Only videos"][..],
+            &["JPEG XL", "WebP", "JPEG XL lossless"],
+            &["JPEG XL lossless", "JPEG XL", "WebP"],
+            &["H.265", "AV1"],
+            &["Move to the Trash", "Keep the originals"],
+            &["Leave it", "Rename it"],
+            &["Fast", "Gentle"],
+        ] {
+            for answer in answers {
+                screen.wait_for(&format!("● {answer}"));
+                if answers[0] == "JPEG XL lossless" && answer != &answers[0] {
+                    screen.wait_for("become this.");
+                }
+                screen.press(DOWN);
+            }
+            for answer in answers.iter().rev() {
+                screen.wait_for(&format!("● {answer}"));
+                screen.press(UP);
+            }
+            if answers[0] != "Fast" {
+                screen.press(ENTER);
+            }
+        }
+        screen.press(CTRL_C);
+        screen.end();
     }
 }
 

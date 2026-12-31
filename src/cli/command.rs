@@ -8,6 +8,7 @@ use clap::ValueEnum;
 use super::Flags;
 use crate::offer::Found;
 use crate::scan::{ImageGroup, Kind, Subfolders};
+use crate::terminal::text::is_unprintable;
 
 /// Writes a run as a command that a shell can take, which asks only for what its flags leave
 /// open on the same target.
@@ -56,10 +57,10 @@ pub fn quoted(path: &OsStr) -> String {
         Some(text) if !text.is_empty() && text.bytes().all(|byte| is_plain(&byte)) => {
             format!("{current}{text}")
         }
-        Some(text) if !text.contains(char::is_control) => {
+        Some(text) if !text.contains(is_unprintable) => {
             format!("'{current}{}'", text.replace('\'', r"'\''"))
         }
-        // Writing these as they are could change the terminal.
+        // Writing these as they are could change the terminal, or how the command reads.
         _ => {
             let mut quoted = format!("$'{current}");
             for &byte in path.as_bytes() {

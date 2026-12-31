@@ -185,7 +185,12 @@ impl Start<'_> {
         let mut screen = io::stderr();
         let mut waiting = Region::default();
         if can_draw && preview.listing.has_images() {
-            let lines = ["Trying a few images to see how much converting them saves".to_owned()];
+            let images = preview.listing.images.iter();
+            let trying = match images.map(|images| images.files).sum() {
+                1 => "Trying the image to see how much converting it saves",
+                _ => "Trying a few images to see how much converting them saves",
+            };
+            let lines = [trying.to_owned()];
             let _ = waiting.draw(&mut screen, &lines, Size::of(io::stderr()));
         }
         let estimates = preview.estimate_images(seed);

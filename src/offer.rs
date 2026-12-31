@@ -109,6 +109,8 @@ pub struct Offer<'a> {
         &'a dyn Fn(ImageGroup, ImageFormat, Option<Cloud>) -> Result<(), ToolError>,
     /// Finds whether `ffmpeg` is installed and can write a format.
     pub check_video_tools: &'a dyn Fn(VideoFormat) -> Result<(), ToolError>,
+    /// Whether a format would convert any marked results, leaving out those that are only in the cloud.
+    pub converts_marked_results: &'a dyn Fn(ImageFormat) -> bool,
     /// Counts the images of a group that a format would convert, leaving out those that are only in
     /// the cloud.
     pub count_images: &'a dyn Fn(ImageGroup, ImageFormat) -> Tally,

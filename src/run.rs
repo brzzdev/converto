@@ -100,6 +100,9 @@ pub enum Event {
 pub struct FoundFolder {
     pub choices: Choices,
     pub closed_folders: usize,
+    /// How many files that could have been converted were left alone because they have several hard
+    /// links.
+    pub hard_linked: usize,
     pub path: PathBuf,
     pub repositories: usize,
     pub results: PathBuf,
@@ -114,9 +117,11 @@ impl FoundFolder {
         choices: Choices,
         results: PathBuf,
     ) -> (Self, Vec<UnreadableFile>) {
+        let hard_linked = folder.hard_linked.into_iter();
         let found = Self {
             choices,
             closed_folders: folder.closed_folders,
+            hard_linked: hard_linked.filter(|&kind| choices.include(kind)).count(),
             path: folder.path,
             repositories: folder.repositories,
             results,
@@ -658,6 +663,7 @@ fn make_choices<'a, E: Exec>(
             prospects.check_image_tools(group, format, cloud)
         },
         check_video_tools: &|format| planner.check_video_tools(format),
+        converts_marked_results: &|format| prospects.converts_marked_results(format),
         count_images: &|group, format| prospects.count_images(group, format),
         count_misnamed: &count_misnamed,
         estimate_images: &|group, formats, seed, stop| {
