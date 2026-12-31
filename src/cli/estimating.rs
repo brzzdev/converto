@@ -89,6 +89,9 @@ impl Estimating {
                 "This image takes too long to try, so there's no estimate.".to_owned()
             }
             None => "These images take too long to try, so there's no estimate.".to_owned(),
+            Some(_) if still.files == 0 && animations.files == 1 => {
+                "There's no estimate for the animation.".to_owned()
+            }
             Some(_) if still.files == 0 => "There's no estimate for animations.".to_owned(),
             Some(estimates) if estimates.savings.is_empty() => {
                 "The images that were tried save such different amounts that there's no estimate."
