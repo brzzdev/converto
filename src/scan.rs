@@ -507,14 +507,14 @@ impl Image {
 }
 
 /// How macOS takes the colours of a JPEG from its EXIF data and XMP, which it doesn't do for any other
-/// format. A profile in the JPEG comes first.
+/// format. A profile that macOS follows comes first.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum JpegColours {
     AdobeRgb,
     /// The EXIF data and XMP change nothing.
     AsUsual,
-    /// Any others, those that the XMP has a part in, and those of a profile that isn't for RGB, which
-    /// macOS ignores but `cjxl` follows.
+    /// Any others, those that the XMP has a part in, any beside a profile that macOS ignores, and those
+    /// of a profile that isn't for RGB, which macOS ignores but `cjxl` follows.
     Other,
 }
 

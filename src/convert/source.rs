@@ -663,8 +663,7 @@ fn prepare_png(
             return Ok((copy, metadata));
         }
         JxlReading::OfSrgb => {
-            // macOS shows a JPEG XL too bright if it holds sRGB's gamma instead of its name, and
-            // follows any coordinates in it.
+            // macOS shows a JPEG XL too bright if it holds sRGB's gamma instead of its name.
             let copy = write(&scan::png_marked_as_srgb(original)?, work_folder)?;
             return Ok((Some(copy), metadata));
         }

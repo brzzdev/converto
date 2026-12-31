@@ -77,12 +77,12 @@ impl Colours {
 
     fn change_in_webp(&self, is_grey: bool) -> bool {
         const SRGB_NUMBERS: [u8; 2] = [BT_709, 13];
-        // `cwebp` applies a gamma even if a profile or numbers replace it.
-        let applies_gamma =
-            !self.is_srgb && !self.gammas.iter().all(|&gamma| is_gamma_of_srgb(gamma));
         if is_grey && self.profile.is_some() {
             return true;
         }
+        // `cwebp` applies a gamma even if a profile or numbers replace it.
+        let applies_gamma =
+            !self.is_srgb && !self.gammas.iter().all(|&gamma| is_gamma_of_srgb(gamma));
         // macOS writes numbers beside a profile, and they describe the same colours.
         if self.has_followed_profile() {
             return applies_gamma;
@@ -250,8 +250,16 @@ impl Colours {
 
     /// macOS ignores the same profiles in a PNG as it refuses in a JPEG XL.
     fn has_followed_profile(&self) -> bool {
-        let profile = self.profile.as_deref();
-        profile.is_some_and(icc::can_be_kept_in_jxl)
+        self.profile.as_deref().is_some_and(icc::can_be_kept_in_jxl)
+    }
+
+    /// Whether `cjxl` goes by a profile that macOS ignores.
+    fn has_risky_profile(&self, reading: JxlReading) -> bool {
+        let goes_by_profile = matches!(
+            reading,
+            JxlReading::DependsOnProfile | JxlReading::Unseen(ImageColours::Profile)
+        );
+        goes_by_profile && self.profile.is_some() && !self.has_followed_profile()
     }
 
     fn is_standard_without_numbers(&self, is_grey: bool) -> bool {
@@ -685,8 +693,7 @@ pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>>
             Err(LostMetadata) => Some(Extra::LostMetadata),
         };
     }
-    features.has_risky_profile =
-        jxl_reading == JxlReading::DependsOnProfile && !colours.has_followed_profile();
+    features.has_risky_profile = colours.has_risky_profile(jxl_reading);
     features.range = colours.range();
     features.loses_colours_as_webp = colours.change_in_webp(channels.are_grey);
     Ok(stored.map(|stored| Image::Png {
