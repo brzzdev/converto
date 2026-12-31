@@ -45,6 +45,7 @@ pub use bmp::{Bmp, Channels, Rows, read as read_bmp};
 use closed::ClosedFolders;
 pub use exif::{is_exif, reset_orientation};
 pub use format::Format;
+pub(crate) use system::keeps_identities;
 pub use video::{
     AudioTrack, Colours, CoverArt, Description, DolbyVision, EditTimes, FrameKind, FrameTimes,
     Frames, Hidden, Language, MASTERING_DISPLAY, Rotation, STILL_HDR_DATA, Span, Storage,
@@ -191,7 +192,7 @@ impl ScannedFile {
         Ok(found.is_file()
             && Stamp::of(found)? == self.stamp
             && !goes_through_link(&self.path)
-            && (Identity::from(found) == self.identity || !system::keeps_identities(&self.path)?))
+            && (Identity::from(found) == self.identity || !keeps_identities(&self.path)?))
     }
 
     /// Reads a file that no scan has looked at, unless it's something else, such as a link.

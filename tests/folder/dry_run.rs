@@ -223,7 +223,15 @@ fn tiffs_and_bmps_that_become_lossless_without_being_asked_to_are_explained() {
 #[test]
 fn a_dry_run_stops_for_the_same_reasons_as_a_run() {
     let folder = Folder::new();
-    for name in ["Locked", "Taken", "Used", "Work", "Works"] {
+    for name in [
+        "Above",
+        "Locked",
+        "Taken",
+        "Used",
+        "Used/Below",
+        "Work",
+        "Works",
+    ] {
         folder.png(DETAILED, &format!("{name}/beach.png"));
     }
     let path = |name: &str| folder.path(name);
@@ -231,6 +239,9 @@ fn a_dry_run_stops_for_the_same_reasons_as_a_run() {
     fs::write(path("Taken (converted)"), "someone else's").unwrap();
     let claimed = File::open(path("Used")).unwrap();
     claimed.lock().unwrap();
+    // As a run does for each folder above its own.
+    let shared = File::open(path("Above")).unwrap();
+    shared.lock_shared().unwrap();
     // One is held by another run, and the other isn't converto's.
     for name in ["Work", "Works"] {
         fs::create_dir(path(name).join(".converto")).unwrap();
@@ -246,7 +257,9 @@ fn a_dry_run_stops_for_the_same_reasons_as_a_run() {
         ("Taken/beach.png", KEEP, no_tools, 1),
         ("Taken", KEEP, tools, 1),
         ("Locked", TRASH, tools, 1),
+        ("Above", KEEP, tools, 1),
         ("Used", KEEP, tools, 1),
+        ("Used/Below", KEEP, tools, 1),
         ("Used/beach.png", KEEP, tools, 1),
         ("Work/beach.png", KEEP, tools, 1),
         ("Works/beach.png", KEEP, tools, 1),
