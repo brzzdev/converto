@@ -402,6 +402,7 @@ pub fn colour_labels(
     codec: Option<&str>,
     kinds: &BTreeSet<FrameKind>,
     container: &Colours,
+    original_container: Container,
     result_container: ResultContainer,
 ) -> Result<ColourLabels, SkipReason> {
     let mut ranges = kinds.iter().map(|kind| &kind.storage.colours.range);
@@ -430,8 +431,20 @@ pub fn colour_labels(
         Some("av1" | "hevc") => !has_10_bits,
         _ => false,
     };
-    // Players guess what a label leaves out, so any gaps stay.
-    let mut in_container = if container.known_labels() == 0 {
+    let mut in_container = if container.known_labels() == 0
+        && codec == Some("mjpeg")
+        && result_container == ResultContainer::Mp4
+        && let Some(kind) = kinds.first()
+    {
+        let primaries = primaries_assumed_for_motion_jpeg(original_container, kind.dimensions);
+        Colours {
+            matrix: Some("smpte170m".to_owned()),
+            primaries: Some(primaries.to_owned()),
+            range: picture.range.clone(),
+            transfer: Some("smpte170m".to_owned()),
+        }
+    } else if container.known_labels() == 0 {
+        // Players guess what a label leaves out, so any gaps stay.
         picture.clone()
     } else {
         Colours {
@@ -465,6 +478,26 @@ fn assumed_matrix(colours: &Colours) -> Option<String> {
             None | Some("bt2020-10" | "bt2020-12" | "bt709" | "smpte170m")
         );
     Some(if is_bt709 { "bt709" } else { "smpte170m" }.to_owned())
+}
+
+/// The primaries that macOS assumes for a Motion JPEG video that names no colours. The rest is always
+/// BT.601's.
+fn primaries_assumed_for_motion_jpeg(container: Container, size: Dimensions) -> &'static str {
+    const PAL: Dimensions = Dimensions {
+        height: 576,
+        width: 704,
+    };
+
+    if container != Container::Avi {
+        return "smpte170m";
+    }
+    if size == PAL {
+        return "bt470bg";
+    }
+    if size.height > PAL.height || size.width > PAL.width {
+        return "bt709";
+    }
+    "smpte170m"
 }
 
 /// Whether players show a picture of this size as BT.709 if it doesn't say what its colours are.
@@ -765,6 +798,7 @@ mod tests {
                 Some(codec),
                 &[kind].into(),
                 &colours(container),
+                Container::Mp4,
                 ResultContainer::Mp4,
             );
             labels.map(|labels| (labels.container, labels.picture))
