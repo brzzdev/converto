@@ -129,7 +129,8 @@ fn tiffs_and_bmps_are_asked_about_after_other_photos_and_a_pasted_command_repeat
     let answer = "◇  TIFFs and BMPs    JPEG XL lossless, saves";
     assert!(text.contains(answer), "{text}");
     let names = ["beach.webp", "logo.jxl", "scan.jxl"];
-    let contents = names.map(|name| fs::read(results.join(name)).unwrap());
+    let contents_in = |folder: &Path| names.map(|name| fs::read(folder.join(name)).unwrap());
+    let contents = contents_in(&results);
 
     fs::remove_dir_all(&results).unwrap();
     let mut screen = Screen::start(pasted(last_line_starting(&text, "converto ")), WIDE);
@@ -137,8 +138,20 @@ fn tiffs_and_bmps_are_asked_about_after_other_photos_and_a_pasted_command_repeat
     assert!(screen.end().success(), "{}", screen.text());
     let text = screen.text();
     assert!(!text.contains("Which format"), "{text}");
-    let repeated = names.map(|name| fs::read(results.join(name)).unwrap());
-    assert!(repeated == contents, "{text}");
+    assert!(contents_in(&results) == contents, "{text}");
+
+    let moved = folder.path("Results");
+    fs::rename(&results, &moved).unwrap();
+    let mut screen = Screen::start(converto(&moved, flags), WIDE);
+
+    screen.wait_for("Which format for the lossless JPEG XLs that were made from TIFFs or BMPs?");
+    screen.wait_for("● JPEG XL lossless");
+    screen.press(ENTER);
+
+    assert!(screen.end().success(), "{}", screen.text());
+    let text = screen.text();
+    assert!(!text.contains("TIFFs and BMPs"), "{text}");
+    assert!(contents_in(&moved) == contents, "{text}");
 }
 
 #[test]

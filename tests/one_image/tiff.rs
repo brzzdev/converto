@@ -319,6 +319,14 @@ fn ordinary_tiffs_become_jpeg_xls_with_exactly_the_same_pixels_unless_told_other
         let decoded = folder.path("decoded.pam");
         tool("djxl", &["--quiet", result.to_str().unwrap()], &decoded);
         assert!(pixels_of(&decoded) == expected, "{name}");
+        #[cfg(target_os = "macos")]
+        {
+            let result = result.to_str().unwrap();
+            let opened = folder.path(&format!("{name}.png"));
+            // It succeeds even if it can't open the file.
+            crate::tools::report("sips", &["-s", "format", "png", result, "--out"], &opened);
+            assert!(opened.exists(), "{name}");
+        }
     }
 }
 

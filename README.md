@@ -279,6 +279,14 @@ converto reads these files:
 
 A TIFF is often the only full copy of a scan or an edited photo. That's why converto asks about TIFFs and BMPs separately, and why the highlighted answer is JPEG XL lossless, which keeps every pixel. The other two save much more space, but lose a little detail. WebP also can't hold 16 bits a channel, so converto skips files like that if you choose it.
 
+converto puts a small mark in each JPEG XL lossless that it makes from a TIFF or BMP. If you run it on the same folder again, it treats those files as TIFFs and BMPs too:
+
+- **They're left alone** if you leave out `--tiffs-and-bmps` or choose `jxl-lossless`, whatever you choose for your other photos.
+- **To make them smaller**, choose `jxl` or `webp` for TIFFs and BMPs. They then lose a little detail. That applies to every marked file in the folder, not only to TIFFs and BMPs that you've added since.
+- **Another app may remove the mark** when it saves the file. converto then treats it like any other photo, so `--images jxl` or `--images webp` can make it lose detail. If it's your only full copy, keep it in a folder that you don't use converto on.
+
+The mark changes nothing in the picture or its details, and other apps ignore it. Any other JPEG XL lossless counts as an ordinary photo.
+
 converto asks only if it finds any that it can convert. `--images` doesn't apply to them. If nobody can answer and you leave out `--tiffs-and-bmps`, they become JPEG XL lossless. If you haven't chosen a format for them and a tool that they need is missing, they're skipped, and everything else is still converted.
 
 ### Fast and gentle
@@ -301,7 +309,7 @@ These figures come from a Mac with more memory. On a virtual Mac with only 8 GB,
 
 - **Ctrl+C** stops converto. **Ctrl+Z** pauses it, and typing `fg` carries on.
 - **converto tries to keep a Mac awake while it converts files.** It still sleeps if you close the lid. Linux may go to sleep if it's set to.
-- **Run the same command again to do the rest.** If you didn't keep the originals, converto passes over most converted photos, but tries videos again. It converts a video a second time only if that halves its size, which loses a little more detail. It also tries files again if they didn't shrink enough last time.
+- **Run the same command again to do the rest.** If you didn't keep the originals, converto passes over most converted photos, including [the lossless results of TIFFs and BMPs](#tiffs-and-bmps), but tries videos again. It converts a video a second time only if that halves its size, which loses a little more detail. It also tries files again if they didn't shrink enough last time.
 - **If you kept the originals**, converto passes over the ones it has already converted, even if you've edited them since. The summary then lists those by name, because their results may be out of date. Don't delete an original that you've edited. To convert it again, or to try another format, move the earlier results somewhere else first.
 - **If two originals have the same name**, such as `IMG_1.jpg` and `IMG_1.png`, their results are called `IMG_1.jpg.jxl` and `IMG_1.png.jxl` if you keep the originals. If you don't, they're called `IMG_1.jxl` and `IMG_1.png.jxl`. If you add one after the other was converted, converto goes by their dates to tell whose result `IMG_1.jxl` is. If it can't tell, it skips both and lists them in the summary, until you move that result somewhere else.
 

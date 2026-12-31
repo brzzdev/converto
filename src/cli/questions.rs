@@ -372,6 +372,9 @@ fn cloud(so_far: Flags, offer: &Offer) -> Next {
 }
 
 fn images(group: ImageGroup, so_far: Flags, offer: &Offer) -> Result<Next, RunError> {
+    const ALSO_FOR_MARKED: &str = "This is also for the lossless JPEG XLs that converto made from \
+        TIFFs or BMPs before, which would lose a little detail.";
+
     if !so_far.include(Kind::Image) {
         return Ok(Next::LeaveOut);
     }
@@ -380,10 +383,22 @@ fn images(group: ImageGroup, so_far: Flags, offer: &Offer) -> Result<Next, RunEr
         Some(Cloud::Leave) | None => 0,
     };
     let files = offer.found.tally_in_group(group).files + downloads;
+    let marked = match group {
+        ImageGroup::Others => 0,
+        ImageGroup::TiffsAndBmps => offer.found.marked_results,
+    };
     let (subject, title) = match (group, files) {
         (_, 0) => return Ok(Next::LeaveOut),
         (ImageGroup::Others, 1) => ("Image", "Which format for the image?"),
         (ImageGroup::Others, _) => ("Images", "Which format for the images?"),
+        (ImageGroup::TiffsAndBmps, 1) if marked == files => (
+            "Lossless JPEG XL",
+            "Which format for the lossless JPEG XL that was made from a TIFF or BMP?",
+        ),
+        (ImageGroup::TiffsAndBmps, _) if marked == files => (
+            "Lossless JPEG XLs",
+            "Which format for the lossless JPEG XLs that were made from TIFFs or BMPs?",
+        ),
         (ImageGroup::TiffsAndBmps, _) => ("TIFFs and BMPs", "Which format for TIFFs and BMPs?"),
     };
     let answer = match group {
@@ -396,14 +411,18 @@ fn images(group: ImageGroup, so_far: Flags, offer: &Offer) -> Result<Next, RunEr
             vec![format]
         });
     let checked = formats.into_iter().map(|format| {
-        let choice = Choice::new(
+        let mut choice = Choice::new(
             answer(format),
             match format {
                 ImageFormat::Jxl => "Looks the same. Opens in Apple apps and most new browsers",
+                ImageFormat::JxlLossless if marked == files => "Changes nothing",
                 ImageFormat::JxlLossless => "Keeps every pixel exactly",
                 ImageFormat::Webp => "Looks the same. Opens almost everywhere",
             },
         );
+        if (1..files).contains(&marked) && format != ImageFormat::JxlLossless {
+            choice.warning = Some(ALSO_FOR_MARKED.to_owned());
+        }
         (
             choice,
             (offer.check_image_tools)(group, format, so_far.cloud),
@@ -746,6 +765,7 @@ mod tests {
         cloud_tiffs_and_bmps: NO_FILES,
         cloud_videos: NO_FILES,
         images: SOME,
+        marked_results: 0,
         tiffs_and_bmps: NO_FILES,
         videos: SOME,
     };

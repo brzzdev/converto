@@ -149,6 +149,7 @@ impl<'a, E: Exec> Prospects<'a, E> {
         });
         let [cloud_images, cloud_tiffs_and_bmps] =
             ImageGroup::ALL.map(|group| count(&sizes(self.group_in_cloud(group))));
+        let marked = self.images.iter().filter(|to| to.image.is_marked());
         let choices = self.flags.settle();
         let videos = self
             .destinations
@@ -163,6 +164,7 @@ impl<'a, E: Exec> Prospects<'a, E> {
             cloud_tiffs_and_bmps,
             cloud_videos: count(&sizes(videos_in_cloud)),
             images,
+            marked_results: sizes(marked.map(|to| &to.original)).len(),
             tiffs_and_bmps,
             videos: count(&sizes(videos)),
         }

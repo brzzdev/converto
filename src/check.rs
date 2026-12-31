@@ -237,6 +237,8 @@ pub enum FailedCheck {
     Iptc,
     #[error("the result's tracks aren't in the same languages")]
     Languages,
+    #[error("the result couldn't be marked as lossless, so a later run could make it lossy")]
+    Mark,
     #[error("it changed while it was being converted")]
     OriginalChanged,
     #[error("it's damaged: the end of the picture is missing")]

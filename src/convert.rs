@@ -13,9 +13,9 @@ use crate::exec::Exec;
 use crate::plan::{Conversion, SkipReason, TiffReason};
 use crate::replace::{self, Opened, Removal, ReplaceError, Trash, Unfinished, WorkFolder};
 use crate::scan::{
-    self, BmpProblem, Compression, Contents, Dimensions, Image, JxlReading, LostMetadata,
-    MetadataKind, MetadataWithIptc, MisreadCurve, ProfileReading, ScannedFile, TiffProblem,
-    UnclearRotation, Unread,
+    self, BmpProblem, Compression, Contents, Dimensions, Image, ImageGroup, JxlReading,
+    LostMetadata, MetadataKind, MetadataWithIptc, MisreadCurve, ProfileReading, ScannedFile,
+    TiffProblem, UnclearRotation, Unread,
 };
 use crate::tools::download::NotDownloaded;
 use crate::tools::{self, ToolError, ToolFailure, gif, jxl, pam, webp};
@@ -696,6 +696,10 @@ fn encode_as_jxl(
         }
     }
     if !encoding.is_lossy() {
+        if source.group() == ImageGroup::TiffsAndBmps {
+            let marked = scan::jxl_with_mark(file.path())?.ok_or(FailedCheck::Mark)?;
+            fs::write(file.path(), marked)?;
+        }
         return Ok(Some(Attempt {
             is_lossless_jxl: true,
             ..Attempt::from_source(file)
