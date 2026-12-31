@@ -717,7 +717,7 @@ fn encode_as_jxl(
         let Ok(rgb) = source.copy_as_rgb(exec, work_folder) else {
             return Ok(None);
         };
-        let attempt = encode_as_jxl(exec, jxl::Encoding::Lossy, &rgb, file, work_folder)?;
+        let attempt = encode_as_jxl(exec, encoding, &rgb, file, work_folder)?;
         return Ok(attempt.map(|attempt| Attempt {
             converted: attempt.converted.or(Some(rgb)),
             ..attempt

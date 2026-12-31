@@ -232,7 +232,7 @@ struct Boxes {
 }
 
 impl Boxes {
-    /// Counts the bits before the one that tells 10 bits a channel from 8, if it's one of those.
+    /// Counts the bits before the one that tells 10 bits a channel from 8, if it has 8.
     fn place_of_bit_depth(&self) -> Option<usize> {
         const IS_FLOATING_POINT: usize = 1;
 
@@ -243,7 +243,7 @@ impl Boxes {
         }
         let place = bits.position + IS_FLOATING_POINT;
         let start = usize::try_from(self.codestream_start?).ok()? + CODESTREAM_SIGNATURE.len();
-        matches!(bits.bit_depth()?, 8 | 10).then_some(start * 8 + place)
+        (bits.bit_depth()? == BITS_OF_JPEG).then_some(start * 8 + place)
     }
 
     fn image(&self) -> Option<(Image, Option<JxlColours>)> {

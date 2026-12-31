@@ -29,12 +29,12 @@ pub struct Source {
     description: Description,
     /// Metadata that the encoder wouldn't find by itself, each in a file of its own.
     metadata: Vec<(MetadataKind, Unfinished)>,
-    /// Whether macOS would draw it wrongly in a JPEG XL. Only a JPEG can still need this, because its exact
-    /// repack can't be stored as RGB.
-    still_needs_rgb: bool,
     /// How a result made from this has to be turned.
     orientation: Orientation,
     original: PathBuf,
+    /// Whether macOS would draw it wrongly in a JPEG XL. Only a JPEG can still need this, because its exact
+    /// repack can't be stored as RGB.
+    still_needs_rgb: bool,
 }
 
 struct Converted {
@@ -217,10 +217,10 @@ impl Source {
             copy,
             description: Description::of(conversion.image, original)?,
             metadata: write_each(metadata, work_folder)?,
-            still_needs_rgb: conversion.needs_rgb()
-                && matches!(conversion.image, Image::Jpeg { .. }),
             orientation: orientation_in_result(conversion.format, conversion.image),
             original: original.clone(),
+            still_needs_rgb: conversion.needs_rgb()
+                && matches!(conversion.image, Image::Jpeg { .. }),
         })
     }
 
@@ -305,9 +305,9 @@ impl Source {
             copy,
             description: Description::GreyProfile,
             metadata: write_each(metadata, work_folder)?,
-            still_needs_rgb: false,
             orientation: Orientation::UPRIGHT,
             original: self.original.clone(),
+            still_needs_rgb: false,
         })
     }
 
@@ -333,9 +333,9 @@ impl Source {
             copy,
             description: Description::Other,
             metadata: write_each(metadata, work_folder)?,
-            still_needs_rgb: false,
             orientation: Orientation::UPRIGHT,
             original: self.original.clone(),
+            still_needs_rgb: false,
         })
     }
 
