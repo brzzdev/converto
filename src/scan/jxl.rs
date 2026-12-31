@@ -399,8 +399,8 @@ impl<'a> Bits<'a> {
         self.number(bits).map(|number| offset + number)
     }
 
-    /// Reads the fields before the number of bits a channel, which has no place in an animation or a
-    /// picture that's sRGB in every way.
+    /// Reads the fields before the number of bits a channel. In an animation, others come before that, and
+    /// a picture that's sRGB in every way has none.
     fn layout(&mut self) -> Option<Layout> {
         let mut layout = Layout {
             has_more_fields: false,

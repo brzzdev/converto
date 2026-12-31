@@ -2527,7 +2527,8 @@ fn a_grey_picture_with_an_odd_side_gets_no_black_edge_on_macos() {
             let is_repacked = described.contains("JPEG bitstream reconstruction");
             assert_eq!(
                 is_repacked,
-                name.ends_with("jpg") && format == "jxl-lossless"
+                name.ends_with("jpg") && format == "jxl-lossless",
+                "{route}: {described}"
             );
             let is_grey = described.contains("Grayscale");
             assert_eq!(is_grey, is_kept_grey || is_repacked, "{route}: {described}");

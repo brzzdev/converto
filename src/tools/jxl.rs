@@ -305,8 +305,8 @@ fn restoring_jpeg(source: &Path, jpeg: &Path) -> Command {
     command
 }
 
-/// Decodes to an upright PNG, with its metadata, and with as many bits a channel as the file names unless
-/// it's told how many.
+/// Decodes to an upright PNG, with its metadata, and with at least as many bits a channel as the file names
+/// unless it's told how many.
 pub fn decode_to_png(
     exec: &impl Exec,
     source: &Path,
