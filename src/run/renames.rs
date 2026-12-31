@@ -6,6 +6,7 @@ use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
+use rustix::fs::FileType;
 use thiserror::Error;
 use unicode_normalization::UnicodeNormalization;
 
@@ -13,6 +14,7 @@ use super::Event;
 use super::live_photos::{comparable, without_suffix};
 use crate::convert::{Failure, Outcome};
 use crate::exec::{Exec, Interruption, Watched};
+use crate::folder::{self, Entry};
 use crate::offer::Renamable;
 use crate::plan::{Plan, SkipReason, Taken};
 use crate::replace::rename;
@@ -390,10 +392,10 @@ fn list(folder: &Path) -> io::Result<BTreeSet<(String, OsString)>> {
 
 fn list_files(folder: &Path) -> io::Result<Vec<OsString>> {
     let mut names = Vec::new();
-    for entry in fs::read_dir(folder)? {
+    for entry in folder::list(folder)? {
         let entry = entry?;
-        if !entry.file_type()?.is_dir() {
-            names.push(entry.file_name());
+        if entry.file_type()? != FileType::Directory {
+            names.push(entry.name);
         }
     }
     Ok(names)
@@ -403,9 +405,9 @@ fn list_files(folder: &Path) -> io::Result<Vec<OsString>> {
 fn folders_of_edits(folder: &Path) -> io::Result<Vec<PathBuf>> {
     let mut folders = vec![PathBuf::from("NKSC_PARAM")];
     let capture_one = Path::new("CaptureOne");
-    let entries = fs::read_dir(folder.join(capture_one)).and_then(Iterator::collect);
-    let entries: Vec<fs::DirEntry> = unless_missing(entries)?;
-    let names = entries.iter().map(fs::DirEntry::file_name);
+    let entries = folder::list(&folder.join(capture_one)).and_then(Iterator::collect);
+    let entries: Vec<Entry> = unless_missing(entries)?;
+    let names = entries.into_iter().map(|entry| entry.name);
     // Each version has its own, such as `Settings166`.
     let settings = names.filter(|name| name.to_string_lossy().starts_with("Settings"));
     folders.extend(settings.map(|name| capture_one.join(name)));

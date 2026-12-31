@@ -1,13 +1,14 @@
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 use std::sync::{Mutex, RwLock};
-use std::{fs, io, mem, thread};
+use std::{io, mem, thread};
 
 use thiserror::Error;
 
 use crate::cli::{Choices, Cloud, Flags, Misnamed, Originals, VideoFormat};
 use crate::convert::{Failure, Outcome, PatchSearches, Stage, convert, convert_video};
 use crate::exec::{Exec, Interruption, Watched};
+use crate::folder;
 use crate::known_folder::KnownFolder;
 use crate::measure::Estimator;
 use crate::memory::{LowMemory, Memory};
@@ -1011,14 +1012,14 @@ fn images_at_once(cores: usize) -> usize {
 /// Leaves out whatever can't be read, which costs a conversion but never a file, because nothing is
 /// overwritten.
 fn files_in(folder: &Path) -> Vec<EarlierFile> {
-    let Ok(entries) = fs::read_dir(folder) else {
+    let Ok(entries) = folder::list(folder) else {
         return Vec::new();
     };
     let files = map_together(entries.flatten().collect(), READS_AT_ONCE, |entry| {
         let metadata = entry.metadata().ok()?;
         (!metadata.is_dir()).then_some(EarlierFile {
             modified: metadata.modified().ok()?,
-            name: entry.file_name(),
+            name: entry.name.clone(),
         })
     });
     files.into_iter().flatten().collect()

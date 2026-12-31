@@ -3,6 +3,7 @@ use std::fs::{self, Metadata};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
+use crate::folder;
 use crate::plan::Namesakes;
 use crate::scan::ScannedFile;
 
@@ -36,8 +37,8 @@ pub fn find(files: &[ScannedFile]) -> Namesakes {
 }
 
 fn list(folder: &Path) -> Vec<PathBuf> {
-    let entries = fs::read_dir(folder).into_iter().flatten().flatten();
-    entries.map(|entry| entry.path()).collect()
+    let entries = folder::list(folder).into_iter().flatten().flatten();
+    entries.map(|entry| entry.path).collect()
 }
 
 /// Whether a path leads to one of some files. A disk can list a file in another case or form of

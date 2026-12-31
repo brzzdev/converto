@@ -1,13 +1,14 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use rustix::fs::FileType;
 use unicode_normalization::UnicodeNormalization;
 
 use crate::exec::Exec;
+use crate::folder;
 use crate::plan::SkipReason;
 use crate::scan::{self, Container, Contents, Extension, Kind, ScannedFile, Unread};
 use crate::threads::work_together;
@@ -174,15 +175,15 @@ pub(super) fn without_suffix(name: &str) -> &str {
 
 pub(super) fn list(folder: &Path, is_wanted: impl Fn(&Path) -> bool) -> io::Result<Vec<PathBuf>> {
     let mut files = Vec::new();
-    for entry in fs::read_dir(folder)? {
+    for entry in folder::list(folder)? {
         let entry = entry?;
-        if !is_wanted(Path::new(&entry.file_name())) {
+        if !is_wanted(Path::new(&entry.name)) {
             continue;
         }
         let kind = entry.file_type()?;
         // Opening a pipe would wait for ever.
-        if kind.is_file() || (kind.is_symlink() && entry.path().is_file()) {
-            files.push(entry.path());
+        if kind == FileType::RegularFile || (kind == FileType::Symlink && entry.path.is_file()) {
+            files.push(entry.path);
         }
     }
     Ok(files)

@@ -1,6 +1,11 @@
 //! Every test in one program, which compiles once and keeps all the processors busy to the end. Cargo runs
 //! no other file in this folder, so a new one needs a `mod` line here.
 
+#![expect(
+    clippy::disallowed_methods,
+    reason = "the tests delete folders of their own, and only converto has to outlive a disk"
+)]
+
 mod completions;
 #[cfg(target_os = "macos")]
 #[path = "support/disk.rs"]
