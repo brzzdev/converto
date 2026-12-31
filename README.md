@@ -279,6 +279,8 @@ converto reads these files:
 
 A TIFF is often the only full copy of a scan or an edited photo. That's why converto asks about TIFFs and BMPs separately, and why the highlighted answer is JPEG XL lossless, which keeps every pixel. The other two save much more space, but lose a little detail. WebP also can't hold 16 bits a channel, so converto skips files like that if you choose it.
 
+converto asks only if it finds any that it can convert. `--images` doesn't apply to them. If nobody can answer and you leave out `--tiffs-and-bmps`, they become JPEG XL lossless. If you haven't chosen a format for them and a tool that they need is missing, they're skipped, and everything else is still converted.
+
 converto puts a small mark in each JPEG XL lossless that it makes from a TIFF or BMP. If you run it on the same folder again, it treats those files as TIFFs and BMPs too:
 
 - **They're left alone** if you leave out `--tiffs-and-bmps` or choose `jxl-lossless`, whatever you choose for your other photos.
@@ -286,8 +288,6 @@ converto puts a small mark in each JPEG XL lossless that it makes from a TIFF or
 - **Another app may remove the mark** when it saves the file. converto then treats it like any other photo, so `--images jxl` or `--images webp` can make it lose detail. If it's your only full copy, keep it in a folder that you don't use converto on.
 
 The mark changes nothing in the picture or its details, and other apps ignore it. Any other JPEG XL lossless counts as an ordinary photo.
-
-converto asks only if it finds any that it can convert. `--images` doesn't apply to them. If nobody can answer and you leave out `--tiffs-and-bmps`, they become JPEG XL lossless. If you haven't chosen a format for them and a tool that they need is missing, they're skipped, and everything else is still converted.
 
 ### Fast and gentle
 

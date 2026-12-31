@@ -372,8 +372,8 @@ fn cloud(so_far: Flags, offer: &Offer) -> Next {
 }
 
 fn images(group: ImageGroup, so_far: Flags, offer: &Offer) -> Result<Next, RunError> {
-    const ALSO_FOR_MARKED: &str = "This is also for the lossless JPEG XLs that converto made from \
-        TIFFs or BMPs before, which would lose a little detail.";
+    const MARKED_LOSE_DETAIL: &str = "The lossless JPEG XLs that converto made from TIFFs or BMPs \
+        would lose a little detail.";
 
     if !so_far.include(Kind::Image) {
         return Ok(Next::LeaveOut);
@@ -420,8 +420,8 @@ fn images(group: ImageGroup, so_far: Flags, offer: &Offer) -> Result<Next, RunEr
                 ImageFormat::Webp => "Looks the same. Opens almost everywhere",
             },
         );
-        if (1..files).contains(&marked) && format != ImageFormat::JxlLossless {
-            choice.warning = Some(ALSO_FOR_MARKED.to_owned());
+        if marked > 0 && format != ImageFormat::JxlLossless {
+            choice.warning = Some(MARKED_LOSE_DETAIL.to_owned());
         }
         (
             choice,

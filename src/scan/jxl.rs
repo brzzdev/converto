@@ -412,8 +412,8 @@ impl<'a> Bits<'a> {
             dimensions: stored.displayed(orientation),
             features: colours.features,
             has_premultiplied_opacity: colours.has_premultiplied_opacity,
-            is_from_tiff_or_bmp: boxes.has_mark,
             is_grey_with_transparency: colours.is_grey_with_transparency,
+            is_marked: boxes.has_mark,
             motion,
             orientation,
         };

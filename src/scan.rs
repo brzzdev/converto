@@ -385,9 +385,9 @@ pub enum Image {
         dimensions: Dimensions,
         features: Features,
         has_premultiplied_opacity: bool,
-        /// Whether converto made it from one without losing anything, and marked it.
-        is_from_tiff_or_bmp: bool,
         is_grey_with_transparency: bool,
+        /// Whether converto marked it as the lossless result of a TIFF or BMP.
+        is_marked: bool,
         motion: Motion,
         orientation: Orientation,
     },
@@ -422,8 +422,7 @@ impl Image {
         match self {
             Self::Bmp { .. }
             | Self::JpegXl {
-                is_from_tiff_or_bmp: true,
-                ..
+                is_marked: true, ..
             }
             | Self::Tiff { .. } => ImageGroup::TiffsAndBmps,
             Self::Gif { .. }
@@ -440,7 +439,7 @@ impl Image {
         matches!(
             self,
             Self::JpegXl {
-                is_from_tiff_or_bmp: true,
+                is_marked: true,
                 ..
             }
         )

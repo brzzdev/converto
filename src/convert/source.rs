@@ -9,9 +9,8 @@ use crate::exec::Exec;
 use crate::plan::{BmpReason, Conversion, SkipReason, TiffReason};
 use crate::replace::{Unfinished, WorkFolder};
 use crate::scan::{
-    self, Contents, Coordinates, Extra, Image, ImageColours, ImageGroup, JpegColours, JxlColours,
-    JxlCurve, JxlReading, MetadataKind, MetadataWithIptc, MisreadCurve, Orientation, PngMetadata,
-    Range,
+    self, Contents, Coordinates, Extra, Image, ImageColours, JpegColours, JxlColours, JxlCurve,
+    JxlReading, MetadataKind, MetadataWithIptc, MisreadCurve, Orientation, PngMetadata, Range,
 };
 use crate::tools::ffmpeg::{self, Still};
 use crate::tools::pam::{self, Comparison, Converter, ExactComparison, Measure, Picture};
@@ -27,7 +26,6 @@ pub struct Source {
     converted: Option<Converted>,
     copy: Option<Unfinished>,
     description: Description,
-    group: ImageGroup,
     /// Metadata that the encoder wouldn't find by itself, each in a file of its own.
     metadata: Vec<(MetadataKind, Unfinished)>,
     /// How a result made from this has to be turned.
@@ -215,7 +213,6 @@ impl Source {
             converted,
             copy,
             description: Description::of(conversion.image, original)?,
-            group: conversion.image.group(),
             metadata: write_each(metadata, work_folder)?,
             orientation: orientation_in_result(conversion.format, conversion.image),
             original: original.clone(),
@@ -228,10 +225,6 @@ impl Source {
 
     pub fn original(&self) -> &Path {
         &self.original
-    }
-
-    pub const fn group(&self) -> ImageGroup {
-        self.group
     }
 
     pub const fn added_xmp(&self) -> Option<&AddedXmp> {
@@ -306,7 +299,6 @@ impl Source {
             }),
             copy,
             description: Description::Other,
-            group: self.group,
             metadata: write_each(metadata, work_folder)?,
             orientation: Orientation::UPRIGHT,
             original: self.original.clone(),
