@@ -402,6 +402,7 @@ mod tests {
             },
             features: Features::PLAIN,
             has_needless_numbers: false,
+            has_unused_profile: false,
             jxl_reading: JxlReading::ReadProperly,
             motion: Motion::Still,
             orientation: Orientation::UPRIGHT,

@@ -1386,6 +1386,13 @@ fn photos_whose_colours_a_webp_would_lose_are_skipped() {
     let wide = folder.path("wide.jxl");
     let args = ["--quiet", wide.to_str().unwrap()];
     tool("djxl", &args, &folder.path("wide-by-both.png"));
+    let display_p3 = (b"cICP", vec![12, 13, 0, 1]);
+    // macOS writes none beside its own `cICP`.
+    let profile_without_numbers = |colours: &str| {
+        let mut profile = folder.profile(colours);
+        leave_out_numbers(&mut profile);
+        (b"iCCP", png_profile(&profile))
+    };
     for (name, chunks) in [
         ("by-number.png", &[(b"cICP", vec![12, 13, 0, 1])][..]),
         (
@@ -1396,7 +1403,25 @@ fn photos_whose_colours_a_webp_would_lose_are_skipped() {
             "bright-by-both.png",
             &[(b"gAMA", gamma(100_000)), (b"cICP", vec![1, 13, 0, 1])],
         ),
+        (
+            "other-curve.png",
+            &[
+                display_p3.clone(),
+                profile_without_numbers("RGB_D65_DCI_Rel_Lin"),
+            ],
+        ),
+        (
+            "other-primaries.png",
+            &[
+                display_p3.clone(),
+                profile_without_numbers("RGB_D65_202_Rel_SRG"),
+            ],
+        ),
         ("srgb-by-number.png", &[(b"cICP", vec![1, 13, 0, 1])]),
+        (
+            "wide-as-macos-writes-it.png",
+            &[display_p3, profile_without_numbers("RGB_D65_DCI_Rel_SRG")],
+        ),
     ] {
         let png = folder.png(DETAILED, name);
         for (kind, contents) in chunks {
@@ -1413,6 +1438,8 @@ fn photos_whose_colours_a_webp_would_lose_are_skipped() {
         "grey.jpg",
         "grey.jxl",
         "grey.png",
+        "other-curve.png",
+        "other-primaries.png",
     ] {
         assert_skipped(&folder, name, "webp", "colours are described");
     }
@@ -1421,6 +1448,7 @@ fn photos_whose_colours_a_webp_would_lose_are_skipped() {
         "plain.png",
         "srgb-by-number.png",
         "usual.jxl",
+        "wide-as-macos-writes-it.png",
         "wide-by-both.png",
         "wide.jxl",
     ] {
@@ -1612,26 +1640,71 @@ fn jpeg_xl_keeps_hdr_and_colour_depth() {
 }
 
 #[test]
-fn a_png_that_macos_draws_as_srgb_becomes_a_jpeg_xl_that_names_srgb() {
+fn a_png_that_macos_draws_as_srgb_keeps_no_other_description() {
     let folder = Folder::new();
     let coordinates = points(DISPLAY_P3);
-    for (name, kind, contents) in [
-        ("coordinates", b"cHRM", &coordinates[..]),
-        ("gamma", b"gAMA", &45_455_u32.to_be_bytes()),
+    let profile = png_profile(&folder.profile("RGB_D65_DCI_Rel_SRG"));
+    let grey_profile = png_profile(&folder.profile("Gra_D65_Rel_g0.5"));
+    let profile = (&b"iCCP"[..], &profile[..]);
+    let srgb = (&b"sRGB"[..], &[0][..]);
+    // Each goes before the one above it.
+    for (name, format, chunks) in [
+        (
+            "coordinates",
+            "rgb24",
+            &[(&b"cHRM"[..], &coordinates[..])][..],
+        ),
+        ("gamma", "rgb24", &[(b"gAMA", &45_455_u32.to_be_bytes())]),
+        (
+            "grey sRGB before a profile",
+            "gray",
+            &[(b"iCCP", &grey_profile), srgb],
+        ),
+        (
+            "numbers after a profile",
+            "rgb24",
+            &[(b"cICP", &[1, 13, 0, 1]), profile],
+        ),
+        ("sRGB before a profile", "rgb24", &[profile, srgb]),
     ] {
-        let png = folder.png(DETAILED, &format!("{name}.png"));
-        insert_png_chunk(&png, kind, contents);
-        for format in ["jxl", "jxl-lossless"] {
-            let output = converto_to(format, &png);
+        let args = ["-frames:v", "1", "-pix_fmt", format];
+        let png = folder.generate(DETAILED, &args, &format!("{name}.png"));
+        for (kind, contents) in chunks {
+            insert_png_chunk(&png, kind, contents);
+        }
+        let output = converto_to("webp", &png);
+        assert_eq!(output.status.code(), Some(0), "{name}: {output:?}");
+        let result = folder.path(&format!("{name} (converted).webp"));
+        let webp = fs::read(&result).unwrap();
+        assert!(!webp.windows(4).any(|kind| kind == b"ICCP"), "{name}");
+        fs::remove_file(result).unwrap();
+
+        for jxl in ["jxl", "jxl-lossless"] {
+            let output = converto_to(jxl, &png);
             assert_eq!(output.status.code(), Some(0), "{output:?}");
 
             let result = folder.path(&format!("{name} (converted).jxl"));
             let described = read(Command::new("jxlinfo").arg(&result));
-            // Once for the primary colours, and once for the curve.
-            assert_eq!(described.matches("sRGB").count(), 2, "{described}");
+            // Once for the primary colours, unless it's grey, and once for the curve.
+            let mentions = if format == "gray" { 1 } else { 2 };
+            assert_eq!(described.matches("sRGB").count(), mentions, "{described}");
             fs::remove_file(result).unwrap();
         }
     }
+}
+
+#[test]
+fn a_png_with_a_profile_before_its_srgb_chunk_keeps_the_profile() {
+    let folder = Folder::new();
+    let profile = folder.profile("RGB_D65_DCI_Rel_SRG");
+    let png = folder.png(DETAILED, "picture.png");
+    // The later one goes to the front.
+    insert_png_chunk(&png, b"sRGB", &[0]);
+    insert_png_chunk(&png, b"iCCP", &png_profile(&profile));
+    let output = converto_to("webp", &png);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let result = folder.path("picture (converted).webp");
+    assert_eq!(metadata(&result, "icc"), profile);
 }
 
 /// Writes a profile's gamma in the other way that ICC has. macOS draws dark levels lighter with the way
@@ -1947,7 +2020,7 @@ pub fn leave_out_numbers(profile: &mut [u8]) {
     profile[name..][..4].copy_from_slice(b"none");
 }
 
-/// Writes BT.709's curve in the longer way that ICC has, which macOS doesn't know by name.
+/// Writes a curve in the longer way that ICC has, in which macOS doesn't know BT.709's by name.
 fn with_long_curve(mut profile: Vec<u8>) -> Vec<u8> {
     const LENGTH: u32 = 40;
     const SHORT: &[u8] = b"para\0\0\0\0\0\x03\0\0";
@@ -2275,6 +2348,36 @@ fn a_jpeg_with_other_colours_in_its_metadata_is_skipped() {
     tool("djxl", &["--quiet", jxl.to_str().unwrap()], &grey);
     let output = converto(&grey);
     assert!(text(&output.stdout).contains("became"), "{output:?}");
+
+    // macOS ignores a profile for RGB beside grey.
+    let mut plain = fs::read(&grey).unwrap();
+    remove_segment(&mut plain, [0xFF, 0xE2]);
+    let profile_without_numbers = |colours: &str| {
+        let mut profile = folder.profile(colours);
+        leave_out_numbers(&mut profile);
+        profile
+    };
+    let usual = profile_without_numbers("RGB_D65_DCI_Rel_SRG");
+    for (name, profile) in [
+        ("grey as rgb.jpg", usual.clone()),
+        ("grey as chrome writes it.jpg", with_long_curve(usual)),
+        (
+            "grey as brighter rgb.jpg",
+            profile_without_numbers("RGB_D65_SRG_Rel_Lin"),
+        ),
+    ] {
+        let jpeg = folder.path(name);
+        fs::write(&jpeg, &plain).unwrap();
+        insert_after_start(&jpeg, &profile_segment(&profile));
+    }
+    for format in ["jxl", "jxl-lossless", "webp"] {
+        let reason = "the chosen format can't store";
+        assert_skipped(&folder, "grey as brighter rgb.jpg", format, reason);
+    }
+    for name in ["grey as chrome writes it.jpg", "grey as rgb.jpg"] {
+        let output = converto(&folder.path(name));
+        assert!(text(&output.stdout).contains("became"), "{output:?}");
+    }
 }
 
 /// Puts a small table in a profile, under each new name in place of the tag with the old one.
@@ -2329,17 +2432,26 @@ fn with_table(mut profile: Vec<u8>, replacements: &[(&[u8; 4], &[u8; 4])]) -> Ve
 /// macOS draws a lossy JPEG XL that keeps a profile like that in other colours.
 #[test]
 fn a_photo_whose_profile_is_made_of_tables_never_becomes_a_lossy_jpeg_xl() {
+    /// Of sRGB's curve, in 65,536ths.
+    const EXPONENT: [u8; 4] = [0, 2, 0x66, 0x66];
+
     let folder = Folder::new();
     let mut profile = folder.profile("RGB_D65_SRG_Rel_SRG");
     leave_out_numbers(&mut profile);
     let mut scanner = profile.clone();
     scanner[CLASS].copy_from_slice(b"scnr");
+    // `cjxl` would describe a more usual curve by name, and leave out the profile.
+    let mut unusual = profile.clone();
+    let mut numbers = unusual.windows(4);
+    let exponent = numbers.position(|number| number == EXPONENT).unwrap();
+    unusual[exponent..][..4].copy_from_slice(&[0, 1, 0x80, 0]);
 
     for (name, profile) in [
         (
             "curves too",
             with_table(profile.clone(), &[(b"cprt", b"A2B0")]),
         ),
+        ("only back", with_table(unusual, &[(b"cprt", b"B2A0")])),
         ("scanner", with_table(scanner, &[(b"rTRC", b"A2B0")])),
         (
             "screen",
@@ -2635,6 +2747,7 @@ fn a_png_described_by_numbers_is_skipped_if_macos_ignores_them_and_would_draw_it
         ("dvd.png", false, &[(&b"cICP"[..], &[6, 6, 0, 1][..])][..]),
         ("grey hd.png", true, &[(b"cICP", &[1, 1, 0, 1])]),
         ("grey.png", true, &[(b"cICP", &[1, 13, 0, 1])]),
+        ("grey hdr.png", true, &[(b"cICP", PQ)]),
         (
             "grey with a gamma.png",
             true,
@@ -2651,6 +2764,7 @@ fn a_png_described_by_numbers_is_skipped_if_macos_ignores_them_and_would_draw_it
             &[(b"cICP", &[1, 1, 0, 1]), (b"tRNS", &[0, 0])],
         ),
         ("hd.png", false, &[(b"cICP", &[1, 1, 0, 1])]),
+        ("hdr as on a dvd.png", false, &[(b"cICP", &[5, 16, 0, 1])]),
         ("like srgb.png", false, &[(b"cICP", &[1, 6, 0, 1])]),
         (
             "like srgb with a gamma.png",
@@ -2680,7 +2794,9 @@ fn a_png_described_by_numbers_is_skipped_if_macos_ignores_them_and_would_draw_it
     for name in [
         "dvd.png",
         "grey hd.png",
+        "grey hdr.png",
         "grey with a gamma.png",
+        "hdr as on a dvd.png",
         "like srgb with a gamma.png",
         "old tv.png",
     ] {

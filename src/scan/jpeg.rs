@@ -225,6 +225,15 @@ fn read_segments_before_scan(reader: &mut (impl BufRead + Seek)) -> io::Result<O
     Ok(
         frame.map(|(stored, components, bits_per_channel)| Image::Jpeg {
             colours: match components {
+                // macOS ignores a profile for RGB beside grey, but a result would follow it. Its own HDR
+                // profiles are exceptions, but only byte for byte.
+                1 if has_profile
+                    && !has_risky_profile
+                    && !has_unusual_profile
+                    && !icc::has_curve_of_srgb(&details.profile) =>
+                {
+                    JpegColours::Other
+                }
                 3 if has_unusual_profile || has_replaced_profile => JpegColours::Other,
                 3 if !has_profile => details.colours(),
                 _ => JpegColours::AsUsual,

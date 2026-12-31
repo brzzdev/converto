@@ -186,10 +186,8 @@ impl Source {
                 add(&mut metadata, found_with_iptc);
                 (copy.or(jpeg_with_profile), metadata)
             }
-            (ImageFormat::Webp, Image::Png { orientation, .. }) => {
-                let (copy, mut metadata) = turn_upright(exec, original, orientation, work_folder)?;
-                add(&mut metadata, metadata_in_png(original)?);
-                (copy, metadata)
+            (ImageFormat::Webp, Image::Png { .. }) => {
+                prepare_png_for_webp(exec, conversion, work_folder)?
             }
             (ImageFormat::Webp, Image::WebP { orientation, .. }) => {
                 turn_upright(exec, original, orientation, work_folder)?
@@ -774,6 +772,28 @@ fn prepare_png(
     let orientation = conversion.image.orientation();
     let decodable = encode_for_djxl(exec, original, None, metadata, orientation, work_folder)?;
     copy_as_rgb(exec, decodable.path(), copying, work_folder)
+}
+
+fn prepare_png_for_webp(
+    exec: &impl Exec,
+    conversion: &Conversion,
+    work_folder: &WorkFolder,
+) -> Result<Prepared, Failure> {
+    let original = &conversion.original.path;
+    let without_profile = match conversion.image {
+        Image::Png {
+            has_unused_profile: true,
+            ..
+        } => Some(write(&scan::png_without_profile(original)?, work_folder)?),
+        _ => None,
+    };
+    let png = without_profile
+        .as_ref()
+        .map_or(&**original, Unfinished::path);
+    let orientation = conversion.image.orientation();
+    let (upright, mut metadata) = turn_upright(exec, png, orientation, work_folder)?;
+    add(&mut metadata, metadata_in_png(original)?);
+    Ok((upright.or(without_profile), metadata))
 }
 
 #[derive(Clone, Copy)]
