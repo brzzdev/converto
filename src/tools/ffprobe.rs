@@ -11,8 +11,9 @@ use super::{Lines, Tool, ToolFailure, run, run_without_errors};
 use crate::check::SUBTITLE_TOLERANCE;
 use crate::exec::Exec;
 use crate::scan::{
-    AudioTrack, Colours, Container, CoverArt, Dimensions, DolbyVision, FrameKind, FrameTimes,
-    Frames, Language, Rotation, Span, Storage, SubtitleTrack, Text, Timeline, Video, VideoTrack,
+    AudioTrack, ColourLabels, Colours, Container, CoverArt, Dimensions, DolbyVision, FrameKind,
+    FrameTimes, Frames, Language, Rotation, Span, Storage, SubtitleTrack, Text, Timeline, Video,
+    VideoTrack,
 };
 
 /// The type of the hidden track that an MP4 keeps its chapters' titles in.
@@ -64,8 +65,9 @@ const PACKETS: &str = "packet=dts_time,duration_time,flags,pos,pts_time,size,str
     :packet_side_data=skip_samples:format=nb_streams";
 const MATRIX: &str = "displaymatrix";
 const SIDE_DATA_TYPE: &str = "side_data_type";
-/// Names for a number that has no meaning.
-const UNKNOWN: [&str; 2] = ["reserved", "unknown"];
+/// Names for a number that has no meaning. A label full of zeros gives `gbr`, which no 4:2:0 picture can
+/// be in.
+const UNKNOWN: [&str; 3] = ["gbr", "reserved", "unknown"];
 
 impl Container {
     /// The name that `ffmpeg` and `ffprobe` read it by.
@@ -135,6 +137,10 @@ pub fn read_frames(
     command.args(["-threads", "0"]);
     // Unlike a lowercase one, this passes over cover art.
     command.args(["-select_streams", "V:0"]);
+    if container == Container::Mp4 {
+        // Otherwise frames that don't give a range get the container's.
+        command.args(["-color_range", "0"]);
+    }
     let mut kinds = BTreeSet::new();
     let mut times = Vec::new();
     let wanted = format!("{FRAMES},{HDR_DETAILS}");
@@ -151,6 +157,26 @@ pub fn read_frames(
         count,
         kinds,
         times: times.map(FrameTimes::new),
+    })
+}
+
+/// Reads how a video's colours are labelled in its container and in its first frame.
+pub fn read_colour_labels(
+    exec: &impl Exec,
+    container: Container,
+    video: &Path,
+) -> Result<ColourLabels, ToolFailure> {
+    let mut command = command(container);
+    command.args(["-select_streams", "V:0", "-read_intervals", "%+#1"]);
+    let mut picture = None;
+    read_lines(exec, command, FRAMES, video, |line| {
+        if picture.is_none() {
+            picture = frame_kind(line).map(|kind| kind.storage.colours);
+        }
+    })?;
+    Ok(ColourLabels {
+        container: read_container_storage(exec, container, video)?.colours,
+        picture: picture.unwrap_or_default(),
     })
 }
 

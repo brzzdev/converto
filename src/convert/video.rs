@@ -18,7 +18,7 @@ use crate::plan::video::ResultContainer;
 use crate::plan::{self, SkipReason, VideoConversion};
 use crate::replace::{self, Opened, Removal, Trash, Unfinished, WorkFolder};
 use crate::scan::matroska::split_languages;
-use crate::scan::{self, Colours, Container, FrameTimes, ScannedFile, Timeline, Video, hevc};
+use crate::scan::{self, ColourLabels, Container, FrameTimes, ScannedFile, Timeline, Video, hevc};
 use crate::tools::ffmpeg::{self, Encoding, Picture, Request};
 use crate::tools::{ToolFailure, ffprobe};
 
@@ -133,7 +133,7 @@ fn encode_and_check(
 
     let result_checksum = replace::checksum(result)?;
     let read_back = read_back(exec, result_container.into(), result);
-    let read_back_video = read_back.as_ref().ok().map(|(result, _)| result);
+    let read_back_video = read_back.as_ref().ok().map(|(result, ..)| result);
     let side_effects = side_effects(container, result_container, &video, read_back_video);
     let keeps_dolby_vision = !picture.is_dolby_vision
         || ffmpeg::has_dolby_vision_throughout(exec, result_container.into(), result)?;
@@ -198,11 +198,12 @@ fn read_back(
     exec: &impl Exec,
     container: Container,
     result: &Path,
-) -> Result<(Video, Timeline), Failure> {
+) -> Result<(Video, Timeline, ColourLabels), Failure> {
     let mut video = ffprobe::read(exec, container, result)?;
     scan::describe_video(&mut video, result, container)?;
     let timeline = ffprobe::read_timeline(exec, container, result, &video)?;
-    Ok((video, timeline))
+    let colours = ffprobe::read_colour_labels(exec, container, result)?;
+    Ok((video, timeline, colours))
 }
 
 fn encoding(all: FrameTimes, encoded_frames: u64) -> Stage {
@@ -229,7 +230,7 @@ fn efficiency_of(codec: Option<&str>) -> Efficiency {
 }
 
 struct Contents {
-    colours: Colours,
+    colours: ColourLabels,
     /// The types of HDR data that the result has to have.
     hdr_data: BTreeSet<String>,
     opened: Opened,
@@ -281,6 +282,13 @@ fn read_original(
     if let Err(reason) = plan::video::accept_frames(track, &frames.kinds, &described, *format) {
         return Ok(Err(reason));
     }
+    let codec = track.codec.as_deref();
+    let colours =
+        plan::video::colour_labels(codec, &frames.kinds, &described.colours, *result_container);
+    let colours = match colours {
+        Err(reason) => return Ok(Err(reason)),
+        Ok(colours) => colours,
+    };
     for track in &video.audio_tracks {
         if track.codec.as_deref() == Some("aac")
             && timeline.spans.contains_key(&track.index)
@@ -289,12 +297,6 @@ fn read_original(
             return Ok(Err(SkipReason::AudioFormatChanges));
         }
     }
-    let colours = frames
-        .kinds
-        .iter()
-        .map(|kind| kind.storage.colours.clone())
-        .chain([described.colours])
-        .fold(Colours::default(), Colours::or);
     let hdr_data = frames
         .kinds
         .iter()

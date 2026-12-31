@@ -2,7 +2,9 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use super::{Candidate, Checked, Efficiency, FailedCheck};
-use crate::scan::{AudioTrack, Colours, FrameTimes, Span, Text, Timeline, Video, VideoTrack};
+use crate::scan::{
+    AudioTrack, ColourLabels, Colours, FrameTimes, Span, Text, Timeline, Video, VideoTrack,
+};
 
 /// How every result stores its picture: 4:2:0 in 10 bits.
 pub const PIXEL_FORMAT: &str = "yuv420p10le";
@@ -48,15 +50,15 @@ pub struct VideoFacts {
     pub attributes_copied: Result<(), String>,
     /// The codec that the result was meant to have.
     pub codec: &'static str,
-    /// The original's, from its frames and its container.
-    pub colours: Colours,
+    /// How the result has to label its colours.
+    pub colours: ColourLabels,
     /// The types of HDR data that the result has to have.
     pub hdr_data: BTreeSet<String>,
     /// Whether every frame of the result has Dolby Vision data, if the original has any.
     pub keeps_dolby_vision: bool,
     pub original: (Video, Timeline),
     pub original_is_unchanged: bool,
-    pub result: Result<(Video, Timeline), String>,
+    pub result: Result<(Video, Timeline, ColourLabels), String>,
     /// Found before the result was read back.
     pub result_checksum: u64,
 }
@@ -67,9 +69,11 @@ impl Candidate {
             return Err(FailedCheck::OriginalChanged);
         }
         let (original, original_timeline) = facts.original;
-        let (result, result_timeline) = facts.result.map_err(FailedCheck::Unreadable)?;
+        let (result, result_timeline, result_colours) =
+            facts.result.map_err(FailedCheck::Unreadable)?;
         let (original_track, result_track) = check_tracks(&original, &result, facts.codec)?;
-        check_hdr(&facts.colours, &facts.hdr_data, result_track)?;
+        check_colours(&facts.colours, &result_colours)?;
+        check_hdr(&facts.hdr_data, result_track)?;
         if !facts.keeps_dolby_vision || compatibility(original_track) != compatibility(result_track)
         {
             return Err(FailedCheck::DolbyVision);
@@ -297,17 +301,27 @@ fn check_picture(original: &VideoTrack, result: &VideoTrack) -> Result<(), Faile
     Ok(())
 }
 
-fn check_hdr(
-    colours: &Colours,
-    hdr_data: &BTreeSet<String>,
-    result: &VideoTrack,
-) -> Result<(), FailedCheck> {
+fn check_colours(original: &ColourLabels, result: &ColourLabels) -> Result<(), FailedCheck> {
+    let without_range = |labels: &ColourLabels| {
+        [&labels.container, &labels.picture].map(|colours| Colours {
+            range: None,
+            ..colours.clone()
+        })
+    };
+    // Players go by the picture's, which the result may give even if the original doesn't.
+    let range = &original.picture.range;
+    let has_other_range = range.is_some() && *range != result.picture.range;
+    if has_other_range || without_range(original) != without_range(result) {
+        return Err(FailedCheck::Colours);
+    }
+    Ok(())
+}
+
+fn check_hdr(hdr_data: &BTreeSet<String>, result: &VideoTrack) -> Result<(), FailedCheck> {
     let result = &result.storage;
-    // Anything the original leaves out, the result may give.
-    let has_same_colours = colours.clone().or(result.colours.clone()) == result.colours;
     // An encoder without 10-bit support makes `ffmpeg` fall back to 8-bit.
     let has_same_depth = result.pixel_format.as_deref() == Some(PIXEL_FORMAT);
-    if !has_same_colours || !has_same_depth || !hdr_data.is_subset(&result.side_data) {
+    if !has_same_depth || !hdr_data.is_subset(&result.side_data) {
         return Err(FailedCheck::Colours);
     }
     Ok(())
@@ -329,12 +343,20 @@ mod tests {
     fn storage() -> Storage {
         Storage {
             colours: Colours {
+                range: Some("tv".to_owned()),
                 transfer: Some("arib-std-b67".to_owned()),
                 ..Colours::default()
             },
             pixel_format: Some("yuv420p10le".to_owned()),
             side_data: ["Mastering display metadata".to_owned()].into(),
             ..Storage::default()
+        }
+    }
+
+    fn labels() -> ColourLabels {
+        ColourLabels {
+            container: storage().colours,
+            picture: storage().colours,
         }
     }
 
@@ -413,15 +435,16 @@ mod tests {
     }
 
     fn sound() -> VideoFacts {
+        let (result, timeline) = video("hevc");
         VideoFacts {
             attributes_copied: Ok(()),
             codec: "hevc",
-            colours: storage().colours,
+            colours: labels(),
             hdr_data: storage().side_data,
             keeps_dolby_vision: true,
             original: video("h264"),
             original_is_unchanged: true,
-            result: Ok(video("hevc")),
+            result: Ok((result, timeline, labels())),
             result_checksum: 0,
         }
     }
@@ -432,7 +455,16 @@ mod tests {
             let (mut result, mut timeline) = video("hevc");
             change(&mut result, &mut timeline);
             VideoFacts {
-                result: Ok((result, timeline)),
+                result: Ok((result, timeline, labels())),
+                ..sound()
+            }
+        };
+        let relabelled = |change: &dyn Fn(&mut ColourLabels)| {
+            let (result, timeline) = video("hevc");
+            let mut colours = labels();
+            change(&mut colours);
+            VideoFacts {
+                result: Ok((result, timeline, colours)),
                 ..sound()
             }
         };
@@ -502,7 +534,9 @@ mod tests {
             changed(&|result, _| result.video_tracks.clear()),
             changed(&|result, _| result.video_tracks[0].dolby_vision = None),
             changed(&|result, _| result.video_tracks[0].rotation = None),
-            changed(&|result, _| result.video_tracks[0].storage.colours = Colours::default()),
+            relabelled(&|colours| colours.container.transfer = Some("bt709".to_owned())),
+            relabelled(&|colours| colours.picture = Colours::default()),
+            relabelled(&|colours| colours.picture.range = Some("pc".to_owned())),
             changed(&|result, _| {
                 result.video_tracks[0].storage.pixel_format = Some("yuv420p".to_owned());
             }),

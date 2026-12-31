@@ -2,28 +2,18 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use super::SkipReason;
-use crate::check::{SUBTITLE_TOLERANCE, sound_tolerance};
+use crate::check::{PIXEL_FORMAT, SUBTITLE_TOLERANCE, sound_tolerance};
 use crate::cli::VideoFormat;
 use crate::scan::{
-    AudioTrack, Colours, Container, Description, Dimensions, DolbyVision, EditTimes, FrameKind,
-    Hidden, MASTERING_DISPLAY, STILL_HDR_DATA, Storage, SubtitleTrack, Timeline, UPRIGHT, Video,
-    VideoTrack,
+    AudioTrack, ColourLabels, Colours, Container, Description, Dimensions, DolbyVision, EditTimes,
+    FrameKind, Hidden, MASTERING_DISPLAY, STILL_HDR_DATA, Storage, SubtitleTrack, Timeline,
+    UPRIGHT, Video, VideoTrack,
 };
+use crate::tools::ffmpeg::{SDR_TRANSFERS, can_label_apart};
 
 /// 4:2:0 in 8 bits, with either range of brightness, or in 10.
 const PIXEL_FORMATS: [&str; 3] = ["yuv420p", "yuv420p10le", "yuvj420p"];
 const HDR_TRANSFERS: [&str; 2] = ["arib-std-b67", "smpte2084"];
-const SDR_TRANSFERS: [&str; 9] = [
-    "bt2020-10",
-    "bt2020-12",
-    "bt470bg",
-    "bt470m",
-    "bt709",
-    "iec61966-2-1",
-    "iec61966-2-4",
-    "smpte170m",
-    "smpte240m",
-];
 /// Which part of the picture matters, for a screen of another shape.
 const ACTIVE_FORMAT: &str = "Active format description";
 const CLOSED_CAPTIONS: &str = "ATSC A53 Part 4 Closed Captions";
@@ -372,10 +362,6 @@ fn accept_changes(
     kinds: &BTreeSet<FrameKind>,
     container: &Storage,
 ) -> Result<(), SkipReason> {
-    let is_hdr = |colours: &Colours| {
-        let transfer = colours.transfer.as_deref();
-        transfer.is_some_and(|transfer| HDR_TRANSFERS.contains(&transfer))
-    };
     let colours: BTreeSet<_> = kinds.iter().map(|kind| &kind.storage.colours).collect();
     let have_other_colours = colours.iter().any(|&colours| {
         (is_hdr(colours) || is_hdr(&container.colours)) && colours.disagree_with(&container.colours)
@@ -403,6 +389,82 @@ fn accept_changes(
         return Err(SkipReason::ColoursDiffer);
     }
     Ok(())
+}
+
+fn is_hdr(colours: &Colours) -> bool {
+    let transfer = colours.transfer.as_deref();
+    transfer.is_some_and(|transfer| HDR_TRANSFERS.contains(&transfer))
+}
+
+/// How a result labels its colours, so that it looks the same in Apple's software, which goes by the
+/// container for all but the range, and in `ffmpeg`, which goes by the picture.
+pub fn colour_labels(
+    codec: Option<&str>,
+    kinds: &BTreeSet<FrameKind>,
+    container: &Colours,
+    result_container: ResultContainer,
+) -> Result<ColourLabels, SkipReason> {
+    let mut ranges = kinds.iter().map(|kind| &kind.storage.colours.range);
+    // `ffmpeg` goes by a range that only the container gives, but Apple's software doesn't.
+    if container.range.as_deref() == Some("pc") && ranges.any(Option::is_none) {
+        return Err(SkipReason::ColoursDiffer);
+    }
+    let picture = kinds
+        .iter()
+        .map(|kind| kind.storage.colours.clone())
+        .fold(Colours::default(), Colours::or);
+    if is_hdr(&picture) || is_hdr(container) {
+        // The two agree, so each fills the other's gaps.
+        let both = picture.or(container.clone());
+        return Ok(ColourLabels {
+            container: both.clone(),
+            picture: both,
+        });
+    }
+    let has_10_bits = kinds
+        .iter()
+        .any(|kind| kind.storage.pixel_format.as_deref() == Some(PIXEL_FORMAT));
+    // macOS treats the other originals as it does the result.
+    let is_guessed_differently = match codec {
+        Some("h264" | "mjpeg") => true,
+        Some("av1" | "hevc") => !has_10_bits,
+        _ => false,
+    };
+    // Players guess what a label leaves out, so any gaps stay.
+    let mut in_container = if container.known_labels() == 0 {
+        picture.clone()
+    } else {
+        Colours {
+            range: picture.range.clone(),
+            ..container.clone()
+        }
+    };
+    if in_container.matrix.is_none()
+        && is_guessed_differently
+        && result_container == ResultContainer::Mp4
+    {
+        in_container.matrix = assumed_matrix(&in_container);
+    }
+    let labels = ColourLabels {
+        container: in_container,
+        picture,
+    };
+    if labels.container != labels.picture && !can_label_apart(&labels) {
+        return Err(SkipReason::ColoursDiffer);
+    }
+    Ok(labels)
+}
+
+/// The matrix that macOS assumes for a video that only names its other colours, unless it's in 10-bit
+/// H.265 or AV1, where it can assume another.
+fn assumed_matrix(colours: &Colours) -> Option<String> {
+    let primaries = colours.primaries.as_deref()?;
+    let is_bt709 = primaries == "bt709"
+        && matches!(
+            colours.transfer.as_deref(),
+            None | Some("bt2020-10" | "bt2020-12" | "bt709" | "smpte170m")
+        );
+    Some(if is_bt709 { "bt709" } else { "smpte170m" }.to_owned())
 }
 
 /// Whether players show a picture of this size as BT.709 if it doesn't say what its colours are.
@@ -501,7 +563,8 @@ fn accept_storage(storage: &Storage, dolby_vision: Option<DolbyVision>) -> Resul
         return Err(SkipReason::ActiveFormat);
     }
     let has_special_transfer = storage.colours.transfer.as_deref().is_some_and(|transfer| {
-        !HDR_TRANSFERS.contains(&transfer) && !SDR_TRANSFERS.contains(&transfer)
+        !HDR_TRANSFERS.contains(&transfer)
+            && !SDR_TRANSFERS.iter().any(|(name, _)| *name == transfer)
     });
     let is_kept = |data: &str| {
         DOLBY_VISION_FRAME_DATA.contains(&data)
@@ -670,6 +733,71 @@ mod tests {
             assert!(!accepts(hd, frames, unlabelled), "{frames:?}");
         }
         assert!(!accepts(hd, &[unlabelled, bt709], bt601));
+    }
+
+    #[test]
+    fn a_label_with_gaps_looks_the_same_in_the_result() {
+        let colours = |[primaries, transfer, matrix]: [&str; 3]| {
+            let known = |value: &str| (!value.is_empty()).then(|| value.to_owned());
+            Colours {
+                matrix: known(matrix),
+                primaries: known(primaries),
+                range: None,
+                transfer: known(transfer),
+            }
+        };
+        let in_result = |container, picture, (codec, pixel_format): (&str, &str)| {
+            let kind = FrameKind {
+                dimensions: Dimensions {
+                    height: 480,
+                    width: 640,
+                },
+                is_interlaced: false,
+                pixel_shape: None,
+                rotation: None,
+                storage: Storage {
+                    colours: colours(picture),
+                    pixel_format: Some(pixel_format.to_owned()),
+                    ..Storage::default()
+                },
+            };
+            let labels = colour_labels(
+                Some(codec),
+                &[kind].into(),
+                &colours(container),
+                ResultContainer::Mp4,
+            );
+            labels.map(|labels| (labels.container, labels.picture))
+        };
+        let bt601 = ["smpte170m"; 3];
+        let bt709 = ["bt709"; 3];
+        let hdr = ["bt2020", "smpte2084", "bt2020nc"];
+        let pal = ["bt470bg", "bt709", ""];
+        let only_matrix = ["", "", "bt470bg"];
+        let in_8_bits = ("hevc", "yuv420p");
+        let in_10_bits = ("hevc", "yuv420p10le");
+        let mpeg4 = ("mpeg4", "yuv420p");
+
+        for (container, picture, storage, expected) in [
+            (["bt709", "bt709", ""], bt601, in_8_bits, bt709),
+            (pal, bt709, in_8_bits, ["bt470bg", "bt709", "smpte170m"]),
+            (pal, bt709, in_10_bits, pal),
+            (pal, bt709, mpeg4, pal),
+            (only_matrix, bt601, in_8_bits, only_matrix),
+            (bt709, ["smpte170m", "smpte170m", ""], in_8_bits, bt709),
+            (bt709, [""; 3], in_8_bits, bt709),
+            ([""; 3], bt601, in_8_bits, bt601),
+            ([""; 3], pal, in_8_bits, ["bt470bg", "bt709", "smpte170m"]),
+            (["", "smpte2084", "bt2020nc"], hdr, in_10_bits, hdr),
+        ] {
+            let expected = (colours(expected), colours(picture));
+            let labels = in_result(container, picture, storage);
+            assert_eq!(labels, Ok(expected), "{container:?} {storage:?}");
+        }
+        // `ffmpeg` can't give this to an encoder.
+        let unusual = ["bt709", "bt709", "ycgco"];
+        let labels = in_result(unusual, bt709, in_8_bits);
+        assert_eq!(labels, Err(SkipReason::ColoursDiffer));
     }
 
     #[test]
