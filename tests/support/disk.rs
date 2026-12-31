@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use crate::files::text;
 use crate::tools::assert_no_warnings;
 
-/// How long to give one command, and how long to keep trying a busy disk. A slow Mac once took 35 seconds
-/// to create, attach, and eject an image.
+/// How long to give one command, and how long to keep trying a busy disk. A slow Mac has taken 46
+/// seconds to create an image.
 const LONGEST_WAIT: Duration = Duration::from_secs(180);
 
 /// What the first command to hang was. Later tests mount nothing, or each would wait for its own to hang.
@@ -21,6 +21,7 @@ static HUNG: OnceLock<String> = OnceLock::new();
 pub struct Disk {
     device: String,
     image: PathBuf,
+    turn: Turn,
 }
 
 impl Disk {
@@ -35,14 +36,13 @@ impl Disk {
         let mut attach = Command::new("diskutil");
         attach.args(["image", "attach", "--nobrowse", "--mountPoint"]);
         let output = turn.run(attach.args([at, &image]));
-        // Ejecting the disk takes a turn of its own.
-        drop(turn);
         assert!(output.status.success(), "{attach:?}: {output:?}");
         let device = text(&output.stdout).split_whitespace().next().unwrap();
         // Ejects it even if there's a warning.
         let disk = Self {
             device: device.to_owned(),
             image,
+            turn,
         };
         assert_no_warnings(&attach, &output);
         disk
@@ -50,13 +50,12 @@ impl Disk {
 
     /// A disk stays busy while another program looks at it, even once its folder is unmounted.
     fn eject(&self) {
-        let turn = Turn::take();
         let start = Instant::now();
         let mut failure = None;
-        while self.is_attached(&turn) {
+        while self.is_attached() {
             assert!(start.elapsed() < LONGEST_WAIT, "{failure:?}");
             let mut eject = Command::new("diskutil");
-            let output = turn.run(eject.args(["eject", "force", &self.device]));
+            let output = self.turn.run(eject.args(["eject", "force", &self.device]));
             if output.status.success() {
                 assert_no_warnings(&eject, &output);
                 return;
@@ -70,9 +69,9 @@ impl Disk {
     }
 
     /// Whether the device is still this image's, since macOS gives its number to another disk once it's free.
-    fn is_attached(&self, turn: &Turn) -> bool {
+    fn is_attached(&self) -> bool {
         let mut info = Command::new("hdiutil");
-        let output = turn.run(info.arg("info"));
+        let output = self.turn.run(info.arg("info"));
         assert!(output.status.success(), "{}", text(&output.stderr));
         is_at(&self.device, &self.image, text(&output.stdout))
     }
@@ -82,7 +81,7 @@ impl Drop for Disk {
     fn drop(&mut self) {
         let ejected = panic::catch_unwind(AssertUnwindSafe(|| self.eject()));
         let Err(failure) = ejected else { return };
-        let Self { device, image } = self;
+        let Self { device, image, .. } = self;
         eprintln!(
             "{image:?} was at {device} and may still be attached. `hdiutil info` says whether that number is still its own."
         );
@@ -93,8 +92,8 @@ impl Drop for Disk {
     }
 }
 
-/// The only one on this Mac that may use its disk images, because macOS once hung with four being mounted
-/// at once.
+/// Held by one test on this Mac from before it creates its image until its disk is ejected. macOS has hung
+/// with four images being mounted at once, and while creating one with nine attached.
 struct Turn(File);
 
 impl Turn {
