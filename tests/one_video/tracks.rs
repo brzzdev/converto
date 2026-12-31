@@ -584,6 +584,97 @@ fn a_mov_keeps_its_subtitles_chapters_and_cover_art_in_either_container() {
     );
 }
 
+fn mp4_box(kind: [u8; 4], contents: &[&[u8]]) -> Vec<u8> {
+    let contents = contents.concat();
+    let size = u32::try_from(contents.len() + 8).unwrap();
+    [&size.to_be_bytes(), &kind[..], &contents].concat()
+}
+
+/// A picture as a tag's value, after its type.
+fn picture_box(kind: u32, picture: &[u8]) -> Vec<u8> {
+    mp4_box(*b"data", &[&kind.to_be_bytes(), &[0; 4], picture])
+}
+
+/// A movie's tags as Apple's software writes them, with only cover art.
+fn apple_cover(pictures: &[u8]) -> Vec<u8> {
+    let name = mp4_box(*b"mdta", &[b"com.apple.quicktime.artwork"]);
+    mp4_box(
+        *b"meta",
+        &[
+            &mp4_box(*b"hdlr", &[&[0; 8], b"mdta", &[0; 13]]),
+            &mp4_box(*b"keys", &[&[0; 4], &1_u32.to_be_bytes(), &name]),
+            &mp4_box(*b"ilst", &[&mp4_box(1_u32.to_be_bytes(), &[pictures])]),
+        ],
+    )
+}
+
+#[test]
+fn cover_art_in_an_apple_tag_is_kept_once_or_its_video_is_skipped() {
+    const JPEG: u32 = 13;
+    /// How Apple's software stores a HEIC, which `ffmpeg` leaves out.
+    const UNNAMED: u32 = 0;
+
+    let folder = Folder::new();
+    let jpeg = fs::read(folder.jpeg("2", "cover.jpg")).unwrap();
+    let png = folder.png(FLAT, "cover.png");
+    let tagged = folder.path("tagged.mov");
+    generate(&format!("{CLIP} {H264}"), &tagged);
+    let twice = folder.path("twice.mp4");
+    generate(
+        &format!(
+            "{CLIP} {SOUND} -i {} -map 0 -map 1 -map 2 {H264} -c:a aac -c:v:1 copy \
+             -disposition:v:1 attached_pic",
+            png.display()
+        ),
+        &twice,
+    );
+    for (original, covers) in [(tagged, 1), (twice, 2)] {
+        insert(
+            &original,
+            &["moov"],
+            &apple_cover(&picture_box(JPEG, &jpeg)),
+        );
+        let expected = &hashes("v", &original)[1..];
+        assert_eq!(expected.len(), covers);
+
+        converto(&original);
+
+        let name = original.file_stem().unwrap().to_str().unwrap();
+        let result = folder.path(&format!("{name} (converted).mp4"));
+        assert_eq!(&hashes("v", &result)[1..], expected, "{name}");
+    }
+
+    let heic = picture_box(UNNAMED, b"a HEIC");
+    let both = apple_cover(&[&picture_box(JPEG, &jpeg)[..], &heic].concat());
+    let original = folder.path("heic.mov");
+    generate(&format!("{CLIP} {H264}"), &original);
+    insert(&original, &["moov"], &both);
+    converto(&original);
+    let result = folder.path("heic (converted).mp4");
+    let bytes = fs::read(&result).unwrap();
+    assert!(bytes.windows(heic.len()).any(|part| part == heic));
+    assert_eq!(starts(&bytes, &jpeg[..4]).len(), 1);
+
+    let in_itunes_tags = mp4_box(
+        *b"meta",
+        &[
+            &mp4_box(*b"hdlr", &[&[0; 8], b"mdirappl", &[0; 9]]),
+            &mp4_box(*b"ilst", &[&mp4_box(*b"covr", &[&heic])]),
+        ],
+    );
+    for (name, sound, tags) in [
+        ("itunes", "aac", mp4_box(*b"udta", &[&in_itunes_tags])),
+        ("needs-an-mkv", "libmp3lame", apple_cover(&heic)),
+    ] {
+        let original = folder.path(&format!("{name}.mov"));
+        generate(&format!("{CLIP} {SOUND} {H264} -c:a {sound}"), &original);
+        insert(&original, &["moov"], &tags);
+        let output = converto(&original);
+        let reason = "its cover art is in a format that converto can't copy";
+        assert!(text(&output.stdout).contains(reason), "{name}: {output:?}");
+    }
+}
+
 /// Generates an MP4 in fragments, as streaming services store them.
 fn streamed(folder: &Folder, brand: &str, name: &str) -> PathBuf {
     let path = folder.path(name);

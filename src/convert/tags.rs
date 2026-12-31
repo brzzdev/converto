@@ -1,11 +1,15 @@
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{self, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, Cursor, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
+use crate::plan::video::ResultContainer;
 use crate::scan::mp4::{self, Mp4Box};
 use crate::scan::{Container, Language, Video};
 
+/// The type and language of a value in a tag, which come before the value itself.
+const BEFORE_VALUE: u64 = 8;
+const COVER_ART: &[u8] = b"com.apple.quicktime.artwork";
 /// Boxes of a movie's user data that hold nothing, or whose tags get to the result in other ways.
 const LEFT_BEHIND_BY_MOVIES: [&[u8; 4]; 15] = [
     b"XMP_", b"chpl", b"free", b"meta", b"skip", b"\xA9ART", b"\xA9alb", b"\xA9day", b"\xA9enc",
@@ -86,6 +90,7 @@ pub fn add_details(
                 .next()
                 .ok_or_else(|| unexpected("original"))?;
             keep_headers(&mut result, movie, &mut original, original_movie)?;
+            let covers = read_covers(&mut result, movie)?;
             (
                 with_details(
                     &mut result,
@@ -94,7 +99,7 @@ pub fn add_details(
                     original_movie,
                     &mut video.languages(),
                 )?,
-                read_apple_tags(&mut original, original_movie)?,
+                read_apple_tags(&mut original, original_movie, &covers)?,
             )
         }
         _ => (
@@ -316,12 +321,78 @@ fn apple_tags(
     Ok(found)
 }
 
-/// Reads the tags already laid out as Apple does it, whose values can be numbers.
-fn read_apple_tags(file: &mut BufReader<File>, movie: Mp4Box) -> io::Result<Vec<AppleTag>> {
+/// Whether a result would lose cover art that `ffmpeg` leaves out, such as a HEIC. An MP4 gets any in
+/// Apple's tags, but nothing says which `ffmpeg` leaves out if there's more elsewhere.
+pub fn would_lose_cover_art(
+    original: &Path,
+    container: Container,
+    result_container: ResultContainer,
+    video: &Video,
+) -> io::Result<bool> {
+    if container != Container::Mp4 {
+        return Ok(false);
+    }
+    let mut original = BufReader::new(File::open(original)?);
+    let movies = mp4::all_of(b"moov", mp4::boxes(&mut original)?);
+    let mut covers = 0;
+    let mut in_apple_tags = 0;
+    for movie in movies {
+        covers += read_covers(&mut original, movie)?.len();
+        for (name, value) in read_apple_tags(&mut original, movie, &[])? {
+            if name == COVER_ART {
+                in_apple_tags += mp4::boxes(&mut Cursor::new(value))?.len();
+            }
+        }
+    }
+    let keeps_all = result_container == ResultContainer::Mp4 && covers == 0;
+    Ok(!keeps_all && covers + in_apple_tags > video.cover_art.len())
+}
+
+/// Reads the cover art outside Apple's tags, which is where `ffmpeg` writes it.
+fn read_covers(file: &mut (impl Read + Seek), movie: Mp4Box) -> io::Result<Vec<Vec<u8>>> {
+    let mut covers = Vec::new();
+    for meta in find_tags(file, movie)? {
+        for list in mp4::all_of(b"ilst", mp4::boxes_in_meta(file, meta)?) {
+            for cover in mp4::at_path(file, list, &[b"covr", b"data"])? {
+                covers.push(mp4::read_contents(file, mp4::after(cover, BEFORE_VALUE))?);
+            }
+        }
+    }
+    covers.retain(|cover| !cover.is_empty());
+    Ok(covers)
+}
+
+fn find_tags(file: &mut (impl Read + Seek), movie: Mp4Box) -> io::Result<Vec<Mp4Box>> {
     let mut metas = mp4::at_path(file, movie, &[b"meta"])?;
     metas.extend(mp4::at_path(file, movie, &[b"udta", b"meta"])?);
+    Ok(metas)
+}
+
+/// Reads the pictures in a tag that aren't among a result's covers.
+fn read_other_pictures(
+    file: &mut BufReader<File>,
+    tag: Mp4Box,
+    covers: &[Vec<u8>],
+) -> io::Result<Vec<u8>> {
+    let mut others = Vec::new();
+    for data in mp4::at_path(file, tag, &[b"data"])? {
+        let picture = mp4::read_contents(file, mp4::after(data, BEFORE_VALUE))?;
+        if !picture.is_empty() && !covers.contains(&picture) {
+            others.extend(copy(file, data)?);
+        }
+    }
+    Ok(others)
+}
+
+/// Reads the tags already laid out as Apple does it, whose values can be numbers. Leaves out cover
+/// art that the result has.
+fn read_apple_tags(
+    file: &mut BufReader<File>,
+    movie: Mp4Box,
+    covers: &[Vec<u8>],
+) -> io::Result<Vec<AppleTag>> {
     let mut tags: Vec<AppleTag> = Vec::new();
-    for meta in metas {
+    for meta in find_tags(file, movie)? {
         let earlier = tags.len();
         let children = mp4::boxes_in_meta(file, meta)?;
         let mut names = Vec::new();
@@ -336,6 +407,13 @@ fn read_apple_tags(file: &mut BufReader<File>, movie: Mp4Box) -> io::Result<Vec<
                 let Some(name) = number.checked_sub(1).and_then(|index| names.get(index)) else {
                     continue;
                 };
+                if name == COVER_ART {
+                    let others = read_other_pictures(file, value, covers)?;
+                    if !others.is_empty() {
+                        tags.push((name.clone(), others));
+                    }
+                    continue;
+                }
                 // One box can give a tag in several languages, but two boxes only repeat it.
                 if tags[..earlier].iter().all(|(found, _)| found != name) {
                     tags.push((name.clone(), mp4::read_contents(file, value)?));
