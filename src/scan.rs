@@ -1487,8 +1487,10 @@ pub fn read_edit_times(
 }
 
 pub fn video_is_cut_short(path: &Path, container: Container) -> io::Result<bool> {
+    let file = &mut BufReader::new(File::open(path)?);
     match container {
-        Container::Mp4 => mp4::is_cut_short(&mut BufReader::new(File::open(path)?)),
+        Container::Matroska | Container::WebM => matroska::is_cut_short(file),
+        Container::Mp4 => mp4::is_cut_short(file),
         _ => Ok(false),
     }
 }

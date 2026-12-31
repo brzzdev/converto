@@ -454,8 +454,6 @@ pub enum SkipReason {
     MissingExtension,
     #[error("it's a motion photo, and its video would be lost")]
     MotionPhoto,
-    #[error("other files already have the names its result could have")]
-    NamesTaken,
     #[error("the installed `heif-dec` can't decode HEIC")]
     NoHeicDecoder,
     #[error("there isn't enough free space to convert it")]
@@ -464,6 +462,8 @@ pub enum SkipReason {
         "converting a TIFF or BMP takes `cjxl`, `djxl`, and `ffmpeg`, and one of those is missing, too old, or broken"
     )]
     NoTools,
+    #[error("every name that its result could have is taken or too long")]
+    NoUsableName,
     #[error("it has no video track")]
     NoVideoTrack,
     #[error(
@@ -623,8 +623,8 @@ impl SkipReason {
                 | Self::DynamicHdr
                 | Self::HiddenByEdit
                 | Self::Interlaced
-                | Self::NamesTaken
                 | Self::NoRoom
+                | Self::NoUsableName
                 | Self::OddSizeForH265
                 | Self::PictureShapeChanges
                 | Self::PictureSizeChanges
@@ -1084,12 +1084,15 @@ impl<List: FnMut(&Path) -> Vec<EarlierFile>> Names<'_, List> {
             {
                 continue;
             }
-            self.taken.0.insert(taken, original.path.clone());
             name.push(".");
             name.push(extension);
+            if is_too_long(&name) {
+                continue;
+            }
+            self.taken.0.insert(taken, original.path.clone());
             return Ok(folder.join(name));
         }
-        Err(SkipReason::NamesTaken)
+        Err(SkipReason::NoUsableName)
     }
 
     /// Finds a name that no other file has, though the original itself may.
@@ -1108,12 +1111,12 @@ impl<List: FnMut(&Path) -> Vec<EarlierFile>> Names<'_, List> {
             name.push(".");
             name.push(extension);
             let taken = (folder.to_owned(), kind, comparable(&name));
-            if !has_other && self.taken.is_free_for(&original.path, &taken) {
+            if !has_other && !is_too_long(&name) && self.taken.is_free_for(&original.path, &taken) {
                 self.taken.0.insert(taken, original.path.clone());
                 return Ok(folder.join(name));
             }
         }
-        Err(SkipReason::NamesTaken)
+        Err(SkipReason::NoUsableName)
     }
 
     /// The files already there with this name and any extension.
@@ -1136,15 +1139,36 @@ fn has_extension(name: &OsStr, extension: &str) -> bool {
         .is_some_and(|found| found.eq_ignore_ascii_case(extension))
 }
 
-/// Gives a name in one case and form of Unicode, because many disks take others as the same.
 fn comparable(name: &OsStr) -> OsString {
+    name.to_str()
+        .map_or_else(|| name.to_owned(), |name| folded(name).into())
+}
+
+/// Gives a name in one case and form of Unicode, because many disks take others as the same.
+pub(crate) fn folded(name: &str) -> String {
+    /// A Turkish letter that disks tell from an `i`, though both have the same capital in Unicode.
+    const DOTLESS: &str = "ı";
+
     if name.is_ascii() {
-        return name.to_ascii_lowercase();
+        return name.to_ascii_uppercase();
     }
-    name.to_str().map_or_else(
-        || name.to_owned(),
-        |name| name.to_lowercase().nfc().collect::<String>().into(),
-    )
+    // Only both changes give the same for every form of a letter, such as a Greek sigma or a German ẞ.
+    // Changing the case first could leave accents in a different order.
+    let lower = name.nfd().collect::<String>().to_lowercase();
+    let upper: Vec<_> = lower.split(DOTLESS).map(str::to_uppercase).collect();
+    upper.join(DOTLESS).nfc().collect()
+}
+
+fn is_too_long(name: &OsStr) -> bool {
+    /// In bytes on Linux, and in units of UTF-16 on a Mac's own disks.
+    const LONGEST: usize = 255;
+
+    let length = if cfg!(target_os = "macos") {
+        name.to_string_lossy().encode_utf16().count()
+    } else {
+        name.len()
+    };
+    length > LONGEST
 }
 
 fn convertible_image(
@@ -1517,6 +1541,8 @@ mod tests {
             image("Party/IMG_1.png"),
             image("IMG_1.jpg"),
             image("IMG_1.PNG"),
+            image("STRASSE.png"),
+            image("straße.jpg"),
         ]);
 
         let results: Vec<_> = plan
@@ -1539,31 +1565,53 @@ mod tests {
                     "/Holiday/Party/IMG_1.png",
                     "/Holiday (converted)/Party/IMG_1.jxl"
                 ),
+                (
+                    "/Holiday/STRASSE.png",
+                    "/Holiday (converted)/STRASSE.png.jxl"
+                ),
+                ("/Holiday/straße.jpg", "/Holiday (converted)/straße.jpg.jxl"),
             ]
         );
         assert_eq!(plan.skipped, []);
     }
 
     #[test]
-    fn an_original_is_skipped_if_both_its_names_are_taken() {
-        let image = |name| file(name, PNG, Extension::Common(Kind::Image));
+    fn an_original_is_skipped_if_both_its_names_are_taken_or_too_long() {
+        let image = |name: &str| file(name, PNG, Extension::Common(Kind::Image));
+        let long = "l".repeat(251);
 
         let plan = plan_folder(vec![
             image("IMG_1.JPG"),
             image("IMG_1.PNG"),
             image("IMG_1.Png"),
             image("IMG_1.png"),
+            image(&format!("{long}.jpg")),
+            image(&format!("{long}.png")),
         ]);
 
-        assert_eq!(plan.conversions.len(), 3);
+        assert_eq!(plan.conversions.len(), 4);
+        let result = &plan.conversions[3].result;
+        assert_eq!(
+            result.file_name().unwrap(),
+            OsStr::new(&format!("{long}.jxl"))
+        );
         assert_eq!(
             plan.skipped,
-            [("/Holiday/IMG_1.png".into(), SkipReason::NamesTaken)]
+            [
+                ("/Holiday/IMG_1.png".into(), SkipReason::NoUsableName),
+                (
+                    format!("/Holiday/{long}.png").into(),
+                    SkipReason::NoUsableName
+                ),
+            ]
         );
     }
 
     #[test]
     fn a_result_in_its_originals_place_takes_no_other_files_name() {
+        let long = "l".repeat(251);
+        let [long_jpg, long_png] = ["jpg", "png"].map(|extension| format!("{long}.{extension}"));
+        let long_jxl = format!("{long}.jxl");
         let names = [
             "a.jpg",
             "b.jpg",
@@ -1573,6 +1621,8 @@ mod tests {
             "c.jxl",
             "d.jxl",
             "d.mp4",
+            &long_jpg,
+            &long_png,
         ];
         let files = names
             .map(|name| file(name, PNG, Extension::Common(Kind::Image)))
@@ -1608,12 +1658,17 @@ mod tests {
             ("c.jxl", "c.jxl"),
             ("d.jxl", "d.jxl"),
             ("d.mp4", "d.mp4.jxl"),
+            (&long_jpg, &long_jxl),
         ]
         .map(|(original, result)| (original.to_owned(), result.to_owned()));
         assert_eq!(results, expected);
+        let long_png = Path::new("/Holiday").join(&long_png);
         assert_eq!(
             plan.skipped,
-            [("/Holiday/c.jpg".into(), SkipReason::NamesTaken)]
+            [
+                ("/Holiday/c.jpg".into(), SkipReason::NoUsableName),
+                (long_png, SkipReason::NoUsableName),
+            ]
         );
     }
 

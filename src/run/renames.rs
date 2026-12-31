@@ -18,7 +18,8 @@ use crate::folder::{self, Entry};
 use crate::offer::Renamable;
 use crate::plan::{Plan, SkipReason, Taken};
 use crate::replace::rename;
-use crate::scan::{Contents, Format, Location, ScannedFile};
+use crate::scan::{Contents, Format, Location, ScannedFile, Unread, video_is_cut_short};
+use crate::tools::{Tool, ToolFailure};
 
 /// How much of a photo's name is in that of its details from Google Takeout, before `.json`.
 const TAKEOUT_NAME_LENGTH: usize = 46;
@@ -28,6 +29,8 @@ const TAKEOUT_NAME_LENGTH: usize = 46;
 pub enum NameKept {
     #[error("a repair may still need it")]
     AwaitsRepair,
+    #[error("it's damaged: part of it is missing or can't be read")]
+    Damaged,
     #[error("another file has the same name, and may belong with it")]
     HasCompanion,
     #[error(
@@ -42,6 +45,8 @@ pub enum NameKept {
     NotSure,
     #[error("another file has the right name, or may need it")]
     Taken,
+    #[error("the right name would be too long")]
+    TooLong,
     #[error("its disk can't rename it without the risk of replacing another file")]
     Unsafe,
 }
@@ -50,6 +55,7 @@ impl From<io::Error> for NameKept {
     fn from(error: io::Error) -> Self {
         match error.kind() {
             ErrorKind::AlreadyExists => Self::Taken,
+            ErrorKind::InvalidFilename => Self::TooLong,
             ErrorKind::Unsupported => Self::Unsafe,
             _ => Self::NotRenamed(error),
         }
@@ -64,6 +70,8 @@ pub struct Renames(Mutex<Followed>);
 #[derive(Default)]
 struct Followed {
     awaiting_repair: Vec<PathBuf>,
+    /// As they were before the run changed anything, which is what a dry run goes by.
+    before: Neighbours,
     candidates: BTreeMap<PathBuf, Candidate>,
 }
 
@@ -101,6 +109,15 @@ impl Renames {
         }
     }
 
+    /// Remembers what's beside some files before any of it is converted.
+    pub fn remember_beside<'a>(&self, files: impl Iterator<Item = &'a ScannedFile>) {
+        let before = &mut self.followed().before;
+        for file in files {
+            // A folder that can't be listed now is tried again later.
+            let _ = before.beside(file);
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.followed().candidates.is_empty()
     }
@@ -114,11 +131,15 @@ impl Renames {
         mut taken: Taken,
         send: impl Fn(Event),
     ) {
-        let followed = mem::take(&mut *self.followed());
-        for file in &followed.awaiting_repair {
+        let Followed {
+            awaiting_repair,
+            mut before,
+            candidates,
+        } = mem::take(&mut *self.followed());
+        for file in &awaiting_repair {
             taken.reserve(file);
         }
-        for (path, Candidate { allowed, file }) in followed.candidates {
+        for (path, Candidate { allowed, file }) in candidates {
             let Some(allowed) = allowed else {
                 continue;
             };
@@ -128,8 +149,9 @@ impl Renames {
                     return Err(NameKept::NotReached);
                 }
                 // Its folder is listed again each time, since a companion can arrive meanwhile.
-                let renamed = Neighbours::default()
-                    .check(&file, &name, &taken)
+                let renamed = before
+                    .check_beside(&file, &name)
+                    .and_then(|()| Neighbours::default().check(&file, &name, &taken))
                     .and_then(|()| Ok(rename(&file, &name)?));
                 if renamed.is_err() && !location.folder.is_there() {
                     exec.interrupt(Interruption::Lost(Watched::Target));
@@ -200,6 +222,14 @@ fn check_outcome(file: &ScannedFile, outcome: &Outcome) -> Result<(), NameKept> 
         Outcome::Failed(Failure::File(_) | Failure::ToolUnusable(_)) if is_video(file) => {
             Err(NameKept::NoPictureSeen)
         }
+        // Only an original's own damage gets this far, since a result's fails a check.
+        Outcome::Failed(Failure::Tool(
+            ToolFailure::DamagedOriginal
+            | ToolFailure::Failed {
+                tool: Tool::Ffprobe,
+                ..
+            },
+        )) if is_video(file) => Err(NameKept::Damaged),
         Outcome::Skipped(reason) => check_skipped(file, *reason),
         _ => Ok(()),
     }
@@ -223,6 +253,15 @@ const fn is_video(file: &ScannedFile) -> bool {
     matches!(file.contents, Contents::Video(_))
 }
 
+fn is_cut_short(file: &ScannedFile) -> io::Result<bool> {
+    let Contents::Video(container) = file.contents else {
+        return Ok(false);
+    };
+    // It can have moved to the cloud since the scan, and reading it would download it.
+    let is_here = Unread::check(&file.path)? != Some(Unread::OnlyInCloud);
+    Ok(is_here && video_is_cut_short(&file.path, container)?)
+}
+
 fn corrected_path(file: &ScannedFile) -> Result<PathBuf, NameKept> {
     let format = file.misnamed_format();
     let extension = format.and_then(Format::usual_extension);
@@ -236,30 +275,50 @@ fn corrected_path(file: &ScannedFile) -> Result<PathBuf, NameKept> {
 struct Neighbours(HashMap<PathBuf, BTreeSet<(String, OsString)>>);
 
 impl Neighbours {
-    /// Checks that a file can have a name without taking it from another file or leaving one behind.
+    /// Checks that a file is whole and can have a name without taking it from another file or leaving
+    /// one behind.
     fn check(&mut self, file: &ScannedFile, name: &Path, taken: &Taken) -> Result<(), NameKept> {
+        self.check_beside(file, name)?;
         match fs::symlink_metadata(name) {
             Ok(_) => return Err(NameKept::Taken),
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
-        if self.have_companion(file, name)? {
-            return Err(NameKept::HasCompanion);
-        }
         if !taken.can_rename(&file.path, name) {
             return Err(NameKept::Taken);
+        }
+        if is_cut_short(file)? {
+            return Err(NameKept::Damaged);
         }
         Ok(())
     }
 
-    /// Whether another file has the same name apart from the extension, or one of the two names is the
-    /// other with more after it, as in `photo.jpeg.xmp`. What goes with the new name counts too.
-    fn have_companion(&mut self, file: &ScannedFile, new_name: &Path) -> io::Result<bool> {
+    /// Checks only the names in the file's folder, as they were when it was listed.
+    fn check_beside(&mut self, file: &ScannedFile, name: &Path) -> Result<(), NameKept> {
+        let folder = self.beside(file)?;
+        if self.has(folder, comparable(name.file_name().unwrap_or_default())) {
+            return Err(NameKept::Taken);
+        }
+        if self.have_companion(file, name)? {
+            return Err(NameKept::HasCompanion);
+        }
+        Ok(())
+    }
+
+    /// Lists the folder that a file is in, unless that's been done, and gives its path.
+    fn beside<'a>(&mut self, file: &'a ScannedFile) -> io::Result<&'a Path> {
         let folder = file.path.parent().unwrap_or(&file.path);
         if !self.0.contains_key(folder) {
             let names = list(folder)?;
             self.0.insert(folder.to_owned(), names);
         }
+        Ok(folder)
+    }
+
+    /// Whether another file has the same name apart from the extension, or one of the two names is the
+    /// other with more after it, as in `photo.jpeg.xmp`. What goes with the new name counts too.
+    fn have_companion(&mut self, file: &ScannedFile, new_name: &Path) -> io::Result<bool> {
+        let folder = self.beside(file)?;
         let written = file.path.file_name().unwrap_or_default();
         let photos = [written, new_name.file_name().unwrap_or_default()];
         let names = photos.map(comparable);

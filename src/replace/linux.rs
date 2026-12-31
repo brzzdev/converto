@@ -18,6 +18,7 @@ use crate::replace::{Opened, PRIVATE_FOLDER, check_writable, rename_without_over
 
 const FILES: &str = "files";
 const INFO: &str = "info";
+const INFO_EXTENSION: &str = ".trashinfo";
 const STICKY: u32 = 0o1000;
 
 /// The Trash that Linux desktops share.
@@ -179,21 +180,31 @@ fn put_as(original: &Opened, trashed: &Path, info: &Path, description: &str) -> 
 
 fn info_for(trashed: &Path) -> Option<PathBuf> {
     let mut name = trashed.file_name()?.to_owned();
-    name.push(".trashinfo");
+    name.push(INFO_EXTENSION);
     Some(trashed.parent()?.with_file_name(INFO).join(name))
 }
 
+/// Cuts a name short if that leaves no room for the extension of its description.
 fn numbered(name: &OsStr, number: usize) -> OsString {
-    if number == 1 {
-        return name.to_owned();
-    }
+    const LONGEST: usize = 255 - INFO_EXTENSION.len();
+
     let name = Path::new(name);
-    let mut numbered = name.file_stem().unwrap_or_default().to_owned();
-    numbered.push(format!(" {number}"));
-    if let Some(extension) = name.extension() {
-        numbered.push(".");
-        numbered.push(extension);
+    let mut end = OsString::new();
+    if number > 1 {
+        end.push(format!(" {number}"));
     }
+    if let Some(extension) = name.extension() {
+        end.push(".");
+        end.push(extension);
+    }
+    let stem = name.file_stem().unwrap_or_default().as_bytes();
+    let mut length = stem.len().min(LONGEST.saturating_sub(end.len()));
+    let is_inside_character = |byte: u8| byte & 0xC0 == 0x80;
+    while length > 0 && stem.get(length).copied().is_some_and(is_inside_character) {
+        length -= 1;
+    }
+    let mut numbered = OsStr::from_bytes(&stem[..length]).to_owned();
+    numbered.push(end);
     numbered
 }
 

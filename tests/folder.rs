@@ -631,7 +631,7 @@ fn canon_file(writer: &str) -> Vec<u8> {
 }
 
 /// The start of a TIFF whose only directory has these tags, each with one 16-bit number.
-fn tiff_with(tags: &[(u16, u16)]) -> Vec<u8> {
+pub fn tiff_with(tags: &[(u16, u16)]) -> Vec<u8> {
     let mut tiff = b"MM\0*\0\0\0\x08".to_vec();
     tiff.extend(u16::try_from(tags.len()).unwrap().to_be_bytes());
     for (tag, value) in tags {

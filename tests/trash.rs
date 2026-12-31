@@ -21,12 +21,13 @@ use converto::replace::{
     repair_left_in, replace,
 };
 use converto::report::{Look, summarise};
-use converto::run::{Event, RunError, run};
+use converto::run::{Event, NameKept, RunError, run};
 use converto::scan::{Compression, Contents, Dimensions, Image, identify};
 
 #[cfg(target_os = "macos")]
 use crate::disk::Disk;
 use crate::files::{DETAILED, FLAT, Folder, cut_short, text};
+use crate::folder::tiff_with;
 use crate::live_photos::{IDENTIFIER, live_photo_video};
 use crate::tools::{output_of, read, tool};
 use crate::videos::{CLIP, H264};
@@ -267,6 +268,28 @@ fn each_original_goes_to_the_trash_and_its_result_takes_its_place() {
     );
     assert!(summary.contains(&freed), "{summary}");
     assert_eq!(fs::read(unrelated).unwrap(), b"someone else's");
+}
+
+#[test]
+fn a_misnamed_file_keeps_its_name_beside_one_that_the_run_replaced() {
+    let folder = Folder::new();
+    folder.png(DETAILED, "Holiday/photo.png");
+    let holiday = folder.path("Holiday");
+    let misnamed = holiday.join("photo.jxl");
+    let dng = tiff_with(&[(0x0106, 2), (0xC612, 0x0104)]);
+    fs::write(&misnamed, &dng).unwrap();
+    let trash = StandIn::new(folder.path("Trash"), |_| {});
+    let choices = format!("{TRASH} --misnamed rename");
+
+    let events = run_choosing(&choices, &Installed::default(), &trash, &holiday).unwrap();
+
+    assert_eq!(names(&holiday), ["photo.jxl", "photo.png.jxl"]);
+    assert_eq!(fs::read(&misnamed).unwrap(), dng);
+    let is_reported = events.iter().any(|event| {
+        matches!(event, Event::Renamed { path, renamed: Err(NameKept::HasCompanion) }
+            if path.ends_with("photo.jxl"))
+    });
+    assert!(is_reported, "{events:?}");
 }
 
 const CRASH_ON: &str = "CONVERTO_TEST_CRASH_ON";
@@ -2085,6 +2108,16 @@ fn an_original_lands_in_the_trash_that_linux_desktops_share() {
     let date = lines[2].strip_prefix("DeletionDate=").unwrap();
     read(Command::new("date").args(["--date", date]));
     assert_eq!(names(&trash).len(), 3);
+
+    // The name of its description is longer than its own.
+    let photo = folder.png(DETAILED, &format!("Holiday/{}.png", "é".repeat(125)));
+    let mut command = converto(&photo, TRASH);
+    command.env("XDG_DATA_HOME", &data_home);
+    let ended = output(command);
+
+    assert_eq!(ended.status.code(), Some(0), "{ended:?}");
+    let shorter = format!("files/{}.png", "é".repeat(120));
+    assert_eq!(fs::read(trash.join(shorter)).unwrap(), original);
 }
 
 #[cfg(target_os = "linux")]
