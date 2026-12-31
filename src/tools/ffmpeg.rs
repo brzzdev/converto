@@ -18,7 +18,7 @@ use crate::exec::Exec;
 use crate::memory::{Encoder, MemoryUse};
 use crate::plan::video::ResultContainer;
 use crate::scan::matroska::join_language;
-use crate::scan::{AudioTrack, Colours, Container, CoverArt, Video};
+use crate::scan::{AudioTrack, ColourLabels, Colours, Container, CoverArt, Video};
 
 pub const TOOLS: [Tool; 2] = [Tool::Ffmpeg, Tool::Ffprobe];
 
@@ -29,6 +29,43 @@ pub(crate) const CREATION_TIME: &str = "creation_time";
 const DOLBY_VISION_BIT_RATE_LIMIT: &str = "160M";
 /// Decodes in one thread, which takes less memory but can slow the encoder down.
 const ONE_THREAD: [&str; 2] = ["-threads", "1"];
+
+/// The labels for colours that both encoders take, by the names that `ffprobe` gives them, with the
+/// numbers that a video stores.
+const MATRICES: [(&str, u8); 6] = [
+    ("bt2020nc", 9),
+    ("bt470bg", 5),
+    ("bt709", 1),
+    ("fcc", 4),
+    ("smpte170m", 6),
+    ("smpte240m", 7),
+];
+const PRIMARIES: [(&str, u8); 10] = [
+    ("bt2020", 9),
+    ("bt470bg", 5),
+    ("bt470m", 4),
+    ("bt709", 1),
+    ("film", 8),
+    ("smpte170m", 6),
+    ("smpte240m", 7),
+    ("smpte428", 10),
+    ("smpte431", 11),
+    ("smpte432", 12),
+];
+pub const SDR_TRANSFERS: [(&str, u8); 9] = [
+    ("bt2020-10", 14),
+    ("bt2020-12", 15),
+    ("bt470bg", 5),
+    ("bt470m", 4),
+    ("bt709", 1),
+    ("iec61966-2-1", 13),
+    ("iec61966-2-4", 11),
+    ("smpte170m", 6),
+    ("smpte240m", 7),
+];
+
+/// The number that a video stores for colours that it doesn't label.
+const UNKNOWN: u8 = 2;
 
 impl VideoFormat {
     /// The name `ffprobe` gives the codec.
@@ -206,7 +243,7 @@ pub fn extract_cover_art(
 /// How to describe a picture to the encoder.
 #[derive(Clone, Copy, Debug)]
 pub struct Picture<'a> {
-    pub colours: &'a Colours,
+    pub colours: &'a ColourLabels,
     pub is_dolby_vision: bool,
 }
 
@@ -301,7 +338,13 @@ pub fn encode(
     add_tags(&mut command, "title", "s", subtitles);
     match result_container {
         ResultContainer::Mkv => add_mkv_flags(&mut command, video, cover_art),
-        ResultContainer::Mp4 => add_mp4_flags(&mut command, video, encoder.format),
+        ResultContainer::Mp4 => {
+            add_mp4_flags(&mut command, video, encoder.format);
+            // Otherwise `ffmpeg` leaves out a label with any gaps.
+            if matches!(picture.colours.container.known_labels(), 1 | 2) {
+                command.args(["-movflags", "+write_colr"]);
+            }
+        }
     }
     command.arg(result);
 
@@ -539,8 +582,15 @@ fn encode_picture(command: &mut Command, encoder: Encoder, picture: Picture) {
         // Keeps the time of every frame, for a variable frame rate.
         .args(["-fps_mode:v:0", "passthrough"])
         .args(["-enc_time_base:v:0", "demux"]);
-    if let Some(filter) = describe(picture.colours) {
-        command.args(["-filter:v:0", &filter]);
+    let ColourLabels {
+        container,
+        picture: in_picture,
+    } = picture.colours;
+    command.args(["-filter:v:0", &describe(container)]);
+    // `ffmpeg` gives both places the encoder's label, and this changes only the picture's.
+    if in_picture != container {
+        let numbers = numbers(in_picture).expect("a video whose labels can't differ is skipped");
+        command.args(["-bsf:v:0", &relabel(numbers, format)]);
     }
     if picture.is_dolby_vision {
         command.args(["-dolbyvision:v:0", "1", "-strict", "unofficial"]);
@@ -552,19 +602,55 @@ fn encode_picture(command: &mut Command, encoder: Encoder, picture: Picture) {
     }
 }
 
-/// A filter that labels every frame with its colours, because `ffmpeg` drops any that only the
+/// A filter that labels every frame with these colours, because `ffmpeg` drops any that only the
 /// container gives.
-fn describe(colours: &Colours) -> Option<String> {
-    let options: Vec<_> = [
+fn describe(colours: &Colours) -> String {
+    let options = [
         ("color_primaries", &colours.primaries),
         ("color_trc", &colours.transfer),
         ("colorspace", &colours.matrix),
         ("range", &colours.range),
     ]
-    .into_iter()
-    .filter_map(|(option, value)| Some(format!("{option}={}", value.as_ref()?)))
-    .collect();
-    (!options.is_empty()).then(|| format!("setparams={}", options.join(":")))
+    .map(|(option, label)| format!("{option}={}", label.as_deref().unwrap_or("unknown")));
+    format!("setparams={}", options.join(":"))
+}
+
+/// Whether a result can have two labels that differ.
+#[must_use]
+pub fn can_label_apart(ColourLabels { container, picture }: &ColourLabels) -> bool {
+    [container, picture]
+        .into_iter()
+        .all(|colours| numbers(colours).is_some())
+}
+
+/// A filter that changes how an encoded picture labels its colours.
+fn relabel(numbers: [u8; 3], format: VideoFormat) -> String {
+    let [matrix, primaries, transfer] = numbers;
+    let (filter, spelling) = match format {
+        VideoFormat::Av1 => ("av1_metadata", "color"),
+        VideoFormat::H265 => ("hevc_metadata", "colour"),
+    };
+    format!(
+        "{filter}=matrix_coefficients={matrix}:{spelling}_primaries={primaries}\
+         :transfer_characteristics={transfer}"
+    )
+}
+
+/// The numbers that a video stores for its matrix, primaries, and transfer, if both encoders take
+/// them.
+fn numbers(colours: &Colours) -> Option<[u8; 3]> {
+    let number_of = |label: &Option<String>, numbers: &[(&str, u8)]| {
+        let Some(label) = label else {
+            return Some(UNKNOWN);
+        };
+        let (_, number) = numbers.iter().find(|(name, _)| label == name)?;
+        Some(*number)
+    };
+    Some([
+        number_of(&colours.matrix, &MATRICES)?,
+        number_of(&colours.primaries, &PRIMARIES)?,
+        number_of(&colours.transfer, &SDR_TRANSFERS)?,
+    ])
 }
 
 /// Whether every frame of a result has Dolby Vision data, which makes its packet smaller when it's

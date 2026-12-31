@@ -220,6 +220,13 @@ impl Colours {
         self.clone().or(other.clone()) != other.clone().or(self.clone())
     }
 
+    /// How many of the three labels other than the range are known.
+    #[must_use]
+    pub fn known_labels(&self) -> usize {
+        let labels = [&self.matrix, &self.primaries, &self.transfer];
+        labels.into_iter().flatten().count()
+    }
+
     /// Fills in anything unknown from another description.
     #[must_use]
     pub fn or(self, other: Self) -> Self {
@@ -230,6 +237,13 @@ impl Colours {
             transfer: self.transfer.or(other.transfer),
         }
     }
+}
+
+/// What each of the two places that can label a video's colours says.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ColourLabels {
+    pub container: Colours,
+    pub picture: Colours,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

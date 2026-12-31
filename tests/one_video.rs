@@ -781,6 +781,95 @@ fn a_video_whose_first_frames_only_lack_a_label_is_labelled_throughout() {
     }
 }
 
+/// What the container says about the colours of a video, and then what its first frame does.
+fn colour_labels(video: &Path) -> [String; 2] {
+    let labels = "color_primaries,color_space,color_transfer";
+    let container = ["-nofind_stream_info", "-show_entries"];
+    let frame = ["-read_intervals", "%+#1", "-show_entries"];
+    [(&container[..], "stream"), (&frame, "frame")].map(|(args, section)| {
+        let start = ["-of", "default=nw=1", "-select_streams", "V:0"];
+        let entries = format!("{section}={labels}");
+        report("ffprobe", &[&start, args, &[&entries]].concat(), video)
+    })
+}
+
+#[test]
+fn a_video_keeps_two_colour_labels_that_disagree() {
+    let folder = Folder::new();
+    let labelled = folder.clip(&format!("-vf {LABEL_AS_BT709} {X265} -crf 1"), "bt709.mp4");
+    let relabel =
+        "hevc_metadata=colour_primaries=5:transfer_characteristics=6:matrix_coefficients=6";
+    let mp4 = folder.refiltered(&labelled, relabel, "mp4.mp4");
+    let container = "color_space=bt709\ncolor_transfer=bt709\ncolor_primaries=bt709\n";
+    let picture = "color_space=smpte170m\ncolor_primaries=bt470bg\ncolor_transfer=smpte170m\n";
+    let mov = folder.refiltered(&labelled, relabel, "mov.mov");
+    let mkv = folder.refiltered(&labelled, relabel, "mkv.mkv");
+    let partial = folder.path("partial.mp4");
+    let mut bytes = fs::read(&mp4).unwrap();
+    let label = bytes.windows(8).position(|name| name == b"colrnclx");
+    // Its primaries and transfer, which leaves the matrix.
+    bytes[label.unwrap() + 8..][..4].copy_from_slice(b"\0\x02\0\x02");
+    fs::write(&partial, bytes).unwrap();
+    let only_matrix = "color_space=bt709\ncolor_transfer=unknown\ncolor_primaries=unknown\n";
+    let unlabel =
+        "hevc_metadata=colour_primaries=2:transfer_characteristics=2:matrix_coefficients=2";
+    let unlabelled = folder.refiltered(&labelled, unlabel, "unlabelled.mp4");
+    let nothing = "color_space=unknown\ncolor_primaries=unknown\ncolor_transfer=unknown\n";
+
+    for (original, result, container, picture) in [
+        (mp4, "mp4 (converted).mp4", container, picture),
+        (mov, "mov (converted).mp4", container, picture),
+        (mkv, "mkv (converted).mkv", container, picture),
+        (partial, "partial (converted).mp4", only_matrix, picture),
+        (unlabelled, "unlabelled (converted).mp4", container, nothing),
+    ] {
+        let expected = [container, picture];
+        let result = folder.path(result);
+        assert_eq!(colour_labels(&original), expected, "{original:?}");
+        for format in ["h265", "av1"] {
+            let output = converto(&original, format);
+
+            assert_eq!(output.status.code(), Some(0), "{output:?}");
+            assert!(result.exists(), "{output:?}");
+            assert_eq!(colour_labels(&result), expected, "{original:?} {format}");
+            fs::remove_file(&result).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_video_that_only_says_how_bright_its_colours_go_converts() {
+    let folder = Folder::new();
+    let args = format!("-vf scale=out_range=pc,format=yuv420p,setparams=range=pc {X265} -crf 1");
+    let original = folder.clip(&args, "clip.mp4");
+    let labels = "frame=color_primaries,color_range";
+    let expected = "color_range=pc\ncolor_primaries=unknown\n".repeat(10);
+    assert_eq!(probe(labels, &original), expected);
+
+    let output = converto(&original, "h265");
+
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let result = folder.path("clip (converted).mp4");
+    assert!(result.exists(), "{output:?}");
+    assert_eq!(probe(labels, &result), expected);
+}
+
+#[test]
+fn a_video_whose_full_range_is_only_in_its_container_is_skipped() {
+    let folder = Folder::new();
+    let unlabelled = "setparams=color_primaries=unknown:color_trc=unknown:colorspace=unknown\
+        :range=unknown";
+    let stream = folder.clip(&format!("-vf {unlabelled} {H264} -bf 0"), "clip.h264");
+    let label = "-color_primaries bt709 -color_range pc -color_trc bt709 -colorspace bt709";
+    let original = folder.wrapped(&stream, label, "clip.mp4");
+
+    let output = converto(&original, "h265");
+
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let reason = "are given in two different ways";
+    assert!(text(&output.stdout).contains(reason), "{output:?}");
+}
+
 #[test]
 fn a_result_with_dolby_vision_data_missing_fails() {
     let folder = Folder::new();

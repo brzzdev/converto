@@ -46,9 +46,9 @@ use closed::ClosedFolders;
 pub use exif::{is_exif, reset_orientation};
 pub use format::Format;
 pub use video::{
-    AudioTrack, Colours, CoverArt, Description, DolbyVision, EditTimes, FrameKind, FrameTimes,
-    Frames, Hidden, Language, MASTERING_DISPLAY, Rotation, STILL_HDR_DATA, Span, Storage,
-    SubtitleTrack, Text, Timeline, UPRIGHT, Video, VideoTrack,
+    AudioTrack, ColourLabels, Colours, CoverArt, Description, DolbyVision, EditTimes, FrameKind,
+    FrameTimes, Frames, Hidden, Language, MASTERING_DISPLAY, Rotation, STILL_HDR_DATA, Span,
+    Storage, SubtitleTrack, Text, Timeline, UPRIGHT, Video, VideoTrack,
 };
 pub use walk::{READS_AT_ONCE, RESULTS_SUFFIX, ScannedFolder, UnreadableFile, UnreadableFolder};
 pub use xmp::reset_orientation as reset_xmp_orientation;
