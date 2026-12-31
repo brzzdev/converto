@@ -98,6 +98,7 @@ impl FinishedRun {
         const AGAIN: &str = "this file again";
 
         let name = file_name(path);
+        let as_before = as_before(1, matches!(self.renames.get(path), Some(Ok(_))));
         let is_unfinished = matches!(
             outcome,
             Outcome::NotReached | Outcome::Failed(Failure::NotReplaced(ReplaceError::Displaced(_)))
@@ -145,14 +146,14 @@ impl FinishedRun {
             Outcome::Dropped {
                 result_size: None, ..
             } => format!(
-                "{name} was left as it was. It was given up on early, because it wasn't shrinking \
-                 enough."
+                "{name} was left {as_before}. It was given up on early, because it wasn't \
+                 shrinking enough."
             ),
             Outcome::Dropped {
                 original_size,
                 result_size,
             } => format!(
-                "{name} was left as it was, because its result was {}.",
+                "{name} was left {as_before}, because its result was {}.",
                 compare(*original_size, *result_size)
             ),
             Outcome::Failed(Failure::NotReplaced(ReplaceError::Displaced(displaced))) => {
@@ -161,7 +162,7 @@ impl FinishedRun {
             Outcome::Failed(failure) => {
                 let failure = failure.to_string();
                 let failure = failure.trim_end_matches('.');
-                format!("{name} failed, and was left as it was: {failure}.")
+                format!("{name} failed, and was left {as_before}: {failure}.")
             }
             Outcome::Skipped(reason) => format!("{name} was skipped, because {reason}."),
         };
@@ -356,23 +357,21 @@ impl<'a> FolderSummary<'a> {
     }
 
     fn write_lists(&self, page: &mut Page) {
-        let title = one_or_many(
+        let because = one_or_many(
             self.dropped.len(),
-            "Left as it was, because the result wasn't enough smaller",
-            "Left as they were, because the results weren't enough smaller",
+            "because the result wasn't enough smaller",
+            "because the results weren't enough smaller",
         );
+        let title = format!("Left {}, {because}", self.dropped_as_before());
         let rows = self.dropped.iter().map(|file| {
             let detail = compare(file.original_size, file.result_size);
             (self.name(&file.path), detail)
         });
-        write_list(page, None, title, rows);
+        write_list(page, None, &title, rows);
 
-        let title = one_or_many(
-            self.failed.len(),
-            "Failed, and left as it was",
-            "Failed, and left as they were",
-        );
-        write_list(page, Some(Style::Red), title, self.explain(&self.failed));
+        let as_before = self.as_before(self.failed.iter().map(|(path, _)| path));
+        let title = format!("Failed, and left {as_before}");
+        write_list(page, Some(Style::Red), &title, self.explain(&self.failed));
 
         let title = one_or_many(
             self.displaced.len(),
@@ -428,12 +427,8 @@ impl<'a> FolderSummary<'a> {
         let videos = one_or_many(self.became_mkv, "video", "videos");
         let became = format!("{videos} became {MKV}");
         write_detail(page, self.became_mkv, &became);
-        let left = one_or_many(
-            self.dropped.len(),
-            "left as it was, listed above",
-            "left as they were, listed above",
-        );
-        write_count(page, (Style::Yellow, "−"), self.dropped.len(), left);
+        let left = format!("left {}, listed above", self.dropped_as_before());
+        write_count(page, (Style::Yellow, "−"), self.dropped.len(), &left);
         let failed = self.displaced.len() + self.failed.len();
         write_count(page, (Style::Red, "✗"), failed, "failed, listed above");
         write_count(page, STOPPED, self.not_reached, "not reached");
@@ -494,6 +489,17 @@ impl<'a> FolderSummary<'a> {
     ) -> impl ExactSizeIterator<Item = (String, String)> {
         let failed = failed.iter();
         failed.map(|(path, error)| (self.name(path), error.to_string()))
+    }
+
+    fn dropped_as_before(&self) -> &'static str {
+        self.as_before(self.dropped.iter().map(|file| &file.path))
+    }
+
+    fn as_before<'p>(&self, mut paths: impl ExactSizeIterator<Item = &'p PathBuf>) -> &'static str {
+        as_before(
+            paths.len(),
+            paths.any(|path| self.renamed.contains_key(path)),
+        )
     }
 
     fn considered(&self) -> usize {
@@ -594,6 +600,19 @@ impl Converted {
             }
         };
         text.to_owned()
+    }
+}
+
+/// Says how files that weren't converted were left.
+const fn as_before(files: usize, has_renamed: bool) -> &'static str {
+    if has_renamed {
+        one_or_many(
+            files,
+            "as it was, apart from its new name",
+            "as they were, apart from any new names",
+        )
+    } else {
+        one_or_many(files, "as it was", "as they were")
     }
 }
 
@@ -1030,10 +1049,12 @@ mod tests {
             error: ErrorKind::PermissionDenied.into(),
             path: "/Holiday/private".into(),
         });
-        let large = Path::new("/Holiday/large.png");
-        run.misnamed.insert(large.to_owned(), Format::Jpeg);
-        let renamed = Ok(large.with_extension("jpg"));
-        run.renames.insert(large.to_owned(), renamed);
+        for name in ["broken.png", "large.png"] {
+            let path = Path::new("/Holiday").join(name);
+            let renamed = Ok(path.with_extension("jpg"));
+            run.misnamed.insert(path.clone(), Format::Jpeg);
+            run.renames.insert(path, renamed);
+        }
         run
     }
 
@@ -1042,12 +1063,12 @@ mod tests {
         assert_eq!(
             mixed_run().summary(terminal(200)).join("\n"),
             "\
-◇  Left as they were, because the results weren't enough smaller
+◇  Left as they were, apart from any new names, because the results weren't enough smaller
 │  June/a photo of the harbour.png                 the same size
 │  large.png (now “large.jpg”)                     only 8% smaller
 │
-◇  Failed, and left as it was
-│  broken.png
+◇  Failed, and left as it was, apart from its new name
+│  broken.png (now “broken.jpg”)
 │    a file couldn't be read or written: no storage space
 │
 ◇  Failed, and needs sorting out
@@ -1069,7 +1090,7 @@ mod tests {
 │  ✓      2  converted
 │            1 video lost a hidden data track, such as motion data
 │            1 video became MKV, which QuickTime can't open
-│  −      2  left as they were, listed above
+│  −      2  left as they were, apart from any new names, listed above
 │  ✗      2  failed, listed above
 │  ○      4  skipped
 │            2 only in the cloud
@@ -1080,7 +1101,7 @@ mod tests {
 │            2 Git repositories
 │            1 couldn't be read, listed above
 │
-│  1 file was renamed from .png to .jpg.
+│  2 files were renamed from .png to .jpg.
 └"
         );
     }
@@ -1090,15 +1111,17 @@ mod tests {
         assert_eq!(
             mixed_run().summary(terminal(36)).join("\n"),
             "\
-◇  Left as they were, because the
-│  results weren't enough smaller
+◇  Left as they were, apart from any
+│  new names, because the results
+│  weren't enough smaller
 │  June/a photo of the harbour.png
 │    the same size
 │  large.png (now “large.jpg”)
 │    only 8% smaller
 │
-◇  Failed, and left as it was
-│  broken.png
+◇  Failed, and left as it was, apart
+│  from its new name
+│  broken.png (now “broken.jpg”)
 │    a file couldn't be read or
 │    written: no storage space
 │
@@ -1136,7 +1159,8 @@ mod tests {
 │            which QuickTime can't
 │            open
 │  −      2  left as they were,
-│            listed above
+│            apart from any new
+│            names, listed above
 │  ✗      2  failed, listed above
 │  ○      4  skipped
 │            2 only in the cloud
@@ -1151,7 +1175,7 @@ mod tests {
 │            1 couldn't be read,
 │            listed above
 │
-│  1 file was renamed from .png to
+│  2 files were renamed from .png to
 │  .jpg.
 └"
         );

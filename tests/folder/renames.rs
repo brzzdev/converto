@@ -18,7 +18,7 @@ use super::{
 };
 #[cfg(target_os = "macos")]
 use crate::disk::Disk;
-use crate::files::{DETAILED, Folder, text};
+use crate::files::{DETAILED, Folder, cut_short, text};
 use crate::screen::{DOWN, ENTER, Screen};
 use crate::videos::CLIP;
 
@@ -127,6 +127,10 @@ fn add_misnamed(folder: &Folder) {
         let args: Vec<_> = video.split(' ').chain([format]).collect();
         folder.generate(CLIP, &args, name);
     }
+    let whole = fs::read(folder.path("video.mp4")).unwrap();
+    let video_cut_short = folder.path("cut-short.mp4");
+    fs::write(&video_cut_short, whole).unwrap();
+    cut_short(&video_cut_short);
     let sound = ["-c:a", "pcm_s16le", "-f", "matroska"];
     folder.generate("sine=duration=1", &sound, "sound.mp4");
 }
@@ -134,6 +138,7 @@ fn add_misnamed(folder: &Folder) {
 #[test]
 fn a_name_that_may_matter_or_have_no_sure_replacement_is_left_alone_with_the_reason() {
     const COMPANION: &str = "another file has the same name, and may belong with it";
+    const CUT_SHORT: &str = "it's damaged: part of it is missing";
     const NOT_SURE: &str = "converto isn't sure what its extension should be";
     const SOUND: &str =
         "converto didn't confirm that it has a picture, and sound alone has a different extension";
@@ -147,6 +152,7 @@ fn a_name_that_may_matter_or_have_no_sure_replacement_is_left_alone_with_the_rea
         ("Straße.jpeg", COMPANION),
         ("camera.jpeg", NOT_SURE),
         ("capture-one.jpeg", COMPANION),
+        ("cut-short.mp4", CUT_SHORT),
         ("edited-twice.jpeg", COMPANION),
         ("edited.jpeg", COMPANION),
         ("icloud.jpeg", COMPANION),

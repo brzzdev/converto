@@ -243,15 +243,14 @@ pub fn run(
         ..
     } = prepared;
     let has_conversions = plan.has_conversions();
+    if choices.misnamed == Misnamed::Rename {
+        renames.remember_beside(misnamed.iter().chain(&plan.downloads));
+    }
     let taken = mem::take(&mut plan.taken);
     let skipped = mem::take(&mut plan.skipped);
     let (images, videos) = turns(plan);
     let planned = describe_batches(&images, &videos, &unreadable_files);
-    let found = folder.map(Event::FolderScanned).into_iter();
-    let found = found
-        .chain(misnamed.into_iter().map(Event::Misnamed))
-        .chain(unreadable_files.into_iter().flat_map(fail_unread))
-        .chain(skipped.into_iter().map(skip));
+    let found = known_beforehand(folder, misnamed, unreadable_files, skipped);
     if !has_conversions {
         found.for_each(send);
         if choices.misnamed == Misnamed::Rename && !renames.is_empty() {
@@ -898,6 +897,20 @@ fn unless_lost<T, E: Into<RunError>>(
         Some(Watched::Target) => Err(RunError::Lost(location.path.clone())),
         Some(lost) => Err(RunError::Lost(location.folder_of(lost).to_owned())),
     }
+}
+
+/// Says what's known about files before any is converted.
+fn known_beforehand(
+    folder: Option<FoundFolder>,
+    misnamed: Vec<ScannedFile>,
+    unreadable_files: Vec<UnreadableFile>,
+    skipped: Vec<(PathBuf, SkipReason)>,
+) -> impl Iterator<Item = Event> {
+    let folder = folder.map(Event::FolderScanned).into_iter();
+    folder
+        .chain(misnamed.into_iter().map(Event::Misnamed))
+        .chain(unreadable_files.into_iter().flat_map(fail_unread))
+        .chain(skipped.into_iter().map(skip))
 }
 
 fn skip((path, reason): (PathBuf, SkipReason)) -> Event {

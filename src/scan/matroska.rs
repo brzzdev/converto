@@ -128,6 +128,13 @@ fn describe(video: &mut Video, file: &mut (impl Read + Seek)) -> io::Result<()> 
     Ok(())
 }
 
+pub fn is_cut_short(file: &mut (impl Read + Seek)) -> io::Result<bool> {
+    let length = file.seek(SeekFrom::End(0))?;
+    let size = enter_segment(file)?;
+    let start = file.stream_position()?;
+    Ok(size.is_some_and(|size| start.saturating_add(size) > length))
+}
+
 pub fn read_links(file: &mut (impl Read + Seek)) -> io::Result<Links> {
     links(&read_parts(file)?)
 }
@@ -332,14 +339,7 @@ impl Part {
 /// one.
 fn read_parts(file: &mut (impl Read + Seek)) -> io::Result<Vec<Part>> {
     let length = file.seek(SeekFrom::End(0))?;
-    file.rewind()?;
-    loop {
-        let (id, size) = read_start(file)?;
-        if id == SEGMENT {
-            break;
-        }
-        skip(file, size)?;
-    }
+    enter_segment(file)?;
     let segment = file.stream_position()?;
     let mut parts: Vec<Part> = Vec::new();
     while file.stream_position()? < length {
@@ -382,6 +382,18 @@ fn read_parts(file: &mut (impl Read + Seek)) -> io::Result<Vec<Part>> {
         }
     }
     Ok(parts)
+}
+
+/// Goes to the first part of a file, and gives the size of them all unless it's left open.
+fn enter_segment(file: &mut (impl Read + Seek)) -> io::Result<Option<u64>> {
+    file.rewind()?;
+    loop {
+        let (id, size) = read_start(file)?;
+        if id == SEGMENT {
+            return Ok(size);
+        }
+        skip(file, size)?;
+    }
 }
 
 /// Reads which parts an index lists, and where each starts.

@@ -5,11 +5,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use rustix::fs::FileType;
-use unicode_normalization::UnicodeNormalization;
 
 use crate::exec::Exec;
 use crate::folder;
-use crate::plan::SkipReason;
+use crate::plan::{SkipReason, folded};
 use crate::scan::{self, Container, Contents, Extension, Kind, ScannedFile, Unread};
 use crate::threads::work_together;
 use crate::tools::live_photo::{CONTENT_IDENTIFIER, is_half};
@@ -161,12 +160,7 @@ fn name(path: &Path) -> String {
 
 /// Gives a name in one case and form of Unicode.
 pub(super) fn comparable(name: &OsStr) -> String {
-    let name = name.to_string_lossy();
-    if name.is_ascii() {
-        return name.to_ascii_uppercase();
-    }
-    // Only both changes give the same for every form of a letter, such as a Greek sigma or a German ẞ.
-    name.to_lowercase().to_uppercase().nfc().collect()
+    folded(&name.to_string_lossy())
 }
 
 pub(super) fn without_suffix(name: &str) -> &str {
