@@ -1,12 +1,15 @@
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, DirEntry, Metadata};
+use std::fs::{self, Metadata};
 use std::io::{self, ErrorKind};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
+use rustix::fs::FileType;
+
 use super::closed::ClosedFolders;
 use super::{Contents, Extension, Kind, ScannedFile, Subfolders, Unread, read_file, system};
+use crate::folder::{self, Entry};
 use crate::threads::map_together;
 
 /// More make macOS slower, because they wait for each other.
@@ -82,7 +85,7 @@ pub fn walk(
 }
 
 impl ScannedFolder {
-    fn add(&mut self, entries: &[DirEntry]) -> Vec<PathBuf> {
+    fn add(&mut self, entries: &[Entry]) -> Vec<PathBuf> {
         let mut folders = Vec::new();
         let found = map_together(entries.iter().collect(), READS_AT_ONCE, look_at);
         for found in found.into_iter().flatten() {
@@ -115,15 +118,15 @@ enum Found {
 }
 
 /// Reads it if it's a file. Gives nothing for whatever a run leaves alone.
-fn look_at(entry: &DirEntry) -> Option<Found> {
+fn look_at(entry: &Entry) -> Option<Found> {
     let metadata = entry.metadata();
-    if is_hidden(&entry.file_name(), metadata.as_ref().ok()) {
+    if is_hidden(&entry.name, metadata.as_ref().ok()) {
         return None;
     }
-    let path = entry.path();
+    let path = entry.path.clone();
     match entry.file_type() {
-        Ok(kind) if kind.is_dir() => Some(Found::Folder(path)),
-        Ok(kind) if kind.is_file() => {
+        Ok(FileType::Directory) => Some(Found::Folder(path)),
+        Ok(FileType::RegularFile) => {
             let file = metadata.and_then(|metadata| read_file(path.clone(), &metadata));
             Some(Found::File(path, file))
         }
@@ -135,7 +138,7 @@ enum Entered {
     Closed,
     /// Another disk, or the results of an earlier run.
     LeftOut,
-    Listed(Vec<DirEntry>),
+    Listed(Vec<Entry>),
     Repository,
 }
 
@@ -147,7 +150,7 @@ fn enter(folder: &Path, disk: u64, closed_folders: &ClosedFolders) -> io::Result
         return Ok(Entered::Closed);
     }
     let entries = list(folder)?;
-    if entries.iter().any(|entry| entry.file_name() == ".git") {
+    if entries.iter().any(|entry| entry.name == ".git") {
         return Ok(Entered::Repository);
     }
     Ok(Entered::Listed(entries))
@@ -157,8 +160,8 @@ fn is_hidden(name: &OsStr, metadata: Option<&Metadata>) -> bool {
     name.as_bytes().starts_with(b".") || metadata.is_some_and(system::is_hidden)
 }
 
-fn list(folder: &Path) -> io::Result<Vec<DirEntry>> {
-    fs::read_dir(folder)?.collect()
+fn list(folder: &Path) -> io::Result<Vec<Entry>> {
+    folder::list(folder)?.collect()
 }
 
 /// Whether a folder has the results of another that's still there.

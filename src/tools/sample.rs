@@ -217,6 +217,7 @@ impl PngStdout {
 impl Drop for PngStdout {
     fn drop(&mut self) {
         let _ = fs::set_permissions(&self.folder, Permissions::from_mode(0o700));
-        let _ = fs::remove_dir_all(&self.folder);
+        let _ = fs::remove_file(&self.link);
+        let _ = fs::remove_dir(&self.folder);
     }
 }

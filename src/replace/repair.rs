@@ -17,6 +17,7 @@ use super::{
     write_folder_above_to_disk, write_folder_to_disk,
 };
 use crate::exec::Exec;
+use crate::folder;
 
 /// What the Trash may have that an original still needs.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -449,11 +450,10 @@ fn unfamiliar_contents() -> io::Error {
 /// Lists what's in a work folder by name, without the lock and whatever macOS adds by itself.
 fn entries(work_folder: &Path) -> io::Result<Vec<PathBuf>> {
     let mut entries = Vec::new();
-    for entry in fs::read_dir(work_folder)? {
+    for entry in folder::list(work_folder)? {
         let entry = entry?;
-        let name = entry.file_name();
-        if name != LOCK_NAME && !name.as_bytes().starts_with(b".") {
-            entries.push(entry.path());
+        if entry.name != LOCK_NAME && !entry.name.as_bytes().starts_with(b".") {
+            entries.push(entry.path);
         }
     }
     entries.sort();
@@ -891,8 +891,8 @@ mod tests {
 
     fn names(folder: &Path) -> Vec<PathBuf> {
         let mut names = Vec::new();
-        for entry in fs::read_dir(folder).unwrap() {
-            let path = entry.unwrap().path();
+        for entry in folder::list(folder).unwrap() {
+            let path = entry.unwrap().path;
             if path.is_dir() {
                 names.extend(self::names(&path));
             } else {

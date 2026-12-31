@@ -3,6 +3,7 @@ pub mod cli;
 pub mod convert;
 pub mod estimate;
 pub mod exec;
+mod folder;
 pub mod known_folder;
 pub mod measure;
 pub mod memory;

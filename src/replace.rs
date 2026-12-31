@@ -10,11 +10,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use rustix::fs::{Access, CWD, RenameFlags, access, renameat_with};
+use rustix::fs::{Access, CWD, FileType, RenameFlags, access, renameat_with};
 use rustix::io::Errno;
 use thiserror::Error;
 
 use crate::check::Checked;
+use crate::folder;
 use crate::known_folder::{Identity, KnownFolder, goes_through_link};
 use crate::scan::{ScannedFile, Stamp, Unread, is_only_in_cloud};
 #[cfg(target_os = "macos")]
@@ -1247,12 +1248,11 @@ fn remove_if_empty(folder: &Path) {
 
 fn has_only_finder_file(folder: &Path) -> io::Result<bool> {
     let mut has_finder_file = false;
-    for entry in fs::read_dir(folder)? {
+    for entry in folder::list(folder)? {
         let entry = entry?;
-        let name = entry.file_name();
-        let is_finder_file = name == FINDER_FILE_NAME;
-        let is_expected = is_finder_file || name == FINDER_FILE_ATTRIBUTES_NAME;
-        if !is_expected || !entry.file_type()?.is_file() {
+        let is_finder_file = entry.name == FINDER_FILE_NAME;
+        let is_expected = is_finder_file || entry.name == FINDER_FILE_ATTRIBUTES_NAME;
+        if !is_expected || entry.file_type()? != FileType::RegularFile {
             return Ok(false);
         }
         has_finder_file |= is_finder_file;
@@ -1587,7 +1587,7 @@ mod tests {
             });
 
             assert_eq!(fs::read(&destination).unwrap(), b"someone else's");
-            assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 1);
+            assert_eq!(folder::list(folder.path()).unwrap().count(), 1);
             fs::remove_file(&destination).unwrap();
         }
     }

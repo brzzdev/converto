@@ -15,6 +15,7 @@ use super::{
     Opened, PRIVATE_FOLDER, create_private_file, is_unsupported, remove_placeholder,
     write_folder_to_disk, write_to_disk,
 };
+use crate::folder;
 use crate::known_folder::{KnownFolder, goes_through_link};
 use crate::scan::{Stamp, is_only_in_cloud};
 
@@ -216,9 +217,9 @@ impl Slot {
         ] {
             let _ = fs::remove_file(self.path.join(name));
         }
-        for entry in fs::read_dir(&self.path).into_iter().flatten().flatten() {
-            if is_numbered_png(&entry.file_name()) {
-                let _ = fs::remove_file(entry.path());
+        for entry in folder::list(&self.path).into_iter().flatten().flatten() {
+            if is_numbered_png(&entry.name) {
+                let _ = fs::remove_file(entry.path);
             }
         }
         for path in [aside(&self.result), self.original()] {
