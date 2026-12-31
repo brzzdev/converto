@@ -6,7 +6,7 @@ use flate2::read::ZlibDecoder;
 
 use super::{
     Coordinates, D65, Dimensions, Extra, Features, Image, ImageColours, JxlCurve, JxlReading,
-    LostMetadata, MisreadCurve, Motion, Orientation, PngMetadata, Range, are_near, exif,
+    LostMetadata, MisreadCurve, Motion, Orientation, PngMetadata, Range, are_near, exif, icc,
     read_array, xmp,
 };
 
@@ -80,26 +80,36 @@ impl Colours {
         // `cwebp` applies a gamma even if a profile or numbers replace it.
         let applies_gamma =
             !self.is_srgb && !self.gammas.iter().all(|&gamma| is_gamma_of_srgb(gamma));
+        if is_grey && self.profile.is_some() {
+            return true;
+        }
         // macOS writes numbers beside a profile, and they describe the same colours.
-        if self.profile.is_some() {
-            return is_grey || applies_gamma;
+        if self.has_followed_profile() {
+            return applies_gamma;
         }
         if !self.numbers.is_empty() {
             return applies_gamma || self.numbers.iter().any(|numbers| *numbers != SRGB_NUMBERS);
         }
-        !self.is_srgb && self.has_unusual_coordinates()
+        !self.is_drawn_as_srgb(is_grey)
+    }
+
+    fn reading_in_jxl(&self, channels: Channels) -> JxlReading {
+        match self.reading_if_seen(channels) {
+            reading if !(channels.are_grey && channels.have_transparency) => reading,
+            reading @ (JxlReading::Misread { .. } | JxlReading::MisreadOriginal) => reading,
+            _ => JxlReading::Unseen(self.described(channels)),
+        }
     }
 
     /// Goes by where macOS draws a JPEG XL more than one step out of 255 away from its PNG.
-    fn reading_in_jxl(&self, channels: Channels) -> JxlReading {
+    fn reading_if_seen(&self, channels: Channels) -> JxlReading {
         const BT_2020: u8 = 9;
         const DISPLAY_P3: u8 = 12;
         const LINEAR: u8 = 8;
         const SRGB: u8 = 13;
 
-        let without_numbers = self.reading_without_numbers(channels.are_grey);
         let Some(numbers) = self.useful_numbers(channels) else {
-            return without_numbers;
+            return self.reading_without_numbers(channels.are_grey);
         };
         let [primaries, curve] = numbers;
         if Range::of_curve(curve.into()) == Range::High || self.are_repeated(numbers) {
@@ -125,7 +135,7 @@ impl Colours {
         }
 
         // macOS draws a grey PNG as sRGB if it follows the numbers, whatever they are.
-        let is_drawn_as_known = is_followed || self.is_standard_without_numbers(without_numbers);
+        let is_drawn_as_known = is_followed || self.is_standard_without_numbers(channels.are_grey);
         // It draws BT.709's curve like sRGB's in a JPEG XL, but not in a grey one.
         let is_read_as_drawn = if channels.are_grey {
             let becomes_rgb =
@@ -194,26 +204,17 @@ impl Colours {
     }
 
     fn reading_without_numbers(&self, is_grey: bool) -> JxlReading {
-        /// How far from sRGB's a coordinate is before macOS tells them apart.
-        const FROM_SRGB_POINT: u32 = 49;
         /// `cjxl` refuses any less, and calls those just above linear.
         const KEPT: RangeInclusive<u32> = 13..=99_899;
         const NAMED_AS_DIGITAL_CINEMA: RangeInclusive<u32> = 38_362..=38_561;
-        const READ_AS_SRGB: RangeInclusive<u32> = 45_445..=45_464;
 
         if self.profile.is_some() {
             return JxlReading::DependsOnProfile;
         }
-        if self.is_srgb || self.gammas.is_empty() {
+        if self.is_srgb || (self.gammas.is_empty() && self.coordinates.is_empty()) {
             return JxlReading::ReadProperly;
         }
-        let coordinates = self.coordinates.first();
-        let coordinates = coordinates.map_or(Coordinates::SRGB, split_points);
-        let Coordinates { primaries, white } = coordinates;
-        if self.gammas.iter().all(|gamma| READ_AS_SRGB.contains(gamma))
-            && are_near(&white, &D65, FROM_SRGB_POINT)
-            && (is_grey || are_near(&primaries, &Coordinates::SRGB.primaries, FROM_SRGB_POINT))
-        {
+        if self.is_drawn_as_srgb(is_grey) {
             return JxlReading::OfSrgb;
         }
         // `cjxl` refuses a PNG with several.
@@ -221,6 +222,7 @@ impl Colours {
             return JxlReading::ReadProperly;
         };
 
+        let coordinates = self.first_coordinates();
         if !is_grey && !coordinates.are_possible() {
             return JxlReading::MisreadWithCoordinates;
         }
@@ -235,31 +237,47 @@ impl Colours {
     }
 
     /// What `cjxl` goes by. It can describe a gamma as a profile.
-    fn described(&self, channels: Channels, reading: JxlReading) -> ImageColours {
+    fn described(&self, channels: Channels) -> ImageColours {
         if let Some([primaries, curve]) = self.useful_numbers(channels) {
             return ImageColours::numbered(primaries.into(), curve.into());
         }
-        if self.is_standard_without_numbers(reading) {
+        if self.is_standard_without_numbers(channels.are_grey) {
             ImageColours::Standard
         } else {
             ImageColours::Profile
         }
     }
 
-    fn is_standard_without_numbers(&self, reading: JxlReading) -> bool {
-        let has_standard_curve =
-            self.is_srgb || self.gammas.is_empty() || reading == JxlReading::OfSrgb;
-        has_standard_curve && self.profile.is_none()
+    /// macOS ignores the same profiles in a PNG as it refuses in a JPEG XL.
+    fn has_followed_profile(&self) -> bool {
+        let profile = self.profile.as_deref();
+        profile.is_some_and(icc::can_be_kept_in_jxl)
     }
 
-    fn has_unusual_coordinates(&self) -> bool {
-        /// Leaves out the colours of analogue television, which differ by 1,000.
-        const TOLERANCE: u32 = 500;
-        self.coordinates.iter().any(|coordinates| {
-            let Coordinates { primaries, white } = split_points(coordinates);
-            !are_near(&white, &D65, TOLERANCE)
-                || !are_near(&primaries, &Coordinates::SRGB.primaries, TOLERANCE)
-        })
+    fn is_standard_without_numbers(&self, is_grey: bool) -> bool {
+        self.profile.is_none() && self.is_drawn_as_srgb(is_grey)
+    }
+
+    /// Whether macOS draws it as sRGB if it follows no numbers or profile. It ignores coordinates
+    /// without a gamma.
+    fn is_drawn_as_srgb(&self, is_grey: bool) -> bool {
+        /// How far from sRGB's a coordinate is before macOS tells them apart.
+        const FROM_SRGB_POINT: u32 = 49;
+        const READ_AS_SRGB: RangeInclusive<u32> = 45_445..=45_464;
+
+        if self.is_srgb || self.gammas.is_empty() {
+            return true;
+        }
+        let Coordinates { primaries, white } = self.first_coordinates();
+        self.gammas.iter().all(|gamma| READ_AS_SRGB.contains(gamma))
+            && are_near(&white, &D65, FROM_SRGB_POINT)
+            && (is_grey || are_near(&primaries, &Coordinates::SRGB.primaries, FROM_SRGB_POINT))
+    }
+
+    /// Gives sRGB's if there are none.
+    fn first_coordinates(&self) -> Coordinates {
+        let coordinates = self.coordinates.first();
+        coordinates.map_or(Coordinates::SRGB, split_points)
     }
 }
 
@@ -595,11 +613,7 @@ pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>>
                 reached_pixels = true;
                 // `cjxl` ignores one that comes later.
                 has_needless_numbers = colours.has_needless_numbers(channels);
-                jxl_reading = match colours.reading_in_jxl(channels) {
-                    reading if !(channels.are_grey && channels.have_transparency) => reading,
-                    reading @ (JxlReading::Misread { .. } | JxlReading::MisreadOriginal) => reading,
-                    reading => JxlReading::Unseen(colours.described(channels, reading)),
-                };
+                jxl_reading = colours.reading_in_jxl(channels);
             }
             b"IHDR" => {
                 let Some([w1, w2, w3, w4, h1, h2, h3, h4, bits, kind]) = read_array(reader)? else {
@@ -671,6 +685,8 @@ pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>>
             Err(LostMetadata) => Some(Extra::LostMetadata),
         };
     }
+    features.has_risky_profile =
+        jxl_reading == JxlReading::DependsOnProfile && !colours.has_followed_profile();
     features.range = colours.range();
     features.loses_colours_as_webp = colours.change_in_webp(channels.are_grey);
     Ok(stored.map(|stored| Image::Png {

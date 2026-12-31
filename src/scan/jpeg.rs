@@ -231,6 +231,7 @@ fn read_segments_before_scan(reader: &mut (impl BufRead + Seek)) -> io::Result<O
             features: Features {
                 bits_per_channel,
                 extra,
+                has_risky_profile: has_profile && !icc::can_be_kept_in_jxl(&details.profile),
                 loses_colours_as_webp: has_unusual_profile,
                 range: Range::of_profile(&details.profile),
             },

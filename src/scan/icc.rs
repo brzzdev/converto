@@ -167,6 +167,11 @@ pub fn can_be_kept_in_jxl(profile: &[u8]) -> bool {
         && has_known_conversion(profile)
 }
 
+/// Whether macOS may not open a JPEG XL made from RGB pixels beside the profile. One for grey is left out.
+pub fn is_risky_beside_rgb(profile: &[u8]) -> bool {
+    describes_rgb(profile) && !can_be_kept_in_jxl(profile)
+}
+
 /// Whether each tag that macOS reads the colours from is whole, and each table says that it takes and
 /// gives as many numbers as its name calls for. In some printers' profiles, `gamt` doesn't.
 fn has_sound_tags(profile: &[u8]) -> bool {

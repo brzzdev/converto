@@ -451,6 +451,7 @@ impl<'a, R: Read + Seek> Tiff<'a, R> {
             dimensions: stored.displayed(orientation),
             features: Features {
                 bits_per_channel: pixels.bits_per_channel,
+                has_risky_profile: profile.as_deref().is_some_and(icc::is_risky_in_jxl),
                 loses_colours_as_webp: profile
                     .as_deref()
                     .is_some_and(|profile| !describes_rgb(profile)),
@@ -459,7 +460,6 @@ impl<'a, R: Read + Seek> Tiff<'a, R> {
                     .map_or(Range::Standard, Range::of_profile),
                 ..Features::PLAIN
             },
-            has_risky_profile: profile.as_deref().is_some_and(icc::is_risky_in_jxl),
             orientation,
         })
     }
