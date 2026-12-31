@@ -3,7 +3,7 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::mpsc;
+use std::sync::{OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -13,6 +13,9 @@ use crate::tools::assert_no_warnings;
 /// How long to give one command, and how long to keep trying a busy disk. A slow Mac once took 35 seconds
 /// to create, attach, and eject an image.
 const LONGEST_WAIT: Duration = Duration::from_secs(180);
+
+/// What the first command to hang was. Later tests mount nothing, or each would wait for its own to hang.
+static HUNG: OnceLock<String> = OnceLock::new();
 
 /// A disk image, which macOS can create and mount without a password.
 pub struct Disk {
@@ -24,6 +27,9 @@ impl Disk {
     pub fn mount(format: &str, image: &Path, at: &Path) -> Self {
         fs::create_dir_all(at).unwrap();
         let turn = Turn::take();
+        if let Some(hung) = HUNG.get() {
+            panic!("an earlier command hung: {hung}");
+        }
         create(&turn, format, image);
         let image = fs::canonicalize(image).unwrap();
         let mut attach = Command::new("diskutil");
@@ -118,7 +124,11 @@ impl Turn {
             .ok()
             .map(Result::unwrap)
             .filter(|output| output.status.signal() != Some(libc::SIGALRM))
-            .unwrap_or_else(|| panic!("{command:?} didn't end within {LONGEST_WAIT:?}"))
+            .unwrap_or_else(|| {
+                let hung = format!("{command:?} didn't end within {LONGEST_WAIT:?}");
+                HUNG.get_or_init(|| hung.clone());
+                panic!("{hung}")
+            })
     }
 }
 
