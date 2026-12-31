@@ -58,6 +58,9 @@ const TRACK: u32 = 0xAE;
 const TRACK_KIND: u32 = 0x83;
 const TRACKS: u32 = 0x1654_AE6B;
 
+/// The level of a film, an episode, or an album. A season or a series has a higher one.
+const LEVEL_OF_FILE: u64 = 50;
+
 /// Text that goes with a picture, such as descriptions, which `ffprobe` calls subtitles.
 const METADATA: u64 = 33;
 const PICTURE: u64 = 1;
@@ -231,7 +234,6 @@ fn languages(parts: &[Part]) -> io::Result<Vec<(u64, Language)>> {
     Ok(languages)
 }
 
-/// Reads the title that a file gives itself.
 fn own_title(parts: &[Part]) -> io::Result<Option<Vec<u8>>> {
     for part in parts.iter().filter(|part| part.id == INFO) {
         for title in part.at_path(&[TITLE])? {
@@ -244,16 +246,18 @@ fn own_title(parts: &[Part]) -> io::Result<Option<Vec<u8>>> {
     Ok(None)
 }
 
-/// Reads the first title in the tags for the file itself, or the first translation if that's all
-/// there is. `ffprobe` can give the title of a whole series instead.
+/// Reads the title in the tags with the lowest level, since some apps put a file's own below that of
+/// its album. A translation only counts if there's nothing else. `ffprobe` can give the title of a
+/// whole series instead.
 fn title_in_tags(parts: &[Part]) -> io::Result<Option<Vec<u8>>> {
     let mut titles = Vec::new();
     for part in parts.iter().filter(|part| part.id == TAGS) {
         for tag in part.at_path(&[TAG])? {
             let details = elements(&part.contents, tag.contents)?;
-            if !part.is_for_file(&details)? {
+            let level = part.level(&details)?;
+            let Some(level) = level.filter(|level| *level <= LEVEL_OF_FILE) else {
                 continue;
-            }
+            };
             for detail in details.iter().filter(|detail| detail.id == TAG_DETAIL) {
                 let fields = elements(&part.contents, detail.contents.clone())?;
                 let name = part.find(&fields, TAG_NAME).map(until_zero);
@@ -263,15 +267,13 @@ fn title_in_tags(parts: &[Part]) -> io::Result<Option<Vec<u8>>> {
                 {
                     let is_default = part.find(&fields, TAG_IS_DEFAULT);
                     let is_translation = is_default.is_some_and(|flag| number(flag) == 0);
-                    titles.push((is_translation, title.to_owned()));
+                    titles.push(((level, is_translation), title.to_owned()));
                 }
             }
         }
     }
-    let first = titles
-        .into_iter()
-        .min_by_key(|(is_translation, _)| *is_translation);
-    Ok(first.map(|(_, title)| title))
+    let own = titles.into_iter().min_by_key(|(rank, _)| *rank);
+    Ok(own.map(|(_, title)| title))
 }
 
 /// Reads the names of the chapters, unless a result would lose something about them.
@@ -379,11 +381,8 @@ impl Part {
         Some(&self.contents[detail.contents.clone()])
     }
 
-    /// Whether a tag with these details is for the file itself, and not for a part of it or a whole
-    /// series.
-    fn is_for_file(&self, tag: &[Element]) -> io::Result<bool> {
-        /// Such as a film or an episode. A season or a series has a higher number.
-        const FILE: u64 = 50;
+    /// Reads the level that a tag with these details is for, unless it's only for a part of the file.
+    fn level(&self, tag: &[Element]) -> io::Result<Option<u64>> {
         const PARTS_OF_FILE: [u32; 4] = [
             TARGET_ATTACHMENT,
             TARGET_CHAPTER,
@@ -391,17 +390,19 @@ impl Part {
             TARGET_TRACK,
         ];
 
+        let mut level = LEVEL_OF_FILE;
         for target in tag.iter().filter(|detail| detail.id == TARGET) {
-            for target in elements(&self.contents, target.contents.clone())? {
-                let contents = &self.contents[target.contents];
-                let is_other_level =
-                    target.id == TARGET_LEVEL && !contents.is_empty() && number(contents) != FILE;
-                if is_other_level || PARTS_OF_FILE.contains(&target.id) && number(contents) != 0 {
-                    return Ok(false);
-                }
+            let details = elements(&self.contents, target.contents.clone())?;
+            let is_part = |id: &u32| self.find(&details, *id).map_or_default(number) != 0;
+            if PARTS_OF_FILE.iter().any(is_part) {
+                return Ok(None);
+            }
+            let given = self.find(&details, TARGET_LEVEL);
+            if let Some(given) = given.filter(|given| !given.is_empty()) {
+                level = number(given);
             }
         }
-        Ok(true)
+        Ok(Some(level))
     }
 
     /// Whether a result says the same about a chapter or edition with these details.
@@ -478,10 +479,7 @@ fn indexed(index: &Part) -> io::Result<Vec<(u32, u64)>> {
     let mut parts = Vec::new();
     for entry in index.at_path(&[SEEK_ENTRY])? {
         let details = elements(&index.contents, entry.contents)?;
-        let find = |id| {
-            let detail = details.iter().find(|detail| detail.id == id)?;
-            Some(number(&index.contents[detail.contents.clone()]))
-        };
+        let find = |id| index.find(&details, id).map(number);
         let id = find(SEEK_ID).and_then(|id| u32::try_from(id).ok());
         parts.extend(id.zip(find(SEEK_POSITION)));
     }

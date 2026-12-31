@@ -247,6 +247,7 @@ fn chapter(number: u8, tenths: u32, details: &[u8]) -> Vec<u8> {
 fn an_mkv_keeps_its_own_title_whatever_its_tags_call_a_series() {
     const EPISODE: u8 = 50;
     const SERIES: u8 = 70;
+    const SONG: u8 = 30;
     let folder = Folder::new();
     let tag = |level, titles: &[(&str, &str)]| {
         let targets = element(&[0x63, 0xC0], &element(&[0x68, 0xCA], &[level]));
@@ -261,7 +262,10 @@ fn an_mkv_keeps_its_own_title_whatever_its_tags_call_a_series() {
     };
     let episode = tag(EPISODE, &[("eng", "Episode"), ("ita", "Episodio")]);
     let series = tag(SERIES, &[("und", "Series"), ("eng", "Series")]);
+    let song = tag(SONG, &[("und", "Song")]);
+    let album = tag(EPISODE, &[("und", "Album")]);
     let clips = [
+        ("song", "", [song, album].concat(), "Song"),
         ("tagged", "", [episode, series.clone()].concat(), "Episode"),
         (
             "titled",

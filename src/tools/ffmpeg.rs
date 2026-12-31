@@ -281,7 +281,7 @@ pub fn encode(
             let is_title = |name: &&String| {
                 let name = name.to_ascii_lowercase();
                 name.strip_prefix("title-")
-                    .is_some_and(|label| label.len() == 3)
+                    .is_some_and(|language| [2, 3].contains(&language.len()))
             };
             for name in video.tags.keys().filter(is_title) {
                 command.args(["-metadata", &format!("{name}=")]);
