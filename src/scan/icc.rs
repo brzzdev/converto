@@ -62,9 +62,15 @@ pub fn is_damaged(profile: &[u8]) -> bool {
 /// Whether tables, rather than curves alone, turn its levels into colours or back. macOS draws a lossy
 /// JPEG XL that keeps a profile like that in other colours.
 pub fn has_tables(profile: &[u8]) -> bool {
-    [*b"A2B0", *b"A2B1", *b"B2A0", *b"B2D0"]
-        .iter()
-        .any(|name| tag(profile, *name).is_some())
+    has_tables_to_colours(profile) || has_any(profile, &[*b"B2A0", *b"B2D0"])
+}
+
+fn has_tables_to_colours(profile: &[u8]) -> bool {
+    has_any(profile, &[*b"A2B0", *b"A2B1"])
+}
+
+fn has_any(profile: &[u8], names: &[[u8; 4]]) -> bool {
+    names.iter().any(|name| tag(profile, *name).is_some())
 }
 
 /// Whether macOS may not open a JPEG XL that keeps it, or it's for RGB and has tables.
@@ -228,31 +234,36 @@ fn has_known_conversion(profile: &[u8]) -> bool {
 /// Whether macOS draws RGB in the same colours by the profile as by these numbers, which H.273 gives to
 /// primary colours and a brightness curve.
 pub fn says_the_same_as(profile: &[u8], [primaries, curve]: [u8; 2]) -> bool {
-    /// In 65,536ths.
+    /// Those of red, green, and blue, in 65,536ths.
+    type Coordinates = [[i32; 3]; 3];
+    const BT_709: Coordinates = [
+        [0x6FA2, 0x38F5, 0x0390],
+        [0x6299, 0xB785, 0x18DA],
+        [0x24A0, 0x0F84, 0xB6CF],
+    ];
+    const BT_2020: Coordinates = [
+        [0xAC69, 0x476F, -0x7F],
+        [0x2A69, 0xACE3, 0x07AD],
+        [0x2003, 0x0BAD, 0xCBFE],
+    ];
+    const DISPLAY_P3: Coordinates = [
+        [0x83DF, 0x3DBF, -0x45],
+        [0x4ABF, 0xB137, 0x0AB9],
+        [0x2838, 0x110B, 0xC8B9],
+    ];
     const TOLERANCE: u32 = 128;
+
     if let Some(numbers) = numbers(profile) {
         return numbers.starts_with(&[primaries, curve]);
     }
     let known = match primaries {
-        1 => [
-            [0x6FA2, 0x38F5, 0x0390],
-            [0x6299, 0xB785, 0x18DA],
-            [0x24A0, 0x0F84, 0xB6CF],
-        ],
-        9 => [
-            [0xAC69, 0x476F, -0x7F],
-            [0x2A69, 0xACE3, 0x07AD],
-            [0x2003, 0x0BAD, 0xCBFE],
-        ],
-        12 => [
-            [0x83DF, 0x3DBF, -0x45],
-            [0x4ABF, 0xB137, 0x0AB9],
-            [0x2838, 0x110B, 0xC8B9],
-        ],
+        1 => BT_709,
+        9 => BT_2020,
+        12 => DISPLAY_P3,
         _ => return false,
     };
-    let mut primaries = [*b"rXYZ", *b"gXYZ", *b"bXYZ"].into_iter().zip(known);
-    let has_primaries = primaries.all(|(name, known): (_, [i32; 3])| {
+    let mut pairs = [*b"rXYZ", *b"gXYZ", *b"bXYZ"].into_iter().zip(known);
+    let has_primaries = pairs.all(|(name, known)| {
         let found = tag(profile, name).and_then(|tag| tag.get(8..20));
         found.is_some_and(|found| {
             let mut pairs = fixed_numbers(found).zip(known);
@@ -273,9 +284,17 @@ pub fn has_curve_of_srgb(profile: &[u8]) -> bool {
 
 /// Goes by the number that H.273 gives to the curve.
 fn has_curve(profile: &[u8], number: u8) -> bool {
-    const LINEAR: PowerCurve = [1.0, 1.0, 0.0, 0.0, 0.0];
-    const SRGB: PowerCurve = [2.4, 1.0 / 1.055, 0.055 / 1.055, 1.0 / 12.92, 0.040_45];
-    !has_tables(profile)
+    const LINEAR: PowerCurve = [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    const SRGB: PowerCurve = [
+        2.4,
+        1.0 / 1.055,
+        0.055 / 1.055,
+        1.0 / 12.92,
+        0.040_45,
+        0.0,
+        0.0,
+    ];
+    !has_tables_to_colours(profile)
         && curves(profile).all(|curve| match number {
             1 | 14 | 15 => reading_of_curve(curve, MisreadCurve::Bt709) == ProfileReading::ByName,
             8 => is_near(curve, &LINEAR),
@@ -375,11 +394,10 @@ fn whole_curve(tag: &[u8]) -> Option<&[u8]> {
     tag.get(..START + length)
 }
 
-/// The numbers of a curve like sRGB's, in the order that ICC gives them.
-type PowerCurve = [f64; 5];
+/// The numbers of a power curve with a straight part at the start, in the order that ICC gives them.
+type PowerCurve = [f64; 7];
 
-/// Gives how much light a level from 0 to 255 stands for, unless the curve is of a kind that hardly any
-/// profile has.
+/// Gives how much light a level from 0 to 255 stands for, unless the curve is damaged.
 fn light(curve: &[u8], level: u16) -> Option<f64> {
     const LAST_LEVEL: usize = 255;
     let (kind, numbers) = whole_curve(curve)?.split_at_checked(12)?;
@@ -389,7 +407,12 @@ fn light(curve: &[u8], level: u16) -> Option<f64> {
             .map(|number| f64::from(number) / 65_536.0)
             .collect();
         let curve = match numbers[..] {
-            [exponent] => [exponent, 1.0, 0.0, 0.0, 0.0],
+            [exponent] => [exponent, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [exponent, scale, offset] => [exponent, scale, offset, 0.0, 0.0, 0.0, 0.0],
+            [exponent, scale, offset, added] => [exponent, scale, offset, 0.0, 0.0, added, 0.0],
+            [exponent, scale, offset, slope, start] => {
+                [exponent, scale, offset, slope, start, 0.0, 0.0]
+            }
             _ => *numbers.as_array()?,
         };
         return Some(light_of_power(&curve, whole));
@@ -410,11 +433,12 @@ fn light(curve: &[u8], level: u16) -> Option<f64> {
     }
 }
 
-fn light_of_power([exponent, scale, offset, slope, start]: &PowerCurve, level: f64) -> f64 {
+fn light_of_power(curve: &PowerCurve, level: f64) -> f64 {
+    let [exponent, scale, offset, slope, start, added, added_at_start] = curve;
     if level >= *start {
-        (scale * level + offset).max(0.0).powf(*exponent)
+        (scale * level + offset).max(0.0).powf(*exponent) + added
     } else {
-        slope * level
+        slope * level + added_at_start
     }
 }
 

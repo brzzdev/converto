@@ -1402,7 +1402,7 @@ pub fn png_marked_as_srgb(path: &Path) -> io::Result<Vec<u8>> {
 
 /// Reads a whole PNG without its profile.
 pub fn png_without_profile(path: &Path) -> io::Result<Vec<u8>> {
-    Ok(png::without_chunks(&fs::read(path)?, &[*b"iCCP"]))
+    Ok(png::without_chunks(&fs::read(path)?, &[png::PROFILE]))
 }
 
 /// Reads a whole PNG without the chunks that `cjxl` makes too much of, or gives nothing if it has none.
@@ -1413,7 +1413,6 @@ pub fn png_for_jxl(path: &Path, image: Image) -> io::Result<Option<Vec<u8>>> {
     const COORDINATES: [u8; 4] = *b"cHRM";
     const GAMMA: [u8; 4] = *b"gAMA";
     const NUMBERS: [u8; 4] = *b"cICP";
-    const PROFILE: [u8; 4] = *b"iCCP";
     let mut unwanted = vec![BITS];
     if let Image::Png {
         has_needless_numbers,
@@ -1426,7 +1425,7 @@ pub fn png_for_jxl(path: &Path, image: Image) -> io::Result<Option<Vec<u8>>> {
             unwanted.push(NUMBERS);
         }
         if has_unused_profile {
-            unwanted.push(PROFILE);
+            unwanted.push(png::PROFILE);
         }
         // `cjxl` refuses some that macOS ignores, though they change nothing.
         if jxl_reading == JxlReading::NeedsRgb(ImageColours::Standard) {

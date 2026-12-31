@@ -2006,7 +2006,7 @@ pub fn leave_out_numbers(profile: &mut [u8]) {
     profile[name..][..4].copy_from_slice(b"none");
 }
 
-/// Writes BT.709's curve in the longer way that ICC has, which macOS doesn't know by name.
+/// Writes a curve in the longer way that ICC has, in which macOS doesn't know BT.709's by name.
 fn with_long_curve(mut profile: Vec<u8>) -> Vec<u8> {
     const LENGTH: u32 = 40;
     const SHORT: &[u8] = b"para\0\0\0\0\0\x03\0\0";
@@ -2338,12 +2338,20 @@ fn a_jpeg_with_other_colours_in_its_metadata_is_skipped() {
     // macOS ignores a profile for RGB beside grey.
     let mut plain = fs::read(&grey).unwrap();
     remove_segment(&mut plain, [0xFF, 0xE2]);
-    for (name, colours) in [
-        ("grey as rgb.jpg", "RGB_D65_DCI_Rel_SRG"),
-        ("grey as brighter rgb.jpg", "RGB_D65_SRG_Rel_Lin"),
-    ] {
+    let profile_without_numbers = |colours: &str| {
         let mut profile = folder.profile(colours);
         leave_out_numbers(&mut profile);
+        profile
+    };
+    let usual = profile_without_numbers("RGB_D65_DCI_Rel_SRG");
+    for (name, profile) in [
+        ("grey as rgb.jpg", usual.clone()),
+        ("grey as chrome writes it.jpg", with_long_curve(usual)),
+        (
+            "grey as brighter rgb.jpg",
+            profile_without_numbers("RGB_D65_SRG_Rel_Lin"),
+        ),
+    ] {
         let jpeg = folder.path(name);
         fs::write(&jpeg, &plain).unwrap();
         insert_after_start(&jpeg, &profile_segment(&profile));
@@ -2352,8 +2360,10 @@ fn a_jpeg_with_other_colours_in_its_metadata_is_skipped() {
         let reason = "the chosen format can't store";
         assert_skipped(&folder, "grey as brighter rgb.jpg", format, reason);
     }
-    let output = converto(&folder.path("grey as rgb.jpg"));
-    assert!(text(&output.stdout).contains("became"), "{output:?}");
+    for name in ["grey as chrome writes it.jpg", "grey as rgb.jpg"] {
+        let output = converto(&folder.path(name));
+        assert!(text(&output.stdout).contains("became"), "{output:?}");
+    }
 }
 
 /// Puts a small table in a profile, under each new name in place of the tag with the old one.

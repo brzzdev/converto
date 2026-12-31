@@ -10,6 +10,7 @@ use super::{
     grey_gets_black_edge, icc, read_array, xmp,
 };
 
+pub const PROFILE: [u8; 4] = *b"iCCP";
 pub const SIGNATURE: [u8; 8] = *b"\x89PNG\r\n\x1A\n";
 
 const CHECKSUM_LENGTH: i64 = 4;
@@ -48,7 +49,8 @@ const BT_2020: u8 = 9;
 const DISPLAY_P3: u8 = 12;
 const GAMMA_OF_2_2: u8 = 4;
 const NTSC: u8 = 4;
-const SRGB_NUMBERS: [u8; 2] = [BT_709, 13];
+const SRGB: u8 = 13;
+const SRGB_NUMBERS: [u8; 2] = [BT_709, SRGB];
 
 #[derive(Clone, Copy, Default)]
 struct Channels {
@@ -110,16 +112,15 @@ impl Colours {
         // `cwebp` applies a gamma even if a profile or numbers replace it.
         let applies_gamma =
             !self.is_srgb && !self.gammas.iter().all(|&gamma| is_gamma_of_srgb(gamma));
-        if self.has_followed_profile() {
-            // macOS goes by the numbers, which it writes beside a profile that says the same.
-            let differs = |numbers: &[u8; 2]| {
-                let profile = self.profile.as_deref().unwrap_or_default();
-                are_followed(*numbers) && !icc::says_the_same_as(profile, *numbers)
-            };
-            return applies_gamma || self.numbers.first().is_some_and(differs);
+        let numbers = self.numbers.first().copied();
+        let numbers = numbers.filter(|numbers| are_followed(*numbers));
+        if let Some(profile) = self.followed_profile() {
+            // macOS writes numbers beside a profile that says the same.
+            let differs = numbers.is_some_and(|numbers| !icc::says_the_same_as(profile, numbers));
+            return applies_gamma || differs;
         }
-        if !self.numbers.is_empty() {
-            return applies_gamma || self.numbers.iter().any(|numbers| *numbers != SRGB_NUMBERS);
+        if let Some(numbers) = numbers {
+            return applies_gamma || numbers != SRGB_NUMBERS;
         }
         !self.is_drawn_as_srgb(is_grey)
     }
@@ -134,8 +135,6 @@ impl Colours {
 
     /// Goes by where macOS draws a JPEG XL more than one step out of 255 away from its PNG.
     fn reading_if_seen(&self, channels: Channels) -> JxlReading {
-        const SRGB: u8 = 13;
-
         let Some(numbers) = self.useful_numbers(channels) else {
             return self.reading_without_numbers(channels.are_grey);
         };
@@ -273,8 +272,9 @@ impl Colours {
     }
 
     /// macOS ignores the same profiles in a PNG as it refuses in a JPEG XL.
-    fn has_followed_profile(&self) -> bool {
-        self.profile.as_deref().is_some_and(icc::can_be_kept_in_jxl)
+    fn followed_profile(&self) -> Option<&[u8]> {
+        let profile = self.profile.as_deref();
+        profile.filter(|profile| icc::can_be_kept_in_jxl(profile))
     }
 
     /// Whether `cjxl` goes by a profile that macOS ignores.
@@ -283,7 +283,7 @@ impl Colours {
             reading,
             JxlReading::DependsOnProfile | JxlReading::NeedsRgb(ImageColours::Profile)
         );
-        goes_by_profile && self.profile.is_some() && !self.has_followed_profile()
+        goes_by_profile && self.profile.is_some() && self.followed_profile().is_none()
     }
 
     fn is_standard_without_numbers(&self, is_grey: bool) -> bool {
@@ -316,7 +316,6 @@ impl Colours {
 /// Whether macOS goes by the numbers rather than by anything else that describes the colours.
 fn are_followed([primaries, curve]: [u8; 2]) -> bool {
     const LINEAR: u8 = 8;
-    const SRGB: u8 = 13;
     let is_hdr = Range::of_curve(curve.into()) == Range::High;
     match primaries {
         BT_709 => is_hdr || matches!(curve, BT_709 | LINEAR | SRGB),
@@ -657,7 +656,7 @@ pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>>
             b"IDAT" if !reached_pixels => {
                 reached_pixels = true;
                 colours.leave_out_unused_profile();
-                // `cjxl` ignores one that comes later.
+                // macOS goes by what comes before the pixels.
                 has_needless_numbers = colours.has_needless_numbers(channels);
                 jxl_reading = colours.reading_in_jxl(channels);
             }
@@ -691,12 +690,11 @@ pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>>
                 colours.coordinates.extend(read_array(reader)?);
                 read = 32;
             }
+            // macOS ignores one that comes this late, but `cjxl` doesn't.
+            b"cICP" if reached_pixels => has_needless_numbers |= colours.numbers.is_empty(),
             b"cICP" => {
-                let Some([primaries, curve]) = read_array(reader)? else {
-                    break;
-                };
+                colours.numbers.extend(read_array::<2>(reader)?);
                 read = 2;
-                colours.numbers.push([primaries, curve]);
             }
             // One that comes before the pixels says that they're a frame themselves.
             b"fcTL" if reached_pixels => motion = Motion::Animated,
