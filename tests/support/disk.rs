@@ -200,20 +200,29 @@ fn is_at(device: &str, image: &Path, info: &str) -> bool {
 fn a_number_that_another_image_now_has_is_no_longer_this_disks() {
     let ours = Path::new("/private/var/folders/T/ours/stick.dmg");
     let info = "\
-framework       : 671.100.2
+framework       : 710.60.3
+driver          : 710.60.3
 images          : 2
 ================================================
 image-path      : /private/var/folders/T/ours/stick.dmg
-image-type      : read/write
-/dev/disk7\tGUID_partition_scheme\t
-/dev/disk7s1\tApple_APFS\t
+image-alias     : /private/var/folders/T/ours/stick.dmg
+image-type      : read/write disk image
+framework name  : DiskImages2
+/dev/disk6\tGUID_partition_scheme\t
+/dev/disk6s1\t7C3457EF-0000-11AA-AA11-00306543ECAC\t
+/dev/disk7\tEF57347C-0000-11AA-AA11-00306543ECAC\t
+/dev/disk7s1\t41504653-0000-11AA-AA11-00306543ECAC\t/private/var/folders/T/ours/Holiday
 ================================================
 image-path      : /private/var/folders/T/theirs/stick.dmg
-image-type      : read/write
-/dev/disk6\tGUID_partition_scheme\t
-/dev/disk6s1\tWindows_NTFS\t/private/var/folders/T/theirs/Stick
+image-alias     : /private/var/folders/T/theirs/stick.dmg
+image-type      : read/write disk image
+framework name  : DiskImages2
+/dev/disk8\tGUID_partition_scheme\t
+/dev/disk8s1\t7C3457EF-0000-11AA-AA11-00306543ECAC\t
+/dev/disk9\tEF57347C-0000-11AA-AA11-00306543ECAC\t
+/dev/disk9s1\t41504653-0000-11AA-AA11-00306543ECAC\t/private/var/folders/T/theirs/Holiday
 ";
 
-    assert!(is_at("/dev/disk7", ours, info));
-    assert!(!is_at("/dev/disk6", ours, info));
+    assert!(is_at("/dev/disk6", ours, info));
+    assert!(!is_at("/dev/disk8", ours, info));
 }
