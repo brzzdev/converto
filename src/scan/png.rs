@@ -44,8 +44,11 @@ const XMP_KEYWORD: &[u8] = b"XML:com.adobe.xmp\0";
 
 /// Numbers that H.273 gives to primary colours or to a brightness curve.
 const BT_709: u8 = 1;
+const BT_2020: u8 = 9;
+const DISPLAY_P3: u8 = 12;
 const GAMMA_OF_2_2: u8 = 4;
 const NTSC: u8 = 4;
+const SRGB_NUMBERS: [u8; 2] = [BT_709, 13];
 
 #[derive(Clone, Copy, Default)]
 struct Channels {
@@ -68,7 +71,11 @@ struct Colours {
     /// Each is the white point, then the red, green, and blue ones.
     coordinates: Vec<[u8; 32]>,
     gammas: Vec<u32>,
+    /// Whether one was left out because macOS goes by sRGB instead.
+    has_unused_profile: bool,
     is_srgb: bool,
+    /// Whether a chunk says so before a profile, which macOS then ignores.
+    is_srgb_before_profile: bool,
     /// Those that H.273 gives to primary colours and brightness curves.
     numbers: Vec<[u8; 2]>,
     /// As much of the first one as can be read.
@@ -76,6 +83,19 @@ struct Colours {
 }
 
 impl Colours {
+    fn add_profile(&mut self, profile: Vec<u8>) {
+        self.is_srgb_before_profile |= self.is_srgb;
+        self.profile.get_or_insert(profile);
+    }
+
+    fn leave_out_unused_profile(&mut self) {
+        let is_unused = match self.numbers.first() {
+            Some(&numbers) if are_followed(numbers) => numbers == SRGB_NUMBERS,
+            _ => self.is_srgb_before_profile,
+        };
+        self.has_unused_profile = is_unused && self.profile.take().is_some();
+    }
+
     fn range(&self) -> Range {
         let curves = self.numbers.iter().map(|&[_, curve]| curve.into());
         let of_profile = self.profile.as_deref().map(Range::of_profile);
@@ -84,16 +104,19 @@ impl Colours {
     }
 
     fn change_in_webp(&self, is_grey: bool) -> bool {
-        const SRGB_NUMBERS: [u8; 2] = [BT_709, 13];
         if is_grey && self.profile.is_some() {
             return true;
         }
         // `cwebp` applies a gamma even if a profile or numbers replace it.
         let applies_gamma =
             !self.is_srgb && !self.gammas.iter().all(|&gamma| is_gamma_of_srgb(gamma));
-        // macOS writes numbers beside a profile, and they describe the same colours.
         if self.has_followed_profile() {
-            return applies_gamma;
+            // macOS goes by the numbers, which it writes beside a profile that says the same.
+            let differs = |numbers: &[u8; 2]| {
+                let profile = self.profile.as_deref().unwrap_or_default();
+                are_followed(*numbers) && !icc::says_the_same_as(profile, *numbers)
+            };
+            return applies_gamma || self.numbers.first().is_some_and(differs);
         }
         if !self.numbers.is_empty() {
             return applies_gamma || self.numbers.iter().any(|numbers| *numbers != SRGB_NUMBERS);
@@ -111,25 +134,19 @@ impl Colours {
 
     /// Goes by where macOS draws a JPEG XL more than one step out of 255 away from its PNG.
     fn reading_if_seen(&self, channels: Channels) -> JxlReading {
-        const BT_2020: u8 = 9;
-        const DISPLAY_P3: u8 = 12;
-        const LINEAR: u8 = 8;
         const SRGB: u8 = 13;
 
         let Some(numbers) = self.useful_numbers(channels) else {
             return self.reading_without_numbers(channels.are_grey);
         };
         let [primaries, curve] = numbers;
-        if Range::of_curve(curve.into()) == Range::High || self.are_repeated(numbers) {
+        let is_followed = are_followed(numbers);
+        let is_drawn_as_hdr =
+            is_followed && !channels.are_grey && Range::of_curve(curve.into()) == Range::High;
+        if is_drawn_as_hdr || self.are_repeated(numbers) {
             return JxlReading::ReadProperly;
         }
 
-        let is_followed = match primaries {
-            BT_709 => matches!(curve, BT_709 | LINEAR | SRGB),
-            BT_2020 => matches!(curve, LINEAR | SRGB | 14 | 15),
-            DISPLAY_P3 => matches!(curve, LINEAR | SRGB),
-            _ => false,
-        };
         let has_bt_709_curve = matches!(curve, BT_709 | 6 | 14 | 15);
         if !channels.are_grey && is_followed && has_bt_709_curve {
             return JxlReading::Misread {
@@ -293,6 +310,19 @@ impl Colours {
     fn first_coordinates(&self) -> Coordinates {
         let coordinates = self.coordinates.first();
         coordinates.map_or(Coordinates::SRGB, split_points)
+    }
+}
+
+/// Whether macOS goes by the numbers rather than by anything else that describes the colours.
+fn are_followed([primaries, curve]: [u8; 2]) -> bool {
+    const LINEAR: u8 = 8;
+    const SRGB: u8 = 13;
+    let is_hdr = Range::of_curve(curve.into()) == Range::High;
+    match primaries {
+        BT_709 => is_hdr || matches!(curve, BT_709 | LINEAR | SRGB),
+        BT_2020 => is_hdr || matches!(curve, LINEAR | SRGB | 14 | 15),
+        DISPLAY_P3 => is_hdr || matches!(curve, LINEAR | SRGB),
+        _ => false,
     }
 }
 
@@ -626,6 +656,7 @@ pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>>
             b"IEND" => break,
             b"IDAT" if !reached_pixels => {
                 reached_pixels = true;
+                colours.leave_out_unused_profile();
                 // `cjxl` ignores one that comes later.
                 has_needless_numbers = colours.has_needless_numbers(channels);
                 jxl_reading = colours.reading_in_jxl(channels);
@@ -675,8 +706,7 @@ pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>>
                 read = 4;
             }
             b"iCCP" => {
-                let profile = read_profile(reader, length)?;
-                colours.profile.get_or_insert(profile);
+                colours.add_profile(read_profile(reader, length)?);
                 read = length.into();
             }
             b"sRGB" if !reached_pixels => colours.is_srgb = true,
@@ -709,6 +739,7 @@ pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>>
         dimensions: stored.displayed(orientation),
         features,
         has_needless_numbers,
+        has_unused_profile: colours.has_unused_profile,
         jxl_reading,
         motion,
         orientation,

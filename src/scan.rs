@@ -397,6 +397,8 @@ pub enum Image {
         features: Features,
         /// Whether it has numbers for its colours that say nothing more than the rest of it.
         has_needless_numbers: bool,
+        /// Whether it has a profile that macOS ignores because the rest of it says sRGB.
+        has_unused_profile: bool,
         jxl_reading: JxlReading,
         motion: Motion,
         orientation: Orientation,
@@ -1398,6 +1400,11 @@ pub fn png_marked_as_srgb(path: &Path) -> io::Result<Vec<u8>> {
     Ok(png)
 }
 
+/// Reads a whole PNG without its profile.
+pub fn png_without_profile(path: &Path) -> io::Result<Vec<u8>> {
+    Ok(png::without_chunks(&fs::read(path)?, &[*b"iCCP"]))
+}
+
 /// Reads a whole PNG without the chunks that `cjxl` makes too much of, or gives nothing if it has none.
 pub fn png_for_jxl(path: &Path, image: Image) -> io::Result<Option<Vec<u8>>> {
     /// It only says how many bits a picture had before it became a PNG, but `cjxl` cuts every channel to
@@ -1406,15 +1413,20 @@ pub fn png_for_jxl(path: &Path, image: Image) -> io::Result<Option<Vec<u8>>> {
     const COORDINATES: [u8; 4] = *b"cHRM";
     const GAMMA: [u8; 4] = *b"gAMA";
     const NUMBERS: [u8; 4] = *b"cICP";
+    const PROFILE: [u8; 4] = *b"iCCP";
     let mut unwanted = vec![BITS];
     if let Image::Png {
         has_needless_numbers,
+        has_unused_profile,
         jxl_reading,
         ..
     } = image
     {
         if has_needless_numbers {
             unwanted.push(NUMBERS);
+        }
+        if has_unused_profile {
+            unwanted.push(PROFILE);
         }
         // `cjxl` refuses some that macOS ignores, though they change nothing.
         if jxl_reading == JxlReading::NeedsRgb(ImageColours::Standard) {

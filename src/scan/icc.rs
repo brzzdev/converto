@@ -59,10 +59,10 @@ pub fn is_damaged(profile: &[u8]) -> bool {
     !is_whole().unwrap_or(false)
 }
 
-/// Whether tables, rather than curves alone, turn its levels into colours. macOS draws a lossy JPEG XL
-/// that keeps a profile like that in other colours.
+/// Whether tables, rather than curves alone, turn its levels into colours or back. macOS draws a lossy
+/// JPEG XL that keeps a profile like that in other colours.
 pub fn has_tables(profile: &[u8]) -> bool {
-    [*b"A2B0", *b"A2B1"]
+    [*b"A2B0", *b"A2B1", *b"B2A0", *b"B2D0"]
         .iter()
         .any(|name| tag(profile, *name).is_some())
 }
@@ -225,6 +225,75 @@ fn has_known_conversion(profile: &[u8]) -> bool {
     }
 }
 
+/// Whether macOS draws RGB in the same colours by the profile as by these numbers, which H.273 gives to
+/// primary colours and a brightness curve.
+pub fn says_the_same_as(profile: &[u8], [primaries, curve]: [u8; 2]) -> bool {
+    /// In 65,536ths.
+    const TOLERANCE: u32 = 128;
+    if let Some(numbers) = numbers(profile) {
+        return numbers.starts_with(&[primaries, curve]);
+    }
+    let known = match primaries {
+        1 => [
+            [0x6FA2, 0x38F5, 0x0390],
+            [0x6299, 0xB785, 0x18DA],
+            [0x24A0, 0x0F84, 0xB6CF],
+        ],
+        9 => [
+            [0xAC69, 0x476F, -0x7F],
+            [0x2A69, 0xACE3, 0x07AD],
+            [0x2003, 0x0BAD, 0xCBFE],
+        ],
+        12 => [
+            [0x83DF, 0x3DBF, -0x45],
+            [0x4ABF, 0xB137, 0x0AB9],
+            [0x2838, 0x110B, 0xC8B9],
+        ],
+        _ => return false,
+    };
+    let mut primaries = [*b"rXYZ", *b"gXYZ", *b"bXYZ"].into_iter().zip(known);
+    let has_primaries = primaries.all(|(name, known): (_, [i32; 3])| {
+        let found = tag(profile, name).and_then(|tag| tag.get(8..20));
+        found.is_some_and(|found| {
+            let mut pairs = fixed_numbers(found).zip(known);
+            pairs.all(|(found, known)| found.abs_diff(known) <= TOLERANCE)
+        })
+    });
+    has_primaries && has_curve(profile, curve)
+}
+
+/// Whether macOS draws grey in the same levels by a profile for RGB as by sRGB's curve.
+pub fn has_curve_of_srgb(profile: &[u8]) -> bool {
+    const SRGB: u8 = 13;
+    match numbers(profile) {
+        Some(numbers) => numbers.get(1) == Some(&SRGB),
+        None => has_curve(profile, SRGB),
+    }
+}
+
+/// Goes by the number that H.273 gives to the curve.
+fn has_curve(profile: &[u8], number: u8) -> bool {
+    const LINEAR: PowerCurve = [1.0, 1.0, 0.0, 0.0, 0.0];
+    const SRGB: PowerCurve = [2.4, 1.0 / 1.055, 0.055 / 1.055, 1.0 / 12.92, 0.040_45];
+    !has_tables(profile)
+        && curves(profile).all(|curve| match number {
+            1 | 14 | 15 => reading_of_curve(curve, MisreadCurve::Bt709) == ProfileReading::ByName,
+            8 => is_near(curve, &LINEAR),
+            13 => is_near(curve, &SRGB),
+            _ => false,
+        })
+}
+
+/// Whether a curve never strays from a known one by more than a step out of 255.
+fn is_near(curve: &[u8], known: &PowerCurve) -> bool {
+    (0..=255).all(|step: u16| {
+        let level = |step: u16| f64::from(step) / 255.0;
+        let least = light_of_power(known, level(step.saturating_sub(1)));
+        let most = light_of_power(known, level(step + 1));
+        light(curve, step).is_some_and(|light| (least..=most).contains(&light))
+    })
+}
+
 /// The number that H.273 gives to its brightness curve, if the profile has it.
 pub fn curve_number(profile: &[u8]) -> Option<u32> {
     let curve = numbers(profile)?.get(1)?;
@@ -256,12 +325,16 @@ fn is_known_as_bt_709(numbers: &[u8]) -> bool {
         0x38E3..=0x38E5,
         0x14BC..=0x14CC,
     ];
-    let (numbers, _) = numbers.as_chunks();
-    let numbers = numbers.iter().map(|number| i32::from_be_bytes(*number));
     KNOWN
         .iter()
-        .zip(numbers)
+        .zip(fixed_numbers(numbers))
         .all(|(known, number)| known.contains(&number))
+}
+
+/// Those that ICC writes in 65,536ths.
+fn fixed_numbers(numbers: &[u8]) -> impl Iterator<Item = i32> {
+    let (numbers, _) = numbers.as_chunks();
+    numbers.iter().map(|number| i32::from_be_bytes(*number))
 }
 
 fn curves(profile: &[u8]) -> impl Iterator<Item = &[u8]> {
@@ -300,6 +373,49 @@ fn whole_curve(tag: &[u8]) -> Option<&[u8]> {
         _ => return None,
     };
     tag.get(..START + length)
+}
+
+/// The numbers of a curve like sRGB's, in the order that ICC gives them.
+type PowerCurve = [f64; 5];
+
+/// Gives how much light a level from 0 to 255 stands for, unless the curve is of a kind that hardly any
+/// profile has.
+fn light(curve: &[u8], level: u16) -> Option<f64> {
+    const LAST_LEVEL: usize = 255;
+    let (kind, numbers) = whole_curve(curve)?.split_at_checked(12)?;
+    let whole = f64::from(level) / 255.0;
+    if kind.starts_with(b"para") {
+        let numbers: Vec<_> = fixed_numbers(numbers)
+            .map(|number| f64::from(number) / 65_536.0)
+            .collect();
+        let curve = match numbers[..] {
+            [exponent] => [exponent, 1.0, 0.0, 0.0, 0.0],
+            _ => *numbers.as_array()?,
+        };
+        return Some(light_of_power(&curve, whole));
+    }
+
+    let (points, _) = numbers.as_chunks();
+    let point = |index: usize| Some(f64::from(u16::from_be_bytes(*points.get(index)?)));
+    match points.len() {
+        0 => Some(whole),
+        1 => Some(whole.powf(point(0)? / 256.0)),
+        count => {
+            let place = usize::from(level) * (count - 1);
+            let before = point(place / LAST_LEVEL)?;
+            let after = point(place.div_ceil(LAST_LEVEL))?;
+            let way = f64::from(u16::try_from(place % LAST_LEVEL).ok()?) / 255.0;
+            Some((before + (after - before) * way) / f64::from(u16::MAX))
+        }
+    }
+}
+
+fn light_of_power([exponent, scale, offset, slope, start]: &PowerCurve, level: f64) -> f64 {
+    if level >= *start {
+        (scale * level + offset).max(0.0).powf(*exponent)
+    } else {
+        slope * level
+    }
 }
 
 /// macOS draws greys too dark with BT.709's curve in an RGB profile, but not if the curve is written with
