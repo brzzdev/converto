@@ -4,7 +4,7 @@ converto encodes by running the `ffmpeg`, `cjxl`, and `cwebp` the user has insta
 
 ## Considered Options
 
-- **Build in the image encoders.** `libwebp-sys` matched `cwebp`'s sizes exactly. For JPEG XL, building libjxl in needs CMake and a C++ compiler, and the `jpegxl-rs` wrapper is GPL-3. The pure-Rust `jixel` did well but was seven months old with one maintainer.
+- **Build in the image encoders.** `libwebp-sys` matched `cwebp`'s sizes exactly. For JPEG XL, building libjxl in needs CMake and a C++ compiler, and the `jpegxl-rs` wrapper is GPL-3. The pure-Rust `jixel` did well but was new, with one maintainer.
 - **Link FFmpeg.** Linked dynamically, it must still be installed, and the binary is tied to its major version. Linked statically, every target needs its own build of FFmpeg and its encoders. Either way, distributing converto linked to an FFmpeg that includes x265 brings converto under the GPL.
 - **Decode HEIC with `ffmpeg` or `sips`.** `ffmpeg` merges HEIC tiles only from 8.1, and cut a row off images with an odd height. `sips` exists only on macOS.
 
