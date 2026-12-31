@@ -6,8 +6,8 @@ use flate2::read::ZlibDecoder;
 
 use super::{
     Coordinates, D65, Dimensions, Extra, Features, Image, ImageColours, JxlCurve, JxlReading,
-    LostMetadata, MisreadCurve, Motion, Orientation, PngMetadata, Range, are_near, exif, icc,
-    read_array, xmp,
+    LostMetadata, MisreadCurve, Motion, Orientation, PngMetadata, Range, are_near, exif,
+    grey_gets_black_edge, icc, read_array, xmp,
 };
 
 pub const SIGNATURE: [u8; 8] = *b"\x89PNG\r\n\x1A\n";
@@ -50,7 +50,15 @@ const NTSC: u8 = 4;
 #[derive(Clone, Copy, Default)]
 struct Channels {
     are_grey: bool,
+    get_black_edge_if_grey: bool,
     have_transparency: bool,
+}
+
+impl Channels {
+    /// Whether macOS would draw them wrongly in a JPEG XL, unless they're stored as RGB.
+    const fn need_rgb(self) -> bool {
+        self.are_grey && (self.have_transparency || self.get_black_edge_if_grey)
+    }
 }
 
 /// Every value that a PNG gives, even where a decoder would ignore a repeated or misplaced one. The
@@ -95,9 +103,9 @@ impl Colours {
 
     fn reading_in_jxl(&self, channels: Channels) -> JxlReading {
         match self.reading_if_seen(channels) {
-            reading if !(channels.are_grey && channels.have_transparency) => reading,
+            reading if !channels.need_rgb() => reading,
             reading @ (JxlReading::Misread { .. } | JxlReading::MisreadOriginal) => reading,
-            _ => JxlReading::Unseen(self.described(channels)),
+            _ => JxlReading::NeedsRgb(self.described(channels)),
         }
     }
 
@@ -138,8 +146,7 @@ impl Colours {
         let is_drawn_as_known = is_followed || self.is_standard_without_numbers(channels.are_grey);
         // It draws BT.709's curve like sRGB's in a JPEG XL, but not in a grey one.
         let is_read_as_drawn = if channels.are_grey {
-            let becomes_rgb =
-                channels.have_transparency && matches!(primaries, BT_709 | DISPLAY_P3);
+            let becomes_rgb = channels.need_rgb() && matches!(primaries, BT_709 | DISPLAY_P3);
             curve == SRGB || (becomes_rgb && has_bt_709_curve)
         } else {
             is_followed || (primaries == BT_709 && has_bt_709_curve)
@@ -171,7 +178,7 @@ impl Colours {
         // macOS reads a gamma of 2.2 properly beside primary colours that a JPEG XL has no name for.
         let are_read_properly = curve == GAMMA_OF_2_2
             && match primaries {
-                NTSC => !channels.are_grey || !channels.have_transparency,
+                NTSC => !channels.need_rgb(),
                 5..=7 => !channels.are_grey,
                 _ => false,
             };
@@ -257,7 +264,7 @@ impl Colours {
     fn has_risky_profile(&self, reading: JxlReading) -> bool {
         let goes_by_profile = matches!(
             reading,
-            JxlReading::DependsOnProfile | JxlReading::Unseen(ImageColours::Profile)
+            JxlReading::DependsOnProfile | JxlReading::NeedsRgb(ImageColours::Profile)
         );
         goes_by_profile && self.profile.is_some() && !self.has_followed_profile()
     }
@@ -628,15 +635,17 @@ pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>>
                     break;
                 };
                 read = 10;
+                let dimensions = Dimensions {
+                    height: u32::from_be_bytes([h1, h2, h3, h4]),
+                    width: u32::from_be_bytes([w1, w2, w3, w4]),
+                };
                 channels = Channels {
                     are_grey: kind & HAS_COLOURS == 0,
+                    get_black_edge_if_grey: grey_gets_black_edge(dimensions, bits.into()),
                     have_transparency: kind & HAS_ALPHA != 0,
                 };
                 features.bits_per_channel = bits.into();
-                stored = Some(Dimensions {
-                    height: u32::from_be_bytes([h1, h2, h3, h4]),
-                    width: u32::from_be_bytes([w1, w2, w3, w4]),
-                });
+                stored = Some(dimensions);
             }
             b"acTL" if !reached_pixels => {
                 let Some(count) = read_array(reader)? else {

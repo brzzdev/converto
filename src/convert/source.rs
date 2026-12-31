@@ -9,8 +9,9 @@ use crate::exec::Exec;
 use crate::plan::{BmpReason, Conversion, SkipReason, TiffReason};
 use crate::replace::{Unfinished, WorkFolder};
 use crate::scan::{
-    self, Contents, Coordinates, Extra, Image, ImageColours, JpegColours, JxlColours, JxlCurve,
-    JxlReading, MetadataKind, MetadataWithIptc, MisreadCurve, Orientation, PngMetadata, Range,
+    self, Compression, Contents, Coordinates, Extra, Image, ImageColours, JpegColours, JxlColours,
+    JxlCurve, JxlReading, MetadataKind, MetadataWithIptc, MisreadCurve, Orientation, PngMetadata,
+    Range,
 };
 use crate::tools::ffmpeg::{self, Still};
 use crate::tools::pam::{self, Comparison, Converter, ExactComparison, Measure, Picture};
@@ -28,6 +29,9 @@ pub struct Source {
     description: Description,
     /// Metadata that the encoder wouldn't find by itself, each in a file of its own.
     metadata: Vec<(MetadataKind, Unfinished)>,
+    /// Whether macOS would draw it wrongly in a JPEG XL. Only a JPEG can still need this, because its exact
+    /// repack can't be stored as RGB.
+    needs_rgb: bool,
     /// How a result made from this has to be turned.
     orientation: Orientation,
     original: PathBuf,
@@ -70,13 +74,12 @@ impl Description {
             }
             Image::Heic { colours, .. } => colours == ImageColours::Profile,
             Image::JpegXl {
-                is_grey_with_transparency: true,
-                ..
+                needs_rgb: true, ..
             } => return Ok(Self::GreyProfile),
             // macOS misreads any gamma in the original as well.
             Image::JpegXl { .. } => scan::jxl_colours(original)? == Some(JxlColours::Profile),
             Image::Png { jxl_reading, .. } => match jxl_reading {
-                JxlReading::Unseen(ImageColours::Profile)
+                JxlReading::NeedsRgb(ImageColours::Profile)
                     if scan::png_chunks(original)?.contains(b"iCCP") =>
                 {
                     return Ok(Self::GreyProfile);
@@ -214,6 +217,7 @@ impl Source {
             copy,
             description: Description::of(conversion.image, original)?,
             metadata: write_each(metadata, work_folder)?,
+            needs_rgb: conversion.needs_rgb() && matches!(conversion.image, Image::Jpeg { .. }),
             orientation: orientation_in_result(conversion.format, conversion.image),
             original: original.clone(),
         })
@@ -225,6 +229,10 @@ impl Source {
 
     pub fn original(&self) -> &Path {
         &self.original
+    }
+
+    pub const fn needs_rgb(&self) -> bool {
+        self.needs_rgb
     }
 
     pub const fn added_xmp(&self) -> Option<&AddedXmp> {
@@ -278,6 +286,30 @@ impl Source {
         )
     }
 
+    /// Copies grey pixels as red, green, and blue.
+    pub fn copy_as_rgb(&self, exec: &impl Exec, work_folder: &WorkFolder) -> Result<Self, Failure> {
+        let decodable = self.encode_for_djxl(exec, work_folder)?;
+        let copying = match scan::jxl_colours(decodable.path())? {
+            Some(JxlColours::Described {
+                curve: JxlCurve::Srgb,
+                ..
+            }) => Copying::Unchanged,
+            _ => Copying::WithProfile,
+        };
+        let (copy, metadata) = copy_as_rgb(exec, decodable.path(), copying, work_folder)?;
+        Ok(Self {
+            added_xmp: self.added_xmp.clone(),
+            colour_space: None,
+            converted: None,
+            copy,
+            description: Description::GreyProfile,
+            metadata: write_each(metadata, work_folder)?,
+            needs_rgb: false,
+            orientation: Orientation::UPRIGHT,
+            original: self.original.clone(),
+        })
+    }
+
     /// Copies the pixels to sRGB's curve.
     pub fn convert_to_srgb_curve(
         &self,
@@ -300,6 +332,7 @@ impl Source {
             copy,
             description: Description::Other,
             metadata: write_each(metadata, work_folder)?,
+            needs_rgb: false,
             orientation: Orientation::UPRIGHT,
             original: self.original.clone(),
         })
@@ -406,7 +439,7 @@ const fn orientation_in_result(format: ImageFormat, original: Image) -> Orientat
             _,
             Image::JpegXl { .. }
             | Image::Png {
-                jxl_reading: JxlReading::Misread { .. } | JxlReading::Unseen(_),
+                jxl_reading: JxlReading::Misread { .. } | JxlReading::NeedsRgb(_),
                 ..
             },
         ) => Orientation::UPRIGHT,
@@ -535,7 +568,17 @@ fn prepare_jpeg_xl(
     work_folder: &WorkFolder,
 ) -> Result<Prepared, Failure> {
     let png = work_folder.create_unfinished()?;
-    jxl::decode_to_png(exec, &conversion.original.path, png.path())?;
+    // An exact repack can name more than its JPEG has.
+    let bits_per_channel = match conversion.image {
+        Image::JpegXl {
+            compression: Compression::RepackedJpeg,
+            features,
+            ..
+        } => Some(features.bits_per_channel),
+        _ => None,
+    };
+    let original = &conversion.original.path;
+    jxl::decode_to_png(exec, original, bits_per_channel, png.path())?;
     // Its header doesn't always show that its profile is HDR.
     if conversion.format == ImageFormat::Webp
         && let Contents::Image(image) = scan::identify(png.path())?
@@ -544,7 +587,7 @@ fn prepare_jpeg_xl(
         return Err(Failure::Unsuitable(SkipReason::HdrForWebP));
     }
     let metadata = metadata_in_png(png.path())?;
-    if conversion.is_unseen_unless_rgb() {
+    if conversion.needs_rgb() {
         let metadata = write_each(metadata, work_folder)?;
         let decodable = encode_for_djxl(
             exec,
@@ -587,7 +630,15 @@ fn prepare_tiff(
         let picture = picture.ok_or(Failure::Unsuitable(UNREADABLE))?;
         copy = write_upright(&picture, orientation, work_folder)?;
     }
-    let profile = scan::tiff_profile(original)??;
+    let mut profile = scan::tiff_profile(original)??;
+    if conversion.needs_rgb() {
+        let rgb = work_folder.create_unfinished()?;
+        let mut converter = Converter::new(None, BufWriter::new(File::create(rgb.path())?));
+        converter.add(&fs::read(copy.path())?)?;
+        converter.finish()?;
+        copy = rgb;
+        profile = profile.map(|grey| rgb_profile(&grey)).transpose()?;
+    }
     let profile = profile.map(|profile| (MetadataKind::ColourProfile, profile));
     Ok((Some(copy), profile.into_iter().collect()))
 }
@@ -632,7 +683,7 @@ fn colour_space_of_png(reading: JxlReading) -> Option<String> {
         JxlReading::Misread { coordinates, .. } => {
             return Some(jxl::colour_space_with_srgb_curve(&coordinates));
         }
-        JxlReading::Unseen(colours) => colours,
+        JxlReading::NeedsRgb(colours) => colours,
         _ => return None,
     };
     match colours {
@@ -667,10 +718,10 @@ fn prepare_png(
             let copy = write(&scan::png_marked_as_srgb(original)?, work_folder)?;
             return Ok((Some(copy), metadata));
         }
-        JxlReading::Unseen(ImageColours::Profile | ImageColours::Undescribed) => {
+        JxlReading::NeedsRgb(ImageColours::Profile | ImageColours::Undescribed) => {
             Copying::WithProfile
         }
-        JxlReading::Unseen(_) => Copying::Unchanged,
+        JxlReading::NeedsRgb(_) => Copying::Unchanged,
     };
     let metadata = write_each(metadata, work_folder)?;
     let metadata = metadata.iter().map(|(kind, file)| (*kind, file.path()));
@@ -787,8 +838,7 @@ fn copy_as_rgb(
     if matches!(copying, Copying::WithProfile) {
         let grey = work_folder.create_unfinished()?;
         jxl::decode_to_pam_and_profile(exec, decodable, grey.path(), &mut on_pam)?;
-        let rgb = scan::grey_profile_as_rgb(&fs::read(grey.path())?);
-        profile = Some(rgb.ok_or(Failure::GreyProfile)?);
+        profile = Some(rgb_profile(&fs::read(grey.path())?)?);
     } else {
         jxl::decode_to_pam(exec, decodable, &mut on_pam)?;
     }
@@ -809,6 +859,10 @@ fn copy_as_rgb(
     }
     metadata.extend(profile.map(|profile| (MetadataKind::ColourProfile, profile)));
     Ok((Some(pam), metadata))
+}
+
+fn rgb_profile(grey: &[u8]) -> Result<Vec<u8>, Failure> {
+    scan::grey_profile_as_rgb(grey).ok_or(Failure::GreyProfile)
 }
 
 fn write(contents: &[u8], work_folder: &WorkFolder) -> io::Result<Unfinished> {

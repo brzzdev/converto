@@ -113,7 +113,9 @@ pub enum Failure {
     Damaged,
     #[error("a file couldn't be read or written: {0}")]
     File(#[from] io::Error),
-    #[error("its colour profile for grey can't become one for RGB, which its transparency needs")]
+    #[error(
+        "its colour profile for grey can't become one for RGB, which macOS needs to show it properly"
+    )]
     GreyProfile,
     #[error(transparent)]
     NotDownloaded(#[from] NotDownloaded),
@@ -711,6 +713,14 @@ fn encode_as_jxl(
             result.path(),
         )
     };
+    if source.needs_rgb() && encoding != jxl::Encoding::ExactRepack {
+        let rgb = source.copy_as_rgb(exec, work_folder)?;
+        let attempt = encode_as_jxl(exec, jxl::Encoding::Lossy, &rgb, file, work_folder)?;
+        return Ok(attempt.map(|attempt| Attempt {
+            converted: attempt.converted.or(Some(rgb)),
+            ..attempt
+        }));
+    }
     match encode(encoding, source, &file) {
         Err(_) if encoding.may_be_refused() => return Ok(None),
         ending => ending?,
@@ -718,6 +728,11 @@ fn encode_as_jxl(
     if encoding == jxl::Encoding::ExactRepack {
         if source.path() != source.original() {
             restore_original(exec, source.original(), file.path(), work_folder)?;
+        }
+        if source.needs_rgb()
+            && let Some(repack) = scan::repack_without_black_edge(file.path())?
+        {
+            fs::write(file.path(), repack)?;
         }
         if let Some(xmp) = source.added_xmp() {
             add_xmp_if_still_exact(exec, source.original(), xmp, file.path(), work_folder)?;

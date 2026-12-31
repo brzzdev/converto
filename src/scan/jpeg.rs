@@ -237,10 +237,10 @@ fn read_segments_before_scan(reader: &mut (impl BufRead + Seek)) -> io::Result<O
                 loses_colours_as_webp: has_unusual_profile,
                 range: Range::of_profile(&details.profile),
             },
-            ink: if components == 4 {
-                Ink::Cmyk
-            } else {
-                Ink::GreyOrColour
+            ink: match components {
+                1 => Ink::Grey,
+                4 => Ink::Cmyk,
+                _ => Ink::Colour,
             },
             orientation,
         }),

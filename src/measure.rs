@@ -314,7 +314,7 @@ impl<E: Exec> Subject<'_, E> {
                 jxl_reading: JxlReading::Misread { curve, .. },
                 ..
             } if !is_webp => Some(Converter::new(Some(curve), Vec::new())),
-            image if !is_webp && image.is_unseen_in_jxl() => Some(Converter::new(None, Vec::new())),
+            image if !is_webp && image.needs_rgb_in_jxl() => Some(Converter::new(None, Vec::new())),
             _ => None,
         };
         let mut size = 0;

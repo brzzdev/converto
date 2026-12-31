@@ -153,6 +153,15 @@ impl Decoded {
         Self::from_ppm(&bytes)
     }
 
+    fn by_ffmpeg(picture: &Path) -> Self {
+        let ppm = picture.with_extension("ppm");
+        let args = ["-i", picture.to_str().unwrap(), "-pix_fmt", "rgb24"];
+        tool("ffmpeg", &[&args[..], &["-update", "1"]].concat(), &ppm);
+        let contents = fs::read(&ppm).unwrap();
+        fs::remove_file(ppm).unwrap();
+        Self::from_ppm(&contents)
+    }
+
     fn from_ppm(bytes: &[u8]) -> Self {
         let mut lines = bytes.splitn(4, |&byte| byte == b'\n');
         assert_eq!(lines.next(), Some(&b"P6"[..]));
@@ -2441,6 +2450,107 @@ fn a_grey_png_with_transparency_becomes_a_jpeg_xl_with_colours() {
                         "{route}: {number} {levels:?}"
                     );
                 }
+            }
+            fs::remove_file(result).unwrap();
+        }
+    }
+}
+
+fn remove_segment(jpeg: &mut Vec<u8>, marker: [u8; 2]) {
+    let start = jpeg.windows(2).position(|bytes| bytes == marker).unwrap();
+    let length = u16::from_be_bytes([jpeg[start + 2], jpeg[start + 3]]);
+    jpeg.drain(start..start + 2 + usize::from(length));
+}
+
+/// macOS draws the last column or row of a grey JPEG XL as black if there's an odd number of them, and no
+/// more than 8 bits a channel.
+#[test]
+fn a_grey_picture_with_an_odd_side_gets_no_black_edge_on_macos() {
+    const PROFILE_MARKER: [u8; 2] = [0xFF, 0xE2];
+
+    let folder = Folder::new();
+    let picture = |size: &str, pixels: &str, name: &str| {
+        let source = format!("gradients=s={size}:c0=0x707070:c1=0xD0D0D0:seed=7");
+        // Not compressed, so that any result is smaller.
+        let compression = if Path::new(name).extension().unwrap() == "tif" {
+            ["-compression_algo", "raw"]
+        } else {
+            ["-compression_level", "0"]
+        };
+        let args = ["-frames:v", "1", "-f", "image2", "-pix_fmt", pixels];
+        folder.generate(&source, &[&args[..], &compression].concat(), name)
+    };
+    picture("201x101", "gray", "both.png");
+    picture("201x101", "gray16be", "deep.png");
+    picture("200x100", "gray", "even.png");
+    picture("200x101", "gray", "height.png");
+    picture("401x301", "gray", "larger.png");
+    picture("201x101", "gray", "scan.tif");
+    picture("201x100", "gray", "width.png");
+    let [encoded, jpeg] = ["encoded.jxl", "profile.jpg"].map(|name| folder.path(name));
+    // `sips` draws a larger one properly on most Macs, but Safari doesn't.
+    let small = picture("201x199", "gray", "small.png");
+    tool("cjxl", &["--quiet", small.to_str().unwrap()], &encoded);
+    tool("djxl", &["--quiet", encoded.to_str().unwrap()], &jpeg);
+    let mut bytes = fs::read(&jpeg).unwrap();
+    remove_segment(&mut bytes, PROFILE_MARKER);
+    fs::write(folder.path("photo.jpg"), bytes).unwrap();
+
+    for (name, is_kept_grey) in [
+        ("both.png", false),
+        ("deep.png", true),
+        ("even.png", true),
+        ("height.png", false),
+        ("larger.png", false),
+        ("photo.jpg", false),
+        ("profile.jpg", false),
+        ("scan.tif", false),
+        ("width.png", false),
+    ] {
+        let original = folder.path(name);
+        let expected = Decoded::by_ffmpeg(&original);
+        for format in ["jxl", "jxl-lossless"] {
+            let route = format!("{name} to {format}");
+            let output = converto_to(format, &original);
+            assert_eq!(output.status.code(), Some(0), "{route}: {output:?}");
+
+            let stem = original.file_stem().unwrap().to_str().unwrap();
+            let result = folder.path(&format!("{stem} (converted).jxl"));
+            let described = read(Command::new("jxlinfo").arg(&result));
+            let is_repacked = described.contains("JPEG bitstream reconstruction");
+            assert_eq!(
+                is_repacked,
+                name.ends_with("jpg") && format == "jxl-lossless"
+            );
+            let is_grey = described.contains("Grayscale");
+            assert_eq!(is_grey, is_kept_grey || is_repacked, "{route}: {described}");
+
+            let result = result.to_str().unwrap();
+            let mut drawings = vec![("djxl", vec!["--quiet", result], "drawn.pam")];
+            if cfg!(target_os = "macos") {
+                let args = vec!["-s", "format", "png", result, "--out"];
+                drawings.push(("sips", args, "drawn.png"));
+            }
+            for (viewer, args, drawn) in drawings {
+                let drawn = folder.path(drawn);
+                report(viewer, &args, &drawn);
+                let drawn = Decoded::by_ffmpeg(&drawn);
+                assert_eq!(drawn.size(), expected.size(), "{route} by {viewer}");
+                let mut pairs = drawn.pixels.iter().zip(&expected.pixels);
+                let tolerance = if format == "jxl" || is_repacked {
+                    24
+                } else {
+                    0
+                };
+                assert!(
+                    pairs.all(|(drawn, expected)| drawn.abs_diff(*expected) <= tolerance),
+                    "{route} by {viewer}"
+                );
+            }
+
+            if is_repacked && name == "photo.jpg" {
+                let output = converto_to("webp", Path::new(result));
+                assert!(text(&output.stdout).contains("became"), "{output:?}");
             }
             fs::remove_file(result).unwrap();
         }

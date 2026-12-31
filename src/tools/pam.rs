@@ -227,8 +227,8 @@ impl Pixels {
     }
 }
 
-/// Turns a decoder's grey output into red, green, and blue as it arrives, because macOS shows nothing of
-/// a transparent grey JPEG XL. It can also convert another curve to sRGB's, with 16 bits a channel.
+/// Turns a decoder's grey output into red, green, and blue as it arrives, because macOS draws some grey
+/// JPEG XLs wrongly. It can also convert another curve to sRGB's, with 16 bits a channel.
 pub struct Converter<W> {
     /// Nothing if no levels are to change.
     curve: Option<MisreadCurve>,
@@ -256,12 +256,15 @@ impl<W: Write> Converter<W> {
         let largest = if self.curve.is_some() {
             u16::MAX
         } else {
-            header.largest
+            // `cjxl` makes much larger files of red, green, and blue with only 1 or 2 bits each.
+            header.largest.max(u8::MAX.into())
         };
         if self.levels.is_empty() {
             self.levels = match self.curve {
                 Some(curve) => levels_on_srgb_curve(header.largest, curve),
-                None => (0..=largest).collect(),
+                None => (0..=header.largest)
+                    .map(|level| scaled(level, header.largest, largest))
+                    .collect(),
             };
             header.write_as_rgb(largest, &mut self.output)?;
         }
