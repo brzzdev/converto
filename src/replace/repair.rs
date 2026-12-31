@@ -10,7 +10,9 @@ use thiserror::Error;
 use super::acl::Acl;
 #[cfg(target_os = "macos")]
 use super::slot::open_on_disk;
-use super::slot::{Record, Slot, aside, check_on_disk, file_to_download, is_at, is_there};
+use super::slot::{
+    Record, Slot, aside, check_on_disk, checksum, file_to_download, is_at, is_there,
+};
 use super::{
     LOCK_NAME, Opened, Placement, WORK_FOLDER_NAME, WorkFolder, WorkFolderError, check_writable,
     damaged_result, delete_original, is_empty_file, remove_placeholder, rename_without_overwriting,
@@ -18,6 +20,8 @@ use super::{
 };
 use crate::exec::Exec;
 use crate::folder;
+use crate::known_folder::Identity;
+use crate::scan::keeps_identities;
 
 /// What the Trash may have that an original still needs.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -32,7 +36,8 @@ pub enum InTrash {
 /// What was done about something that an earlier run left in its work folder.
 #[derive(Debug)]
 pub enum Repair {
-    /// Unfinished results were deleted. Their originals had never moved.
+    /// Unfinished results were deleted, whose originals had never moved, or ones that another run
+    /// had made again and put in place since.
     Cleared {
         work_folder: PathBuf,
     },
@@ -40,6 +45,8 @@ pub enum Repair {
     /// Everything stays where it is.
     ListedTwice {
         in_trash: InTrash,
+        /// Whether the disk could tell that from two files that are the same.
+        is_certain: bool,
         original: PathBuf,
         places: [PathBuf; 2],
     },
@@ -526,16 +533,17 @@ fn repair(slot: &Slot, work_folder: &Path) -> Option<Repair> {
     };
     match listed_twice(slot, &record) {
         Ok(None) => {}
-        Ok(Some(places)) => {
+        Ok(Some((places, is_certain))) => {
             return Some(Repair::ListedTwice {
                 in_trash: in_trash(slot, Some(&record), || true),
+                is_certain,
                 original: record.original,
                 places,
             });
         }
         Err(error) => return not_made(Some(record), error),
     }
-    match put_right(slot, &record) {
+    match put_right(slot, &record, work_folder) {
         Ok(repair) => {
             slot.clear();
             repair
@@ -591,8 +599,8 @@ fn may_list_twice(slot: &Slot) -> bool {
 
 /// Finds a file that has two of the names it could be moved between. Disks such as FAT and exFAT
 /// give a moved file its new name before they remove the old one, and both then lead to the same
-/// contents.
-fn listed_twice(slot: &Slot, record: &Record) -> io::Result<Option<[PathBuf; 2]>> {
+/// contents. Gives whether that's certain, because two files can be the same.
+fn listed_twice(slot: &Slot, record: &Record) -> io::Result<Option<([PathBuf; 2], bool)>> {
     let result = slot.result();
     let aside = aside(result);
     for (stamp, waiting, place) in [
@@ -601,8 +609,16 @@ fn listed_twice(slot: &Slot, record: &Record) -> io::Result<Option<[PathBuf; 2]>
         (record.result_stamp, &aside, &record.destination),
         (record.result_stamp, &aside, &result.to_owned()),
     ] {
-        if is_at(stamp, waiting)? && is_at(stamp, place)? {
-            return Ok(Some([waiting.clone(), place.clone()]));
+        if !is_at(stamp, waiting)? || !is_at(stamp, place)? {
+            continue;
+        }
+        let places = || [waiting.clone(), place.clone()];
+        if Identity::from(&fs::symlink_metadata(waiting)?).is_at(place)? {
+            return Ok(Some((places(), true)));
+        }
+        // Linux makes up a number for each name on FAT and exFAT.
+        if !keeps_identities(waiting)? && checksum(waiting)? == checksum(place)? {
+            return Ok(Some((places(), false)));
         }
     }
     Ok(None)
@@ -610,7 +626,7 @@ fn listed_twice(slot: &Slot, record: &Record) -> io::Result<Option<[PathBuf; 2]>
 
 /// Makes sure that either the original or its result is in place. The slot can be cleared once
 /// this succeeds.
-fn put_right(slot: &Slot, record: &Record) -> io::Result<Option<Repair>> {
+fn put_right(slot: &Slot, record: &Record, work_folder: &Path) -> io::Result<Option<Repair>> {
     remove_placeholder(&slot.original())?;
     remove_placeholder(slot.result())?;
     let aside = aside(slot.result());
@@ -668,6 +684,14 @@ fn put_right(slot: &Slot, record: &Record) -> io::Result<Option<Repair>> {
             Repair::MayShareTrash { original }
         } else {
             Repair::ResultDiscarded { original }
+        }));
+    }
+    // A run on only a subfolder converts what a crash left there, but can't see the work folder.
+    if record.has_result_at(&record.destination)? {
+        write_folder_above_to_disk(&record.destination)?;
+        check_result_unedited(slot, record)?;
+        return Ok(Some(Repair::Cleared {
+            work_folder: work_folder.to_owned(),
         }));
     }
     if is_there(&record.original)? {
@@ -749,7 +773,7 @@ fn foresee(slot: &Slot, record: &Record) -> io::Result<bool> {
 
     let is_result_unedited = || Ok::<_, io::Error>(!has_result || is_unedited(record, result)?);
     let is_possible = if !has_original {
-        if record.has_original_at(original)? {
+        if record.has_original_at(original)? || record.has_result_at(destination)? {
             is_result_unedited()?
         } else {
             !is_there(original)? && record.has_result_at(result)? && can_go_to(destination)?
@@ -875,7 +899,6 @@ mod tests {
     use std::fs::Permissions;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
-    use super::super::slot::checksum;
     use super::*;
     use crate::exec::Installed;
     use crate::scan::Stamp;

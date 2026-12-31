@@ -57,42 +57,58 @@ pub enum WorkFolderError {
     Unusable { path: PathBuf, source: io::Error },
 }
 
-/// Keeps a second run off a target until it's dropped, wherever each would put its work folder.
+/// Keeps other runs off a target, and off every folder above or below it, until it's dropped,
+/// wherever each would put its work folder.
 #[derive(Debug)]
 pub struct Claim {
-    /// Locked for as long as it's open. Nothing on a disk that can't lock folders, where only the
-    /// work folder's own lock is left.
-    folder: Option<File>,
+    /// Locked for as long as they're open: the target's folder alone, and those above it shared with
+    /// runs on other folders in them. Leaves out any that can't be locked, where only the work
+    /// folder's own lock is left.
+    folders: Vec<File>,
 }
 
 impl Claim {
-    /// Claims the folder that a target is, or is in.
-    pub fn take(folder: &Path) -> Result<Self, WorkFolderError> {
-        let Ok(claimed) = File::open(folder) else {
-            return Ok(Self { folder: None });
+    /// Claims the folder that a target is, or is in. Goes no further up than its disk, because a run
+    /// on a folder above that never enters it.
+    pub fn take(target_folder: &Path) -> Result<Self, WorkFolderError> {
+        let mut claim = Self {
+            folders: Vec::new(),
         };
-        match lock_alone(&claimed, || thread::sleep(LOCK_WAIT)) {
-            Ok(()) => Ok(Self {
-                folder: Some(claimed),
-            }),
-            Err(TryLockError::Error(_)) => Ok(Self { folder: None }),
-            Err(TryLockError::WouldBlock) => Err(WorkFolderError::InUse(folder.to_owned())),
+        let disk_of = |folder| fs::metadata(folder).map(|found| found.dev()).ok();
+        let disk = disk_of(target_folder);
+        for folder in target_folder.ancestors() {
+            if disk_of(folder) != disk {
+                break;
+            }
+            let Ok(opened) = File::open(folder) else {
+                continue;
+            };
+            let hold = if folder == target_folder {
+                Hold::Alone
+            } else {
+                Hold::Shared
+            };
+            match lock_unless_held(&opened, hold, || thread::sleep(LOCK_WAIT)) {
+                Ok(()) => claim.folders.push(opened),
+                Err(TryLockError::Error(_)) => {}
+                Err(TryLockError::WouldBlock) => {
+                    return Err(WorkFolderError::InUse(folder.to_owned()));
+                }
+            }
         }
+        Ok(claim)
     }
 
-    /// Refuses a folder that another run has claimed, without claiming it.
-    pub fn check(folder: &Path) -> Result<(), WorkFolderError> {
-        match File::open(folder) {
-            Ok(claimed) if is_locked(&claimed) => Err(WorkFolderError::InUse(folder.to_owned())),
-            _ => Ok(()),
-        }
+    /// Refuses a folder that [`Self::take`] would, and claims it only for as long as that takes.
+    pub fn check(target_folder: &Path) -> Result<(), WorkFolderError> {
+        Self::take(target_folder).map(drop)
     }
 }
 
 impl Drop for Claim {
-    /// A command that's just starting shares the lock, so closing the folder may not release it.
+    /// A command that's just starting shares the locks, so closing the folders may not release them.
     fn drop(&mut self) {
-        if let Some(folder) = &self.folder {
+        for folder in &self.folders {
             let _ = folder.unlock();
         }
     }
@@ -1182,15 +1198,17 @@ fn lock(parent: &Path, work_folder: &Path) -> Result<File, WorkFolderError> {
         _ => unusable(error),
     })?;
     let locked = check_is_lock(&lock).map_err(unusable)?;
-    lock_alone(&lock, || thread::sleep(LOCK_WAIT)).map_err(|error| match error {
-        TryLockError::Error(error) => {
-            // This disk has no locks, so no other run can be using the folder.
-            let _ = fs::remove_file(&path);
-            remove_if_empty(work_folder);
-            unusable(error)
-        }
-        TryLockError::WouldBlock => in_use(),
-    })?;
+    lock_unless_held(&lock, Hold::Alone, || thread::sleep(LOCK_WAIT)).map_err(
+        |error| match error {
+            TryLockError::Error(error) => {
+                // This disk has no locks, so no other run can be using the folder.
+                let _ = fs::remove_file(&path);
+                remove_if_empty(work_folder);
+                unusable(error)
+            }
+            TryLockError::WouldBlock => in_use(),
+        },
+    )?;
 
     // A run deletes the lock as it ends, and holding a deleted one keeps nobody out.
     match fs::metadata(&path) {
@@ -1217,19 +1235,35 @@ fn check_is_lock(lock: &File) -> io::Result<Metadata> {
     Ok(metadata)
 }
 
-/// Locks a file unless another run holds it. A preview shares the lock for an instant, so that alone
-/// is worth waiting for.
-fn lock_alone(lock: &File, mut wait: impl FnMut()) -> Result<(), TryLockError> {
+#[derive(Clone, Copy)]
+enum Hold {
+    Alone,
+    Shared,
+}
+
+/// Locks a file unless another run holds it. A preview holds a lock for only an instant, so any lock
+/// is worth another look.
+fn lock_unless_held(lock: &File, hold: Hold, mut wait: impl FnMut()) -> Result<(), TryLockError> {
+    let mut was_held_alone = false;
     for _ in 0..LOCK_ATTEMPTS {
-        match lock.try_lock() {
-            Err(TryLockError::WouldBlock) if !is_locked(lock) => wait(),
-            tried => return tried,
+        let tried = match hold {
+            Hold::Alone => lock.try_lock(),
+            Hold::Shared => lock.try_lock_shared(),
+        };
+        let Err(TryLockError::WouldBlock) = tried else {
+            return tried;
+        };
+        let is_held_alone = is_locked(lock);
+        if is_held_alone && was_held_alone {
+            return tried;
         }
+        was_held_alone = is_held_alone;
+        wait();
     }
     Err(TryLockError::WouldBlock)
 }
 
-/// Whether another run holds a lock, which this shares only for as long as it takes to find out.
+/// Whether another run holds a lock alone, which this shares only for as long as it takes to find out.
 fn is_locked(lock: &File) -> bool {
     match lock.try_lock_shared() {
         Err(TryLockError::WouldBlock) => true,
@@ -1533,10 +1567,14 @@ mod tests {
         preview.lock_shared().unwrap();
 
         let run = open();
-        lock_alone(&run, || preview.unlock().unwrap()).unwrap();
+        lock_unless_held(&run, Hold::Alone, || preview.unlock().unwrap()).unwrap();
 
-        let refused = lock_alone(&open(), || panic!("it waited for another run"));
-        assert!(matches!(refused, Err(TryLockError::WouldBlock)));
+        for hold in [Hold::Alone, Hold::Shared] {
+            let mut waits = 0;
+            let refused = lock_unless_held(&open(), hold, || waits += 1);
+            assert!(matches!(refused, Err(TryLockError::WouldBlock)));
+            assert_eq!(waits, 1);
+        }
     }
 
     #[test]

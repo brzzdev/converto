@@ -294,32 +294,40 @@ fn a_misnamed_file_keeps_its_name_beside_one_that_the_run_replaced() {
 
 const CRASH_ON: &str = "CONVERTO_TEST_CRASH_ON";
 
-/// Runs on a file until its original is in a folder named `Trash` beside its own, and crashes
-/// there. Gives the folder that the work folder has for the file.
-fn crash_between_the_two_steps(file: &Path) -> PathBuf {
+/// Runs on a file, or a folder with only one, until the original is in a folder named `Trash` beside
+/// the target's own, and crashes there. Gives the folder that the work folder has for the file.
+fn crash_between_the_two_steps(target: &Path) -> PathBuf {
     let crashed = Command::new(env::current_exe().unwrap())
         .args([
             "--exact",
             "trash::the_next_run_repairs_what_a_crash_left_whichever_target_left_it",
         ])
-        .env(CRASH_ON, file)
+        .env(CRASH_ON, target)
         .output()
         .unwrap();
     assert!(crashed.status.success(), "{crashed:?}");
-    let left = contents(&file.with_file_name(".converto"));
+    let left = contents(&target_folder(target).join(".converto"));
     let results: Vec<_> = left.iter().filter(|(path, _)| decodes(path)).collect();
     assert_eq!(results.len(), 1, "{left:?}");
     results[0].0.parent().unwrap().to_owned()
 }
 
+fn target_folder(target: &Path) -> &Path {
+    if target.is_dir() {
+        target
+    } else {
+        target.parent().unwrap()
+    }
+}
+
 #[test]
 fn the_next_run_repairs_what_a_crash_left_whichever_target_left_it() {
-    if let Some(file) = env::var_os(CRASH_ON) {
-        let file = PathBuf::from(file);
-        let trash = file.parent().unwrap().with_file_name("Trash");
+    if let Some(target) = env::var_os(CRASH_ON) {
+        let target = PathBuf::from(target);
+        let trash = target_folder(&target).with_file_name("Trash");
         // Leaves without cleaning up, as a crash does.
         let trash = StandIn::new(trash, |_| process::exit(0));
-        run_with(&Installed::default(), &trash, &file).unwrap();
+        run_with(&Installed::default(), &trash, &target).unwrap();
         unreachable!("the Trash ends the process");
     }
 
@@ -785,6 +793,36 @@ fn neither_name_is_deleted_if_a_disk_lists_a_file_twice() {
             assert!(text(&ended.stderr).contains(path.to_str().unwrap()));
         }
         assert!(crashed.waiting.iter().all(|path| path.exists()));
+    }
+}
+
+#[test]
+fn a_result_left_by_a_crash_is_cleared_if_a_run_on_the_subfolder_made_the_same_one_since() {
+    // In the second, the result needs its original's own name.
+    for name in ["photo.jpg", "photo.jxl"] {
+        let folder = Folder::new();
+        let photo = folder.jpeg("2", &format!("Holiday/June/{name}"));
+        let [holiday, june] = ["Holiday", "Holiday/June"].map(|path| folder.path(path));
+        crash_between_the_two_steps(&holiday);
+        // As if it had crashed just before it moved the original.
+        fs::rename(folder.path("Trash").join(name), &photo).unwrap();
+        let trash = StandIn::new(folder.path("Trash"), |_| {});
+        run_with(&Installed::default(), &trash, &june).unwrap();
+        assert_eq!(names(&june), ["photo.jxl"]);
+        let result = fs::read(june.join("photo.jxl")).unwrap();
+
+        let previewed = output(converto(&holiday, &format!("{KEEP} --dry-run")));
+        let ended = output(converto(&holiday, KEEP));
+
+        let case = format!("{name}: {previewed:?} {ended:?}");
+        assert!(
+            text(&previewed.stderr).contains("would try to repair"),
+            "{case}"
+        );
+        assert_eq!(ended.status.code(), Some(0), "{case}");
+        assert_eq!(names(&holiday), ["June/photo.jxl"], "{case}");
+        assert_eq!(fs::read(june.join("photo.jxl")).unwrap(), result);
+        assert!(!holiday.join(".converto").exists(), "{case}");
     }
 }
 
@@ -1886,7 +1924,7 @@ fn an_interruption_while_neither_copy_will_go_back_keeps_both() {
 /// Starts other runs before every command of its own run, from its first check of the tools.
 struct StartsOthers<'a> {
     outputs: Mutex<Vec<Output>>,
-    targets: [&'a Path; 2],
+    targets: &'a [&'a Path],
 }
 
 impl Exec for StartsOthers<'_> {
@@ -1895,34 +1933,47 @@ impl Exec for StartsOthers<'_> {
         command: Command,
         on_output: &mut dyn FnMut(&[u8]) -> ControlFlow<()>,
     ) -> io::Result<Ending> {
-        let others = self.targets.map(|target| output(converto(target, KEEP)));
+        let others = self.targets.iter();
+        let others = others.map(|target| output(converto(target, KEEP)));
         self.outputs.lock().unwrap().extend(others);
         Installed::default().run(command, on_output)
     }
 }
 
 #[test]
-fn a_second_run_on_the_same_target_or_in_the_same_folder_is_refused_whatever_it_chose() {
+fn a_second_run_is_refused_only_if_its_folder_is_the_same_or_above_or_below_whatever_it_chose() {
     let folder = Folder::new();
-    let one = folder.png(DETAILED, "Holiday/one.png");
-    let other = folder.png(DETAILED, "Holiday/other.png");
-    let holiday = folder.path("Holiday");
+    let one = folder.png(DETAILED, "Holidays/Spain/one.png");
+    let other = folder.png(DETAILED, "Holidays/Spain/other.png");
+    let june = folder.png(DETAILED, "Holidays/Spain/June/beach.png");
+    let [holidays, spain, italy] =
+        ["Holidays", "Holidays/Spain", "Holidays/Italy"].map(|path| folder.path(path));
+    fs::create_dir(&italy).unwrap();
     let trash = StandIn::new(folder.path("Trash"), |_| {});
     let exec = StartsOthers {
         outputs: Mutex::default(),
-        targets: [&holiday, &other],
+        targets: &[&italy, &holidays, &spain, &other, june.parent().unwrap()],
     };
 
     run_with(&exec, &trash, &one).unwrap();
 
     let outputs = exec.outputs.into_inner().unwrap();
     assert_ne!(outputs, []);
-    for second in outputs {
-        assert_eq!(second.status.code(), Some(1), "{second:?}");
-        assert!(text(&second.stderr).contains("another run is using"));
+    for outputs in outputs.chunks(exec.targets.len()) {
+        let [elsewhere, overlapping @ ..] = outputs else {
+            unreachable!("a chunk is never empty");
+        };
+        assert_eq!(elsewhere.status.code(), Some(0), "{elsewhere:?}");
+        for second in overlapping {
+            assert_eq!(second.status.code(), Some(1), "{second:?}");
+            assert!(text(&second.stderr).contains("another run is using"));
+        }
     }
-    assert_eq!(names(&holiday), ["one.jxl", "other.png"]);
-    assert!(!folder.path("Holiday (converted)").exists());
+    assert_eq!(
+        names(&holidays),
+        ["Spain/June/beach.png", "Spain/one.jxl", "Spain/other.png"]
+    );
+    assert_eq!(names(folder.0.path()).len(), 4);
 }
 
 #[test]
