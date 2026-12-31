@@ -31,7 +31,7 @@ pub struct Source {
     metadata: Vec<(MetadataKind, Unfinished)>,
     /// Whether macOS would draw it wrongly in a JPEG XL. Only a JPEG can still need this, because its exact
     /// repack can't be stored as RGB.
-    needs_rgb: bool,
+    still_needs_rgb: bool,
     /// How a result made from this has to be turned.
     orientation: Orientation,
     original: PathBuf,
@@ -217,7 +217,8 @@ impl Source {
             copy,
             description: Description::of(conversion.image, original)?,
             metadata: write_each(metadata, work_folder)?,
-            needs_rgb: conversion.needs_rgb() && matches!(conversion.image, Image::Jpeg { .. }),
+            still_needs_rgb: conversion.needs_rgb()
+                && matches!(conversion.image, Image::Jpeg { .. }),
             orientation: orientation_in_result(conversion.format, conversion.image),
             original: original.clone(),
         })
@@ -231,8 +232,8 @@ impl Source {
         &self.original
     }
 
-    pub const fn needs_rgb(&self) -> bool {
-        self.needs_rgb
+    pub const fn still_needs_rgb(&self) -> bool {
+        self.still_needs_rgb
     }
 
     pub const fn added_xmp(&self) -> Option<&AddedXmp> {
@@ -304,7 +305,7 @@ impl Source {
             copy,
             description: Description::GreyProfile,
             metadata: write_each(metadata, work_folder)?,
-            needs_rgb: false,
+            still_needs_rgb: false,
             orientation: Orientation::UPRIGHT,
             original: self.original.clone(),
         })
@@ -332,7 +333,7 @@ impl Source {
             copy,
             description: Description::Other,
             metadata: write_each(metadata, work_folder)?,
-            needs_rgb: false,
+            still_needs_rgb: false,
             orientation: Orientation::UPRIGHT,
             original: self.original.clone(),
         })

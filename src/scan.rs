@@ -586,12 +586,12 @@ pub enum JxlReading {
     MisreadOriginal,
     /// Its coordinates would be ignored, replaced, or refused, whatever its curve.
     MisreadWithCoordinates,
-    /// Its gamma stands for sRGB, or macOS ignores its coordinates because it has no gamma. A JPEG XL
-    /// needs sRGB's name instead of either.
-    OfSrgb,
     /// It shows nothing of grey with transparency, and can give other grey a black edge, whatever
     /// describes the colours.
     NeedsRgb(ImageColours),
+    /// Its gamma stands for sRGB, or macOS ignores its coordinates because it has no gamma. A JPEG XL
+    /// needs sRGB's name instead of either.
+    OfSrgb,
     ReadProperly,
 }
 
@@ -1333,13 +1333,13 @@ pub fn jxl_restoring_jpeg_of(repack: &Path, other: &Path) -> io::Result<Option<V
     jxl::with_restoration_of(fs::read(repack)?, &fs::read(other)?)
 }
 
-/// Reads a whole JPEG XL, and adds XMP to it. Gives nothing for one without a container.
 /// Reads an exact repack of a grey JPEG, and changes how macOS draws it, so that it gets no black edge.
 /// Gives nothing if it isn't an exact repack.
 pub fn repack_without_black_edge(repack: &Path) -> io::Result<Option<Vec<u8>>> {
     jxl::with_more_bits_named(fs::read(repack)?)
 }
 
+/// Reads a whole JPEG XL, and adds XMP to it. Gives nothing for one without a container.
 pub fn jxl_with_xmp(path: &Path, xmp: &[u8]) -> io::Result<Option<Vec<u8>>> {
     Ok(jxl::with_xmp(fs::read(path)?, xmp))
 }

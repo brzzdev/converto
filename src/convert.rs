@@ -713,8 +713,10 @@ fn encode_as_jxl(
             result.path(),
         )
     };
-    if source.needs_rgb() && encoding != jxl::Encoding::ExactRepack {
-        let rgb = source.copy_as_rgb(exec, work_folder)?;
+    if source.still_needs_rgb() && encoding == jxl::Encoding::LossyFromJpeg {
+        let Ok(rgb) = source.copy_as_rgb(exec, work_folder) else {
+            return Ok(None);
+        };
         let attempt = encode_as_jxl(exec, jxl::Encoding::Lossy, &rgb, file, work_folder)?;
         return Ok(attempt.map(|attempt| Attempt {
             converted: attempt.converted.or(Some(rgb)),
@@ -729,7 +731,7 @@ fn encode_as_jxl(
         if source.path() != source.original() {
             restore_original(exec, source.original(), file.path(), work_folder)?;
         }
-        if source.needs_rgb()
+        if source.still_needs_rgb()
             && let Some(repack) = scan::repack_without_black_edge(file.path())?
         {
             fs::write(file.path(), repack)?;

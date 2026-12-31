@@ -483,11 +483,18 @@ fn a_jpeg_that_cannot_be_encoded_as_lossy_or_may_be_damaged_is_repacked_exactly(
     let refused = folder.jpeg("16", "refused.jpg");
     // `cjxl` 0.13 refuses this start. 0.11 accepts it, but at this quality the repack is smaller.
     insert_after_start(&refused, b"\xFF\xFE\x00\x05abc");
+    let odd = format!("{DETAILED},crop=319:240,format=gray");
+    let odd = folder.generate(&odd, &["-frames:v", "1"], "odd.png");
+    let [encoded, refused_grey] = ["odd.jxl", "refused-grey.jpg"].map(|name| folder.path(name));
+    tool("cjxl", &["--quiet", odd.to_str().unwrap()], &encoded);
+    let args = ["--quiet", "-q", "70", encoded.to_str().unwrap()];
+    tool("djxl", &args, &refused_grey);
+    insert_after_start(&refused_grey, b"\xFF\xFE\x00\x05abc");
     let left_over = folder.jpeg("2", "left-over.jpg");
     let end = fs::read(&left_over).unwrap().len() - 2;
     insert_at(end, &left_over, &[0; 500]);
 
-    for original in [refused, left_over] {
+    for original in [refused, refused_grey, left_over] {
         assert_eq!(converto(&original).status.code(), Some(0));
 
         let name = original.file_stem().unwrap().to_str().unwrap();
