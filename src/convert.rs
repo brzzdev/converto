@@ -13,9 +13,9 @@ use crate::exec::Exec;
 use crate::plan::{Conversion, SkipReason, TiffReason};
 use crate::replace::{self, Opened, Removal, ReplaceError, Trash, Unfinished, WorkFolder};
 use crate::scan::{
-    self, BmpProblem, Compression, Contents, Dimensions, Image, JxlReading, LostMetadata,
-    MetadataKind, MetadataWithIptc, MisreadCurve, ProfileReading, ScannedFile, TiffProblem,
-    UnclearRotation, Unread,
+    self, BmpProblem, Compression, Contents, Dimensions, Image, ImageGroup, JxlReading,
+    LostMetadata, MetadataKind, MetadataWithIptc, MisreadCurve, ProfileReading, ScannedFile,
+    TiffProblem, UnclearRotation, Unread,
 };
 use crate::tools::download::NotDownloaded;
 use crate::tools::{self, ToolError, ToolFailure, gif, jxl, pam, webp};
@@ -224,7 +224,11 @@ fn encode_and_check(
     find_damage(conversion.image, &conversion.original.path)?;
     let original_checksum = removal.map(|_| opened.checksum()).transpose()?;
     let source = Source::prepare(exec, &conversion, with_iptc, work_folder)?;
-    let encoded = encode_smallest(exec, &conversion, &source, work_folder, patch_searches)?;
+    let mut encoded = encode_smallest(exec, &conversion, &source, work_folder, patch_searches)?;
+    let needs_mark = encoded.needs_mark(conversion.image);
+    if needs_mark {
+        encoded.mark()?;
+    }
     let is_gif_to_webp = conversion.is_gif_to_webp();
     let Conversion {
         format,
@@ -250,6 +254,9 @@ fn encode_and_check(
     }
 
     let result_checksum = replace::checksum(result)?;
+    if needs_mark && !is_marked(result)? {
+        return Err(FailedCheck::Mark.into());
+    }
     let expected_pixels = if encoded.is_lossless_jxl {
         source::expected_pixels(exec, image, &original.path)?
     } else {
@@ -274,17 +281,6 @@ fn encode_and_check(
     } else {
         (None, tools::decode(exec, format, result))
     };
-    let original_is_complete = match image {
-        Image::Jpeg { .. } => scan::jpeg_reaches_end_marker(&original.path)?,
-        Image::Bmp { .. }
-        // Reading a GIF's header already takes reading to its end.
-        | Image::Gif { .. }
-        | Image::Heic { .. }
-        | Image::JpegXl { .. }
-        | Image::Png { .. }
-        | Image::Tiff { .. }
-        | Image::WebP { .. } => true,
-    };
     let attributes_copied = finish_writing(&original.path, result)?;
     let has_added_xmp = match &added_xmp {
         Some(xmp) => has_added_xmp(format, result, xmp)?,
@@ -297,7 +293,7 @@ fn encode_and_check(
         encoding_failure: encoded.other_failure.map(|failure| failure.to_string()),
         has_added_xmp,
         original_dimensions: image.dimensions(),
-        original_is_complete,
+        original_is_complete: is_complete(image, &original.path)?,
         original_is_unchanged: opened.is_untouched()?,
         orientation,
         pixels,
@@ -518,6 +514,24 @@ fn read_back_from_gif(
     Ok((Some(animations), decoded))
 }
 
+fn is_complete(image: Image, original: &Path) -> io::Result<bool> {
+    Ok(match image {
+        Image::Jpeg { .. } => scan::jpeg_reaches_end_marker(original)?,
+        Image::Bmp { .. }
+        // Reading a GIF's header already takes reading to its end.
+        | Image::Gif { .. }
+        | Image::Heic { .. }
+        | Image::JpegXl { .. }
+        | Image::Png { .. }
+        | Image::Tiff { .. }
+        | Image::WebP { .. } => true,
+    })
+}
+
+fn is_marked(result: &Path) -> io::Result<bool> {
+    Ok(matches!(scan::identify(result)?, Contents::Image(image) if image.is_marked()))
+}
+
 /// A file that could be the result, unless another turns out smaller.
 struct Attempt {
     /// What it was made from instead of the source, if macOS would have misread that.
@@ -543,6 +557,19 @@ struct Encoded {
     /// Why another encoding of the same original failed, if it shouldn't have.
     other_failure: Option<Failure>,
     size: u64,
+}
+
+impl Encoded {
+    const fn needs_mark(&self, original: Image) -> bool {
+        self.is_lossless_jxl && matches!(original.group(), ImageGroup::TiffsAndBmps)
+    }
+
+    fn mark(&mut self) -> Result<(), Failure> {
+        let marked = scan::jxl_with_mark(self.file.path())?.ok_or(FailedCheck::Mark)?;
+        fs::write(self.file.path(), &marked)?;
+        self.size = marked.len() as u64;
+        Ok(())
+    }
 }
 
 fn encode_smallest(

@@ -8,7 +8,7 @@ use crate::exec::Exec;
 use crate::measure::Candidate;
 use crate::offer::{Found, Tally};
 use crate::plan::{Conversion, Destination, Taken, VideoConversion};
-use crate::scan::{ImageGroup, ScannedFile};
+use crate::scan::{Format, ImageGroup, ScannedFile};
 use crate::threads::map_together;
 use crate::tools::ToolError;
 
@@ -149,6 +149,8 @@ impl<'a, E: Exec> Prospects<'a, E> {
         });
         let [cloud_images, cloud_tiffs_and_bmps] =
             ImageGroup::ALL.map(|group| count(&sizes(self.group_in_cloud(group))));
+        let cloud_jpeg_xls = self.images_in_cloud.iter();
+        let marked = self.images.iter().filter(|to| to.image.is_marked());
         let choices = self.flags.settle();
         let videos = self
             .destinations
@@ -160,9 +162,13 @@ impl<'a, E: Exec> Prospects<'a, E> {
             .filter(|_| choices.cloud != Some(Cloud::Leave));
         Found {
             cloud_images,
+            cloud_jpeg_xls: cloud_jpeg_xls
+                .filter(|image| image.seems(Format::JpegXl))
+                .count(),
             cloud_tiffs_and_bmps,
             cloud_videos: count(&sizes(videos_in_cloud)),
             images,
+            marked_results: sizes(marked.map(|to| &to.original)).len(),
             tiffs_and_bmps,
             videos: count(&sizes(videos)),
         }

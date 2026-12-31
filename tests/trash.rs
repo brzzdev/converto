@@ -22,7 +22,7 @@ use converto::replace::{
 };
 use converto::report::{Look, summarise};
 use converto::run::{Event, RunError, run};
-use converto::scan::Dimensions;
+use converto::scan::{Compression, Contents, Dimensions, Image, identify};
 
 #[cfg(target_os = "macos")]
 use crate::disk::Disk;
@@ -816,6 +816,89 @@ fn originals_are_deleted_only_where_there_is_no_trash() {
     assert!(!holiday.join(".converto").exists());
     let summary = summary(events);
     assert!(summary.contains("so their space is free now."), "{summary}");
+}
+
+#[test]
+fn a_later_run_never_makes_the_lossless_result_of_a_tiff_or_bmp_lossy_unless_told_to() {
+    let folder = Folder::new();
+    let picture = |codec, pixels, name: &str| {
+        let args = ["-frames:v", "1", "-c:v", codec, "-pix_fmt", pixels];
+        folder.generate(DETAILED, &[&args[..], &["-f", "image2"]].concat(), name);
+    };
+    picture("bmp", "bgr24", "Scans/logo.bmp");
+    picture("tiff", "rgb24", "Scans/scan.tif");
+    picture("tiff", "rgb48le", "Scans/slide.tif");
+    let scans = folder.path("Scans");
+    let trash = StandIn::new(folder.path("Trash"), |_| {});
+    let trashing = |choices: &str| {
+        let choices = format!("--only images --originals trash --mode fast {choices}");
+        run_choosing(&choices, &Installed::default(), &trash, &scans).unwrap();
+    };
+    let is_lossy = |name: &str| {
+        let Contents::Image(Image::JpegXl { compression, .. }) =
+            identify(&scans.join(name)).unwrap()
+        else {
+            panic!("{name} isn't a JPEG XL");
+        };
+        compression == Compression::Lossy
+    };
+
+    let deleted = folder.path("Deleted");
+    fs::create_dir(&deleted).unwrap();
+    for (original, _) in contents(&scans) {
+        fs::copy(&original, deleted.join(original.file_name().unwrap())).unwrap();
+    }
+    let deleting = || {
+        let choices = "--only images --images jxl --mode fast --originals delete";
+        run_choosing(choices, &Installed::default(), &Absent, &deleted).unwrap();
+        contents(&deleted)
+    };
+    let results = deleting();
+    assert_eq!(names(&deleted), ["logo.jxl", "scan.jxl", "slide.jxl"]);
+    assert_eq!(deleting(), results);
+
+    trashing("--images jxl");
+    let results = contents(&scans);
+    assert_eq!(names(&scans), ["logo.jxl", "scan.jxl", "slide.jxl"]);
+    for images in ["jxl", "jxl-lossless", "webp"] {
+        for tiffs in ["", " --tiffs-and-bmps jxl-lossless"] {
+            let choices = format!("--images {images}{tiffs}");
+            let dry_run = format!("--only images --originals trash {choices} --dry-run");
+            let previewed = output(converto(&scans, &dry_run));
+            let listed = text(&previewed.stdout);
+            let skipped = "because it's already a JPEG XL";
+            assert_eq!(listed.matches(skipped).count(), 3, "{choices}: {listed}");
+
+            trashing(&choices);
+
+            assert!(contents(&scans) == results, "{choices}");
+        }
+    }
+
+    // Nothing says what this one was made from.
+    let png = folder.png(DETAILED, "photo.png");
+    let photo = scans.join("photo.jxl");
+    tool(
+        "cjxl",
+        &["--quiet", "-d", "0", png.to_str().unwrap()],
+        &photo,
+    );
+    trashing("--images jxl");
+    assert!(is_lossy("photo.jxl"));
+    assert!(!is_lossy("scan.jxl"));
+
+    fs::remove_file(scans.join("slide.jxl")).unwrap();
+    fs::copy(scans.join("scan.jxl"), scans.join("sketch.jxl")).unwrap();
+    trashing("--images jxl-lossless --tiffs-and-bmps jxl");
+    for name in ["logo.jxl", "scan.jxl", "sketch.jxl"] {
+        assert!(is_lossy(name), "{name}");
+    }
+    fs::copy(deleted.join("scan.jxl"), scans.join("scan.jxl")).unwrap();
+    trashing("--images jxl-lossless --tiffs-and-bmps webp");
+    assert_eq!(
+        names(&scans),
+        ["logo.jxl", "photo.jxl", "scan.webp", "sketch.jxl"]
+    );
 }
 
 /// Damages each result once it has been read back, without changing its size.

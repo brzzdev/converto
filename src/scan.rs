@@ -386,6 +386,8 @@ pub enum Image {
         features: Features,
         has_premultiplied_opacity: bool,
         is_grey_with_transparency: bool,
+        /// Whether converto marked it as the lossless result of a TIFF or BMP.
+        is_marked: bool,
         motion: Motion,
         orientation: Orientation,
     },
@@ -418,7 +420,11 @@ impl Image {
     #[must_use]
     pub const fn group(&self) -> ImageGroup {
         match self {
-            Self::Bmp { .. } | Self::Tiff { .. } => ImageGroup::TiffsAndBmps,
+            Self::Bmp { .. }
+            | Self::JpegXl {
+                is_marked: true, ..
+            }
+            | Self::Tiff { .. } => ImageGroup::TiffsAndBmps,
             Self::Gif { .. }
             | Self::Heic { .. }
             | Self::Jpeg { .. }
@@ -426,6 +432,17 @@ impl Image {
             | Self::Png { .. }
             | Self::WebP { .. } => ImageGroup::Others,
         }
+    }
+
+    #[must_use]
+    pub const fn is_marked(&self) -> bool {
+        matches!(
+            self,
+            Self::JpegXl {
+                is_marked: true,
+                ..
+            }
+        )
     }
 
     /// The size as displayed, after any rotation.
@@ -870,7 +887,7 @@ pub enum Kind {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ImageGroup {
     Others,
-    /// Often the only full copy of a scan, but large.
+    /// Often the only full copy of a scan, but large. Includes marked results.
     TiffsAndBmps,
 }
 
@@ -1295,6 +1312,12 @@ pub fn jxl_restoring_jpeg_of(repack: &Path, other: &Path) -> io::Result<Option<V
 /// Reads a whole JPEG XL, and adds XMP to it. Gives nothing for one without a container.
 pub fn jxl_with_xmp(path: &Path, xmp: &[u8]) -> io::Result<Option<Vec<u8>>> {
     Ok(jxl::with_xmp(fs::read(path)?, xmp))
+}
+
+/// Reads a whole JPEG XL, and marks it as the lossless result of a TIFF or BMP. Gives nothing if there's
+/// no place for a mark in it.
+pub fn jxl_with_mark(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    Ok(jxl::with_mark(fs::read(path)?))
 }
 
 pub fn png_metadata(path: &Path) -> io::Result<Result<PngMetadata, LostMetadata>> {

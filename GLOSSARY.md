@@ -37,7 +37,7 @@ The **Originals** of one kind, images or videos, that a **Run** sets out to conv
 _Avoid_: Job, queue
 
 **Image group**:
-The part of an image **Batch** that gets one format: either its TIFFs and BMPs, or all its other images.
+The part of an image **Batch** that gets one format: either its TIFFs, BMPs, and **Marked results**, or all its other images.
 _Avoid_: Kind, category
 
 **Original**:
@@ -47,6 +47,10 @@ _Avoid_: Source, input
 **Result**:
 The converted file made from an **Original**, kept only if it passes every check and reaches the **Required saving**.
 _Avoid_: Output, replacement
+
+**Marked result**:
+A lossless JPEG XL that a **Run** made from a TIFF or BMP, with a small mark inside that says so. It may be the only full copy, so it stays lossless unless the user chooses a lossy format for TIFFs and BMPs.
+_Avoid_: Tagged file, protected file
 
 **Required saving**:
 How much smaller than its **Original** a **Result** must be. It's higher for some **Original** formats that are already efficient.

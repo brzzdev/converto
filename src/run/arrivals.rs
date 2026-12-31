@@ -170,6 +170,11 @@ mod tests {
     const PNG: &[u8] = b"\x89PNG\r\n\x1A\n\0\0\0\x0DIHDR\0\0\0\x01\0\0\0\x01\
         \x08\0\0\0\0\0\0\0\0\0\0\0\0IDAT\0\0\0\0\0\0\0\0IEND\0\0\0\0";
 
+    /// The start of a marked result.
+    const MARKED: &[u8] = b"\0\0\0\x0CJXL \r\n\x87\n\0\0\0\x14ftypjxl \0\0\0\0jxl \
+        \0\0\0\x18uuid\x93\xDF\x59\xCC\x8B\x24\x43\x49\x9E\x79\x0A\xC4\x1C\x78\x7C\x6E\
+        \0\0\0\x18jxlc\xFF\x0A\xFB\x40\x24\x08\x04\x01\0\x1A\xEF\x06\x2B\xF9\x8B\x91";
+
     const CHOICES: Choices = Choices {
         cloud: Some(Cloud::Download),
         images: Some(ImageFormat::Jxl),
@@ -224,17 +229,20 @@ mod tests {
                 ("a.jpg", PNG),
                 ("damaged.png", &PNG[..12]),
                 ("notes.jpg", b"not a picture"),
+                ("scan.jxl", MARKED),
             ],
         );
 
         let results = folder.join("results");
-        let [Ok(first), Ok(second), Err(damaged), Err(notes)] = brought.as_slice() else {
+        let [Ok(first), Ok(second), Err(damaged), Err(notes), Err(scan)] = brought.as_slice()
+        else {
             panic!("{brought:?}");
         };
         assert_eq!(*first, results.join("a.jxl"));
         assert_eq!(*second, results.join("a.jpg.jxl"));
         assert!(matches!(damaged, Outcome::Skipped(SkipReason::Damaged)));
         assert!(matches!(notes, Outcome::Skipped(SkipReason::Unsupported)));
+        assert!(matches!(scan, Outcome::Skipped(SkipReason::AlreadyJpegXl)));
     }
 
     /// Puts a copy with the same size and date in a file's place as it's downloaded.

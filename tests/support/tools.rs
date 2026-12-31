@@ -29,6 +29,8 @@ const HARMLESS: &[&str] = &[
     "Ignoring unsupported WebM alpha channel side data; use the libvpx-vp9 decoder to decode it.",
     // The usual place for H.264 and MPEG-2, and no test looks at it.
     "Input has no chroma sample location, assuming left",
+    // A virtual Mac has no hardware for scaling pictures, so `sips` does without.
+    "IOServiceMatchingfailed for: AppleM2ScalerParavirtDriver",
     // The option for one track is there to override the option for them all.
     "Multiple -codec/-c/-acodec/-vcodec/-scodec/-dcodec options specified for stream 0, only the last option '-codec:v:0 libsvtav1' will be used.",
     "Multiple -codec/-c/-acodec/-vcodec/-scodec/-dcodec options specified for stream 0, only the last option '-codec:v:0 libx265' will be used.",

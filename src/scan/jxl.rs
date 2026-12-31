@@ -9,6 +9,14 @@ use super::{
 
 const CODESTREAM_SIGNATURE: [u8; 2] = [0xFF, 0x0A];
 const CONTAINER_SIGNATURE: [u8; 12] = *b"\0\0\0\x0CJXL \r\n\x87\n";
+/// Has to follow the signature.
+const FILE_TYPE: [u8; 20] = *b"\0\0\0\x14ftypjxl \0\0\0\0jxl ";
+
+/// The kind of box that ISO's base media format leaves for anyone's own use, told apart by a UUID.
+const OWN_BOX: [u8; 4] = *b"uuid";
+/// 93df59cc-8b24-4349-9e79-0ac41c787c6e, which converto puts in the lossless results of TIFFs and BMPs.
+/// Changing it would leave those that have it open to lossy conversion.
+const MARK: [u8; 16] = 0x93df_59cc_8b24_4349_9e79_0ac4_1c78_7c6e_u128.to_be_bytes();
 
 /// More than the fields before a picture's colours take, unless it has thousands of channels.
 const LONGEST_HEADER: u64 = 64 * 1024;
@@ -127,8 +135,28 @@ pub fn has_spare_bytes_in_jpeg(reader: &mut (impl Read + Seek)) -> io::Result<bo
         .any(|marker| marker == SPARE_BYTES))
 }
 
-/// Adds a box of XMP just after those that have to come first. Gives nothing if it isn't a container.
-pub fn with_xmp(mut file: Vec<u8>, xmp: &[u8]) -> Option<Vec<u8>> {
+/// Adds XMP. Gives nothing if the file isn't a container.
+pub fn with_xmp(file: Vec<u8>, xmp: &[u8]) -> Option<Vec<u8>> {
+    with_box(file, *b"xml ", xmp)
+}
+
+/// Adds the mark of a lossless result of a TIFF or BMP, in a container if there isn't one yet.
+pub fn with_mark(mut file: Vec<u8>) -> Option<Vec<u8>> {
+    if file.starts_with(&CODESTREAM_SIGNATURE) {
+        let length = u32::try_from(HEADER_LENGTH + file.len()).ok()?;
+        let start = [
+            &CONTAINER_SIGNATURE[..],
+            &FILE_TYPE,
+            &length.to_be_bytes(),
+            b"jxlc",
+        ];
+        file.splice(..0, start.concat());
+    }
+    with_box(file, OWN_BOX, &MARK)
+}
+
+/// Adds a box just after those that have to come first. Gives nothing if it isn't a container.
+fn with_box(mut file: Vec<u8>, new_kind: [u8; 4], contents: &[u8]) -> Option<Vec<u8>> {
     const COME_FIRST: [&[u8; 4]; 3] = [b"JXL ", b"ftyp", b"jxll"];
 
     if !file.starts_with(&CONTAINER_SIGNATURE) {
@@ -141,9 +169,9 @@ pub fn with_xmp(mut file: Vec<u8>, xmp: &[u8]) -> Option<Vec<u8>> {
         start += (length as usize).max(HEADER_LENGTH);
         kind = file.get(start + 4..start + HEADER_LENGTH)?;
     }
-    let length = u32::try_from(HEADER_LENGTH + xmp.len()).ok()?;
-    let xmp = [&length.to_be_bytes(), &b"xml "[..], xmp].concat();
-    file.splice(start..start, xmp);
+    let length = u32::try_from(HEADER_LENGTH + contents.len()).ok()?;
+    let new = [&length.to_be_bytes(), &new_kind[..], contents].concat();
+    file.splice(start..start, new);
     Some(file)
 }
 
@@ -172,6 +200,7 @@ struct Boxes {
     /// The start of the codestream, which can be whole or in several parts.
     codestream: Vec<u8>,
     has_gain_map: bool,
+    has_mark: bool,
     /// Where the contents of each box of metadata are.
     metadata: Vec<(MetadataKind, ops::Range<u64>)>,
     /// Where it says how to restore the JPEG that it was made from.
@@ -239,6 +268,10 @@ fn read_boxes(reader: &mut (impl Read + Seek)) -> io::Result<Boxes> {
                 boxes.restoration.get_or_insert(contents..end);
             }
             b"jhgm" => boxes.has_gain_map = true,
+            &OWN_BOX => {
+                reader.seek(SeekFrom::Start(contents))?;
+                boxes.has_mark |= read_array(reader)? == Some(MARK);
+            }
             b"xml " => boxes.metadata.push((MetadataKind::Xmp, contents..end)),
             b"jxlc" | b"jxlp" => {
                 reader.seek(SeekFrom::Start(contents))?;
@@ -380,6 +413,7 @@ impl<'a> Bits<'a> {
             features: colours.features,
             has_premultiplied_opacity: colours.has_premultiplied_opacity,
             is_grey_with_transparency: colours.is_grey_with_transparency,
+            is_marked: boxes.has_mark,
             motion,
             orientation,
         };

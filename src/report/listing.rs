@@ -186,6 +186,9 @@ fn describe_saving(listing: &Listing, group: ImageGroup, estimates: Option<Estim
         (_, 1) if is_only_group => "the image",
         _ if is_only_group => "the images",
         (ImageGroup::Others, _) => "the images apart from TIFFs and BMPs",
+        (ImageGroup::TiffsAndBmps, files) if listing.marked_results == files => {
+            "the lossless JPEG XLs made from TIFFs or BMPs"
+        }
         (ImageGroup::TiffsAndBmps, _) => "the TIFFs and BMPs",
     };
     let format = listing.choices.image_format(group);
