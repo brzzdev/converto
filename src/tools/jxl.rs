@@ -305,12 +305,21 @@ fn restoring_jpeg(source: &Path, jpeg: &Path) -> Command {
     command
 }
 
-/// Decodes to an upright PNG, with its metadata.
-pub fn decode_to_png(exec: &impl Exec, source: &Path, png: &Path) -> Result<(), ToolFailure> {
+/// Decodes to an upright PNG, with its metadata, and with at least as many bits a channel as the file names
+/// unless it's told how many.
+pub fn decode_to_png(
+    exec: &impl Exec,
+    source: &Path,
+    bits_per_channel: Option<u32>,
+    png: &Path,
+) -> Result<(), ToolFailure> {
     let mut command = Command::new(Tool::Djxl.command());
     command
         .args([source, png])
         .args(["--output_format", "png", THREADS, "--quiet"]);
+    if let Some(bits) = bits_per_channel {
+        command.arg(format!("--bits_per_sample={bits}"));
+    }
     run(exec, Tool::Djxl, command, &mut |_| {})
 }
 

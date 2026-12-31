@@ -385,10 +385,11 @@ pub enum Image {
         dimensions: Dimensions,
         features: Features,
         has_premultiplied_opacity: bool,
-        is_grey_with_transparency: bool,
         /// Whether converto marked it as the lossless result of a TIFF or BMP.
         is_marked: bool,
         motion: Motion,
+        /// Whether macOS would draw it wrongly in another JPEG XL, unless it's stored as RGB.
+        needs_rgb: bool,
         orientation: Orientation,
     },
     Png {
@@ -403,6 +404,7 @@ pub enum Image {
     Tiff {
         dimensions: Dimensions,
         features: Features,
+        is_grey: bool,
         orientation: Orientation,
     },
     WebP {
@@ -496,19 +498,26 @@ impl Image {
         }
     }
 
-    /// Whether macOS would show nothing of it in a JPEG XL, unless it's stored as RGB.
+    /// Whether macOS would draw it wrongly in a JPEG XL, unless it's stored as RGB.
     #[must_use]
-    pub const fn is_unseen_in_jxl(&self) -> bool {
-        matches!(
-            self,
-            Self::JpegXl {
-                is_grey_with_transparency: true,
-                ..
-            } | Self::Png {
-                jxl_reading: JxlReading::Unseen(_),
+    pub const fn needs_rgb_in_jxl(&self) -> bool {
+        match self {
+            Self::Jpeg {
+                dimensions,
+                features,
+                ink: Ink::Grey,
                 ..
             }
-        )
+            | Self::Tiff {
+                dimensions,
+                features,
+                is_grey: true,
+                ..
+            } => grey_gets_black_edge(*dimensions, features.bits_per_channel),
+            Self::JpegXl { needs_rgb, .. } => *needs_rgb,
+            Self::Png { jxl_reading, .. } => matches!(jxl_reading, JxlReading::NeedsRgb(_)),
+            _ => false,
+        }
     }
 
     #[must_use]
@@ -577,12 +586,13 @@ pub enum JxlReading {
     MisreadOriginal,
     /// Its coordinates would be ignored, replaced, or refused, whatever its curve.
     MisreadWithCoordinates,
+    /// It shows nothing of grey with transparency, and can give other grey a black edge, whatever
+    /// describes the colours.
+    NeedsRgb(ImageColours),
     /// Its gamma stands for sRGB, or macOS ignores its coordinates because it has no gamma. A JPEG XL
     /// needs sRGB's name instead of either.
     OfSrgb,
     ReadProperly,
-    /// It shows nothing of grey with transparency, whatever describes the colours.
-    Unseen(ImageColours),
 }
 
 impl JxlReading {
@@ -779,6 +789,12 @@ fn are_near(points: &[u32], others: &[u32], tolerance: u32) -> bool {
     pairs.all(|(point, other)| point.abs_diff(*other) <= tolerance)
 }
 
+/// Whether macOS can draw the last column or row of a grey JPEG XL as black. Safari does that at any size,
+/// but other apps draw most of those with over 40,000 pixels properly.
+const fn grey_gets_black_edge(dimensions: Dimensions, bits_per_channel: u32) -> bool {
+    bits_per_channel <= 8 && dimensions.has_odd_side()
+}
+
 /// What a photo can hold that a conversion might lose.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Features {
@@ -855,7 +871,8 @@ pub enum Compression {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Ink {
     Cmyk,
-    GreyOrColour,
+    Colour,
+    Grey,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -947,6 +964,10 @@ impl Dimensions {
     #[must_use]
     pub const fn pixels(self) -> u64 {
         self.height as u64 * self.width as u64
+    }
+
+    const fn has_odd_side(self) -> bool {
+        self.height % 2 == 1 || self.width % 2 == 1
     }
 
     /// Whether `ffmpeg` decodes a picture of this size.
@@ -1312,6 +1333,12 @@ pub fn jxl_restoring_jpeg_of(repack: &Path, other: &Path) -> io::Result<Option<V
     jxl::with_restoration_of(fs::read(repack)?, &fs::read(other)?)
 }
 
+/// Reads an exact repack of a grey JPEG, and changes how macOS draws it, so that it gets no black edge.
+/// Gives nothing if it isn't an exact repack.
+pub fn repack_without_black_edge(repack: &Path) -> io::Result<Option<Vec<u8>>> {
+    jxl::with_more_bits_named(fs::read(repack)?)
+}
+
 /// Reads a whole JPEG XL, and adds XMP to it. Gives nothing for one without a container.
 pub fn jxl_with_xmp(path: &Path, xmp: &[u8]) -> io::Result<Option<Vec<u8>>> {
     Ok(jxl::with_xmp(fs::read(path)?, xmp))
@@ -1376,24 +1403,29 @@ pub fn png_for_jxl(path: &Path, image: Image) -> io::Result<Option<Vec<u8>>> {
     /// It only says how many bits a picture had before it became a PNG, but `cjxl` cuts every channel to
     /// that many.
     const BITS: [u8; 4] = *b"sBIT";
+    const COORDINATES: [u8; 4] = *b"cHRM";
+    const GAMMA: [u8; 4] = *b"gAMA";
     const NUMBERS: [u8; 4] = *b"cICP";
-    let has_needless_numbers = matches!(
-        image,
-        Image::Png {
-            has_needless_numbers: true,
-            ..
+    let mut unwanted = vec![BITS];
+    if let Image::Png {
+        has_needless_numbers,
+        jxl_reading,
+        ..
+    } = image
+    {
+        if has_needless_numbers {
+            unwanted.push(NUMBERS);
         }
-    );
-    let unwanted = if has_needless_numbers {
-        &[BITS, NUMBERS][..]
-    } else {
-        &[BITS]
-    };
+        // `cjxl` refuses some that macOS ignores, though they change nothing.
+        if jxl_reading == JxlReading::NeedsRgb(ImageColours::Standard) {
+            unwanted.extend([COORDINATES, GAMMA]);
+        }
+    }
     let chunks = png_chunks(path)?;
     if !unwanted.iter().any(|kind| chunks.contains(kind)) {
         return Ok(None);
     }
-    Ok(Some(png::without_chunks(&fs::read(path)?, unwanted)))
+    Ok(Some(png::without_chunks(&fs::read(path)?, &unwanted)))
 }
 
 pub fn tiff_metadata(path: &Path) -> io::Result<Result<MetadataWithIptc, TiffProblem>> {

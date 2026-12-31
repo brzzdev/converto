@@ -460,6 +460,7 @@ impl<'a, R: Read + Seek> Tiff<'a, R> {
                     .map_or(Range::Standard, Range::of_profile),
                 ..Features::PLAIN
             },
+            is_grey: pixels.are_grey,
             orientation,
         })
     }
@@ -539,6 +540,7 @@ impl<'a, R: Read + Seek> Tiff<'a, R> {
             && (predictor == UNCHANGED || (predictor == DIFFERENCES && can_have_differences));
         require(is_ordinary, TiffProblem::Unusual)?;
         Ok(Pixels {
+            are_grey: colour_channels == 1,
             bits_per_channel,
             bits_per_pixel: bits_per_channel * channels,
             is_compressed: compression != NONE,
@@ -798,6 +800,7 @@ impl<'a, R: Read + Seek> Tiff<'a, R> {
 }
 
 struct Pixels {
+    are_grey: bool,
     bits_per_channel: u32,
     bits_per_pixel: u32,
     is_compressed: bool,

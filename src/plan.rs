@@ -197,10 +197,10 @@ impl Conversion {
         matches!(self.image, Image::Gif { .. }) && self.becomes_webp()
     }
 
-    /// Whether macOS would show nothing of its result if that stayed grey.
+    /// Whether macOS would draw its result wrongly if that stayed grey.
     #[must_use]
-    pub const fn is_unseen_unless_rgb(&self) -> bool {
-        !self.becomes_webp() && self.image.is_unseen_in_jxl()
+    pub const fn needs_rgb(&self) -> bool {
+        !self.becomes_webp() && self.image.needs_rgb_in_jxl()
     }
 
     /// How much space to have free before starting. A result can be larger than its original, but
@@ -242,14 +242,14 @@ impl Conversion {
                 }
                 | Image::JpegXl { .. }
                 | Image::Png {
-                    jxl_reading: JxlReading::Unseen(ImageColours::Profile),
+                    jxl_reading: JxlReading::NeedsRgb(ImageColours::Profile),
                     ..
                 }
                 | Image::Tiff { .. }
                 | Image::WebP { .. },
             ) => 1 + self.copies_to_convert(),
             // Grey ones take half as much as one with red, green, and blue.
-            _ if self.is_unseen_unless_rgb() => 2,
+            _ if self.needs_rgb() => 2,
             _ => 1,
         }
     }
@@ -1289,7 +1289,7 @@ fn reason_against_jxl(image: &Image, format: ImageFormat) -> Option<SkipReason> 
             ..
         }
         | Image::Png {
-            jxl_reading: JxlReading::Unseen(ImageColours::Numbered { curve, primaries }),
+            jxl_reading: JxlReading::NeedsRgb(ImageColours::Numbered { curve, primaries }),
             ..
         } if jxl::colour_space(*primaries, *curve).is_none() => {
             Some(SkipReason::ColoursUnsupported)

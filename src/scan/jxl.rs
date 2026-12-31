@@ -4,7 +4,8 @@ use std::ops;
 
 use super::{
     Compression, Coordinates, DIGITAL_CINEMA_GAMMA, Dimensions, Extra, Features, Image, JxlColours,
-    JxlCurve, MetadataKind, Motion, NAMED_PRIMARIES, NAMED_WHITES, Orientation, Range, read_array,
+    JxlCurve, MetadataKind, Motion, NAMED_PRIMARIES, NAMED_WHITES, Orientation, Range,
+    grey_gets_black_edge, read_array,
 };
 
 const CODESTREAM_SIGNATURE: [u8; 2] = [0xFF, 0x0A];
@@ -35,6 +36,9 @@ const COLOUR_FILTER: u32 = 5;
 
 /// Whole numbers need about this many bits to hold what a floating-point number of any size can.
 const FLOATING_POINT: u32 = 32;
+
+/// `cjxl` repacks no others.
+const BITS_OF_JPEG: u32 = 8;
 
 const GREY: u32 = 1;
 const BT_709_CURVE: u32 = 1;
@@ -194,11 +198,29 @@ pub fn with_restoration_of(mut file: Vec<u8>, other: &[u8]) -> io::Result<Option
     Ok(Some(file))
 }
 
+/// Makes an exact repack say that it has 10 bits a channel, although its JPEG has 8. That changes neither
+/// the pixels nor the JPEG that it restores. Gives nothing if it isn't an exact repack.
+pub fn with_more_bits_named(mut repack: Vec<u8>) -> io::Result<Option<Vec<u8>>> {
+    const TEN_BITS: u8 = 1;
+
+    let boxes = read_boxes(&mut Cursor::new(&repack))?;
+    let place = boxes.place_of_bit_depth();
+    let (Some(place), Some(_)) = (place, boxes.restoration) else {
+        return Ok(None);
+    };
+    let Some(byte) = repack.get_mut(place / 8) else {
+        return Ok(None);
+    };
+    *byte |= TEN_BITS << (place % 8);
+    Ok(Some(repack))
+}
+
 /// What a container holds. A file can also be a codestream with no container around it.
 #[derive(Default)]
 struct Boxes {
     /// The start of the codestream, which can be whole or in several parts.
     codestream: Vec<u8>,
+    codestream_start: Option<u64>,
     has_gain_map: bool,
     has_mark: bool,
     /// Where the contents of each box of metadata are.
@@ -210,6 +232,20 @@ struct Boxes {
 }
 
 impl Boxes {
+    /// Counts the bits before the one that tells 10 bits a channel from 8, if it has 8.
+    fn place_of_bit_depth(&self) -> Option<usize> {
+        const IS_FLOATING_POINT: usize = 1;
+
+        let mut bits = Bits::new(self.codestream.strip_prefix(&CODESTREAM_SIGNATURE)?);
+        let layout = bits.layout()?;
+        if layout.is_all_default || layout.motion == Motion::Animated {
+            return None;
+        }
+        let place = bits.position + IS_FLOATING_POINT;
+        let start = usize::try_from(self.codestream_start?).ok()? + CODESTREAM_SIGNATURE.len();
+        (bits.bit_depth()? == BITS_OF_JPEG).then_some(start * 8 + place)
+    }
+
     fn image(&self) -> Option<(Image, Option<JxlColours>)> {
         let header = self.codestream.strip_prefix(&CODESTREAM_SIGNATURE)?;
         Bits::new(header).image(self)
@@ -274,6 +310,7 @@ fn read_boxes(reader: &mut (impl Read + Seek)) -> io::Result<Boxes> {
             }
             b"xml " => boxes.metadata.push((MetadataKind::Xmp, contents..end)),
             b"jxlc" | b"jxlp" => {
+                boxes.codestream_start.get_or_insert(contents);
                 reader.seek(SeekFrom::Start(contents))?;
                 let missing = LONGEST_HEADER - boxes.codestream.len() as u64;
                 reader
@@ -299,7 +336,7 @@ struct Colours {
     described: Option<JxlColours>,
     features: Features,
     has_premultiplied_opacity: bool,
-    is_grey_with_transparency: bool,
+    needs_rgb: bool,
 }
 
 /// What a file says about its colours.
@@ -310,6 +347,15 @@ struct Description {
     loses_colours_as_webp: bool,
     /// How bright they can be.
     range: Range,
+}
+
+/// What a file says before its colours.
+struct Layout {
+    has_more_fields: bool,
+    is_all_default: bool,
+    motion: Motion,
+    orientation: Orientation,
+    stored: Dimensions,
 }
 
 struct ExtraChannel {
@@ -353,22 +399,20 @@ impl<'a> Bits<'a> {
         self.number(bits).map(|number| offset + number)
     }
 
-    fn image(&mut self, boxes: &Boxes) -> Option<(Image, Option<JxlColours>)> {
-        let stored = self.size()?;
-        let mut colours = Colours {
-            compression: Compression::Lossy,
-            described: Some(JxlColours::SRGB),
-            features: Features::PLAIN,
-            has_premultiplied_opacity: false,
-            is_grey_with_transparency: false,
+    /// Reads the fields before the number of bits a channel. In an animation, others come before that, and
+    /// a header with nothing but defaults leaves it out.
+    fn layout(&mut self) -> Option<Layout> {
+        let mut layout = Layout {
+            has_more_fields: false,
+            is_all_default: false,
+            motion: Motion::Still,
+            orientation: Orientation::UPRIGHT,
+            stored: self.size()?,
         };
-        let mut orientation = Orientation::UPRIGHT;
-        let mut motion = Motion::Still;
-
-        let all_default = self.flag()?;
-        let has_more_fields = !all_default && self.flag()?;
-        if has_more_fields {
-            orientation = Orientation::from_tag(self.number(3)? + 1)?;
+        layout.is_all_default = self.flag()?;
+        layout.has_more_fields = !layout.is_all_default && self.flag()?;
+        if layout.has_more_fields {
+            layout.orientation = Orientation::from_tag(self.number(3)? + 1)?;
             let has_intrinsic_size = self.flag()?;
             if has_intrinsic_size {
                 self.size()?;
@@ -378,15 +422,33 @@ impl<'a> Bits<'a> {
                 self.skip_preview_size()?;
             }
             if self.flag()? {
-                motion = Motion::Animated;
+                layout.motion = Motion::Animated;
             }
         }
+        Some(layout)
+    }
+
+    fn image(&mut self, boxes: &Boxes) -> Option<(Image, Option<JxlColours>)> {
+        let Layout {
+            has_more_fields,
+            is_all_default,
+            motion,
+            orientation,
+            stored,
+        } = self.layout()?;
+        let mut colours = Colours {
+            compression: Compression::Lossy,
+            described: Some(JxlColours::SRGB),
+            features: Features::PLAIN,
+            has_premultiplied_opacity: false,
+            needs_rgb: false,
+        };
         // An animation's own fields come next, and nothing after them is needed.
         if motion == Motion::Animated {
             colours.compression = Compression::PossiblyLossless;
             colours.described = None;
-        } else if !all_default {
-            colours = self.colours()?;
+        } else if !is_all_default {
+            colours = self.colours(stored, boxes.restoration.is_some())?;
             let has_hdr_brightness = has_more_fields && self.has_hdr_brightness()?;
             // The profile itself is compressed.
             if colours.described == Some(JxlColours::Profile) && has_hdr_brightness {
@@ -412,9 +474,9 @@ impl<'a> Bits<'a> {
             dimensions: stored.displayed(orientation),
             features: colours.features,
             has_premultiplied_opacity: colours.has_premultiplied_opacity,
-            is_grey_with_transparency: colours.is_grey_with_transparency,
             is_marked: boxes.has_mark,
             motion,
+            needs_rgb: colours.needs_rgb,
             orientation,
         };
         Some((image, colours.described))
@@ -463,8 +525,14 @@ impl<'a> Bits<'a> {
         Some(())
     }
 
-    fn colours(&mut self) -> Option<Colours> {
-        let bits_per_channel = self.bit_depth()?;
+    fn colours(&mut self, stored: Dimensions, is_repacked_jpeg: bool) -> Option<Colours> {
+        let named_bits = self.bit_depth()?;
+        // The file may name more, after `with_more_bits_named`.
+        let bits_per_channel = if is_repacked_jpeg {
+            BITS_OF_JPEG
+        } else {
+            named_bits
+        };
         let _fits_16_bit_buffers = self.flag()?;
         let extra_channels = self.one_of([(0, 0), (1, 0), (2, 4), (1, 12)])?;
         let mut extra = None;
@@ -507,7 +575,8 @@ impl<'a> Bits<'a> {
                 ..Features::PLAIN
             },
             has_premultiplied_opacity,
-            is_grey_with_transparency: is_grey && has_transparency,
+            needs_rgb: is_grey
+                && (has_transparency || grey_gets_black_edge(stored, bits_per_channel)),
         })
     }
 
