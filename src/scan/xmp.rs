@@ -78,9 +78,13 @@ pub struct Packet<'a> {
 }
 
 impl<'a> Packet<'a> {
-    /// Gives nothing if the XMP isn't laid out as its standard says.
+    /// Leaves out the zeros that some software ends XMP with. Gives nothing if the rest isn't laid out as
+    /// its standard says.
     pub fn read(xmp: &'a [u8]) -> Option<Self> {
-        let text = str::from_utf8(xmp).ok().filter(|xmp| says_utf_8(xmp))?;
+        let text = str::from_utf8(xmp).ok()?.trim_end_matches('\0');
+        if !says_utf_8(text) {
+            return None;
+        }
         let document = Document::parse(text).ok()?;
         let mut all_rdf = document
             .descendants()

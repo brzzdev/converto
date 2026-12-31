@@ -78,11 +78,11 @@ pub fn read_metadata(
 /// Adds up the segments that hold metadata every result keeps, and what it takes to keep IPTC as XMP.
 pub fn metadata_size(reader: &mut (impl BufRead + Seek)) -> io::Result<u64> {
     let details = read_details(reader)?;
-    let grown = details.xmp_with_iptc().ok().flatten();
-    let added = grown.map_or(0, |grown| {
-        grown.len() - details.packets.first().map_or(0, Vec::len)
-    });
-    Ok(details.kept_size + added as u64)
+    let Some(with_iptc) = details.xmp_with_iptc().ok().flatten() else {
+        return Ok(details.kept_size);
+    };
+    let replaced = details.packets.first().map_or(0, Vec::len);
+    Ok(details.kept_size - replaced as u64 + with_iptc.len() as u64)
 }
 
 pub fn with_profile(mut jpeg: Vec<u8>, profile: &[u8]) -> Vec<u8> {

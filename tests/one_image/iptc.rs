@@ -7,7 +7,7 @@ use converto::convert::{Failure, Outcome};
 
 use super::{
     DamagedAfterEncoding, XMP, append_box, assert_skipped, converto_to, exif, insert_at,
-    jpeg_segment, metadata, run_with, xmp_segment,
+    jpeg_segment, metadata, run_with, xmp, xmp_segment,
 };
 use crate::files::Folder;
 use crate::tools::tool;
@@ -15,6 +15,7 @@ use crate::tools::tool;
 pub const DC: &str = "http://purl.org/dc/elements/1.1/";
 const IPTC_CORE: &str = "http://iptc.org/std/Iptc4xmpCore/1.0/xmlns/";
 pub const PHOTOSHOP: &str = "http://ns.adobe.com/photoshop/1.0/";
+const XMP_START: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
 const TIFF: &str = "http://ns.adobe.com/tiff/1.0/";
 pub const XMP_BASIC: &str = "http://ns.adobe.com/xap/1.0/";
 
@@ -56,6 +57,12 @@ pub fn iptc_segment(fields: &[([u8; 2], &[u8])]) -> Vec<u8> {
             padding,
         ],
     )
+}
+
+/// A packet of XMP that ends with zeros, as some software writes it.
+fn padded_xmp_segment(properties: &str) -> Vec<u8> {
+    let zeros = [0; 1000];
+    jpeg_segment(0xE1, &[XMP_START, &xmp(properties), &zeros])
 }
 
 /// The values of every property in some XMP, by namespace and name.
@@ -187,6 +194,10 @@ fn details_that_a_jpeg_has_only_as_iptc_are_added_to_its_xmp_even_inside_a_jpeg_
     insert_at(end, &late, &iptc_segment(&[([2, CITY], b"Whitby")]));
     insert_at(end, &late, &xmp_segment(OTHER_CAPTION));
 
+    let padded = folder.jpeg("2", "padded.jpg");
+    insert(&padded, &iptc_segment(&fields));
+    insert(&padded, &padded_xmp_segment(OTHER_CAPTION));
+
     // Its XMP isn't in the JPEG inside.
     let packet = [
         b"<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF \
@@ -205,11 +216,13 @@ fn details_that_a_jpeg_has_only_as_iptc_are_added_to_its_xmp_even_inside_a_jpeg_
         (repack(&bare), from_bare.clone()),
         (repack(&rated), from_rated.clone()),
         (repack(&captioned), from_captioned.clone()),
+        (repack(&padded), from_captioned.clone()),
         (described, from_described),
         (bare, from_bare),
         (rated, from_rated),
         (captioned, from_captioned.clone()),
-        (late, from_captioned),
+        (late, from_captioned.clone()),
+        (padded, from_captioned),
     ] {
         for format in ["jxl", "webp"] {
             let output = converto_to(format, &original);
@@ -236,6 +249,9 @@ fn an_exact_repack_gains_xmp_only_where_the_jpeg_can_still_be_restored() {
     let rated = photo("rated.jpg");
     insert(&rated, &caption);
     insert(&rated, &xmp_segment(RATING));
+    let padded = photo("padded.jpg");
+    insert(&padded, &caption);
+    insert(&padded, &padded_xmp_segment(RATING));
     let unmarked = photo("unmarked.jpg");
     insert(&unmarked, &iptc_segment(&[([2, CAPTION], b"Zo\xEB")]));
 
@@ -255,6 +271,7 @@ fn an_exact_repack_gains_xmp_only_where_the_jpeg_can_still_be_restored() {
             "jxl",
             Some(expected(&[(XMP_BASIC, "Rating", &["3"])])),
         ),
+        (&padded, "jxl", None),
         (&unmarked, "jxl-lossless", None),
     ] {
         let output = converto_to(format, original);
@@ -303,7 +320,6 @@ fn a_jpeg_whose_iptc_cannot_be_copied_safely_is_skipped_with_a_reason() {
 
     let caption = iptc_segment(&[([2, CAPTION], b"A kite")]);
     let declaration = b"<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?>";
-    let start = b"http://ns.adobe.com/xap/1.0/\0";
     let subjects = |first: &str| {
         let second = "rdf:about=\"b\"/>";
         vec![xmp_segment(&format!("{first}/><rdf:Description {second}"))]
@@ -312,11 +328,15 @@ fn a_jpeg_whose_iptc_cannot_be_copied_safely_is_skipped_with_a_reason() {
         ("broken-xmp.jpg", vec![xmp_segment("<not closed/>")]),
         (
             "latin-1.jpg",
-            vec![jpeg_segment(0xE1, &[start, declaration, XMP])],
+            vec![jpeg_segment(0xE1, &[XMP_START, declaration, XMP])],
         ),
         (
             "two-packets.jpg",
-            vec![xmp_segment(RATING), jpeg_segment(0xE1, &[start, XMP])],
+            vec![xmp_segment(RATING), jpeg_segment(0xE1, &[XMP_START, XMP])],
+        ),
+        (
+            "zero-inside.jpg",
+            vec![jpeg_segment(0xE1, &[XMP_START, XMP, b"\0\n"])],
         ),
         ("two-subjects.jpg", subjects("rdf:about=\"a\"")),
         ("old-subject.jpg", subjects("about=\"a\"")),
