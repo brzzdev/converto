@@ -218,7 +218,7 @@ pub fn describe_left_behind(left: &LeftBehind) -> String {
 pub fn describe_repair(repair: &Repair) -> String {
     match repair {
         Repair::Cleared { work_folder } => format!(
-            "Cleared unfinished results that an earlier run left in {}.",
+            "Cleared unused results that an earlier run left in {}.",
             work_folder.display()
         ),
         Repair::ListedTwice {

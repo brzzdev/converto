@@ -94,6 +94,15 @@ impl Claim {
     }
 }
 
+impl Drop for Claim {
+    /// A command that's just starting shares the locks, so closing the folders may not release them.
+    fn drop(&mut self) {
+        for folder in &self.folders {
+            let _ = folder.unlock();
+        }
+    }
+}
+
 /// Gives a folder, then each one above it. Goes no further up than its disk, because a run on a
 /// folder above that never enters it.
 fn up_to_top_of_disk(folder: &Path) -> impl Iterator<Item = &Path> {
@@ -102,15 +111,6 @@ fn up_to_top_of_disk(folder: &Path) -> impl Iterator<Item = &Path> {
     folder
         .ancestors()
         .take_while(move |folder| disk_of(folder) == disk)
-}
-
-impl Drop for Claim {
-    /// A command that's just starting shares the locks, so closing the folders may not release them.
-    fn drop(&mut self) {
-        for folder in &self.folders {
-            let _ = folder.unlock();
-        }
-    }
 }
 
 /// The hidden folder where results are built, which only one run can use at a time. Dropping it

@@ -818,13 +818,13 @@ fn a_run_on_a_subfolder_first_repairs_what_a_run_above_left_there_and_nothing_el
         let previewed = output(converto(&june, &format!("{KEEP} --dry-run")));
         assert!(text(&previewed.stderr).contains("would try to repair"));
         assert_eq!(contents(&holiday), before);
-        run_choosing(TO_WEBP, &Installed::default(), &trash, &june).unwrap();
-
-        let result = if is_original_back {
-            "June/photo.webp"
+        let (target, result) = if is_original_back {
+            (&june, "June/photo.webp")
         } else {
-            "June/photo.jxl"
+            (&photo, "June/photo.jxl")
         };
+        run_choosing(TO_WEBP, &Installed::default(), &trash, target).unwrap();
+
         assert_eq!(names(&holiday), [result]);
         assert!(!holiday.join(".converto").exists());
     }
@@ -2006,10 +2006,14 @@ fn a_second_run_is_refused_only_if_its_folder_is_the_same_or_above_or_below_what
         assert!(text(&second.stderr).contains("another run is using"));
     }
     assert_eq!(
-        names(&holidays),
-        ["Spain/June/beach.png", "Spain/one.jxl", "Spain/other.png"]
+        names(folder.0.path()),
+        [
+            "Holidays/Spain/June/beach.png",
+            "Holidays/Spain/one.jxl",
+            "Holidays/Spain/other.png",
+            "Trash/one.png",
+        ]
     );
-    assert_eq!(names(folder.0.path()).len(), 4);
 }
 
 #[test]

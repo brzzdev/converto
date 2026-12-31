@@ -763,7 +763,7 @@ fn plan_with_tools<E: Exec>(
 }
 
 /// Finds the target's folder and the one for its results. A missing file has them too if there's a
-/// work folder where it would be, because a crash may have left it in there. Refuses a target in the
+/// work folder that it may be in, because a crash may have left it there. Refuses a target in the
 /// Trash, where its results would go too.
 fn find_work_folder_places(
     target: &Path,
@@ -793,7 +793,9 @@ fn find_folders(target: &Path, home: Option<&Path>) -> Result<(PathBuf, PathBuf)
         _ => Path::new("."),
     };
     match Target::find(folder, home) {
-        Ok(found) if may_need_repairs(found.folder()) => {
+        Ok(found)
+            if may_need_repairs(found.folder()) || !find_left_above(found.folder()).is_empty() =>
+        {
             Ok((found.folder().to_owned(), found.folder().to_owned()))
         }
         _ => Err(ScanError::Missing(missing)),

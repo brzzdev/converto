@@ -275,9 +275,8 @@ pub fn find_left_above(target_folder: &Path) -> Vec<&Path> {
         .collect()
 }
 
-/// Repairs what earlier runs left in the work folders of some folders, but in any above the target's
-/// own only what belongs in that. Changes nothing if another run is using any of them. An
-/// interruption stops it only between repairs.
+/// Repairs what earlier runs left for a target in the work folders of some folders. Changes nothing if
+/// another run is using any of them. An interruption stops it only between repairs.
 pub fn repair_left_in(
     exec: &impl Exec,
     target_folder: &Path,
@@ -488,15 +487,23 @@ fn entries(work_folder: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(entries)
 }
 
-/// Lists what's in the work folder of a folder. If that's above the target's own, leaves out all but
-/// what belongs in the target's, since another run may be using the rest of the folder.
+/// Lists what's in the work folder of a folder. If that's above the target's own, leaves out what's
+/// known to belong elsewhere, where another run may be converting.
 fn entries_for(target_folder: &Path, folder: &Path) -> io::Result<Vec<PathBuf>> {
     let mut entries = entries(&folder.join(WORK_FOLDER_NAME))?;
     if folder != target_folder && target_folder.starts_with(folder) {
         entries.retain(|entry| {
-            let record = matches!(is_slot(entry), Ok(true))
-                .then(|| Slot::at(folder, entry.clone()).read_record());
-            matches!(record, Some(Ok(Some(record))) if record.original.starts_with(target_folder))
+            if !matches!(is_slot(entry), Ok(true)) {
+                return false;
+            }
+            match Slot::at(folder, entry.clone()).read_record() {
+                Ok(None) => false,
+                Ok(Some(record)) => {
+                    let original_folder = record.original.parent().map(fs::canonicalize);
+                    matches!(original_folder, Some(Ok(found)) if found.starts_with(target_folder))
+                }
+                Err(_) => true,
+            }
         });
     }
     Ok(entries)
@@ -578,7 +585,7 @@ fn repair(slot: &Slot, work_folder: &Path) -> Option<Repair> {
         }
         Err(error) => return not_made(Some(record), error),
     }
-    match put_right(slot, &record, work_folder) {
+    match put_right(slot, &record) {
         Ok(repair) => {
             slot.clear();
             repair
@@ -649,20 +656,23 @@ fn listed_twice(slot: &Slot, record: &Record) -> io::Result<Option<([PathBuf; 2]
             continue;
         }
         let is_certain = Identity::of(waiting)?.is_at(place)?;
-        let are_two_files = || {
-            keeps_identities(waiting).unwrap_or(false)
-                || matches!((checksum(waiting), checksum(place)), (Ok(one), Ok(other)) if one != other)
-        };
-        if is_certain || !are_two_files() {
-            return Ok(Some(([waiting.clone(), place.clone()], is_certain)));
+        if !is_certain && are_separate(waiting, place) {
+            continue;
         }
+        return Ok(Some(([waiting.clone(), place.clone()], is_certain)));
     }
     Ok(None)
 }
 
+/// Whether two files with different numbers are known not to be one.
+fn are_separate(one: &Path, other: &Path) -> bool {
+    keeps_identities(one).unwrap_or(false)
+        || matches!((checksum(one), checksum(other)), (Ok(one), Ok(other)) if one != other)
+}
+
 /// Makes sure that either the original or its result is in place. The slot can be cleared once
 /// this succeeds.
-fn put_right(slot: &Slot, record: &Record, work_folder: &Path) -> io::Result<Option<Repair>> {
+fn put_right(slot: &Slot, record: &Record) -> io::Result<Option<Repair>> {
     remove_placeholder(&slot.original())?;
     remove_placeholder(slot.result())?;
     let aside = aside(slot.result());
@@ -727,7 +737,7 @@ fn put_right(slot: &Slot, record: &Record, work_folder: &Path) -> io::Result<Opt
         write_folder_above_to_disk(&record.destination)?;
         check_result_unedited(slot, record)?;
         return Ok(Some(Repair::Cleared {
-            work_folder: work_folder.to_owned(),
+            work_folder: slot.root().join(WORK_FOLDER_NAME),
         }));
     }
     if is_there(&record.original)? {
@@ -1040,6 +1050,23 @@ mod tests {
             assert!(repairs.iter().all(Repair::is_made), "{case}: {repairs:?}");
             assert_eq!(names(&root), [root.join(repaired)], "{case}");
         }
+    }
+
+    #[test]
+    fn a_run_on_a_subfolder_waits_for_a_record_above_that_is_only_in_the_cloud() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(folder.path()).unwrap();
+        let june = root.join("June");
+        fs::create_dir(&june).unwrap();
+        leave(&root, "June", None, RESULT);
+        evict(&root.join(RECORD));
+
+        let left = find_left_in(&june, &find_left_above(&june)).unwrap();
+
+        let [LeftBehind::Waiting(waiting)] = &left[..] else {
+            panic!("{left:?}");
+        };
+        assert!(waiting.may_need(&june.join(PHOTO)));
     }
 
     #[test]
