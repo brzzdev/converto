@@ -179,8 +179,8 @@ fn whole_text(node: Node) -> String {
     texts.filter_map(|text| text.text()).collect()
 }
 
-/// Leaves out the zeros that some software ends XMP with. Any others mean that it's in UTF-16, where the
-/// last one can be half a character.
+/// Leaves out the zeros that some software ends XMP with. Any others can mean that it's in UTF-16, where
+/// the last one can be half a character.
 #[must_use]
 pub fn without_padding(xmp: &[u8]) -> &[u8] {
     let unpadded = iptc::without_padding(xmp);

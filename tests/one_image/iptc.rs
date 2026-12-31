@@ -116,7 +116,6 @@ fn assert_restores(jxl: &Path, original: &Path) {
     assert!(fs::read(restored).unwrap() == fs::read(original).unwrap());
 }
 
-/// Converts to each lossy format, and compares the properties in the XMP of each result.
 fn assert_results_have(original: &Path, expected: &BTreeMap<(String, String), Vec<String>>) {
     for format in ["jxl", "webp"] {
         let output = converto_to(format, original);
