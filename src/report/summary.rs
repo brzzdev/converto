@@ -740,7 +740,7 @@ const fn describe_skipped(reason: SkipReason) -> &'static str {
         SkipReason::MotionPhoto => "with a motion photo's video, which would be lost",
         SkipReason::NoHeicDecoder => "in HEIC, which the installed `heif-dec` can't decode",
         SkipReason::NoRoom => "too large for the free space, listed above",
-        SkipReason::NoTools => "in TIFF or BMP, with `cjxl`, `djxl`, or `ffmpeg` missing or old",
+        SkipReason::NoTools => "in TIFF or BMP, without a usable `cjxl`, `djxl`, or `ffmpeg`",
         SkipReason::NoUsableName => "with no usable name for a result",
         SkipReason::NoVideoTrack => "with no video track",
         SkipReason::OddSizeForH265 => {
@@ -870,15 +870,14 @@ pub fn nothing_found(folder: &FoundFolder) -> String {
         "found"
     };
     let nothing = format!("No {} {place}", kinds(folder.choices));
-    let they_have = match folder.hard_linked {
-        0 => return nothing,
-        1 => "it has",
-        _ => "they have",
-    };
+    if folder.hard_linked == 0 {
+        return nothing;
+    }
     format!(
-        "{nothing}, apart from {} that would free no space, because {they_have} more than one name \
-         on the disk (hard links)",
-        grouped(folder.hard_linked)
+        "{nothing}, apart from {} that would free no space, because {} more than one name on the \
+         disk (hard links)",
+        grouped(folder.hard_linked),
+        one_or_many(folder.hard_linked, "it has", "they have")
     )
 }
 

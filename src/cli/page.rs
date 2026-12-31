@@ -187,9 +187,15 @@ impl Page {
                 let line = self.paint.paint(Style::Grey, line);
                 self.beside_rail(&format!("{INDENT}{line}"))
             }));
+            if number != highlighted {
+                continue;
+            }
+            for line in choice.warning.iter().flat_map(|it| wrap(it, columns)) {
+                let line = self.paint.paint(Style::Yellow, &line);
+                lines.push(self.beside_rail(&format!("{INDENT}{line}")));
+            }
         }
-        let warning = question.choices[highlighted].warning.iter();
-        for note in question.notes.iter().chain(warning) {
+        for note in &question.notes {
             lines.push(self.rail());
             let note = wrap(note, self.columns);
             let note = note

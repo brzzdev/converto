@@ -534,6 +534,7 @@ fn a_folder_with_only_hard_linked_photos_says_why_they_are_left_alone() {
     let folder = Folder::new();
     let beach = folder.png(DETAILED, "Holiday/beach.png");
     fs::hard_link(&beach, folder.path("beach.png")).unwrap();
+    fs::hard_link(&beach, folder.path("Holiday/pier.avif")).unwrap();
     let why = "No images or videos here, apart from 1 that would free no space, because it has more than \
         one name on the disk";
 

@@ -225,6 +225,14 @@ fn the_highlighted_answer_stays_in_sight_in_a_small_window() {
     folder.png(DETAILED, "Holiday/beach.png");
     folder.png(DETAILED, "Holiday/pier.jpg");
     folder.bmp("Holiday/logo.bmp");
+    let scan = folder.bmp("scan.bmp");
+    let made = converto(
+        &scan,
+        "--only images --images jxl --originals keep --mode fast",
+    );
+    assert!({ made }.output().unwrap().status.success());
+    let result = folder.path("scan (converted).jxl");
+    fs::rename(result, folder.path("Holiday/scan.jxl")).unwrap();
     let h264: Vec<_> = H264.split(' ').collect();
     folder.generate(CLIP, &h264, "Holiday/party.mp4");
     for (columns, rows) in [(80, 8), (40, 12)] {
@@ -241,6 +249,9 @@ fn the_highlighted_answer_stays_in_sight_in_a_small_window() {
         ] {
             for answer in answers {
                 screen.wait_for(&format!("● {answer}"));
+                if answers[0] == "JPEG XL lossless" && answer != &answers[0] {
+                    screen.wait_for("become this.");
+                }
                 screen.press(DOWN);
             }
             for answer in answers.iter().rev() {

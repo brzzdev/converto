@@ -104,7 +104,9 @@ impl ScannedFolder {
     fn add_file(&mut self, path: PathBuf, file: io::Result<ScannedFile>) {
         match file {
             Ok(file) if file.contents == Contents::Unread(Unread::SeveralHardLinks) => {
-                if let Extension::Common(kind) = Extension::of(&path) {
+                if let Extension::Common(kind) = Extension::of(&path)
+                    && !file.has_unsupported_extension()
+                {
                     self.hard_linked.push(kind);
                 }
             }
