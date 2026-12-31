@@ -691,12 +691,12 @@ fn a_still_gif_becomes_the_chosen_format_with_its_metadata() {
 
 #[test]
 fn a_gif_stays_clear_wherever_its_frames_leave_the_canvas_bare() {
-    /// Two pictures with no pixel in common.
+    /// Two pictures with no similar colours, and few enough for a GIF to keep them all.
     const PICTURES: &str = "mandelbrot=size=210x140:start_scale=0.3,trim=end_frame=2,format=rgba,\
+        lutrgb=r='bitand(val,128)/2+32':g='bitand(val,128)/2+32':b='bitand(val,128)/2+32',\
         negate=components=r+g+b:enable=eq(n\\,1)";
     const WITH_MARGIN: &str = "pad=260:200:26:30:color=black@0";
-    const SECOND_IS_SMALLER: &str = "geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':\
-        a='255*(eq(N,0)+between(X,50,149)*between(Y,40,99))'";
+    const SECOND_IS_SMALLER: &str = "drawbox=color=black@0:thickness=40:replace=1:enable=eq(n\\,1)";
     const FRAME_CONTROL: &[u8] = b"\x21\xF9\x04";
     /// Shows the bare canvas again where a frame was.
     const CLEARED_AFTERWARDS: u8 = 2 << 2;
