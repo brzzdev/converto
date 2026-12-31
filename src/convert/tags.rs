@@ -375,7 +375,7 @@ fn read_other_pictures(
     covers: &[Vec<u8>],
 ) -> io::Result<Vec<u8>> {
     let mut others = Vec::new();
-    for data in mp4::boxes_in(file, tag)? {
+    for data in mp4::at_path(file, tag, &[b"data"])? {
         let picture = mp4::read_contents(file, mp4::after(data, BEFORE_VALUE))?;
         if !picture.is_empty() && !covers.contains(&picture) {
             others.extend(copy(file, data)?);

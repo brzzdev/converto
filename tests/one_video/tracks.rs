@@ -609,7 +609,7 @@ fn apple_cover(pictures: &[u8]) -> Vec<u8> {
 }
 
 #[test]
-fn cover_art_in_an_apple_tag_is_kept_once_or_rules_a_video_out() {
+fn cover_art_in_an_apple_tag_is_kept_once_or_its_video_is_skipped() {
     const JPEG: u32 = 13;
     /// How Apple's software stores a HEIC, which `ffmpeg` leaves out.
     const UNNAMED: u32 = 0;
