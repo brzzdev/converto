@@ -5,9 +5,13 @@ use super::{MisreadCurve, ProfileReading, describes_rgb};
 const HEADER_LENGTH: usize = 128;
 /// What comes before the five numbers of a power curve with a straight part at the start.
 const SHORT_CURVE: &[u8] = b"para\0\0\0\0\0\x03\0\0";
+/// H.273 has several for the same curve.
+const NUMBERS_OF_BT_709S_CURVE: [u8; 4] = [1, 6, 14, 15];
 const OPTIONAL_TAGS: [[u8; 4]; 2] = [*b"chad", *b"cprt"];
 /// Without them, macOS ignores the profile in a PNG.
 const REQUIRED_TAGS: [[u8; 4]; 2] = [*b"desc", *b"wtpt"];
+/// The number that H.273 gives to sRGB's curve.
+const SRGB: u8 = 13;
 
 /// Those of Adobe RGB (1998), as red, green, and blue.
 const PRIMARIES: [([u8; 4], [i32; 3]); 3] = [
@@ -251,10 +255,12 @@ pub fn says_the_same_as(profile: &[u8], [primaries, curve]: [u8; 2]) -> bool {
         [0x4ABF, 0xB137, 0x0AB9],
         [0x2838, 0x110B, 0xC8B9],
     ];
-    const TOLERANCE: u32 = 128;
+    const TOLERANCE: u32 = 24;
 
-    if let Some(numbers) = numbers(profile) {
-        return numbers.starts_with(&[primaries, curve]);
+    if let Some(&[own_primaries, own_curve, ..]) = numbers(profile) {
+        let both_have_bt_709s_curve =
+            [own_curve, curve].map(|curve| NUMBERS_OF_BT_709S_CURVE.contains(&curve)) == [true; 2];
+        return own_primaries == primaries && (own_curve == curve || both_have_bt_709s_curve);
     }
     let known = match primaries {
         1 => BT_709,
@@ -275,7 +281,6 @@ pub fn says_the_same_as(profile: &[u8], [primaries, curve]: [u8; 2]) -> bool {
 
 /// Whether macOS draws grey in the same levels by a profile for RGB as by sRGB's curve.
 pub fn has_curve_of_srgb(profile: &[u8]) -> bool {
-    const SRGB: u8 = 13;
     match numbers(profile) {
         Some(numbers) => numbers.get(1) == Some(&SRGB),
         None => has_curve(profile, SRGB),
@@ -284,8 +289,9 @@ pub fn has_curve_of_srgb(profile: &[u8]) -> bool {
 
 /// Goes by the number that H.273 gives to the curve.
 fn has_curve(profile: &[u8], number: u8) -> bool {
-    const LINEAR: PowerCurve = [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-    const SRGB: PowerCurve = [
+    const LINEAR: u8 = 8;
+    const LINEAR_CURVE: PowerCurve = [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    const SRGB_CURVE: PowerCurve = [
         2.4,
         1.0 / 1.055,
         0.055 / 1.055,
@@ -294,22 +300,26 @@ fn has_curve(profile: &[u8], number: u8) -> bool {
         0.0,
         0.0,
     ];
+    /// How much of a linear step the darkest step of sRGB's curve is.
+    const DARKEST_STEP: f64 = 1.0 / 12.92;
     !has_tables_to_colours(profile)
         && curves(profile).all(|curve| match number {
-            1 | 14 | 15 => reading_of_curve(curve, MisreadCurve::Bt709) == ProfileReading::ByName,
-            8 => is_near(curve, &LINEAR),
-            13 => is_near(curve, &SRGB),
-            _ => false,
+            LINEAR => is_near(curve, &LINEAR_CURVE, DARKEST_STEP),
+            SRGB => is_near(curve, &SRGB_CURVE, 1.0),
+            _ => {
+                NUMBERS_OF_BT_709S_CURVE.contains(&number)
+                    && reading_of_curve(curve, MisreadCurve::Bt709) == ProfileReading::ByName
+            }
         })
 }
 
-/// Whether a curve never strays from a known one by more than a step out of 255.
-fn is_near(curve: &[u8], known: &PowerCurve) -> bool {
-    (0..=255).all(|step: u16| {
-        let level = |step: u16| f64::from(step) / 255.0;
-        let least = light_of_power(known, level(step.saturating_sub(1)));
-        let most = light_of_power(known, level(step + 1));
-        light(curve, step).is_some_and(|light| (least..=most).contains(&light))
+/// Whether a curve never strays from a known one by more than this many steps out of 255.
+fn is_near(curve: &[u8], known: &PowerCurve, steps: f64) -> bool {
+    (0..=255).all(|level: u16| {
+        let known_light = |level: f64| light_of_power(known, level / 255.0);
+        let least = known_light((f64::from(level) - steps).max(0.0));
+        let most = known_light(f64::from(level) + steps);
+        light(curve, level).is_some_and(|light| (least..=most).contains(&light))
     })
 }
 

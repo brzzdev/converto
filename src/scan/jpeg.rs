@@ -217,11 +217,6 @@ fn read_segments_before_scan(reader: &mut (impl BufRead + Seek)) -> io::Result<O
     let is_damaged = has_profile && details.has_damaged_profile();
     let has_risky_profile = has_profile && !icc::can_be_kept_in_jxl(&details.profile);
     let has_unusual_profile = has_profile && !describes_rgb(&details.profile);
-    // macOS ignores any profile for RGB beside grey, but a result would follow it.
-    let changes_grey = has_profile
-        && !has_risky_profile
-        && !has_unusual_profile
-        && !icc::has_curve_of_srgb(&details.profile);
     let has_replaced_profile = has_risky_profile && details.colours() != JpegColours::AsUsual;
     let extra = extra.max(is_damaged.then_some(Extra::DamagedProfile));
     let is_unclear = details.is_turned_by_xmp(0);
@@ -230,7 +225,14 @@ fn read_segments_before_scan(reader: &mut (impl BufRead + Seek)) -> io::Result<O
     Ok(
         frame.map(|(stored, components, bits_per_channel)| Image::Jpeg {
             colours: match components {
-                1 if changes_grey => JpegColours::Other,
+                // macOS ignores any profile for RGB beside grey, but a result would follow it.
+                1 if has_profile
+                    && !has_risky_profile
+                    && !has_unusual_profile
+                    && !icc::has_curve_of_srgb(&details.profile) =>
+                {
+                    JpegColours::Other
+                }
                 3 if has_unusual_profile || has_replaced_profile => JpegColours::Other,
                 3 if !has_profile => details.colours(),
                 _ => JpegColours::AsUsual,

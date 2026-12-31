@@ -73,8 +73,6 @@ struct Colours {
     /// Each is the white point, then the red, green, and blue ones.
     coordinates: Vec<[u8; 32]>,
     gammas: Vec<u32>,
-    /// Whether one was left out because macOS goes by sRGB instead.
-    has_unused_profile: bool,
     is_srgb: bool,
     /// Whether a chunk says so before a profile, which macOS then ignores.
     is_srgb_before_profile: bool,
@@ -90,12 +88,13 @@ impl Colours {
         self.profile.get_or_insert(profile);
     }
 
-    fn leave_out_unused_profile(&mut self) {
+    /// Tells whether there was one that macOS ignores because it goes by sRGB instead.
+    fn leave_out_unused_profile(&mut self) -> bool {
         let is_unused = match self.numbers.first() {
             Some(&numbers) if are_followed(numbers) => numbers == SRGB_NUMBERS,
             _ => self.is_srgb_before_profile,
         };
-        self.has_unused_profile = is_unused && self.profile.take().is_some();
+        is_unused && self.profile.take().is_some()
     }
 
     fn range(&self) -> Range {
@@ -643,6 +642,7 @@ pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>>
     let mut channels = Channels::default();
     let mut has_details = false;
     let mut has_needless_numbers = false;
+    let mut has_unused_profile = false;
     let mut jxl_reading = JxlReading::ReadProperly;
     let mut motion = Motion::Still;
     let mut reached_pixels = false;
@@ -655,7 +655,7 @@ pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>>
             b"IEND" => break,
             b"IDAT" if !reached_pixels => {
                 reached_pixels = true;
-                colours.leave_out_unused_profile();
+                has_unused_profile = colours.leave_out_unused_profile();
                 // macOS goes by what comes before the pixels.
                 has_needless_numbers = colours.has_needless_numbers(channels);
                 jxl_reading = colours.reading_in_jxl(channels);
@@ -737,7 +737,7 @@ pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>>
         dimensions: stored.displayed(orientation),
         features,
         has_needless_numbers,
-        has_unused_profile: colours.has_unused_profile,
+        has_unused_profile,
         jxl_reading,
         motion,
         orientation,

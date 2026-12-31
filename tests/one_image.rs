@@ -1693,6 +1693,20 @@ fn a_png_that_macos_draws_as_srgb_keeps_no_other_description() {
     }
 }
 
+#[test]
+fn a_png_with_a_profile_before_its_srgb_chunk_keeps_the_profile() {
+    let folder = Folder::new();
+    let profile = folder.profile("RGB_D65_DCI_Rel_SRG");
+    let png = folder.png(DETAILED, "picture.png");
+    // The later one goes to the front.
+    insert_png_chunk(&png, b"sRGB", &[0]);
+    insert_png_chunk(&png, b"iCCP", &png_profile(&profile));
+    let output = converto_to("webp", &png);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let result = folder.path("picture (converted).webp");
+    assert_eq!(metadata(&result, "icc"), profile);
+}
+
 /// Writes a profile's gamma in the other way that ICC has. macOS draws dark levels lighter with the way
 /// that `cjxl` writes it.
 fn with_true_dark_levels(mut profile: Vec<u8>) -> Vec<u8> {
