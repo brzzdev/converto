@@ -283,8 +283,13 @@ fn read_original(
         return Ok(Err(reason));
     }
     let codec = track.codec.as_deref();
-    let colours =
-        plan::video::colour_labels(codec, &frames.kinds, &described.colours, *result_container);
+    let colours = plan::video::colour_labels(
+        codec,
+        &frames.kinds,
+        &described.colours,
+        *container,
+        *result_container,
+    );
     let colours = match colours {
         Err(reason) => return Ok(Err(reason)),
         Ok(colours) => colours,

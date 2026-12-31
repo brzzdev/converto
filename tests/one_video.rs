@@ -838,6 +838,35 @@ fn a_video_keeps_two_colour_labels_that_disagree() {
 }
 
 #[test]
+fn a_motion_jpeg_without_a_label_is_labelled_as_macos_shows_it() {
+    let folder = Folder::new();
+    let picture = "color_space=bt470bg\ncolor_primaries=unknown\ncolor_transfer=unknown\n";
+    let nothing = "color_space=unknown\ncolor_transfer=unknown\ncolor_primaries=unknown\n";
+
+    // Quick Look showed each of these originals as it shows a result with these primaries.
+    for (name, size, result, primaries) in [
+        ("clip.mov", "720:480", "clip (converted).mp4", "smpte170m"),
+        ("large.avi", "720:480", "large (converted).mp4", "bt709"),
+        ("pal.avi", "704:576", "pal (converted).mp4", "bt470bg"),
+        ("small.avi", "640:576", "small (converted).mp4", "smpte170m"),
+    ] {
+        let container = format!(
+            "color_space=smpte170m\ncolor_transfer=smpte170m\ncolor_primaries={primaries}\n"
+        );
+        let args = format!("-vf scale={size}:out_range=pc,format=yuv420p -c:v mjpeg -q:v 1");
+        let original = folder.clip(&args, name);
+        assert_eq!(colour_labels(&original), [nothing, picture], "{name}");
+
+        let output = converto(&original, "h265");
+
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let result = folder.path(result);
+        assert!(result.exists(), "{output:?}");
+        assert_eq!(colour_labels(&result), [&container, picture], "{name}");
+    }
+}
+
+#[test]
 fn a_video_that_only_says_how_bright_its_colours_go_converts() {
     let folder = Folder::new();
     let args = format!("-vf scale=out_range=pc,format=yuv420p,setparams=range=pc {X265} -crf 1");
