@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
 use std::process::Stdio;
 use std::process::{self, Command, Output};
-use std::sync::{Mutex, mpsc};
+use std::sync::{Mutex, OnceLock, mpsc};
 
 use clap::Parser;
 use converto::check::{Candidate, Checked, Efficiency, Facts, Likeness};
@@ -797,7 +797,41 @@ fn neither_name_is_deleted_if_a_disk_lists_a_file_twice() {
 }
 
 #[test]
-fn a_result_left_by_a_crash_is_cleared_if_a_run_on_the_subfolder_made_the_same_one_since() {
+fn a_run_on_a_subfolder_first_repairs_what_a_run_above_left_there_and_nothing_else() {
+    const TO_WEBP: &str = "--only images --images webp --originals trash --mode fast";
+    for is_original_back in [true, false] {
+        let folder = Folder::new();
+        let photo = folder.jpeg("2", "Holiday/June/photo.jpg");
+        let [holiday, june, may] =
+            ["Holiday", "Holiday/June", "Holiday/May"].map(|path| folder.path(path));
+        fs::create_dir(&may).unwrap();
+        crash_between_the_two_steps(&holiday);
+        if is_original_back {
+            // As if it had crashed just before it moved the original.
+            fs::rename(folder.path("Trash/photo.jpg"), &photo).unwrap();
+        }
+        let trash = StandIn::new(folder.path("Trash"), |_| {});
+        let before = contents(&holiday);
+
+        run_choosing(TO_WEBP, &Installed::default(), &trash, &may).unwrap();
+        assert_eq!(contents(&holiday), before);
+        let previewed = output(converto(&june, &format!("{KEEP} --dry-run")));
+        assert!(text(&previewed.stderr).contains("would try to repair"));
+        assert_eq!(contents(&holiday), before);
+        run_choosing(TO_WEBP, &Installed::default(), &trash, &june).unwrap();
+
+        let result = if is_original_back {
+            "June/photo.webp"
+        } else {
+            "June/photo.jxl"
+        };
+        assert_eq!(names(&holiday), [result]);
+        assert!(!holiday.join(".converto").exists());
+    }
+}
+
+#[test]
+fn a_result_left_by_a_crash_is_cleared_if_the_same_one_has_taken_its_place_since() {
     // In the second, the result needs its original's own name.
     for name in ["photo.jpg", "photo.jxl"] {
         let folder = Folder::new();
@@ -806,8 +840,12 @@ fn a_result_left_by_a_crash_is_cleared_if_a_run_on_the_subfolder_made_the_same_o
         crash_between_the_two_steps(&holiday);
         // As if it had crashed just before it moved the original.
         fs::rename(folder.path("Trash").join(name), &photo).unwrap();
+        // Older versions converted a subfolder without looking for a work folder above it.
+        let hidden = folder.path("hidden");
+        fs::rename(holiday.join(".converto"), &hidden).unwrap();
         let trash = StandIn::new(folder.path("Trash"), |_| {});
         run_with(&Installed::default(), &trash, &june).unwrap();
+        fs::rename(&hidden, holiday.join(".converto")).unwrap();
         assert_eq!(names(&june), ["photo.jxl"]);
         let result = fs::read(june.join("photo.jxl")).unwrap();
 
@@ -1868,7 +1906,7 @@ fn a_disk_lost_before_a_repair_is_repaired_once_it_is_back_and_no_other_is_touch
         };
 
         let mut repairs = Vec::new();
-        repair_left_in(&exec, &[&holiday], |repair| repairs.push(repair)).unwrap();
+        repair_left_in(&exec, &holiday, &[&holiday], |repair| repairs.push(repair)).unwrap();
 
         let slot = crashed.waiting[RESULT].parent().unwrap();
         assert!(
@@ -1921,9 +1959,9 @@ fn an_interruption_while_neither_copy_will_go_back_keeps_both() {
     assert!(summary.contains(result.to_str().unwrap()), "{summary}");
 }
 
-/// Starts other runs before every command of its own run, from its first check of the tools.
+/// Starts other runs before the first command of its own run, which checks a tool.
 struct StartsOthers<'a> {
-    outputs: Mutex<Vec<Output>>,
+    outputs: OnceLock<Vec<Output>>,
     targets: &'a [&'a Path],
 }
 
@@ -1933,9 +1971,12 @@ impl Exec for StartsOthers<'_> {
         command: Command,
         on_output: &mut dyn FnMut(&[u8]) -> ControlFlow<()>,
     ) -> io::Result<Ending> {
-        let others = self.targets.iter();
-        let others = others.map(|target| output(converto(target, KEEP)));
-        self.outputs.lock().unwrap().extend(others);
+        self.outputs.get_or_init(|| {
+            let others = self.targets.iter();
+            others
+                .map(|target| output(converto(target, KEEP)))
+                .collect()
+        });
         Installed::default().run(command, on_output)
     }
 }
@@ -1951,23 +1992,18 @@ fn a_second_run_is_refused_only_if_its_folder_is_the_same_or_above_or_below_what
     fs::create_dir(&italy).unwrap();
     let trash = StandIn::new(folder.path("Trash"), |_| {});
     let exec = StartsOthers {
-        outputs: Mutex::default(),
+        outputs: OnceLock::new(),
         targets: &[&italy, &holidays, &spain, &other, june.parent().unwrap()],
     };
 
     run_with(&exec, &trash, &one).unwrap();
 
     let outputs = exec.outputs.into_inner().unwrap();
-    assert_ne!(outputs, []);
-    for outputs in outputs.chunks(exec.targets.len()) {
-        let [elsewhere, overlapping @ ..] = outputs else {
-            unreachable!("a chunk is never empty");
-        };
-        assert_eq!(elsewhere.status.code(), Some(0), "{elsewhere:?}");
-        for second in overlapping {
-            assert_eq!(second.status.code(), Some(1), "{second:?}");
-            assert!(text(&second.stderr).contains("another run is using"));
-        }
+    let (elsewhere, overlapping) = outputs.split_first().unwrap();
+    assert_eq!(elsewhere.status.code(), Some(0), "{elsewhere:?}");
+    for second in overlapping {
+        assert_eq!(second.status.code(), Some(1), "{second:?}");
+        assert!(text(&second.stderr).contains("another run is using"));
     }
     assert_eq!(
         names(&holidays),

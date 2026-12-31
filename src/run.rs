@@ -16,7 +16,7 @@ use crate::offer::{Choose, Found, LowSpace, Offer, Purpose, Renamable, Tally};
 use crate::plan::{Destination, EarlierFile, Namesakes, Plan, SkipReason, Taken};
 use crate::replace::{
     Claim, Removal, Repair, ReplaceError, Trash, WaitingRepair, WorkFolder, WorkFolderError,
-    check_replaceable, check_results_can_go_in, has_work_folder, repair_left_in,
+    check_replaceable, check_results_can_go_in, find_left_above, has_work_folder, repair_left_in,
 };
 use crate::report;
 use crate::scan::{
@@ -200,16 +200,16 @@ pub fn run(
     let _claim = Claim::take(&target_folder)?;
     let has_trash = |folder: &Path| trash.is_available(folder);
     let removing = find_removing(flags.originals, has_trash, &target_folder)?;
-    if may_need_repairs(&target_folder) || may_need_repairs(&results) {
-        choose.show_repairing();
-    }
-    let mut waiting_repairs = Vec::new();
-    let repaired = repair_and_find(exec, target, home, &known_folder, &results, |repair| {
-        waiting_repairs.extend(repair.waiting().cloned());
-        choose.show_repair(&repair);
-        send(Event::Repaired(repair));
-    });
-    let Some(target) = repaired? else {
+    let Some((target, waiting_repairs)) = repair_and_find(
+        exec,
+        target,
+        home,
+        &known_folder,
+        &results,
+        &mut choose,
+        |repair| send(Event::Repaired(repair)),
+    )?
+    else {
         return Ok(());
     };
     let setting = Setting {
@@ -810,30 +810,45 @@ fn target_file(target: &Path, target_folder: &Path) -> Option<PathBuf> {
     target.file_name().map(|name| target_folder.join(name))
 }
 
-/// Repairs what a crash left in the target's folder and the one for its results, then finds the
-/// target. Gives nothing if the target is missing but was reported.
+/// Where earlier runs may have left something to repair before a target is converted.
+fn work_folder_places<'a>(target_folder: &'a Path, results: &'a Path) -> Vec<&'a Path> {
+    let mut places = find_left_above(target_folder);
+    places.extend([target_folder, results]);
+    places.dedup();
+    places
+}
+
+/// Repairs what a crash left, then finds the target. Gives it with the repairs that wait for the user,
+/// or nothing if it's missing but was reported.
 fn repair_and_find(
     exec: &impl Exec,
     target: &Path,
     home: Option<&Path>,
     known_folder: &KnownFolder,
     results: &Path,
+    choose: &mut impl Choose,
     mut on_repair: impl FnMut(Repair),
-) -> Result<Option<Target>, RunError> {
+) -> Result<Option<(Target, Vec<WaitingRepair>)>, RunError> {
     let target_folder = known_folder.path();
-    let mut places = vec![target_folder, results];
-    places.dedup();
+    let work_folder_places = work_folder_places(target_folder, results);
+    if work_folder_places.iter().copied().any(may_need_repairs) {
+        choose.show_repairing();
+    }
     let target_file = target_file(target, target_folder);
     let mut is_target_reported = false;
-    repair_left_in(exec, &places, |repair| {
+    let mut waiting_repairs = Vec::new();
+    repair_left_in(exec, target_folder, &work_folder_places, |repair| {
         is_target_reported |=
             repair.original().is_some() && repair.original() == target_file.as_deref();
+        waiting_repairs.extend(repair.waiting().cloned());
+        choose.show_repair(&repair);
         on_repair(repair);
     })?;
     if exec.interruption().is_some() {
         return Err(RunError::Stopped);
     }
-    find_after_repairs(target, home, known_folder, is_target_reported)
+    let found = find_after_repairs(target, home, known_folder, is_target_reported)?;
+    Ok(found.map(|target| (target, waiting_repairs)))
 }
 
 /// Finds a target again, or gives nothing if it's missing but was reported.

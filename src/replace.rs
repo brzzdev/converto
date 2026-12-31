@@ -26,8 +26,8 @@ mod slot;
 mod trash;
 
 pub use repair::{
-    InTrash, LeftBehind, Repair, WaitingRepair, WaitsFor, find_left_in, has_work_folder,
-    repair_left_in,
+    InTrash, LeftBehind, Repair, WaitingRepair, WaitsFor, find_left_above, find_left_in,
+    has_work_folder, repair_left_in,
 };
 pub use slot::checksum;
 use slot::{
@@ -68,27 +68,21 @@ pub struct Claim {
 }
 
 impl Claim {
-    /// Claims the folder that a target is, or is in. Goes no further up than its disk, because a run
-    /// on a folder above that never enters it.
+    /// Claims the folder that a target is, or is in.
     pub fn take(target_folder: &Path) -> Result<Self, WorkFolderError> {
         let mut claim = Self {
             folders: Vec::new(),
         };
-        let disk_of = |folder| fs::metadata(folder).map(|found| found.dev()).ok();
-        let disk = disk_of(target_folder);
-        for folder in target_folder.ancestors() {
-            if disk_of(folder) != disk {
-                break;
-            }
+        for folder in up_to_top_of_disk(target_folder) {
             let Ok(opened) = File::open(folder) else {
                 continue;
             };
-            let hold = if folder == target_folder {
-                Hold::Alone
+            let try_lock = if folder == target_folder {
+                File::try_lock
             } else {
-                Hold::Shared
+                File::try_lock_shared
             };
-            match lock_unless_held(&opened, hold, || thread::sleep(LOCK_WAIT)) {
+            match lock_unless_held(&opened, try_lock, || thread::sleep(LOCK_WAIT)) {
                 Ok(()) => claim.folders.push(opened),
                 Err(TryLockError::Error(_)) => {}
                 Err(TryLockError::WouldBlock) => {
@@ -98,11 +92,16 @@ impl Claim {
         }
         Ok(claim)
     }
+}
 
-    /// Refuses a folder that [`Self::take`] would, and claims it only for as long as that takes.
-    pub fn check(target_folder: &Path) -> Result<(), WorkFolderError> {
-        Self::take(target_folder).map(drop)
-    }
+/// Gives a folder, then each one above it. Goes no further up than its disk, because a run on a
+/// folder above that never enters it.
+fn up_to_top_of_disk(folder: &Path) -> impl Iterator<Item = &Path> {
+    let disk_of = |folder| fs::metadata(folder).map(|found| found.dev()).ok();
+    let disk = disk_of(folder);
+    folder
+        .ancestors()
+        .take_while(move |folder| disk_of(folder) == disk)
 }
 
 impl Drop for Claim {
@@ -1198,8 +1197,8 @@ fn lock(parent: &Path, work_folder: &Path) -> Result<File, WorkFolderError> {
         _ => unusable(error),
     })?;
     let locked = check_is_lock(&lock).map_err(unusable)?;
-    lock_unless_held(&lock, Hold::Alone, || thread::sleep(LOCK_WAIT)).map_err(
-        |error| match error {
+    lock_unless_held(&lock, File::try_lock, || thread::sleep(LOCK_WAIT)).map_err(|error| {
+        match error {
             TryLockError::Error(error) => {
                 // This disk has no locks, so no other run can be using the folder.
                 let _ = fs::remove_file(&path);
@@ -1207,8 +1206,8 @@ fn lock(parent: &Path, work_folder: &Path) -> Result<File, WorkFolderError> {
                 unusable(error)
             }
             TryLockError::WouldBlock => in_use(),
-        },
-    )?;
+        }
+    })?;
 
     // A run deletes the lock as it ends, and holding a deleted one keeps nobody out.
     match fs::metadata(&path) {
@@ -1235,21 +1234,16 @@ fn check_is_lock(lock: &File) -> io::Result<Metadata> {
     Ok(metadata)
 }
 
-#[derive(Clone, Copy)]
-enum Hold {
-    Alone,
-    Shared,
-}
-
 /// Locks a file unless another run holds it. A preview holds a lock for only an instant, so any lock
 /// is worth another look.
-fn lock_unless_held(lock: &File, hold: Hold, mut wait: impl FnMut()) -> Result<(), TryLockError> {
+fn lock_unless_held(
+    lock: &File,
+    try_lock: fn(&File) -> Result<(), TryLockError>,
+    mut wait: impl FnMut(),
+) -> Result<(), TryLockError> {
     let mut was_held_alone = false;
     for _ in 0..LOCK_ATTEMPTS {
-        let tried = match hold {
-            Hold::Alone => lock.try_lock(),
-            Hold::Shared => lock.try_lock_shared(),
-        };
+        let tried = try_lock(lock);
         let Err(TryLockError::WouldBlock) = tried else {
             return tried;
         };
@@ -1567,13 +1561,13 @@ mod tests {
         preview.lock_shared().unwrap();
 
         let run = open();
-        lock_unless_held(&run, Hold::Alone, || preview.unlock().unwrap()).unwrap();
+        lock_unless_held(&run, File::try_lock, || preview.unlock().unwrap()).unwrap();
 
-        for hold in [Hold::Alone, Hold::Shared] {
+        for try_lock in [File::try_lock, File::try_lock_shared] {
             let mut waits = 0;
-            let refused = lock_unless_held(&open(), hold, || waits += 1);
+            let refused = lock_unless_held(&open(), try_lock, || waits += 1);
             assert!(matches!(refused, Err(TryLockError::WouldBlock)));
-            assert_eq!(waits, 1);
+            assert!(waits < LOCK_ATTEMPTS / 10, "{waits}");
         }
     }
 

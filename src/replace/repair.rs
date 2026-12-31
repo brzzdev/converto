@@ -16,7 +16,7 @@ use super::slot::{
 use super::{
     LOCK_NAME, Opened, Placement, WORK_FOLDER_NAME, WorkFolder, WorkFolderError, check_writable,
     damaged_result, delete_original, is_empty_file, remove_placeholder, rename_without_overwriting,
-    write_folder_above_to_disk, write_folder_to_disk,
+    up_to_top_of_disk, write_folder_above_to_disk, write_folder_to_disk,
 };
 use crate::exec::Exec;
 use crate::folder;
@@ -264,10 +264,23 @@ pub fn has_work_folder(folder: &Path) -> io::Result<bool> {
     }
 }
 
-/// Repairs what earlier runs left in the work folders of some folders. Changes nothing if another
-/// run is using any of them. An interruption stops it only between repairs.
+/// Finds the folders above a target's own where a run left something that belongs in the target's.
+#[must_use]
+pub fn find_left_above(target_folder: &Path) -> Vec<&Path> {
+    up_to_top_of_disk(target_folder)
+        .skip(1)
+        .filter(|folder| {
+            entries_for(target_folder, folder).is_ok_and(|entries| !entries.is_empty())
+        })
+        .collect()
+}
+
+/// Repairs what earlier runs left in the work folders of some folders, but in any above the target's
+/// own only what belongs in that. Changes nothing if another run is using any of them. An
+/// interruption stops it only between repairs.
 pub fn repair_left_in(
     exec: &impl Exec,
+    target_folder: &Path,
     folders: &[&Path],
     mut on_repair: impl FnMut(Repair),
 ) -> Result<(), WorkFolderError> {
@@ -299,7 +312,7 @@ pub fn repair_left_in(
 
     for (folder, path, error) in unusable {
         // An empty one has nothing to repair.
-        if entries(&path).is_ok_and(|entries| entries.is_empty()) {
+        if entries_for(target_folder, folder).is_ok_and(|entries| entries.is_empty()) {
             continue;
         }
         if let Some(waiting) = WaitingRepair::of_lock(folder, &error) {
@@ -315,7 +328,7 @@ pub fn repair_left_in(
         });
     }
     for work_folder in left {
-        repair_all(exec, &work_folder, &mut on_repair);
+        repair_all(exec, target_folder, &work_folder, &mut on_repair);
     }
     exec.end_changes();
     Ok(())
@@ -323,7 +336,10 @@ pub fn repair_left_in(
 
 /// Finds what [`repair_left_in`] would repair or clear, and changes nothing. Fails only if another
 /// run is using any of the work folders.
-pub fn find_left_in(folders: &[&Path]) -> Result<Vec<LeftBehind>, WorkFolderError> {
+pub fn find_left_in(
+    target_folder: &Path,
+    folders: &[&Path],
+) -> Result<Vec<LeftBehind>, WorkFolderError> {
     let mut left = Vec::new();
     for folder in folders {
         if matches!(has_work_folder(folder), Ok(false)) {
@@ -334,7 +350,7 @@ pub fn find_left_in(folders: &[&Path]) -> Result<Vec<LeftBehind>, WorkFolderErro
             checked => checked,
         };
         let path = folder.join(WORK_FOLDER_NAME);
-        let entries = match entries(&path) {
+        let entries = match entries_for(target_folder, folder) {
             Ok(entries) if checked.is_ok() || entries.is_empty() => entries,
             _ => {
                 let waiting = checked
@@ -387,9 +403,14 @@ pub fn find_left_in(folders: &[&Path]) -> Result<Vec<LeftBehind>, WorkFolderErro
     Ok(left)
 }
 
-fn repair_all(exec: &impl Exec, work_folder: &WorkFolder, on_repair: &mut impl FnMut(Repair)) {
+fn repair_all(
+    exec: &impl Exec,
+    target_folder: &Path,
+    work_folder: &WorkFolder,
+    on_repair: &mut impl FnMut(Repair),
+) {
     let path = &work_folder.path;
-    let entries = match entries(path) {
+    let entries = match entries_for(target_folder, &work_folder.parent) {
         Ok(entries) => entries,
         Err(error) => return on_repair(unread(path.clone(), error)),
     };
@@ -464,6 +485,20 @@ fn entries(work_folder: &Path) -> io::Result<Vec<PathBuf>> {
         }
     }
     entries.sort();
+    Ok(entries)
+}
+
+/// Lists what's in the work folder of a folder. If that's above the target's own, leaves out all but
+/// what belongs in the target's, since another run may be using the rest of the folder.
+fn entries_for(target_folder: &Path, folder: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut entries = entries(&folder.join(WORK_FOLDER_NAME))?;
+    if folder != target_folder && target_folder.starts_with(folder) {
+        entries.retain(|entry| {
+            let record = matches!(is_slot(entry), Ok(true))
+                .then(|| Slot::at(folder, entry.clone()).read_record());
+            matches!(record, Some(Ok(Some(record))) if record.original.starts_with(target_folder))
+        });
+    }
     Ok(entries)
 }
 
@@ -599,7 +634,8 @@ fn may_list_twice(slot: &Slot) -> bool {
 
 /// Finds a file that has two of the names it could be moved between. Disks such as FAT and exFAT
 /// give a moved file its new name before they remove the old one, and both then lead to the same
-/// contents. Gives whether that's certain, because two files can be the same.
+/// contents. Gives whether that's certain, because some disks can't tell it from two files that are
+/// the same.
 fn listed_twice(slot: &Slot, record: &Record) -> io::Result<Option<([PathBuf; 2], bool)>> {
     let result = slot.result();
     let aside = aside(result);
@@ -612,13 +648,13 @@ fn listed_twice(slot: &Slot, record: &Record) -> io::Result<Option<([PathBuf; 2]
         if !is_at(stamp, waiting)? || !is_at(stamp, place)? {
             continue;
         }
-        let places = || [waiting.clone(), place.clone()];
-        if Identity::from(&fs::symlink_metadata(waiting)?).is_at(place)? {
-            return Ok(Some((places(), true)));
-        }
-        // Linux makes up a number for each name on FAT and exFAT.
-        if !keeps_identities(waiting)? && checksum(waiting)? == checksum(place)? {
-            return Ok(Some((places(), false)));
+        let is_certain = Identity::of(waiting)?.is_at(place)?;
+        let are_two_files = || {
+            keeps_identities(waiting).unwrap_or(false)
+                || matches!((checksum(waiting), checksum(place)), (Ok(one), Ok(other)) if one != other)
+        };
+        if is_certain || !are_two_files() {
+            return Ok(Some(([waiting.clone(), place.clone()], is_certain)));
         }
     }
     Ok(None)
@@ -686,7 +722,7 @@ fn put_right(slot: &Slot, record: &Record, work_folder: &Path) -> io::Result<Opt
             Repair::ResultDiscarded { original }
         }));
     }
-    // A run on only a subfolder converts what a crash left there, but can't see the work folder.
+    // Older versions didn't look for a work folder above the target, and converted the original again.
     if record.has_result_at(&record.destination)? {
         write_folder_above_to_disk(&record.destination)?;
         check_result_unedited(slot, record)?;
@@ -928,7 +964,7 @@ mod tests {
 
     fn next_run(folder: &Path) -> Vec<Repair> {
         let mut repairs = Vec::new();
-        repair_left_in(&Installed::default(), &[folder], |repair| {
+        repair_left_in(&Installed::default(), folder, &[folder], |repair| {
             repairs.push(repair);
         })
         .unwrap();
@@ -1061,7 +1097,7 @@ mod tests {
             symlink(&library, &june).unwrap();
             let before = names(&root);
 
-            let foreseen = find_left_in(&[&root]).unwrap();
+            let foreseen = find_left_in(&root, &[&root]).unwrap();
             let repairs = next_run(&root);
 
             assert!(
@@ -1088,7 +1124,7 @@ mod tests {
 
     /// Gives what a repair waits for, once a preview has said the same.
     fn foresee_and_wait(root: &Path, case: &str) -> WaitingRepair {
-        let foreseen = find_left_in(&[root]).unwrap();
+        let foreseen = find_left_in(root, &[root]).unwrap();
         let repairs = next_run(root);
         let [LeftBehind::Waiting(foreseen)] = &foreseen[..] else {
             panic!("{case}: {foreseen:?}");
