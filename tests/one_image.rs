@@ -690,21 +690,74 @@ fn a_still_gif_becomes_the_chosen_format_with_its_metadata() {
 }
 
 #[test]
-fn a_still_gif_with_a_transparent_margin_becomes_a_webp() {
-    const FRAMED: &str = "mandelbrot=size=210x140:start_scale=0.3,format=rgba,\
-        pad=260:200:25:30:color=black@0,split[a][b];\
-        [a]trim=end_frame=1,palettegen[p];[b][p]paletteuse";
+fn a_gif_stays_clear_wherever_its_frames_leave_the_canvas_bare() {
+    /// Two pictures with no pixel in common.
+    const PICTURES: &str = "mandelbrot=size=210x140:start_scale=0.3,trim=end_frame=2,format=rgba,\
+        negate=components=r+g+b:enable=eq(n\\,1)";
+    const WITH_MARGIN: &str = "pad=260:200:26:30:color=black@0";
+    const SECOND_IS_SMALLER: &str = "geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':\
+        a='255*(eq(N,0)+between(X,50,149)*between(Y,40,99))'";
+    const FRAME_CONTROL: &[u8] = b"\x21\xF9\x04";
+    /// Shows the bare canvas again where a frame was.
+    const CLEARED_AFTERWARDS: u8 = 2 << 2;
 
     let folder = Folder::new();
-    let original = folder.generate(FRAMED, &["-frames:v", "1"], "framed.gif");
+    let gif = |layout, frames, name| {
+        let picture = format!("{PICTURES},{layout},split[a][b];[a]palettegen[p];[b][p]paletteuse");
+        folder.generate(&picture, &["-frames:v", frames], name)
+    };
+    gif(WITH_MARGIN, "2", "animated.gif");
+    gif(WITH_MARGIN, "1", "still.gif");
+    gif("null", "2", "covered.gif");
+    let cleared = gif(SECOND_IS_SMALLER, "2", "cleared.gif");
+    let mut bytes = fs::read(&cleared).unwrap();
+    let mut windows = bytes.windows(FRAME_CONTROL.len());
+    let control = windows.position(|window| window == FRAME_CONTROL).unwrap();
+    bytes[control + FRAME_CONTROL.len()] = CLEARED_AFTERWARDS;
+    fs::write(&cleared, bytes).unwrap();
 
-    let output = converto_to("webp", &original);
+    for (name, has_bare_canvas) in [
+        ("animated", true),
+        ("cleared", true),
+        ("covered", false),
+        ("still", true),
+    ] {
+        let output = converto_to("webp", &folder.path(&format!("{name}.gif")));
 
-    assert_eq!(output.status.code(), Some(0), "{output:?}");
-    assert!(
-        folder.path("framed (converted).webp").exists(),
-        "{output:?}"
+        assert_eq!(output.status.code(), Some(0), "{name}: {output:?}");
+        let result = folder.path(&format!("{name} (converted).webp"));
+        let described = read(Command::new("webpmux").arg("-info").arg(&result));
+        assert_eq!(
+            described.contains("transparency"),
+            has_bare_canvas,
+            "{name}: {described}"
+        );
+        #[cfg(target_os = "macos")]
+        if ["animated", "still"].contains(&name) {
+            assert_eq!(first_pixel_on_macos(&result)[3], 0, "{name}");
+        }
+    }
+}
+
+/// The red, green, blue, and opacity that macOS draws the top left corner with.
+#[cfg(target_os = "macos")]
+fn first_pixel_on_macos(picture: &Path) -> [u8; 4] {
+    let png = picture.with_extension("png");
+    read(
+        Command::new("sips")
+            .args(["-s", "format", "png"])
+            .arg(picture)
+            .arg("--out")
+            .arg(&png),
     );
+    let pixels = png.with_extension("rgba");
+    let args = ["-i", png.to_str().unwrap(), "-f", "rawvideo"];
+    tool(
+        "ffmpeg",
+        &[&args[..], &["-pix_fmt", "rgba"]].concat(),
+        &pixels,
+    );
+    *fs::read(pixels).unwrap().first_chunk().unwrap()
 }
 
 #[test]

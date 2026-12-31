@@ -1307,6 +1307,11 @@ pub fn reset_webp_orientation(path: &Path) -> io::Result<Result<(), UnclearRotat
     webp::reset_orientation(&mut File::options().read(true).write(true).open(path)?)
 }
 
+/// Says that an animated WebP has transparency if its frames leave any of its canvas bare.
+pub fn mark_bare_webp_canvas(path: &Path) -> io::Result<()> {
+    webp::mark_bare_canvas(&mut File::options().read(true).write(true).open(path)?)
+}
+
 /// How many bytes hold metadata that every result keeps, in an original or in the PNG that a HEIC was
 /// decoded to.
 pub fn metadata_size(file: &mut (impl BufRead + Seek), original: &Image) -> io::Result<u64> {
