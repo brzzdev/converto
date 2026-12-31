@@ -7,6 +7,9 @@ use super::{
 
 const LOSSLESS_SIGNATURE: u8 = 0x2F;
 const LOSSY_SIGNATURE: [u8; 3] = [0x9D, 0x01, 0x2A];
+const HAS_TRANSPARENCY: u8 = 0x10;
+/// Clears a frame's part of the canvas before the next one.
+const IS_CLEARED: u8 = 1;
 /// The size of a picture takes 14 bits a side.
 const SIDE_MASK: u32 = 0x3FFF;
 
@@ -174,6 +177,74 @@ pub fn reset_orientation(
         file.write_all(&contents)?;
     }
     Ok(Ok(()))
+}
+
+/// Without this, macOS draws the bare canvas black. `gif2webp` looks only at the pixels in each frame.
+pub fn mark_bare_canvas(file: &mut (impl Read + Seek + Write)) -> io::Result<()> {
+    let chunks = read_chunks(file)?;
+    let Some(header) = chunks.iter().find(|chunk| chunk.kind == *b"VP8X") else {
+        return Ok(());
+    };
+    let (Some([flags]), Some(canvas)) =
+        (header.read_start(file)?, read_canvas_size(file, &chunks)?)
+    else {
+        return Ok(());
+    };
+    if !shows_bare_canvas(file, &chunks, canvas)? {
+        return Ok(());
+    }
+    file.seek(SeekFrom::Start(header.start))?;
+    file.write_all(&[flags | HAS_TRANSPARENCY])
+}
+
+/// Whether any of an animation's canvas is left bare beside or between its frames, whatever their own
+/// pixels are.
+fn shows_bare_canvas(
+    reader: &mut (impl Read + Seek),
+    chunks: &[Chunk],
+    canvas: Dimensions,
+) -> io::Result<bool> {
+    let mut bare = Some(Area {
+        left: 0,
+        size: canvas,
+        top: 0,
+    });
+    for chunk in chunks.iter().filter(|chunk| chunk.kind == *b"ANMF") {
+        let Some(start) = chunk.read_start::<16>(reader)? else {
+            return Ok(false);
+        };
+        let number_at =
+            |place| u32::from_le_bytes([start[place], start[place + 1], start[place + 2], 0]);
+        let frame = Area {
+            left: number_at(0) * 2,
+            size: Dimensions {
+                height: number_at(9) + 1,
+                width: number_at(6) + 1,
+            },
+            top: number_at(3) * 2,
+        };
+        if bare.is_some_and(|bare| !frame.covers(bare)) {
+            return Ok(true);
+        }
+        bare = (start[15] & IS_CLEARED != 0).then_some(frame);
+    }
+    Ok(false)
+}
+
+#[derive(Clone, Copy)]
+struct Area {
+    left: u32,
+    size: Dimensions,
+    top: u32,
+}
+
+impl Area {
+    const fn covers(self, other: Self) -> bool {
+        self.left <= other.left
+            && self.top <= other.top
+            && self.left + self.size.width >= other.left + other.size.width
+            && self.top + self.size.height >= other.top + other.size.height
+    }
 }
 
 fn without_prefix(exif: &[u8]) -> &[u8] {

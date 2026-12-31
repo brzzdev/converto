@@ -584,6 +584,7 @@ fn encode_smallest(
             gif::Encoding::candidates(format),
             |encoding, file| {
                 gif::encode_as_webp(exec, encoding, source.path(), file.path())?;
+                scan::mark_bare_webp_canvas(file.path())?;
                 scan::reset_webp_orientation(file.path())??;
                 Ok(Some(Attempt::from_source(file)))
             },
