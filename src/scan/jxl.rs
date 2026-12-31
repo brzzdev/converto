@@ -400,7 +400,7 @@ impl<'a> Bits<'a> {
     }
 
     /// Reads the fields before the number of bits a channel. In an animation, others come before that, and
-    /// a picture that's sRGB in every way has none.
+    /// a header with nothing but defaults leaves it out.
     fn layout(&mut self) -> Option<Layout> {
         let mut layout = Layout {
             has_more_fields: false,

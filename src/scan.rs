@@ -1403,24 +1403,29 @@ pub fn png_for_jxl(path: &Path, image: Image) -> io::Result<Option<Vec<u8>>> {
     /// It only says how many bits a picture had before it became a PNG, but `cjxl` cuts every channel to
     /// that many.
     const BITS: [u8; 4] = *b"sBIT";
+    const COORDINATES: [u8; 4] = *b"cHRM";
+    const GAMMA: [u8; 4] = *b"gAMA";
     const NUMBERS: [u8; 4] = *b"cICP";
-    let has_needless_numbers = matches!(
-        image,
-        Image::Png {
-            has_needless_numbers: true,
-            ..
+    let mut unwanted = vec![BITS];
+    if let Image::Png {
+        has_needless_numbers,
+        jxl_reading,
+        ..
+    } = image
+    {
+        if has_needless_numbers {
+            unwanted.push(NUMBERS);
         }
-    );
-    let unwanted = if has_needless_numbers {
-        &[BITS, NUMBERS][..]
-    } else {
-        &[BITS]
-    };
+        // `cjxl` refuses some that macOS ignores, though they change nothing.
+        if jxl_reading == JxlReading::NeedsRgb(ImageColours::Standard) {
+            unwanted.extend([COORDINATES, GAMMA]);
+        }
+    }
     let chunks = png_chunks(path)?;
     if !unwanted.iter().any(|kind| chunks.contains(kind)) {
         return Ok(None);
     }
-    Ok(Some(png::without_chunks(&fs::read(path)?, unwanted)))
+    Ok(Some(png::without_chunks(&fs::read(path)?, &unwanted)))
 }
 
 pub fn tiff_metadata(path: &Path) -> io::Result<Result<MetadataWithIptc, TiffProblem>> {
