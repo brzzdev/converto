@@ -887,7 +887,7 @@ pub enum Kind {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ImageGroup {
     Others,
-    /// Often the only full copy of a scan, but large. Includes the lossless results of some.
+    /// Often the only full copy of a scan, but large. Includes marked results.
     TiffsAndBmps,
 }
 

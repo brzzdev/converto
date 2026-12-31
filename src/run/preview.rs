@@ -41,7 +41,7 @@ pub struct Listing {
     pub images: [Tally; ImageGroup::ALL.len()],
     /// Whether any TIFF or BMP would become lossless only because nobody chose a format for it.
     pub lossless_by_default: bool,
-    /// How many of those images are the lossless results of TIFFs or BMPs.
+    /// How many of those images are marked results.
     pub marked_results: usize,
     /// What each file with the wrong extension really is, whatever would become of it.
     pub misnamed: BTreeMap<PathBuf, Format>,
@@ -262,7 +262,7 @@ fn settle<'a, E: Exec>(exec: &'a E, prepared: Prepared<'a, E>) -> Preview<'a, E>
                 .each_ref()
                 .map(|estimator| count_candidates(estimator.candidates())),
             lossless_by_default,
-            marked_results: count_marked(&estimators),
+            marked_results: conversions.iter().filter(|to| to.image.is_marked()).count(),
             misnamed: misnamed
                 .into_iter()
                 .filter_map(|file| file.misnamed_format().map(|format| (file.path, format)))
@@ -273,11 +273,6 @@ fn settle<'a, E: Exec>(exec: &'a E, prepared: Prepared<'a, E>) -> Preview<'a, E>
         location,
         estimators,
     }
-}
-
-fn count_marked<E: Exec>(estimators: &Estimators<'_, E>) -> usize {
-    let candidates = estimators.iter().flat_map(Estimator::candidates);
-    candidates.filter(|image| image.image.is_marked()).count()
 }
 
 /// Gives each group's estimator the images that would be converted, unless it has them already.

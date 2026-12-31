@@ -820,8 +820,6 @@ fn originals_are_deleted_only_where_there_is_no_trash() {
 
 #[test]
 fn a_later_run_never_makes_the_lossless_result_of_a_tiff_or_bmp_lossy_unless_told_to() {
-    const FIRST: &str = "--only images --images jxl --mode fast --originals";
-
     let folder = Folder::new();
     let picture = |codec, pixels, name: &str| {
         let args = ["-frames:v", "1", "-c:v", codec, "-pix_fmt", pixels];
@@ -851,8 +849,8 @@ fn a_later_run_never_makes_the_lossless_result_of_a_tiff_or_bmp_lossy_unless_tol
         fs::copy(&original, deleted.join(original.file_name().unwrap())).unwrap();
     }
     let deleting = || {
-        let choices = format!("{FIRST} delete");
-        run_choosing(&choices, &Installed::default(), &Absent, &deleted).unwrap();
+        let choices = "--only images --images jxl --mode fast --originals delete";
+        run_choosing(choices, &Installed::default(), &Absent, &deleted).unwrap();
         contents(&deleted)
     };
     let results = deleting();

@@ -148,11 +148,13 @@ pub struct Found {
     /// Those that are only in the cloud, going by their extensions. None if they'll be left there
     /// anyway.
     pub cloud_images: Tally,
+    /// How many of those are JPEG XLs. Any of them could be a marked result.
+    pub cloud_jpeg_xls: usize,
     pub cloud_tiffs_and_bmps: Tally,
     pub cloud_videos: Tally,
     /// Apart from TIFFs and BMPs, as in the cloud.
     pub images: Tally,
-    /// How many of the TIFFs and BMPs are really the lossless results of some.
+    /// How many of the files counted as TIFFs and BMPs are marked results.
     pub marked_results: usize,
     pub tiffs_and_bmps: Tally,
     pub videos: Tally,

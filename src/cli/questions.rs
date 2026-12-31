@@ -372,8 +372,8 @@ fn cloud(so_far: Flags, offer: &Offer) -> Next {
 }
 
 fn images(group: ImageGroup, so_far: Flags, offer: &Offer) -> Result<Next, RunError> {
-    const MARKED_LOSE_DETAIL: &str = "The lossless JPEG XLs that converto made from TIFFs or BMPs \
-        would lose a little detail.";
+    const MARKED_LOSE_DETAIL: &str = "Lossless JPEG XLs that converto made from TIFFs or BMPs \
+        lose a little detail if they become this.";
 
     if !so_far.include(Kind::Image) {
         return Ok(Next::LeaveOut);
@@ -383,9 +383,12 @@ fn images(group: ImageGroup, so_far: Flags, offer: &Offer) -> Result<Next, RunEr
         Some(Cloud::Leave) | None => 0,
     };
     let files = offer.found.tally_in_group(group).files + downloads;
-    let marked = match group {
-        ImageGroup::Others => 0,
-        ImageGroup::TiffsAndBmps => offer.found.marked_results,
+    let (marked, maybe_marked) = match (group, so_far.cloud) {
+        (ImageGroup::Others, _) => (0, 0),
+        (ImageGroup::TiffsAndBmps, Some(Cloud::Download)) => {
+            (offer.found.marked_results, offer.found.cloud_jpeg_xls)
+        }
+        (ImageGroup::TiffsAndBmps, _) => (offer.found.marked_results, 0),
     };
     let (subject, title) = match (group, files) {
         (_, 0) => return Ok(Next::LeaveOut),
@@ -420,7 +423,7 @@ fn images(group: ImageGroup, so_far: Flags, offer: &Offer) -> Result<Next, RunEr
                 ImageFormat::Webp => "Looks the same. Opens almost everywhere",
             },
         );
-        if marked > 0 && format != ImageFormat::JxlLossless {
+        if marked + maybe_marked > 0 && format != ImageFormat::JxlLossless {
             choice.warning = Some(MARKED_LOSE_DETAIL.to_owned());
         }
         (
@@ -762,6 +765,7 @@ mod tests {
     const NO_FILES: Tally = Tally { bytes: 0, files: 0 };
     const BOTH: Found = Found {
         cloud_images: NO_FILES,
+        cloud_jpeg_xls: 0,
         cloud_tiffs_and_bmps: NO_FILES,
         cloud_videos: NO_FILES,
         images: SOME,
@@ -885,6 +889,38 @@ mod tests {
             ..NONE
         };
         assert_eq!(videos(only_images, &none).unwrap(), Next::LeaveOut);
+    }
+
+    #[test]
+    fn lost_detail_is_warned_about_if_a_marked_result_is_here_or_could_be_downloaded() {
+        let exec = Installed::default();
+        let cloud = |cloud| Flags {
+            cloud: Some(cloud),
+            ..NONE
+        };
+        for (marked_results, cloud_jpeg_xls, flags, is_warned) in [
+            (0, 0, NONE, false),
+            (1, 0, NONE, true),
+            (0, 1, cloud(Cloud::Leave), false),
+            (0, 1, cloud(Cloud::Download), true),
+        ] {
+            let found = Found {
+                cloud_jpeg_xls,
+                marked_results,
+                tiffs_and_bmps: SOME,
+                ..BOTH
+            };
+            let Ok(Next::Ask(question)) =
+                images(ImageGroup::TiffsAndBmps, flags, &offer(found, &exec))
+            else {
+                panic!("every format can be chosen");
+            };
+            for choice in question.choices {
+                let loses_detail =
+                    choice.answer != Some(Answer::TiffsAndBmps(ImageFormat::JxlLossless));
+                assert_eq!(choice.warning.is_some(), is_warned && loses_detail);
+            }
+        }
     }
 
     #[test]
