@@ -248,16 +248,20 @@ fn an_mkv_keeps_its_own_title_whatever_its_tags_call_a_series() {
     const EPISODE: u8 = 50;
     const SERIES: u8 = 70;
     let folder = Folder::new();
-    let title = |level, title: &str| {
+    let tag = |level, titles: &[(&str, &str)]| {
         let targets = element(&[0x63, 0xC0], &element(&[0x68, 0xCA], &[level]));
-        let name = element(&[0x45, 0xA3], b"TITLE");
-        let value = element(&[0x44, 0x87], title.as_bytes());
-        let detail = element(&[0x67, 0xC8], &[name, value].concat());
-        element(&[0x73, 0x73], &[targets, detail].concat())
+        let titles = titles.iter().flat_map(|(language, title)| {
+            let name = element(&[0x45, 0xA3], b"TITLE");
+            let language = element(&[0x44, 0x7A], language.as_bytes());
+            let value = element(&[0x44, 0x87], title.as_bytes());
+            element(&[0x67, 0xC8], &[name, language, value].concat())
+        });
+        let contents = targets.into_iter().chain(titles);
+        element(&[0x73, 0x73], &Vec::from_iter(contents))
     };
-    let [episode, series] = [title(EPISODE, "Episode"), title(SERIES, "Series")];
+    let episode = tag(EPISODE, &[("eng", "Episode"), ("ita", "Episodio")]);
+    let series = tag(SERIES, &[("und", "Series"), ("eng", "Series")]);
     let clips = [
-        ("only titled", "-metadata title=Episode", vec![], "Episode"),
         ("tagged", "", [episode, series.clone()].concat(), "Episode"),
         (
             "titled",
@@ -277,12 +281,11 @@ fn an_mkv_keeps_its_own_title_whatever_its_tags_call_a_series() {
     for (name, _, _, expected) in clips {
         let result = folder.path(&format!("Clips (converted)/{name}.mkv"));
         let title = probe("format_tags=title", &result);
-        assert_eq!(
-            title.trim_end().trim_start_matches("TAG:title="),
-            expected,
-            "{name}"
-        );
+        let title = title.trim_end().trim_start_matches("TAG:title=");
+        assert_eq!(title, expected, "{name}");
     }
+    let untitled = folder.path("Clips (converted)/untitled.mkv");
+    assert!(!probe("format_tags", &untitled).contains("Series"));
 }
 
 #[test]

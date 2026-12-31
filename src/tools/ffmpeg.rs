@@ -276,6 +276,13 @@ pub fn encode(
         let title = video.title.as_deref().unwrap_or_default();
         let title = OsString::from_vec([b"title=", title].concat());
         command.arg("-metadata").arg(title);
+        if video.title.is_none() {
+            // Those in a language, such as `TITLE-eng`, are for a whole series too.
+            let is_title = |name: &&String| name.to_ascii_lowercase().starts_with("title-");
+            for name in video.tags.keys().filter(is_title) {
+                command.args(["-metadata", &format!("{name}=")]);
+            }
+        }
     }
     // The names of tracks are only written if they're given as titles.
     let pictures = video.video_tracks.iter().map(|track| track.name.as_ref());
