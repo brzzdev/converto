@@ -6,6 +6,9 @@ use std::path::Path;
 use crate::scan::mp4::{self, Mp4Box};
 use crate::scan::{Container, Language, Video};
 
+/// The type and language of a value in a tag, which come before the value itself.
+const BEFORE_VALUE: u64 = 8;
+const COVER_ART: &[u8] = b"com.apple.quicktime.artwork";
 /// Boxes of a movie's user data that hold nothing, or whose tags get to the result in other ways.
 const LEFT_BEHIND_BY_MOVIES: [&[u8; 4]; 15] = [
     b"XMP_", b"chpl", b"free", b"meta", b"skip", b"\xA9ART", b"\xA9alb", b"\xA9day", b"\xA9enc",
@@ -86,6 +89,7 @@ pub fn add_details(
                 .next()
                 .ok_or_else(|| unexpected("original"))?;
             keep_headers(&mut result, movie, &mut original, original_movie)?;
+            let covers = read_covers(&mut result, movie)?;
             (
                 with_details(
                     &mut result,
@@ -94,7 +98,7 @@ pub fn add_details(
                     original_movie,
                     &mut video.languages(),
                 )?,
-                read_apple_tags(&mut original, original_movie)?,
+                read_apple_tags(&mut original, original_movie, &covers)?,
             )
         }
         _ => (
@@ -316,8 +320,35 @@ fn apple_tags(
     Ok(found)
 }
 
-/// Reads the tags already laid out as Apple does it, whose values can be numbers.
-fn read_apple_tags(file: &mut BufReader<File>, movie: Mp4Box) -> io::Result<Vec<AppleTag>> {
+/// Reads the cover art that `ffmpeg` wrote.
+fn read_covers(result: &mut File, movie: Mp4Box) -> io::Result<Vec<Vec<u8>>> {
+    let mut covers = Vec::new();
+    for meta in mp4::at_path(result, movie, &[b"udta", b"meta"])? {
+        for list in mp4::all_of(b"ilst", mp4::boxes_in_meta(result, meta)?) {
+            covers.extend(read_values(result, list, &[b"covr", b"data"])?);
+        }
+    }
+    Ok(covers)
+}
+
+fn read_values(
+    file: &mut (impl Read + Seek),
+    parent: Mp4Box,
+    path: &[&[u8; 4]],
+) -> io::Result<Vec<Vec<u8>>> {
+    let values = mp4::at_path(file, parent, path)?.into_iter();
+    values
+        .map(|value| mp4::read_contents(file, mp4::after(value, BEFORE_VALUE)))
+        .collect()
+}
+
+/// Reads the tags already laid out as Apple does it, whose values can be numbers. Leaves out cover
+/// art that the result has, but not any in a format that `ffmpeg` can't read.
+fn read_apple_tags(
+    file: &mut BufReader<File>,
+    movie: Mp4Box,
+    covers: &[Vec<u8>],
+) -> io::Result<Vec<AppleTag>> {
     let mut metas = mp4::at_path(file, movie, &[b"meta"])?;
     metas.extend(mp4::at_path(file, movie, &[b"udta", b"meta"])?);
     let mut tags: Vec<AppleTag> = Vec::new();
@@ -336,6 +367,13 @@ fn read_apple_tags(file: &mut BufReader<File>, movie: Mp4Box) -> io::Result<Vec<
                 let Some(name) = number.checked_sub(1).and_then(|index| names.get(index)) else {
                     continue;
                 };
+                if name == COVER_ART
+                    && read_values(file, value, &[b"data"])?
+                        .iter()
+                        .all(|picture| covers.contains(picture))
+                {
+                    continue;
+                }
                 // One box can give a tag in several languages, but two boxes only repeat it.
                 if tags[..earlier].iter().all(|(found, _)| found != name) {
                     tags.push((name.clone(), mp4::read_contents(file, value)?));

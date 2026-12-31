@@ -584,6 +584,66 @@ fn a_mov_keeps_its_subtitles_chapters_and_cover_art_in_either_container() {
     );
 }
 
+fn mp4_box(kind: [u8; 4], contents: &[&[u8]]) -> Vec<u8> {
+    let contents = contents.concat();
+    let size = u32::try_from(contents.len() + 8).unwrap();
+    [&size.to_be_bytes(), &kind[..], &contents].concat()
+}
+
+/// A movie's tags as Apple's software writes them, with only cover art of a type.
+fn apple_cover(kind: u32, picture: &[u8]) -> Vec<u8> {
+    let picture = mp4_box(*b"data", &[&kind.to_be_bytes(), &[0; 4], picture]);
+    let name = mp4_box(*b"mdta", &[b"com.apple.quicktime.artwork"]);
+    mp4_box(
+        *b"meta",
+        &[
+            &mp4_box(*b"hdlr", &[&[0; 8], b"mdta", &[0; 13]]),
+            &mp4_box(*b"keys", &[&[0; 4], &1_u32.to_be_bytes(), &name]),
+            &mp4_box(*b"ilst", &[&mp4_box(1_u32.to_be_bytes(), &[&picture])]),
+        ],
+    )
+}
+
+#[test]
+fn cover_art_in_an_apple_tag_is_kept_once() {
+    const JPEG: u32 = 13;
+    const UNKNOWN_TO_FFMPEG: u32 = 99;
+
+    let folder = Folder::new();
+    let jpeg = fs::read(folder.jpeg("2", "cover.jpg")).unwrap();
+    let png = folder.png(FLAT, "cover.png");
+    let tagged = folder.path("tagged.mov");
+    generate(&format!("{CLIP} {H264}"), &tagged);
+    let twice = folder.path("twice.mp4");
+    generate(
+        &format!(
+            "{CLIP} {SOUND} -i {} -map 0 -map 1 -map 2 {H264} -c:a aac -c:v:1 copy \
+             -disposition:v:1 attached_pic",
+            png.display()
+        ),
+        &twice,
+    );
+    for (original, covers) in [(tagged, 1), (twice, 2)] {
+        insert(&original, &["moov"], &apple_cover(JPEG, &jpeg));
+        let expected = &hashes("v", &original)[1..];
+        assert_eq!(expected.len(), covers);
+
+        converto(&original);
+
+        let name = original.file_stem().unwrap().to_str().unwrap();
+        let result = folder.path(&format!("{name} (converted).mp4"));
+        assert_eq!(&hashes("v", &result)[1..], expected, "{name}");
+    }
+
+    let original = folder.path("unknown.mov");
+    generate(&format!("{CLIP} {H264}"), &original);
+    let cover = apple_cover(UNKNOWN_TO_FFMPEG, b"a new kind of picture");
+    insert(&original, &["moov"], &cover);
+    converto(&original);
+    let result = fs::read(folder.path("unknown (converted).mp4")).unwrap();
+    assert!(result.windows(cover.len()).any(|part| part == cover));
+}
+
 /// Generates an MP4 in fragments, as streaming services store them.
 fn streamed(folder: &Folder, brand: &str, name: &str) -> PathBuf {
     let path = folder.path(name);
