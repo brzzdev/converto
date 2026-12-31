@@ -823,7 +823,7 @@ const fn describe_skipped_tiff(reason: TiffReason) -> &'static str {
     }
 }
 
-const fn one_or_many(count: usize, one: &'static str, many: &'static str) -> &'static str {
+pub const fn one_or_many(count: usize, one: &'static str, many: &'static str) -> &'static str {
     if count == 1 { one } else { many }
 }
 
@@ -869,7 +869,17 @@ pub fn nothing_found(folder: &FoundFolder) -> String {
     } else {
         "found"
     };
-    format!("No {} {place}", kinds(folder.choices))
+    let nothing = format!("No {} {place}", kinds(folder.choices));
+    let they_have = match folder.hard_linked {
+        0 => return nothing,
+        1 => "it has",
+        _ => "they have",
+    };
+    format!(
+        "{nothing}, apart from {} that would free no space, because {they_have} more than one name \
+         on the disk (hard links)",
+        grouped(folder.hard_linked)
+    )
 }
 
 fn write_list(
@@ -988,6 +998,7 @@ mod tests {
                     videos: None,
                 },
                 closed_folders: 0,
+                hard_linked: 0,
                 path: "/Holiday".into(),
                 repositories: 0,
                 results: "/Holiday (converted)".into(),

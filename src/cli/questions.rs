@@ -423,7 +423,9 @@ fn images(group: ImageGroup, so_far: Flags, offer: &Offer) -> Result<Next, RunEr
                 ImageFormat::Webp => "Looks the same. Opens almost everywhere",
             },
         );
-        if marked + maybe_marked > 0 && format != ImageFormat::JxlLossless {
+        let loses_detail = format != ImageFormat::JxlLossless
+            && (maybe_marked > 0 || marked > 0 && (offer.count_marked_results)(format) > 0);
+        if loses_detail {
             choice.warning = Some(MARKED_LOSE_DETAIL.to_owned());
         }
         (
@@ -779,6 +781,7 @@ mod tests {
             check_image_tools: &|_, _, _| Ok(()),
             check_video_tools: &|_| Ok(()),
             count_images: &|_, _| SOME,
+            count_marked_results: &|_| 0,
             count_misnamed: &|_| Ok(Renamable::default()),
             estimate_images: &|_, _, _, _| None,
             exec,
@@ -892,34 +895,44 @@ mod tests {
     }
 
     #[test]
-    fn lost_detail_is_warned_about_if_a_marked_result_is_here_or_could_be_downloaded() {
+    fn lost_detail_is_warned_about_beside_formats_that_convert_a_marked_result_or_might() {
+        use ImageFormat::{Jxl, Webp};
+
         let exec = Installed::default();
         let cloud = |cloud| Flags {
             cloud: Some(cloud),
             ..NONE
         };
-        for (marked_results, cloud_jpeg_xls, flags, is_warned) in [
-            (0, 0, NONE, false),
-            (1, 0, NONE, true),
-            (0, 1, cloud(Cloud::Leave), false),
-            (0, 1, cloud(Cloud::Download), true),
+        for (would_convert_marked, cloud_jpeg_xls, flags, warned) in [
+            (&[][..], 0, NONE, &[][..]),
+            (&[Jxl, Webp], 0, NONE, &[Jxl, Webp]),
+            // A WebP can't hold its 16 bits a channel.
+            (&[Jxl], 0, NONE, &[Jxl]),
+            (&[], 1, cloud(Cloud::Leave), &[]),
+            (&[], 1, cloud(Cloud::Download), &[Jxl, Webp]),
         ] {
             let found = Found {
                 cloud_jpeg_xls,
-                marked_results,
+                marked_results: would_convert_marked.len().min(1),
                 tiffs_and_bmps: SOME,
                 ..BOTH
             };
-            let Ok(Next::Ask(question)) =
-                images(ImageGroup::TiffsAndBmps, flags, &offer(found, &exec))
-            else {
+            let offer = Offer {
+                count_marked_results: &|format| would_convert_marked.contains(&format).into(),
+                ..offer(found, &exec)
+            };
+            let Ok(Next::Ask(question)) = images(ImageGroup::TiffsAndBmps, flags, &offer) else {
                 panic!("every format can be chosen");
             };
-            for choice in question.choices {
-                let loses_detail =
-                    choice.answer != Some(Answer::TiffsAndBmps(ImageFormat::JxlLossless));
-                assert_eq!(choice.warning.is_some(), is_warned && loses_detail);
-            }
+            let warnings = question
+                .choices
+                .iter()
+                .filter(|choice| choice.warning.is_some());
+            let answers: Vec<_> = warnings.map(|choice| choice.answer).collect();
+            let warned = warned
+                .iter()
+                .map(|&format| Some(Answer::TiffsAndBmps(format)));
+            assert_eq!(answers, warned.collect::<Vec<_>>());
         }
     }
 

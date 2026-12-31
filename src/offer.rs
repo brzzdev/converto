@@ -112,6 +112,9 @@ pub struct Offer<'a> {
     /// Counts the images of a group that a format would convert, leaving out those that are only in
     /// the cloud.
     pub count_images: &'a dyn Fn(ImageGroup, ImageFormat) -> Tally,
+    /// Counts the marked results that a format would convert, leaving out those that are only in the
+    /// cloud.
+    pub count_marked_results: &'a dyn Fn(ImageFormat) -> usize,
     /// Counts the files with the wrong extension that the choices so far could rename.
     pub count_misnamed: &'a dyn Fn(Flags) -> Result<Renamable, ToolError>,
     pub estimate_images: &'a EstimateImages<'a>,

@@ -16,6 +16,24 @@ use crate::tools::ffmpeg::{self, Still};
 use crate::tools::pam::{self, Comparison, Converter, ExactComparison, Measure, Picture};
 use crate::tools::{Tool, ToolFailure, heif, jxl, webp};
 
+/// One pixel with 24 bits.
+const TINY_BMP: &[u8] = b"BM\x3a\0\0\0\0\0\0\0\x36\0\0\0\
+    \x28\0\0\0\x01\0\0\0\x01\0\0\0\x01\0\x18\0\0\0\0\0\x04\0\0\0\
+    \0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\
+    \x20\x40\x80\0";
+/// One grey pixel with 8 bits.
+const TINY_TIFF: &[u8] = b"II*\0\x08\0\0\0\x09\0\
+    \x00\x01\x03\0\x01\0\0\0\x01\0\0\0\
+    \x01\x01\x03\0\x01\0\0\0\x01\0\0\0\
+    \x02\x01\x03\0\x01\0\0\0\x08\0\0\0\
+    \x03\x01\x03\0\x01\0\0\0\x01\0\0\0\
+    \x06\x01\x03\0\x01\0\0\0\x01\0\0\0\
+    \x11\x01\x04\0\x01\0\0\0\x7a\0\0\0\
+    \x15\x01\x03\0\x01\0\0\0\x01\0\0\0\
+    \x16\x01\x03\0\x01\0\0\0\x01\0\0\0\
+    \x17\x01\x04\0\x01\0\0\0\x01\0\0\0\
+    \0\0\0\0\x80";
+
 /// What an encoder reads: the original, or a copy in a form that the encoder understands.
 pub struct Source {
     /// XMP with fields added that a JPEG has only as IPTC.
@@ -592,7 +610,8 @@ fn prepare_tiff(
     Ok((Some(copy), profile.into_iter().collect()))
 }
 
-/// Copies the pixels that `ffmpeg` finds, unless they differ from what another decoder found.
+/// Copies the pixels that `ffmpeg` finds, unless they differ from what another decoder found. If it's
+/// `ffmpeg` that doesn't work, it fails on a tiny picture too.
 fn decode_checked(
     exec: &impl Exec,
     still: Still,
@@ -600,10 +619,33 @@ fn decode_checked(
     expected: Picture,
     work_folder: &WorkFolder,
 ) -> Result<Unfinished, Failure> {
-    let differs = match still {
-        Still::Bmp { .. } => SkipReason::Bmp(BmpReason::Decodings),
-        Still::Tiff => SkipReason::Tiff(TiffReason::Decodings),
+    if let Ok(copy) = decode_exactly(exec, still, original, expected, work_folder)? {
+        return Ok(copy);
+    }
+    let (tiny, expected, differs) = match still {
+        Still::Bmp { .. } => {
+            let tiny = write(TINY_BMP, work_folder)?;
+            let expected = pam::read_bmp(tiny.path())??;
+            (tiny, expected, SkipReason::Bmp(BmpReason::Decodings))
+        }
+        Still::Tiff => {
+            let tiny = write(TINY_TIFF, work_folder)?;
+            let expected = pam::read_tiff(tiny.path())?;
+            (tiny, expected, SkipReason::Tiff(TiffReason::Decodings))
+        }
     };
+    decode_exactly(exec, still, tiny.path(), expected, work_folder)??;
+    Err(Failure::Unsuitable(differs))
+}
+
+/// Gives why there's no copy if `ffmpeg` fails, or finds other pixels than it should.
+fn decode_exactly(
+    exec: &impl Exec,
+    still: Still,
+    original: &Path,
+    expected: Picture,
+    work_folder: &WorkFolder,
+) -> Result<Result<Unfinished, ToolFailure>, Failure> {
     let mut comparison = ExactComparison::new(expected, Orientation::UPRIGHT, None);
     let copy = work_folder.create_unfinished()?;
     let mut output = BufWriter::new(File::create(copy.path())?);
@@ -615,15 +657,18 @@ fn decode_checked(
         }
     });
     match decoded {
-        Err(ToolFailure::Failed { .. }) => return Err(Failure::Unsuitable(differs)),
+        Err(failure @ ToolFailure::Failed { .. }) => return Ok(Err(failure)),
         ending => ending?,
     }
     written?;
     output.flush()?;
     if !comparison.is_same() {
-        return Err(Failure::Unsuitable(differs));
+        return Ok(Err(ToolFailure::Failed {
+            errors: "it decoded a picture wrongly".to_owned(),
+            tool: Tool::Ffmpeg,
+        }));
     }
-    Ok(copy)
+    Ok(Ok(copy))
 }
 
 /// Names a PNG's colours, if its pixels go into a copy that doesn't describe them.

@@ -23,6 +23,9 @@ pub struct ScannedFolder {
     /// How many folders that belong to an app, a disc, or a camcorder were left alone.
     pub closed_folders: usize,
     pub files: Vec<ScannedFile>,
+    /// The kind of each file that was left alone because it has several hard links, going by its
+    /// extension.
+    pub hard_linked: Vec<Kind>,
     pub path: PathBuf,
     /// How many Git repositories inside the folder were left alone.
     pub repositories: usize,
@@ -55,6 +58,7 @@ pub fn walk(
     let mut scanned = ScannedFolder {
         closed_folders: 0,
         files: Vec::new(),
+        hard_linked: Vec::new(),
         repositories: 0,
         path: folder,
         unreadable_files: Vec::new(),
@@ -99,7 +103,11 @@ impl ScannedFolder {
 
     fn add_file(&mut self, path: PathBuf, file: io::Result<ScannedFile>) {
         match file {
-            Ok(file) if file.contents == Contents::Unread(Unread::SeveralHardLinks) => {}
+            Ok(file) if file.contents == Contents::Unread(Unread::SeveralHardLinks) => {
+                if let Extension::Common(kind) = Extension::of(&path) {
+                    self.hard_linked.push(kind);
+                }
+            }
             Ok(file) => self.files.push(file),
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => {

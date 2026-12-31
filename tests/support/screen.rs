@@ -18,6 +18,7 @@ const LONGEST_WAIT: Duration = Duration::from_secs(60);
 pub const DOWN: &str = "\x1b[B";
 pub const ENTER: &str = "\r";
 pub const LEFT: &str = "\x1b[D";
+pub const UP: &str = "\x1b[A";
 pub const CTRL_C: &str = "\x03";
 
 /// A program running on a terminal of its own, killed if a test ends before it does.
@@ -41,9 +42,11 @@ struct Shown {
 }
 
 impl Screen {
-    pub fn start(mut command: Command, columns: u16) -> Self {
-        const ROWS: u16 = 40;
+    pub fn start(command: Command, columns: u16) -> Self {
+        Self::start_in_window(command, columns, 40)
+    }
 
+    pub fn start_in_window(mut command: Command, columns: u16, rows: u16) -> Self {
         let outside = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
         // Or the program would hold its own terminal open.
         fcntl_setfd(&outside, FdFlags::CLOEXEC).unwrap();
@@ -57,7 +60,7 @@ impl Screen {
             .unwrap();
         let size = Winsize {
             ws_col: columns,
-            ws_row: ROWS,
+            ws_row: rows,
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
@@ -81,7 +84,7 @@ impl Screen {
             shown: Mutex::new(Shown {
                 is_complete: false,
                 parser: vt100::Parser::new(
-                    ROWS.try_into().unwrap(),
+                    rows.try_into().unwrap(),
                     columns.try_into().unwrap(),
                     0,
                 ),

@@ -223,8 +223,11 @@ impl<'a> Asking<'a> {
                 }
                 let page = Page::new(size, self.paint);
                 let mut lines = self.answers(page);
-                lines.extend(page.question(question, highlighted, way_back));
-                match self.region.draw(&mut self.screen, &lines, size) {
+                let (asked, highlighted_line) = page.question(question, highlighted, way_back);
+                let in_sight = lines.len() + highlighted_line;
+                lines.extend(asked);
+                let screen = &mut self.screen;
+                match self.region.draw_with(screen, &lines, in_sight, size) {
                     Ok(()) => drawn = view,
                     Err(error) if error.raw_os_error() == Some(libc::EIO) => {
                         return Ok(self.lose_terminal());

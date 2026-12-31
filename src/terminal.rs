@@ -91,9 +91,21 @@ impl Region {
         lines: &[String],
         size: Size,
     ) -> io::Result<()> {
+        self.draw_with(terminal, lines, lines.len(), size)
+    }
+
+    /// As [`Self::draw`], but goes no further down than a line that has to stay in sight.
+    pub fn draw_with(
+        &mut self,
+        terminal: &mut impl Write,
+        lines: &[String],
+        in_sight: usize,
+        size: Size,
+    ) -> io::Result<()> {
         let most = size.rows.saturating_sub(1).max(1);
-        let lines = &lines[lines.len().saturating_sub(most)..];
-        self.write(terminal, lines, size)
+        let start = lines.len().saturating_sub(most).min(in_sight);
+        let end = lines.len().min(start + most);
+        self.write(terminal, &lines[start..end], size)
     }
 
     /// Draws every line over the ones that are there, and leaves them in the terminal's history.

@@ -128,12 +128,13 @@ impl Page {
         lines
     }
 
+    /// Gives the lines of a question, and which of them the highlighted choice starts on.
     pub fn question(
         &self,
         question: &Question,
         highlighted: usize,
         way_back: WayBack,
-    ) -> Vec<String> {
+    ) -> (Vec<String>, usize) {
         const INDENT: &str = "  ";
         let mark = self.paint.paint(Style::Blue, "◆");
         let mut lines = self.node(&mark, &question.title, Some(Style::Bold));
@@ -149,7 +150,11 @@ impl Page {
                 _ => 0,
             });
         let widest_saving = savings.max().unwrap_or(0);
+        let mut highlighted_line = 0;
         for (number, choice) in question.choices.iter().enumerate() {
+            if number == highlighted {
+                highlighted_line = lines.len();
+            }
             let estimate = choice
                 .estimate
                 .as_ref()
@@ -205,7 +210,7 @@ impl Page {
             WayBack::None => "↑↓ choose   ⏎ next",
         };
         lines.push(self.end(&self.paint.paint(Style::Grey, hint)));
-        lines
+        (lines, highlighted_line)
     }
 
     /// Gives the parts of an estimate, which can go on lines of their own, and fills out the first.
@@ -268,7 +273,8 @@ mod tests {
             title: "What should images become?".to_owned(),
         };
 
-        let lines = Page::new(NARROWEST, Paint::Plain).question(&question, 0, WayBack::None);
+        let page = Page::new(NARROWEST, Paint::Plain);
+        let (lines, _) = page.question(&question, 0, WayBack::None);
 
         assert_eq!(
             lines.join("\n"),
@@ -322,7 +328,7 @@ mod tests {
         let notes = ["AV1 isn't offered, because it can't be written".to_owned()];
         lines.extend(page.answer("What to convert", "Images and videos", None, &[]));
         lines.extend(page.answer("Videos", "H.265", None, &notes));
-        lines.extend(page.question(&question, 1, WayBack::Open));
+        lines.extend(page.question(&question, 1, WayBack::Open).0);
 
         assert_eq!(
             lines.join("\n"),

@@ -76,7 +76,7 @@ A result keeps its original's modification date, its permissions where the disk 
 - **Content credentials**, a record of how a photo was made or edited.
 - **What Photoshop stores for its own use**, such as guides and paths.
 - **The print resolution (DPI)**, which matters most for scans, unless the photo's EXIF details include it. Most cameras put it there. A BMP or TIFF always keeps it.
-- **A few caption details.** converto copies captions, keywords, and credits from the older kind of label (IPTC) to the newer one (XMP), but not rarer ones, such as contact details and expiry dates. If a photo has both kinds and they differ, only the XMP one is kept, but a TIFF like that is skipped.
+- **A few caption details.** converto copies captions, keywords, and credits from the older kind of label (IPTC) to the newer one (XMP), but not rarer ones, such as contact details and expiry dates. If a photo has both kinds and they differ, only the XMP one is kept, but a TIFF like that is skipped. A PNG's IPTC captions are dropped.
 
 A JPEG that becomes a JPEG XL lossless is the exception. It keeps all of these, and `djxl photo.jxl restored.jpg` gives you back exactly the same JPEG, as long as you don't convert the JPEG XL again. Use a new name, because `djxl` overwrites a file that's already there.
 
@@ -141,7 +141,7 @@ Even if you say yes, a file keeps its name if:
 - converto isn't sure what the extension should be. It never renames a WMV, for example, or a video that it can't read or finds is cut short.
 - The disk can't rename a file without the risk of replacing another. On a Mac, that includes exFAT disks, such as many USB sticks and memory cards.
 - Another file already has the new name, or the new name would be too long.
-- Another file has the same name with a different ending, such as the video of a Live Photo, or edits in `photo.xmp`, `photo.jpeg.xmp`, or `photo_01.jpeg.xmp`. The two may belong together. That includes edits that Capture One and Nikon's apps keep in a folder beside the photo.
+- Another file has the same name with a different ending, such as the video of a Live Photo, or edits in `photo.xmp`, `photo.jpeg.xmp`, or `photo_01.jpeg.xmp`. The two may belong together. That includes edits that Capture One and Nikon's apps keep in a folder beside the photo. It also includes the details that Google Photos exports. An edited copy counts as belonging with the details of the photo it came from, so `photo-edited.jpeg` keeps its name beside `photo.jpeg.json`.
 - Another file already goes with the new name, such as edits in `photo.dng.xmp`.
 - It's one that converto [leaves alone](#what-converto-leaves-alone) because of where it is, or it's only in the cloud.
 

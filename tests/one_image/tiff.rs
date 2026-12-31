@@ -803,10 +803,10 @@ fn a_tiff_that_is_cut_short_is_never_replaced() {
     assert_skipped(&folder, "scan.tif", "jxl", "it may be damaged");
 }
 
-/// Runs the real tools, except that `ffmpeg` gives one level that's wrong.
-struct Misreading;
+/// Runs the real tools, except that `ffmpeg` gives one level of this file that's wrong.
+struct Misreading<'a>(&'a Path);
 
-impl Exec for Misreading {
+impl Exec for Misreading<'_> {
     fn run(
         &self,
         command: Command,
@@ -815,7 +815,8 @@ impl Exec for Misreading {
         let is_decoding = command
             .get_args()
             .any(|arg| arg == "bmp_pipe" || arg == "tiff_pipe");
-        if !is_decoding {
+        let mut files = command.get_args().map(|arg| Path::new(arg).file_name());
+        if !is_decoding || !files.any(|name| name == self.0.file_name()) {
             return Installed::default().run(command, on_output);
         }
         let mut output = Vec::new();
@@ -839,7 +840,7 @@ fn a_bmp_or_tiff_whose_two_decoders_disagree_is_skipped() {
         (bmp, SkipReason::Bmp(BmpReason::Decodings)),
         (tiff, SkipReason::Tiff(TiffReason::Decodings)),
     ] {
-        let outcome = run_with(&Misreading, &original).unwrap();
+        let outcome = run_with(&Misreading(&original), &original).unwrap();
 
         assert!(
             matches!(outcome, Outcome::Skipped(found) if found == reason),

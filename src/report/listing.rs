@@ -3,7 +3,7 @@ use std::path::Path;
 
 use super::page::{Look, Page, RAIL_END};
 use super::summary::{
-    LOSSLESS_BY_DEFAULT, NOTHING, not_opened, nothing_found, write_not_opened,
+    LOSSLESS_BY_DEFAULT, NOTHING, not_opened, nothing_found, one_or_many, write_not_opened,
     write_unreadable_folders,
 };
 use super::{
@@ -104,8 +104,13 @@ pub fn conclude(
         let renamed = files(renamed, "file");
         page.say_wrapped(0, None, &format!("{renamed} would be renamed."));
     }
-    if listing.lossless_by_default {
-        let would = format!("TIFFs and BMPs would become {LOSSLESS_BY_DEFAULT}.");
+    if listing.lossless_by_default > 0 {
+        let pictures = one_or_many(
+            listing.lossless_by_default,
+            "The TIFF or BMP",
+            "TIFFs and BMPs",
+        );
+        let would = format!("{pictures} would become {LOSSLESS_BY_DEFAULT}.");
         page.say_wrapped(0, None, &would);
     }
     for (group, estimates) in ImageGroup::ALL.into_iter().zip(estimates) {
@@ -172,6 +177,19 @@ fn count(listing: &Listing) -> String {
     counts.join(", ")
 }
 
+/// Names the images in the group of TIFFs and BMPs, which can hold nothing but marked results.
+const fn describe_tiffs_and_bmps(listing: &Listing) -> &'static str {
+    let files = listing.images[ImageGroup::TiffsAndBmps as usize].files;
+    if listing.marked_results == files {
+        return one_or_many(
+            files,
+            "the lossless JPEG XL made from a TIFF or BMP",
+            "the lossless JPEG XLs made from TIFFs or BMPs",
+        );
+    }
+    one_or_many(files, "the TIFF or BMP", "the TIFFs and BMPs")
+}
+
 fn describe_saving(listing: &Listing, group: ImageGroup, estimates: Option<Estimates>) -> String {
     let images = listing.images[group as usize];
     let estimating = Estimating::Done(estimates);
@@ -182,14 +200,11 @@ fn describe_saving(listing: &Listing, group: ImageGroup, estimates: Option<Estim
         .filter(|images| images.files > 0)
         .count()
         == 1;
-    let what = match (group, images.files) {
-        (_, 1) if is_only_group => "the image",
-        _ if is_only_group => "the images",
-        (ImageGroup::Others, _) => "the images apart from TIFFs and BMPs",
-        (ImageGroup::TiffsAndBmps, files) if listing.marked_results == files => {
-            "the lossless JPEG XLs made from TIFFs or BMPs"
-        }
-        (ImageGroup::TiffsAndBmps, _) => "the TIFFs and BMPs",
+    let image = one_or_many(images.files, "the image", "the images");
+    let what = match group {
+        _ if is_only_group => image.to_owned(),
+        ImageGroup::Others => format!("{image} apart from {}", describe_tiffs_and_bmps(listing)),
+        ImageGroup::TiffsAndBmps => describe_tiffs_and_bmps(listing).to_owned(),
     };
     let format = listing.choices.image_format(group);
     match format.and_then(|format| estimating.beside(format)) {
