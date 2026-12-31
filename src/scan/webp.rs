@@ -7,7 +7,6 @@ use super::{
 
 const LOSSLESS_SIGNATURE: u8 = 0x2F;
 const LOSSY_SIGNATURE: [u8; 3] = [0x9D, 0x01, 0x2A];
-/// Says in the header that some of the picture is see-through.
 const HAS_TRANSPARENCY: u8 = 0x10;
 /// Clears a frame's part of the canvas before the next one.
 const IS_CLEARED: u8 = 1;
