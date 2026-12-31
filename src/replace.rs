@@ -1234,25 +1234,18 @@ fn check_is_lock(lock: &File) -> io::Result<Metadata> {
     Ok(metadata)
 }
 
-/// Locks a file unless another run holds it. A preview holds a lock for only an instant, so any lock
-/// is worth another look.
+/// Locks a file unless another run holds it. A preview holds a lock for only an instant, so that's
+/// worth waiting for.
 fn lock_unless_held(
     lock: &File,
     try_lock: fn(&File) -> Result<(), TryLockError>,
     mut wait: impl FnMut(),
 ) -> Result<(), TryLockError> {
-    let mut was_held_alone = false;
     for _ in 0..LOCK_ATTEMPTS {
-        let tried = try_lock(lock);
-        let Err(TryLockError::WouldBlock) = tried else {
-            return tried;
-        };
-        let is_held_alone = is_locked(lock);
-        if is_held_alone && was_held_alone {
-            return tried;
+        match try_lock(lock) {
+            Err(TryLockError::WouldBlock) => wait(),
+            tried => return tried,
         }
-        was_held_alone = is_held_alone;
-        wait();
     }
     Err(TryLockError::WouldBlock)
 }
@@ -1554,20 +1547,18 @@ mod tests {
     }
 
     #[test]
-    fn a_run_waits_for_a_preview_to_let_go_of_a_lock_but_not_for_another_run() {
+    fn a_run_waits_for_a_preview_to_let_go_of_a_lock_but_is_refused_if_another_run_keeps_it() {
         let folder = tempfile::tempdir().unwrap();
         let open = || File::open(folder.path()).unwrap();
         let preview = open();
-        preview.lock_shared().unwrap();
+        preview.lock().unwrap();
 
         let run = open();
         lock_unless_held(&run, File::try_lock, || preview.unlock().unwrap()).unwrap();
 
         for try_lock in [File::try_lock, File::try_lock_shared] {
-            let mut waits = 0;
-            let refused = lock_unless_held(&open(), try_lock, || waits += 1);
+            let refused = lock_unless_held(&open(), try_lock, || {});
             assert!(matches!(refused, Err(TryLockError::WouldBlock)));
-            assert!(waits < LOCK_ATTEMPTS / 10, "{waits}");
         }
     }
 

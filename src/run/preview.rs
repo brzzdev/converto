@@ -7,8 +7,8 @@ use super::prospects::{candidates_among, count_candidates};
 use super::renames::{NameKept, preview_renames};
 use super::{
     Estimators, FoundFolder, Prepared, RunError, Setting, cores, find_after_repairs, find_removing,
-    find_results, find_work_folder_places, images_at_once, may_need_repairs, prepare, target_file,
-    unless_lost, work_folder_places,
+    find_results, find_work_folder_places, images_at_once, may_need_repairs, places_to_repair,
+    prepare, target_file, unless_lost,
 };
 use crate::cli::{Choices, Misnamed};
 use crate::convert::Failure;
@@ -117,11 +117,11 @@ pub fn preview<'a, E: Exec>(
     let has_trash = |folder: &Path| trash.could_be_available(folder);
     let removing = find_removing(flags.originals, has_trash, &target_folder)?;
 
-    let work_folder_places = work_folder_places(&target_folder, &results);
-    if work_folder_places.iter().copied().any(may_need_repairs) {
+    let places_to_repair = places_to_repair(&target_folder, &results);
+    if places_to_repair.iter().copied().any(may_need_repairs) {
         choose.show_repairing();
     }
-    let left_behind = find_left_in(&target_folder, &work_folder_places)?;
+    let left_behind = find_left_in(&target_folder, &places_to_repair)?;
     let target_file = target_file(target, &target_folder);
     let mut originals = left_behind.iter().filter_map(LeftBehind::original);
     let is_target_reported = originals.any(|original| Some(original) == target_file.as_deref());

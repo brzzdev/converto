@@ -813,7 +813,7 @@ fn target_file(target: &Path, target_folder: &Path) -> Option<PathBuf> {
 }
 
 /// Where earlier runs may have left something to repair before a target is converted.
-fn work_folder_places<'a>(target_folder: &'a Path, results: &'a Path) -> Vec<&'a Path> {
+fn places_to_repair<'a>(target_folder: &'a Path, results: &'a Path) -> Vec<&'a Path> {
     let mut places = find_left_above(target_folder);
     places.extend([target_folder, results]);
     places.dedup();
@@ -832,14 +832,14 @@ fn repair_and_find(
     mut on_repair: impl FnMut(Repair),
 ) -> Result<Option<(Target, Vec<WaitingRepair>)>, RunError> {
     let target_folder = known_folder.path();
-    let work_folder_places = work_folder_places(target_folder, results);
-    if work_folder_places.iter().copied().any(may_need_repairs) {
+    let places_to_repair = places_to_repair(target_folder, results);
+    if places_to_repair.iter().copied().any(may_need_repairs) {
         choose.show_repairing();
     }
     let target_file = target_file(target, target_folder);
     let mut is_target_reported = false;
     let mut waiting_repairs = Vec::new();
-    repair_left_in(exec, target_folder, &work_folder_places, |repair| {
+    repair_left_in(exec, target_folder, &places_to_repair, |repair| {
         is_target_reported |=
             repair.original().is_some() && repair.original() == target_file.as_deref();
         waiting_repairs.extend(repair.waiting().cloned());

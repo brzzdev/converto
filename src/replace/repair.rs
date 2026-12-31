@@ -2,8 +2,10 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
+use rustix::process::getuid;
 use thiserror::Error;
 
 #[cfg(target_os = "macos")]
@@ -264,13 +266,19 @@ pub fn has_work_folder(folder: &Path) -> io::Result<bool> {
     }
 }
 
-/// Finds the folders above a target's own where a run left something that belongs in the target's.
+/// Finds the folders above a target's own where a run left something that may belong in the target's.
+/// Looks only in work folders of the same user, because others could put anything in theirs.
 #[must_use]
 pub fn find_left_above(target_folder: &Path) -> Vec<&Path> {
+    let has_own_work_folder = |folder: &Path| {
+        fs::symlink_metadata(folder.join(WORK_FOLDER_NAME))
+            .is_ok_and(|found| found.uid() == getuid().as_raw())
+    };
     up_to_top_of_disk(target_folder)
         .skip(1)
+        .filter(|folder| has_own_work_folder(folder))
         .filter(|folder| {
-            entries_for(target_folder, folder).is_ok_and(|entries| !entries.is_empty())
+            !entries_for(target_folder, folder).is_ok_and(|entries| entries.is_empty())
         })
         .collect()
 }
@@ -491,22 +499,25 @@ fn entries(work_folder: &Path) -> io::Result<Vec<PathBuf>> {
 /// known to belong elsewhere, where another run may be converting.
 fn entries_for(target_folder: &Path, folder: &Path) -> io::Result<Vec<PathBuf>> {
     let mut entries = entries(&folder.join(WORK_FOLDER_NAME))?;
-    if folder != target_folder && target_folder.starts_with(folder) {
+    let is_above = folder != target_folder && target_folder.starts_with(folder);
+    if is_above {
         entries.retain(|entry| {
-            if !matches!(is_slot(entry), Ok(true)) {
-                return false;
-            }
-            match Slot::at(folder, entry.clone()).read_record() {
-                Ok(None) => false,
-                Ok(Some(record)) => {
-                    let original_folder = record.original.parent().map(fs::canonicalize);
-                    matches!(original_folder, Some(Ok(found)) if found.starts_with(target_folder))
-                }
-                Err(_) => true,
-            }
+            matches!(is_slot(entry), Ok(true))
+                && may_belong_in(target_folder, &Slot::at(folder, entry.clone()))
         });
     }
     Ok(entries)
+}
+
+fn may_belong_in(target_folder: &Path, slot: &Slot) -> bool {
+    match slot.read_record() {
+        Ok(None) => false,
+        Ok(Some(record)) => {
+            let original_folder = record.original.parent().map(fs::canonicalize);
+            matches!(original_folder, Some(Ok(found)) if found.starts_with(target_folder))
+        }
+        Err(_) => true,
+    }
 }
 
 fn is_slot(entry: &Path) -> io::Result<bool> {
@@ -732,7 +743,7 @@ fn put_right(slot: &Slot, record: &Record) -> io::Result<Option<Repair>> {
             Repair::ResultDiscarded { original }
         }));
     }
-    // Older versions didn't look for a work folder above the target, and converted the original again.
+    // Another run made the same result since, so this one is spare.
     if record.has_result_at(&record.destination)? {
         write_folder_above_to_disk(&record.destination)?;
         check_result_unedited(slot, record)?;
