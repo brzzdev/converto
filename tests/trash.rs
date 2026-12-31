@@ -537,6 +537,25 @@ fn repairs_clear_the_empty_files_that_claim_names_on_a_disk_that_overwrites() {
         "{ended:?}"
     );
     assert!(crashed.places.iter().all(|place| place.exists()));
+
+    // This disk can't tell two identical files from one that it lists twice.
+    let at = [Place::Nowhere, Place::WorkFolder];
+    let crashed = Crashed::leaving(new_folder(), "photo.jpg", at);
+    let both = [&crashed.waiting[RESULT], &crashed.places[RESULT]];
+    fs::copy(both[0], both[1]).unwrap();
+    let modified = fs::metadata(both[0]).unwrap().modified().unwrap();
+    let copy = fs::File::options().write(true).open(both[1]).unwrap();
+    copy.set_modified(modified).unwrap();
+    drop(copy);
+    let ended = crashed.next_run();
+    assert_eq!(ended.status.code(), Some(3), "{ended:?}");
+    assert!(
+        text(&ended.stderr).contains("its disk may list one file as both"),
+        "{ended:?}"
+    );
+    for path in both {
+        assert_eq!(fs::read(path).unwrap(), crashed.contents[RESULT]);
+    }
 }
 
 #[test]

@@ -270,15 +270,12 @@ pub fn has_work_folder(folder: &Path) -> io::Result<bool> {
 /// Looks only in work folders of the same user, because others could put anything in theirs.
 #[must_use]
 pub fn find_left_above(target_folder: &Path) -> Vec<&Path> {
-    let has_own_work_folder = |folder: &Path| {
-        fs::symlink_metadata(folder.join(WORK_FOLDER_NAME))
-            .is_ok_and(|found| found.uid() == getuid().as_raw())
-    };
     up_to_top_of_disk(target_folder)
         .skip(1)
-        .filter(|folder| has_own_work_folder(folder))
         .filter(|folder| {
-            !entries_for(target_folder, folder).is_ok_and(|entries| entries.is_empty())
+            fs::symlink_metadata(folder.join(WORK_FOLDER_NAME))
+                .is_ok_and(|found| found.uid() == getuid().as_raw())
+                && !entries_for(target_folder, folder).is_ok_and(|entries| entries.is_empty())
         })
         .collect()
 }

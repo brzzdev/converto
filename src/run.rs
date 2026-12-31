@@ -794,7 +794,9 @@ fn find_folders(target: &Path, home: Option<&Path>) -> Result<(PathBuf, PathBuf)
     };
     match Target::find(folder, home) {
         Ok(found)
-            if may_need_repairs(found.folder()) || !find_left_above(found.folder()).is_empty() =>
+            if places_to_repair(found.folder(), found.folder())
+                .into_iter()
+                .any(may_need_repairs) =>
         {
             Ok((found.folder().to_owned(), found.folder().to_owned()))
         }
@@ -832,14 +834,14 @@ fn repair_and_find(
     mut on_repair: impl FnMut(Repair),
 ) -> Result<Option<(Target, Vec<WaitingRepair>)>, RunError> {
     let target_folder = known_folder.path();
-    let places_to_repair = places_to_repair(target_folder, results);
-    if places_to_repair.iter().copied().any(may_need_repairs) {
+    let places = places_to_repair(target_folder, results);
+    if places.iter().copied().any(may_need_repairs) {
         choose.show_repairing();
     }
     let target_file = target_file(target, target_folder);
     let mut is_target_reported = false;
     let mut waiting_repairs = Vec::new();
-    repair_left_in(exec, target_folder, &places_to_repair, |repair| {
+    repair_left_in(exec, target_folder, &places, |repair| {
         is_target_reported |=
             repair.original().is_some() && repair.original() == target_file.as_deref();
         waiting_repairs.extend(repair.waiting().cloned());
