@@ -41,6 +41,18 @@ const SEEK_ID: u32 = 0x53AB;
 const SEEK_POSITION: u32 = 0x53AC;
 const SEGMENT: u32 = 0x1853_8067;
 const SEGMENT_ID: u32 = 0x73A4;
+const TAG: u32 = 0x7373;
+const TAG_DETAIL: u32 = 0x67C8;
+const TAG_IS_DEFAULT: u32 = 0x4484;
+const TAG_NAME: u32 = 0x45A3;
+const TAG_TEXT: u32 = 0x4487;
+const TAGS: u32 = 0x1254_C367;
+const TARGET: u32 = 0x63C0;
+const TARGET_ATTACHMENT: u32 = 0x63C6;
+const TARGET_CHAPTER: u32 = 0x63C4;
+const TARGET_LEVEL: u32 = 0x68CA;
+const TARGET_TRACK: u32 = 0x63C5;
+const TITLE: u32 = 0x7BA9;
 const TRACK: u32 = 0xAE;
 const TRACK_KIND: u32 = 0x83;
 const TRACKS: u32 = 0x1654_AE6B;
@@ -52,7 +64,7 @@ const SOUND: u64 = 2;
 const SUBTITLES: u64 = 17;
 
 /// The parts worth reading, all of them small.
-const WANTED: [u32; 4] = [CHAPTERS, INFO, SEEK_HEAD, TRACKS];
+const WANTED: [u32; 5] = [CHAPTERS, INFO, SEEK_HEAD, TAGS, TRACKS];
 /// Whatever a result says about its chapters too, or that says nothing about them.
 const KEPT_WITH_CHAPTERS: [u32; 9] = [
     CHAPTER_END,
@@ -97,6 +109,7 @@ fn describe(video: &mut Video, file: &mut (impl Read + Seek)) -> io::Result<()> 
     } else {
         Description::Linked
     };
+    video.title = title(&parts)?;
     let languages = languages(&parts)?;
     let audio_tracks = video.audio_tracks.iter_mut();
     let subtitle_tracks = video.subtitle_tracks.iter_mut();
@@ -215,6 +228,25 @@ fn languages(parts: &[Part]) -> io::Result<Vec<(u64, Language)>> {
     Ok(languages)
 }
 
+/// Reads the title of the file itself. `ffprobe` can give one from a tag for a whole series instead.
+fn title(parts: &[Part]) -> io::Result<Option<Vec<u8>>> {
+    for part in parts.iter().filter(|part| part.id == INFO) {
+        for title in part.at_path(&[TITLE])? {
+            let title = until_zero(&part.contents[title.contents]);
+            if !title.is_empty() {
+                return Ok(Some(title.to_owned()));
+            }
+        }
+    }
+    let mut title = None;
+    for part in parts.iter().filter(|part| part.id == TAGS) {
+        for tag in part.at_path(&[TAG])? {
+            title = part.title_in_tag(tag)?.or(title);
+        }
+    }
+    Ok(title)
+}
+
 /// Reads the names of the chapters, unless a result would lose something about them.
 fn ordinary_chapters(parts: &[Part]) -> io::Result<Option<Vec<String>>> {
     let mut editions = 0;
@@ -313,6 +345,38 @@ impl Part {
             }
         }
         Ok(found)
+    }
+
+    /// Reads the title in a tag, if the tag is for the file itself.
+    fn title_in_tag(&self, tag: Element) -> io::Result<Option<Vec<u8>>> {
+        /// Such as a film or an episode. A season or a series has a higher number.
+        const FILE: u64 = 50;
+        const PARTS_OF_FILE: [u32; 3] = [TARGET_ATTACHMENT, TARGET_CHAPTER, TARGET_TRACK];
+
+        let mut title = None;
+        for detail in elements(&self.contents, tag.contents)? {
+            let fields = match detail.id {
+                TAG_DETAIL | TARGET => elements(&self.contents, detail.contents)?,
+                _ => continue,
+            };
+            let find = |id| {
+                let field = fields.iter().find(|field| field.id == id)?;
+                Some(&self.contents[field.contents.clone()])
+            };
+            if find(TARGET_LEVEL).is_some_and(|level| number(level) != FILE)
+                || PARTS_OF_FILE
+                    .iter()
+                    .any(|id| find(*id).is_some_and(|id| number(id) != 0))
+            {
+                return Ok(None);
+            }
+            let is_title = |name| until_zero(name).eq_ignore_ascii_case(b"title");
+            let is_translation = find(TAG_IS_DEFAULT).is_some_and(|flag| number(flag) == 0);
+            if find(TAG_NAME).is_some_and(is_title) && !is_translation {
+                title = find(TAG_TEXT).map(|title| until_zero(title).to_owned());
+            }
+        }
+        Ok(title)
     }
 
     /// Whether a result says the same about a chapter or edition with these details.
@@ -468,10 +532,14 @@ fn number(bytes: &[u8]) -> u64 {
         .fold(0, |number, byte| number << 8 | u64::from(*byte))
 }
 
-/// Reads text, which can end with zeros that aren't part of it.
 fn text(bytes: &[u8]) -> String {
-    let end = bytes.iter().position(|byte| *byte == 0);
-    String::from_utf8_lossy(&bytes[..end.unwrap_or(bytes.len())]).into_owned()
+    String::from_utf8_lossy(until_zero(bytes)).into_owned()
+}
+
+/// Leaves out the zeros that text can end with, which aren't part of it.
+fn until_zero(text: &[u8]) -> &[u8] {
+    let end = text.iter().position(|byte| *byte == 0);
+    &text[..end.unwrap_or(text.len())]
 }
 
 fn is_damage(error: &io::Error) -> bool {
