@@ -271,12 +271,11 @@ pub fn encode(
         let no_date = format!("{CREATION_TIME}=");
         command.args(["-metadata", &no_date, "-metadata:s", &no_date]);
     }
-    if matches!(container, Container::Matroska | Container::WebM) {
+    if let Some(title) = &video.title {
         // Otherwise `ffmpeg` can copy the title of a whole series. An empty one leaves it out.
-        let title = video.title.as_deref().unwrap_or_default();
-        let title = OsString::from_vec([b"title=", title].concat());
-        command.arg("-metadata").arg(title);
-        if video.title.is_none() {
+        let detail = OsString::from_vec([b"title=", &title[..]].concat());
+        command.arg("-metadata").arg(detail);
+        if title.is_empty() {
             // Those in a language, such as `TITLE-eng`, are for a whole series too.
             let is_title = |name: &&String| {
                 name.split_once('-').is_some_and(|(name, language)| {

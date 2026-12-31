@@ -20,7 +20,8 @@ pub struct Video {
     pub subtitle_tracks: Vec<SubtitleTrack>,
     /// Details of the whole file, such as where it was filmed.
     pub tags: BTreeMap<String, String>,
-    /// An MKV's own title, which can differ from the one in its tags. It may not be valid UTF-8.
+    /// An MKV's own title if one was found, which can differ from the one in its tags. It's empty if
+    /// those only have others, and may not be valid UTF-8.
     pub title: Option<Vec<u8>>,
     /// How many tracks of every kind were found.
     pub track_count: usize,

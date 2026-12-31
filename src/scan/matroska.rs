@@ -247,17 +247,15 @@ fn own_title(parts: &[Part]) -> io::Result<Option<Vec<u8>>> {
 }
 
 /// Reads the title in the tags with the lowest level, since some apps put a file's own below that of
-/// its album. A translation only counts if there's nothing else. `ffprobe` can give the title of a
-/// whole series instead.
+/// its album. A translation only counts if there's nothing else. It's empty if every title is for
+/// something else, such as a whole series, which `ffprobe` can give instead.
 fn title_in_tags(parts: &[Part]) -> io::Result<Option<Vec<u8>>> {
     let mut titles = Vec::new();
     for part in parts.iter().filter(|part| part.id == TAGS) {
         for tag in part.at_path(&[TAG])? {
             let details = elements(&part.contents, tag.contents)?;
             let level = part.level(&details)?;
-            let Some(level) = level.filter(|level| *level <= LEVEL_OF_FILE) else {
-                continue;
-            };
+            let is_own = level.is_some_and(|level| level <= LEVEL_OF_FILE);
             for detail in details.iter().filter(|detail| detail.id == TAG_DETAIL) {
                 let fields = elements(&part.contents, detail.contents.clone())?;
                 let name = part.find(&fields, TAG_NAME).map(until_zero);
@@ -267,13 +265,13 @@ fn title_in_tags(parts: &[Part]) -> io::Result<Option<Vec<u8>>> {
                 {
                     let is_default = part.find(&fields, TAG_IS_DEFAULT);
                     let is_translation = is_default.is_some_and(|flag| number(flag) == 0);
-                    titles.push(((level, is_translation), title.to_owned()));
+                    titles.push(((!is_own, level, is_translation), title.to_owned()));
                 }
             }
         }
     }
-    let own = titles.into_iter().min_by_key(|(rank, _)| *rank);
-    Ok(own.map(|(_, title)| title))
+    let first = titles.into_iter().min_by_key(|(rank, _)| *rank);
+    Ok(first.map(|((is_other, ..), title)| if is_other { Vec::new() } else { title }))
 }
 
 /// Reads the names of the chapters, unless a result would lose something about them.
