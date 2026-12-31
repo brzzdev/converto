@@ -37,7 +37,7 @@ impl Disk {
         let output = turn.run(attach.args([at, &image]));
         // Ejecting the disk takes a turn of its own.
         drop(turn);
-        assert!(output.status.success(), "{output:?}");
+        assert!(output.status.success(), "{attach:?}: {output:?}");
         let device = text(&output.stdout).split_whitespace().next().unwrap();
         // Ejects it even if there's a warning.
         let disk = Self {
@@ -63,8 +63,10 @@ impl Disk {
             }
             failure = Some(output);
         }
-        let Self { device, image } = self;
-        assert!(failure.is_some(), "{image:?} is no longer at {device}");
+        assert!(
+            failure.is_some(),
+            "the disk's number isn't its own any more"
+        );
     }
 
     /// Whether the device is still this image's, since macOS gives its number to another disk once it's free.
@@ -79,10 +81,13 @@ impl Disk {
 impl Drop for Disk {
     fn drop(&mut self) {
         let ejected = panic::catch_unwind(AssertUnwindSafe(|| self.eject()));
+        let Err(failure) = ejected else { return };
+        let Self { device, image } = self;
+        eprintln!(
+            "{image:?} was at {device} and may still be attached. `hdiutil info` says whether that number is still its own."
+        );
         // A second panic would end every other test too.
-        if let Err(failure) = ejected
-            && !thread::panicking()
-        {
+        if !thread::panicking() {
             panic::resume_unwind(failure);
         }
     }
