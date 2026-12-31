@@ -286,6 +286,7 @@ impl<'a> Meta<'a> {
             features: Features {
                 bits_per_channel,
                 extra,
+                has_risky_profile: !self.profiles(&picture).all(icc::can_be_kept_in_jxl),
                 // It could only store them as a profile, which `heif-dec` doesn't make from numbers.
                 loses_colours_as_webp: matches!(colours, ImageColours::Numbered { .. }),
                 range,
@@ -338,17 +339,20 @@ impl<'a> Meta<'a> {
     /// Whether a colour profile is for something other than the RGB pixels that `heif-dec` writes, is
     /// damaged, or is too large to keep.
     fn has_unusual_profile(&self, picture: &[u32]) -> bool {
+        self.profiles(picture).any(|profile| {
+            profile.len() as u64 > MOST_METADATA
+                || !describes_rgb(profile)
+                || icc::is_damaged(profile)
+        })
+    }
+
+    fn profiles(&self, picture: &[u32]) -> impl Iterator<Item = &'a [u8]> {
         picture
             .iter()
             .flat_map(|&number| self.properties(number, *b"colr"))
             .filter_map(|mut fields| {
                 let kind = fields.array()?;
                 [*b"prof", *b"rICC"].contains(&kind).then_some(fields.0)
-            })
-            .any(|profile| {
-                profile.len() as u64 > MOST_METADATA
-                    || !describes_rgb(profile)
-                    || icc::is_damaged(profile)
             })
     }
 

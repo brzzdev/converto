@@ -1276,8 +1276,12 @@ fn reason_to_skip(image: &Image, format: ImageFormat) -> Option<SkipReason> {
 }
 
 fn reason_against_jxl(image: &Image, format: ImageFormat) -> Option<SkipReason> {
-    if image.features().bits_per_channel > jxl::MOST_BITS_PER_CHANNEL {
+    let features = image.features();
+    if features.bits_per_channel > jxl::MOST_BITS_PER_CHANNEL {
         return Some(SkipReason::TooPrecise);
+    }
+    if features.has_risky_profile {
+        return Some(SkipReason::ProfileForJxl);
     }
     match image {
         Image::Heic {
@@ -1303,10 +1307,6 @@ fn reason_against_jxl(image: &Image, format: ImageFormat) -> Option<SkipReason> 
             jxl_reading: JxlReading::MisreadOriginal,
             ..
         } => Some(SkipReason::ColoursIgnored),
-        Image::Tiff {
-            has_risky_profile: true,
-            ..
-        } => Some(SkipReason::ProfileForJxl),
         _ => None,
     }
 }

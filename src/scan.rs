@@ -403,8 +403,6 @@ pub enum Image {
     Tiff {
         dimensions: Dimensions,
         features: Features,
-        /// Whether macOS may not open a JPEG XL with its colour profile.
-        has_risky_profile: bool,
         orientation: Orientation,
     },
     WebP {
@@ -526,14 +524,14 @@ impl Image {
 }
 
 /// How macOS takes the colours of a JPEG from its EXIF data and XMP, which it doesn't do for any other
-/// format. A profile in the JPEG comes first.
+/// format. A profile that macOS follows comes first.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum JpegColours {
     AdobeRgb,
     /// The EXIF data and XMP change nothing.
     AsUsual,
-    /// Any others, those that the XMP has a part in, and those of a profile that isn't for RGB, which
-    /// macOS ignores but `cjxl` follows.
+    /// Any others, those that the XMP has a part in, any beside a profile that macOS ignores, and those
+    /// of a profile that isn't for RGB, which macOS ignores but `cjxl` follows.
     Other,
 }
 
@@ -579,7 +577,8 @@ pub enum JxlReading {
     MisreadOriginal,
     /// Its coordinates would be ignored, replaced, or refused, whatever its curve.
     MisreadWithCoordinates,
-    /// It has the gamma that stands for sRGB, which macOS reads properly only by name.
+    /// Its gamma stands for sRGB, or macOS ignores its coordinates because it has no gamma. A JPEG XL
+    /// needs sRGB's name instead of either.
     OfSrgb,
     ReadProperly,
     /// It shows nothing of grey with transparency, whatever describes the colours.
@@ -785,6 +784,9 @@ fn are_near(points: &[u32], others: &[u32], tolerance: u32) -> bool {
 pub struct Features {
     pub bits_per_channel: u32,
     pub extra: Option<Extra>,
+    /// Whether macOS may not open a JPEG XL with its colour profile. macOS ignores a profile like that in
+    /// most originals, though `cjxl` can turn it into colours that macOS follows.
+    pub has_risky_profile: bool,
     /// Whether its colours would change in a WebP, which holds only sRGB, or RGB with a profile.
     pub loses_colours_as_webp: bool,
     pub range: Range,
@@ -794,6 +796,7 @@ impl Features {
     pub const PLAIN: Self = Self {
         bits_per_channel: 8,
         extra: None,
+        has_risky_profile: false,
         loses_colours_as_webp: false,
         range: Range::Standard,
     };

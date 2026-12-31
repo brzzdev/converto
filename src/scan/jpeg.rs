@@ -215,7 +215,9 @@ fn read_segments_before_scan(reader: &mut (impl BufRead + Seek)) -> io::Result<O
     let extra = extra.max(details.xmp_with_iptc().err());
     let has_profile = !details.profile_parts.is_empty();
     let is_damaged = has_profile && details.has_damaged_profile();
+    let has_risky_profile = has_profile && !icc::can_be_kept_in_jxl(&details.profile);
     let has_unusual_profile = has_profile && !describes_rgb(&details.profile);
+    let has_replaced_profile = has_risky_profile && details.colours() != JpegColours::AsUsual;
     let extra = extra.max(is_damaged.then_some(Extra::DamagedProfile));
     let is_unclear = details.is_turned_by_xmp(0);
     let extra = extra.max(is_unclear.then_some(Extra::UnclearRotation));
@@ -223,7 +225,7 @@ fn read_segments_before_scan(reader: &mut (impl BufRead + Seek)) -> io::Result<O
     Ok(
         frame.map(|(stored, components, bits_per_channel)| Image::Jpeg {
             colours: match components {
-                3 if has_unusual_profile => JpegColours::Other,
+                3 if has_unusual_profile || has_replaced_profile => JpegColours::Other,
                 3 if !has_profile => details.colours(),
                 _ => JpegColours::AsUsual,
             },
@@ -231,6 +233,7 @@ fn read_segments_before_scan(reader: &mut (impl BufRead + Seek)) -> io::Result<O
             features: Features {
                 bits_per_channel,
                 extra,
+                has_risky_profile,
                 loses_colours_as_webp: has_unusual_profile,
                 range: Range::of_profile(&details.profile),
             },
@@ -298,7 +301,7 @@ impl Details {
         }
     }
 
-    /// How macOS draws the picture if it has no profile.
+    /// How macOS draws the picture if it follows no profile.
     fn colours(&self) -> JpegColours {
         /// How far off macOS still takes them for ones that it knows, in hundred-thousandths.
         const TOLERANCE: u32 = 10;

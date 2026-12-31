@@ -63,6 +63,7 @@ pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>>
         let profile = chunk.read(reader)?;
         features.range = Range::of_profile(&profile);
         features.extra = icc::is_damaged(&profile).then_some(Extra::DamagedProfile);
+        features.has_risky_profile = icc::is_risky_beside_rgb(&profile);
     }
     if orientation.is_none() {
         for chunk in chunks.iter().filter(|chunk| chunk.kind == *b"XMP ") {

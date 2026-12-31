@@ -504,6 +504,7 @@ impl<'a> Bits<'a> {
                 extra,
                 loses_colours_as_webp,
                 range,
+                ..Features::PLAIN
             },
             has_premultiplied_opacity,
             is_grey_with_transparency: is_grey && has_transparency,

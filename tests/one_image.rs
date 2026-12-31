@@ -1341,8 +1341,6 @@ fn files_that_suit_only_some_formats_are_skipped_for_the_others() {
 
 #[test]
 fn photos_whose_colours_a_webp_would_lose_are_skipped() {
-    const SRGB: [u32; 8] = [31270, 32900, 64000, 33000, 30000, 60000, 15000, 6000];
-    const SMPTE_C: [u32; 8] = [31270, 32900, 63000, 34000, 31000, 59500, 15500, 7000];
     let gamma = |gamma: u32| gamma.to_be_bytes().to_vec();
     let folder = Folder::new();
     let grey_png = |name: &str| {
@@ -1374,22 +1372,14 @@ fn photos_whose_colours_a_webp_would_lose_are_skipped() {
     tool("djxl", &args, &folder.path("wide-by-both.png"));
     for (name, chunks) in [
         ("by-number.png", &[(b"cICP", vec![12, 13, 0, 1])][..]),
-        ("by-points.png", &[(b"cHRM", points(DISPLAY_P3))]),
-        ("television.png", &[(b"cHRM", points(SMPTE_C))]),
         (
             "bright-with-profile.png",
             &[(b"gAMA", gamma(100_000)), (b"iCCP", b"rgb\0\0".to_vec())],
         ),
-        ("bright.png", &[(b"gAMA", gamma(100_000))]),
         (
             "bright-by-both.png",
             &[(b"gAMA", gamma(100_000)), (b"cICP", vec![1, 13, 0, 1])],
         ),
-        (
-            "usual-by-chunks.png",
-            &[(b"gAMA", gamma(45_455)), (b"cHRM", points(SRGB))],
-        ),
-        ("srgb.png", &[(b"sRGB", vec![0]), (b"gAMA", gamma(55_556))]),
         ("srgb-by-number.png", &[(b"cICP", vec![1, 13, 0, 1])]),
     ] {
         let png = folder.png(DETAILED, name);
@@ -1404,24 +1394,76 @@ fn photos_whose_colours_a_webp_would_lose_are_skipped() {
         "bright.jxl",
         "brighter.jxl",
         "by-number.png",
-        "by-points.png",
         "grey.jpg",
         "grey.jxl",
         "grey.png",
-        "television.png",
     ] {
         assert_skipped(&folder, name, "webp", "colours are described");
     }
     for name in [
-        "bright.png",
         "plain grey.png",
         "plain.png",
         "srgb-by-number.png",
-        "srgb.png",
         "usual.jxl",
-        "usual-by-chunks.png",
         "wide-by-both.png",
         "wide.jxl",
+    ] {
+        let output = converto_to("webp", &folder.path(name));
+        assert!(text(&output.stdout).contains("became"), "{output:?}");
+    }
+}
+
+#[test]
+fn a_png_with_a_gamma_becomes_a_webp_only_if_macos_draws_it_as_srgb() {
+    const NEAR_SRGB: [u32; 8] = [31270, 32900, 64400, 33000, 30000, 60000, 15000, 6000];
+    const SRGB: [u32; 8] = [31270, 32900, 64000, 33000, 30000, 60000, 15000, 6000];
+
+    let folder = Folder::new();
+    let mut ignored_profile = folder.profile("RGB_D65_DCI_Rel_SRG");
+    ignored_profile[CLASS].copy_from_slice(b"prtr");
+    let ignored_profile = (b"iCCP", png_profile(&ignored_profile));
+    let gamma = |gamma: u32| (b"gAMA", gamma.to_be_bytes().to_vec());
+    let usual = gamma(45_455);
+    let [near_srgb, srgb, wide] =
+        [NEAR_SRGB, SRGB, DISPLAY_P3].map(|coordinates| (b"cHRM", points(coordinates)));
+    for (name, chunks) in [
+        ("almost-usual.png", &[gamma(45_440)][..]),
+        ("bright.png", &[gamma(100_000)]),
+        ("named.png", &[(b"sRGB", vec![0]), gamma(55_556)]),
+        ("near-srgb.png", &[usual.clone(), near_srgb]),
+        ("old-mac.png", &[gamma(55_556)]),
+        ("steep.png", &[gamma(43_500)]),
+        ("usual-with-coordinates.png", &[usual.clone(), srgb]),
+        ("wide.png", &[usual.clone(), wide.clone()]),
+        (
+            "wide-with-ignored-profile.png",
+            &[usual.clone(), wide.clone(), ignored_profile],
+        ),
+        ("coordinates-alone.png", &[wide]),
+        ("usual.png", &[usual]),
+    ] {
+        let png = folder.png(DETAILED, name);
+        for (kind, contents) in chunks {
+            insert_png_chunk(&png, *kind, contents);
+        }
+    }
+
+    for name in [
+        "almost-usual.png",
+        "bright.png",
+        "near-srgb.png",
+        "old-mac.png",
+        "steep.png",
+        "wide-with-ignored-profile.png",
+        "wide.png",
+    ] {
+        assert_skipped(&folder, name, "webp", "colours are described");
+    }
+    for name in [
+        "coordinates-alone.png",
+        "named.png",
+        "usual-with-coordinates.png",
+        "usual.png",
     ] {
         let output = converto_to("webp", &folder.path(name));
         assert!(text(&output.stdout).contains("became"), "{output:?}");
@@ -1554,17 +1596,26 @@ fn jpeg_xl_keeps_hdr_and_colour_depth() {
 }
 
 #[test]
-fn a_png_with_only_the_gamma_of_srgb_becomes_a_jpeg_xl_that_names_srgb() {
+fn a_png_that_macos_draws_as_srgb_becomes_a_jpeg_xl_that_names_srgb() {
     let folder = Folder::new();
-    let png = folder.png(DETAILED, "photo.png");
-    insert_png_chunk(&png, b"gAMA", &45_455_u32.to_be_bytes());
+    let coordinates = points(DISPLAY_P3);
+    for (name, kind, contents) in [
+        ("coordinates", b"cHRM", &coordinates[..]),
+        ("gamma", b"gAMA", &45_455_u32.to_be_bytes()),
+    ] {
+        let png = folder.png(DETAILED, &format!("{name}.png"));
+        insert_png_chunk(&png, kind, contents);
+        for format in ["jxl", "jxl-lossless"] {
+            let output = converto_to(format, &png);
+            assert_eq!(output.status.code(), Some(0), "{output:?}");
 
-    assert_eq!(converto(&png).status.code(), Some(0));
-
-    let result = folder.path("photo (converted).jxl");
-    let described = read(Command::new("jxlinfo").arg(result));
-    // Once for the primary colours, and once for the curve.
-    assert_eq!(described.matches("sRGB").count(), 2, "{described}");
+            let result = folder.path(&format!("{name} (converted).jxl"));
+            let described = read(Command::new("jxlinfo").arg(&result));
+            // Once for the primary colours, and once for the curve.
+            assert_eq!(described.matches("sRGB").count(), 2, "{described}");
+            fs::remove_file(result).unwrap();
+        }
+    }
 }
 
 /// Writes a profile's gamma in the other way that ICC has. macOS draws dark levels lighter with the way
@@ -2585,14 +2636,28 @@ fn a_photo_with_a_printers_profile_that_macos_refuses_in_a_jpeg_xl_can_only_beco
         insert_png_chunk(&png, b"iCCP", &png_profile(profile));
     }
 
-    for name in ["curves.jpg", "curves.png", "tables.jpg", "tables.png"] {
-        assert_skipped(&folder, name, "jxl-lossless", REASON);
+    let png = folder.path("curves.png");
+    folder.heic(&[], &[&png], "curves.heic");
+    let args = ["-quiet", "-lossless", "-metadata", "icc"];
+    let args = [&args[..], &[png.to_str().unwrap(), "-o"]].concat();
+    tool("cwebp", &args, &folder.path("curves.webp"));
+
+    for name in [
+        "curves.heic",
+        "curves.jpg",
+        "curves.png",
+        "curves.webp",
+        "tables.jpg",
+        "tables.png",
+    ] {
+        for format in ["jxl", "jxl-lossless"] {
+            assert_skipped(&folder, name, format, REASON);
+        }
     }
-    for name in ["tables.jpg", "tables.png"] {
-        assert_skipped(&folder, name, "jxl", REASON);
+    for name in ["curves.jpg", "curves.png", "tables.png"] {
+        let output = converto_to("webp", &folder.path(name));
+        assert!(text(&output.stdout).contains("became"), "{output:?}");
     }
-    let output = converto_to("webp", &folder.path("tables.png"));
-    assert!(text(&output.stdout).contains("became"), "{output:?}");
 }
 
 #[test]

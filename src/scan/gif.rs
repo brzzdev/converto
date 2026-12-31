@@ -1,6 +1,6 @@
 use std::io::{self, Read, Seek, SeekFrom};
 
-use super::{Animation, Dimensions, Features, Image, MetadataKind, Motion, Range, read_array};
+use super::{Animation, Dimensions, Features, Image, MetadataKind, Motion, Range, icc, read_array};
 
 const EXTENSION: u8 = 0x21;
 const FRAME: u8 = 0x2C;
@@ -27,10 +27,11 @@ pub fn is_signature(start: &[u8]) -> bool {
 pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>> {
     Ok(Gif::read(reader)?.map(|gif| Image::Gif {
         dimensions: gif.dimensions,
-        features: Features {
-            range: gif.range(),
+        features: gif.profile().map_or(Features::PLAIN, |profile| Features {
+            has_risky_profile: icc::is_risky_beside_rgb(profile),
+            range: Range::of_profile(profile),
             ..Features::PLAIN
-        },
+        }),
         motion: if gif.animation.frames.len() > 1 {
             Motion::Animated
         } else {
@@ -115,10 +116,10 @@ impl Gif {
         Ok(None)
     }
 
-    fn range(&self) -> Range {
+    fn profile(&self) -> Option<&[u8]> {
         let mut metadata = self.metadata.iter();
         let profile = metadata.find(|(kind, _)| *kind == MetadataKind::ColourProfile);
-        profile.map_or(Range::Standard, |(_, profile)| Range::of_profile(profile))
+        profile.map(|(_, profile)| &profile[..])
     }
 
     fn read_application(&mut self, name: &[u8], blocks: &[Vec<u8>]) {
