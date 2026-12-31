@@ -314,7 +314,7 @@ fn read_original(
     if scan::video_is_cut_short(&original.path, *container)? {
         return Err(FailedCheck::OriginalCutShort.into());
     }
-    if would_lose_cover_art(&original.path, *container, *result_container)? {
+    if would_lose_cover_art(&original.path, *container, *result_container, video)? {
         return Ok(Err(SkipReason::CoverArtFormat));
     }
     let mut timeline = ffprobe::read_timeline(exec, *container, &original.path, video)?;

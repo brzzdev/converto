@@ -8,9 +8,7 @@ use crate::scan::mp4::{self, Mp4Box};
 use crate::scan::{Container, Language, Video};
 
 /// The type and language of a value in a tag, which come before the value itself.
-const BEFORE_VALUE: usize = 8;
-/// The types of picture that `ffmpeg` can copy, which are JPEG, PNG, and BMP.
-const COPIED_PICTURES: [u32; 3] = [13, 14, 27];
+const BEFORE_VALUE: u64 = 8;
 const COVER_ART: &[u8] = b"com.apple.quicktime.artwork";
 /// Boxes of a movie's user data that hold nothing, or whose tags get to the result in other ways.
 const LEFT_BEHIND_BY_MOVIES: [&[u8; 4]; 15] = [
@@ -323,53 +321,44 @@ fn apple_tags(
     Ok(found)
 }
 
-/// Whether a result would lose cover art that `ffmpeg` can't copy, such as a HEIC. An MP4 still gets
-/// any in Apple's tags.
+/// Whether a result would lose cover art that `ffmpeg` leaves out, such as a HEIC. An MP4 gets any in
+/// Apple's tags, but nothing says which `ffmpeg` leaves out if there's more elsewhere.
 pub fn would_lose_cover_art(
     original: &Path,
     container: Container,
     result_container: ResultContainer,
+    video: &Video,
 ) -> io::Result<bool> {
     if container != Container::Mp4 {
         return Ok(false);
     }
     let mut original = BufReader::new(File::open(original)?);
     let movies = mp4::all_of(b"moov", mp4::boxes(&mut original)?);
+    let mut covers = 0;
+    let mut in_apple_tags = 0;
     for movie in movies {
-        let mut pictures = read_covers(&mut original, movie)?;
-        if result_container == ResultContainer::Mkv {
-            for (name, value) in read_apple_tags(&mut original, movie, &[])? {
-                if name == COVER_ART {
-                    let mut value = Cursor::new(value);
-                    for data in mp4::boxes(&mut value)? {
-                        pictures.push(mp4::read_contents(&mut value, data)?);
-                    }
-                }
+        covers += read_covers(&mut original, movie)?.len();
+        for (name, value) in read_apple_tags(&mut original, movie, &[])? {
+            if name == COVER_ART {
+                in_apple_tags += mp4::boxes(&mut Cursor::new(value))?.len();
             }
         }
-        let is_lost = |picture: &Vec<u8>| picture.len() > BEFORE_VALUE && !is_copied(picture);
-        if pictures.iter().any(is_lost) {
-            return Ok(true);
-        }
     }
-    Ok(false)
+    let keeps_all = result_container == ResultContainer::Mp4 && covers == 0;
+    Ok(!keeps_all && covers + in_apple_tags > video.cover_art.len())
 }
 
-fn is_copied(value: &[u8]) -> bool {
-    let mut kinds = COPIED_PICTURES.iter();
-    kinds.any(|kind| value.starts_with(&kind.to_be_bytes()))
-}
-
-/// Reads the cover art outside Apple's tags, which is where `ffmpeg` writes it, each with its type.
+/// Reads the cover art outside Apple's tags, which is where `ffmpeg` writes it.
 fn read_covers(file: &mut (impl Read + Seek), movie: Mp4Box) -> io::Result<Vec<Vec<u8>>> {
     let mut covers = Vec::new();
     for meta in find_tags(file, movie)? {
         for list in mp4::all_of(b"ilst", mp4::boxes_in_meta(file, meta)?) {
             for cover in mp4::at_path(file, list, &[b"covr", b"data"])? {
-                covers.push(mp4::read_contents(file, cover)?);
+                covers.push(mp4::read_contents(file, mp4::after(cover, BEFORE_VALUE))?);
             }
         }
     }
+    covers.retain(|cover| !cover.is_empty());
     Ok(covers)
 }
 
@@ -379,7 +368,7 @@ fn find_tags(file: &mut (impl Read + Seek), movie: Mp4Box) -> io::Result<Vec<Mp4
     Ok(metas)
 }
 
-/// Reads the pictures in a tag that aren't among a result's covers. `ffmpeg` corrects a wrong type.
+/// Reads the pictures in a tag that aren't among a result's covers.
 fn read_other_pictures(
     file: &mut BufReader<File>,
     tag: Mp4Box,
@@ -387,10 +376,9 @@ fn read_other_pictures(
 ) -> io::Result<Vec<u8>> {
     let mut others = Vec::new();
     for data in mp4::boxes_in(file, tag)? {
-        let value = mp4::read_contents(file, data)?;
-        let is_same = |cover: &Vec<u8>| cover.get(BEFORE_VALUE..) == value.get(BEFORE_VALUE..);
-        if !is_copied(&value) || !covers.iter().any(is_same) {
-            others.extend(mp4_box(data.kind, &[&value])?);
+        let picture = mp4::read_contents(file, mp4::after(data, BEFORE_VALUE))?;
+        if !picture.is_empty() && !covers.contains(&picture) {
+            others.extend(copy(file, data)?);
         }
     }
     Ok(others)
