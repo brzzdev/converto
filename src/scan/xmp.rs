@@ -190,8 +190,7 @@ pub fn without_padding(xmp: &[u8]) -> &[u8] {
 /// Reads the rotation, which is upright if there's none. Gives nothing if it's unclear.
 pub fn orientation(xmp: &[u8]) -> Option<Orientation> {
     const NAMESPACE: &str = "http://ns.adobe.com/tiff/1.0/";
-    let xmp = String::from_utf8_lossy(xmp);
-    let xmp = xmp.trim_end_matches('\0');
+    let xmp = String::from_utf8_lossy(without_padding(xmp));
     let is_utf_16 = xmp.contains('\0');
     let xmp = xmp.replace('\0', "").replace("</tiff:Orientation>", "");
     let values: Vec<_> = extra::values(&xmp, ORIENTATION).collect();

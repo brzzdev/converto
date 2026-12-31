@@ -103,10 +103,14 @@ pub fn insert(jpeg: &Path, segment: &[u8]) {
 
 /// Repacks a JPEG exactly, as `cjxl` does by default.
 fn repack(jpeg: &Path) -> PathBuf {
+    repack_with(&[], jpeg)
+}
+
+fn repack_with(options: &[&str], jpeg: &Path) -> PathBuf {
     let name = jpeg.file_stem().unwrap().to_str().unwrap();
     let repacked = jpeg.with_file_name(format!("{name}-repacked.jxl"));
     let args = ["--quiet", "-j", "1", "-d", "0", jpeg.to_str().unwrap()];
-    tool("cjxl", &args, &repacked);
+    tool("cjxl", &[options, &args].concat(), &repacked);
     repacked
 }
 
@@ -252,7 +256,9 @@ fn zeros_at_the_end_of_a_jpegs_xmp_are_left_out_of_results() {
         let zeros = [0; 1000];
         let packet = [XMP_START, &xmp(OTHER_CAPTION), &zeros];
         insert(&original, &jpeg_segment(0xE1, &packet));
-        assert_results_have(&repack(&original), &expected);
+        // Otherwise the XMP is compressed, and converto reads the JPEG's own instead.
+        let repacked = repack_with(&["--compress_boxes=0"], &original);
+        assert_results_have(&repacked, &expected);
         assert_results_have(&original, &expected);
     }
 }
