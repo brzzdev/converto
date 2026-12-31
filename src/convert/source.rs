@@ -218,9 +218,12 @@ impl Source {
         // `djxl` or macOS has already turned.
         for (kind, contents) in &mut metadata {
             if *kind == MetadataKind::Xmp {
+                contents.truncate(scan::xmp_without_padding(contents).len());
                 scan::reset_xmp_orientation(contents)?;
             }
         }
+        // `webpmux` refuses an empty file.
+        metadata.retain(|(_, contents)| !contents.is_empty());
         if let Some(AddedXmp { contents, .. }) = &mut added_xmp {
             scan::reset_xmp_orientation(contents)?;
             add(&mut metadata, [(MetadataKind::Xmp, contents.clone())]);

@@ -274,7 +274,10 @@ struct Details {
 }
 
 impl Details {
-    fn add(&mut self, marker: u8, segment: &[u8]) {
+    fn add(&mut self, marker: u8, mut segment: &[u8]) {
+        if let Some(packet) = segment.strip_prefix(xmp::PREFIX) {
+            segment = &segment[..xmp::PREFIX.len() + xmp::without_padding(packet).len()];
+        }
         if [APP1, APP2].contains(&marker)
             && KEPT_PREFIXES
                 .iter()

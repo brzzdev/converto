@@ -4,7 +4,7 @@ use std::slice;
 
 use roxmltree::{Document, Node};
 
-use super::{Orientation, UnclearRotation, extra};
+use super::{Orientation, UnclearRotation, extra, iptc};
 
 pub const EMPTY: &[u8] = b"<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\
     <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"/></x:xmpmeta>";
@@ -78,8 +78,9 @@ pub struct Packet<'a> {
 }
 
 impl<'a> Packet<'a> {
-    /// Gives nothing if the XMP isn't laid out as its standard says.
+    /// Gives nothing if the XMP isn't laid out as its standard says, apart from any zeros at its end.
     pub fn read(xmp: &'a [u8]) -> Option<Self> {
+        let xmp = without_padding(xmp);
         let text = str::from_utf8(xmp).ok().filter(|xmp| says_utf_8(xmp))?;
         let document = Document::parse(text).ok()?;
         let mut all_rdf = document
@@ -178,11 +179,18 @@ fn whole_text(node: Node) -> String {
     texts.filter_map(|text| text.text()).collect()
 }
 
+/// Leaves out the zeros that some software ends XMP with. Any others can mean that it's in UTF-16, where
+/// the last one can be half a character.
+#[must_use]
+pub fn without_padding(xmp: &[u8]) -> &[u8] {
+    let unpadded = iptc::without_padding(xmp);
+    if unpadded.contains(&0) { xmp } else { unpadded }
+}
+
 /// Reads the rotation, which is upright if there's none. Gives nothing if it's unclear.
 pub fn orientation(xmp: &[u8]) -> Option<Orientation> {
     const NAMESPACE: &str = "http://ns.adobe.com/tiff/1.0/";
-    let xmp = String::from_utf8_lossy(xmp);
-    let xmp = xmp.trim_end_matches('\0');
+    let xmp = String::from_utf8_lossy(without_padding(xmp));
     let is_utf_16 = xmp.contains('\0');
     let xmp = xmp.replace('\0', "").replace("</tiff:Orientation>", "");
     let values: Vec<_> = extra::values(&xmp, ORIENTATION).collect();

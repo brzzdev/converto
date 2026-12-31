@@ -45,6 +45,9 @@ const MARKED: &str = "mandelbrot=size=320x240:start_scale=0.3,drawbox=0:0:64:48:
 const XMP: &[u8] = b"<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF \
     xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"/></x:xmpmeta>";
 
+/// What marks XMP in a JPEG.
+const XMP_START: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
+
 /// Where an ICC profile says what it's for.
 const CLASS: ops::Range<usize> = 12..16;
 
@@ -326,7 +329,7 @@ fn xmp(properties: &str) -> Vec<u8> {
 }
 
 fn xmp_segment(properties: &str) -> Vec<u8> {
-    jpeg_segment(0xE1, &[b"http://ns.adobe.com/xap/1.0/\0", &xmp(properties)])
+    jpeg_segment(0xE1, &[XMP_START, &xmp(properties)])
 }
 
 /// Adds a second picture to the end of a JPEG, listed in its index with one of the types that the
@@ -1995,7 +1998,7 @@ fn write_photos_with_gamma(folder: &Folder) {
     tool("ffmpeg", &args, &jpeg);
     for segment in [
         profile_segment(&wide),
-        jpeg_segment(0xE1, &[b"http://ns.adobe.com/xap/1.0/\0", XMP]),
+        jpeg_segment(0xE1, &[XMP_START, XMP]),
         jpeg_segment(0xE1, &[b"Exif\0\0", &exif_data]),
     ] {
         insert_after_start(&jpeg, &segment);
@@ -3446,11 +3449,7 @@ fn metadata_held_twice_or_as_long_text_is_kept_or_the_photo_is_skipped() {
     };
     let in_app1 = vec![
         app1(b"Raw profile type APP1\0", b"Exif\0\0", &exif_data),
-        app1(
-            b"Raw profile type app1\0",
-            b"http://ns.adobe.com/xap/1.0/\0",
-            &caption,
-        ),
+        app1(b"Raw profile type app1\0", XMP_START, &caption),
     ];
     let own_chunk = |tiff: &[u8]| (&b"eXIf"[..], tiff.to_vec());
     for (name, chunks) in [

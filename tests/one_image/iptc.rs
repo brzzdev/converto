@@ -6,8 +6,8 @@ use converto::check::FailedCheck;
 use converto::convert::{Failure, Outcome};
 
 use super::{
-    DamagedAfterEncoding, XMP, append_box, assert_skipped, converto_to, exif, insert_at,
-    jpeg_segment, metadata, run_with, xmp_segment,
+    DamagedAfterEncoding, XMP, XMP_START, append_box, assert_skipped, converto_to, exif, insert_at,
+    jpeg_segment, metadata, run_with, xmp, xmp_segment,
 };
 use crate::files::Folder;
 use crate::tools::tool;
@@ -103,10 +103,14 @@ pub fn insert(jpeg: &Path, segment: &[u8]) {
 
 /// Repacks a JPEG exactly, as `cjxl` does by default.
 fn repack(jpeg: &Path) -> PathBuf {
+    repack_with(&[], jpeg)
+}
+
+fn repack_with(options: &[&str], jpeg: &Path) -> PathBuf {
     let name = jpeg.file_stem().unwrap().to_str().unwrap();
     let repacked = jpeg.with_file_name(format!("{name}-repacked.jxl"));
     let args = ["--quiet", "-j", "1", "-d", "0", jpeg.to_str().unwrap()];
-    tool("cjxl", &args, &repacked);
+    tool("cjxl", &[options, &args].concat(), &repacked);
     repacked
 }
 
@@ -114,6 +118,18 @@ fn assert_restores(jxl: &Path, original: &Path) {
     let restored = jxl.with_file_name("restored.jpg");
     tool("djxl", &["--quiet", jxl.to_str().unwrap()], &restored);
     assert!(fs::read(restored).unwrap() == fs::read(original).unwrap());
+}
+
+fn assert_results_have(original: &Path, expected: &BTreeMap<(String, String), Vec<String>>) {
+    for format in ["jxl", "webp"] {
+        let output = converto_to(format, original);
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let stem = original.file_stem().unwrap().to_str().unwrap();
+        let result = original.with_file_name(format!("{stem} (converted).{format}"));
+        let found = properties(&metadata(&result, "xmp"));
+        assert_eq!(&found, expected, "{stem} to {format}");
+        fs::remove_file(result).unwrap();
+    }
 }
 
 #[test]
@@ -211,15 +227,39 @@ fn details_that_a_jpeg_has_only_as_iptc_are_added_to_its_xmp_even_inside_a_jpeg_
         (captioned, from_captioned.clone()),
         (late, from_captioned),
     ] {
-        for format in ["jxl", "webp"] {
-            let output = converto_to(format, &original);
-            assert_eq!(output.status.code(), Some(0), "{output:?}");
-            let stem = original.file_stem().unwrap().to_str().unwrap();
-            let result = folder.path(&format!("{stem} (converted).{format}"));
-            let found = properties(&metadata(&result, "xmp"));
-            assert_eq!(found, expected, "{stem} to {format}");
-            fs::remove_file(result).unwrap();
-        }
+        assert_results_have(&original, &expected);
+    }
+}
+
+#[test]
+fn zeros_at_the_end_of_a_jpegs_xmp_are_left_out_of_results() {
+    let folder = Folder::new();
+    let captioned = [([2, CAPTION], &b"A kite"[..])];
+    let with_city = [captioned[0], ([2, CITY], b"Whitby")];
+    for (name, fields, expected) in [
+        (
+            "complete.jpg",
+            &captioned[..],
+            expected(&[(DC, "description", &["Another"])]),
+        ),
+        (
+            "without-city.jpg",
+            &with_city,
+            expected(&[
+                (DC, "description", &["Another"]),
+                (PHOTOSHOP, "City", &["Whitby"]),
+            ]),
+        ),
+    ] {
+        let original = folder.jpeg("2", name);
+        insert(&original, &iptc_segment(fields));
+        let zeros = [0; 1000];
+        let packet = [XMP_START, &xmp(OTHER_CAPTION), &zeros];
+        insert(&original, &jpeg_segment(0xE1, &packet));
+        // Otherwise the XMP is compressed, and converto reads the JPEG's own instead.
+        let repacked = repack_with(&["--compress_boxes=0"], &original);
+        assert_results_have(&repacked, &expected);
+        assert_results_have(&original, &expected);
     }
 }
 
@@ -303,7 +343,6 @@ fn a_jpeg_whose_iptc_cannot_be_copied_safely_is_skipped_with_a_reason() {
 
     let caption = iptc_segment(&[([2, CAPTION], b"A kite")]);
     let declaration = b"<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?>";
-    let start = b"http://ns.adobe.com/xap/1.0/\0";
     let subjects = |first: &str| {
         let second = "rdf:about=\"b\"/>";
         vec![xmp_segment(&format!("{first}/><rdf:Description {second}"))]
@@ -312,11 +351,15 @@ fn a_jpeg_whose_iptc_cannot_be_copied_safely_is_skipped_with_a_reason() {
         ("broken-xmp.jpg", vec![xmp_segment("<not closed/>")]),
         (
             "latin-1.jpg",
-            vec![jpeg_segment(0xE1, &[start, declaration, XMP])],
+            vec![jpeg_segment(0xE1, &[XMP_START, declaration, XMP])],
         ),
         (
             "two-packets.jpg",
-            vec![xmp_segment(RATING), jpeg_segment(0xE1, &[start, XMP])],
+            vec![xmp_segment(RATING), jpeg_segment(0xE1, &[XMP_START, XMP])],
+        ),
+        (
+            "zero-inside.jpg",
+            vec![jpeg_segment(0xE1, &[XMP_START, XMP, b"\0\n"])],
         ),
         ("two-subjects.jpg", subjects("rdf:about=\"a\"")),
         ("old-subject.jpg", subjects("about=\"a\"")),
