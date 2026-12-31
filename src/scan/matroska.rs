@@ -393,8 +393,11 @@ impl Part {
         let mut level = LEVEL_OF_FILE;
         for target in tag.iter().filter(|detail| detail.id == TARGET) {
             let details = elements(&self.contents, target.contents.clone())?;
-            let is_part = |id: &u32| self.find(&details, *id).map_or_default(number) != 0;
-            if PARTS_OF_FILE.iter().any(is_part) {
+            let is_part = |detail: &Element| {
+                PARTS_OF_FILE.contains(&detail.id)
+                    && number(&self.contents[detail.contents.clone()]) != 0
+            };
+            if details.iter().any(is_part) {
                 return Ok(None);
             }
             let given = self.find(&details, TARGET_LEVEL);
@@ -457,6 +460,7 @@ fn read_parts(file: &mut (impl Read + Seek), wanted: &[u32]) -> io::Result<Vec<P
                 continue;
             }
             let position = segment.saturating_add(position);
+            // `ffmpeg` reads a file whose tags are missing.
             if position >= length && id != TAGS {
                 return Err(malformed());
             }

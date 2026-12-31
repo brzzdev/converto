@@ -279,9 +279,11 @@ pub fn encode(
         if video.title.is_none() {
             // Those in a language, such as `TITLE-eng`, are for a whole series too.
             let is_title = |name: &&String| {
-                let name = name.to_ascii_lowercase();
-                name.strip_prefix("title-")
-                    .is_some_and(|language| [2, 3].contains(&language.len()))
+                name.split_once('-').is_some_and(|(name, language)| {
+                    name.eq_ignore_ascii_case("title")
+                        && [2, 3].contains(&language.len())
+                        && language.bytes().all(|byte| byte.is_ascii_lowercase())
+                })
             };
             for name in video.tags.keys().filter(is_title) {
                 command.args(["-metadata", &format!("{name}=")]);
