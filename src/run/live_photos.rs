@@ -158,7 +158,6 @@ fn name(path: &Path) -> String {
     comparable(path.file_stem().unwrap_or_default())
 }
 
-/// Gives a name in one case and form of Unicode.
 pub(super) fn comparable(name: &OsStr) -> String {
     folded(&name.to_string_lossy())
 }

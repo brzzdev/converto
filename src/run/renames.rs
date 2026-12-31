@@ -296,7 +296,7 @@ impl Neighbours {
     /// Checks only the names in the file's folder, as they were when it was listed.
     fn check_beside(&mut self, file: &ScannedFile, name: &Path) -> Result<(), NameKept> {
         let folder = self.beside(file)?;
-        if self.has(folder, &comparable(name.file_name().unwrap_or_default())) {
+        if self.has(folder, comparable(name.file_name().unwrap_or_default())) {
             return Err(NameKept::Taken);
         }
         if self.have_companion(file, name)? {
@@ -324,7 +324,7 @@ impl Neighbours {
         let names = photos.map(comparable);
         // Finder tags are in this file on some disks, and only macOS moves it with the other.
         let mut attributes = names.iter().map(|name| format!("._{name}"));
-        if cfg!(target_os = "linux") && attributes.any(|name| self.has(folder, &name)) {
+        if cfg!(target_os = "linux") && attributes.any(|name| self.has(folder, name)) {
             return Ok(true);
         }
 
@@ -332,7 +332,7 @@ impl Neighbours {
         let mut described = photos
             .into_iter()
             .chain(unedited.iter().map(OsString::as_os_str));
-        if described.any(|photo| takeout_details(photo).any(|details| self.has(folder, &details))) {
+        if described.any(|photo| takeout_details(photo).any(|details| self.has(folder, details))) {
             return Ok(true);
         }
         let unedited: Vec<_> = unedited.iter().map(|name| comparable(name)).collect();
@@ -360,9 +360,10 @@ impl Neighbours {
         Ok(false)
     }
 
-    fn has(&self, folder: &Path, name: &str) -> bool {
-        let mut names = self.0[folder].range((name.to_owned(), OsString::new())..);
-        names.next().is_some_and(|(other, _)| other == name)
+    fn has(&self, folder: &Path, name: String) -> bool {
+        let from_name = (name, OsString::new());
+        let mut names = self.0[folder].range(&from_name..);
+        names.next().is_some_and(|(other, _)| *other == from_name.0)
     }
 }
 

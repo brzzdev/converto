@@ -98,7 +98,8 @@ impl FinishedRun {
         const AGAIN: &str = "this file again";
 
         let name = file_name(path);
-        let as_before = as_before(1, matches!(self.renames.get(path), Some(Ok(_))));
+        let is_renamed = matches!(self.renames.get(path), Some(Ok(_)));
+        let as_before = as_before(1, is_renamed);
         let is_unfinished = matches!(
             outcome,
             Outcome::NotReached | Outcome::Failed(Failure::NotReplaced(ReplaceError::Displaced(_)))
@@ -496,10 +497,9 @@ impl<'a> FolderSummary<'a> {
     }
 
     fn as_before<'p>(&self, mut paths: impl ExactSizeIterator<Item = &'p PathBuf>) -> &'static str {
-        as_before(
-            paths.len(),
-            paths.any(|path| self.renamed.contains_key(path)),
-        )
+        let files = paths.len();
+        let has_renamed = paths.any(|path| self.renamed.contains_key(path));
+        as_before(files, has_renamed)
     }
 
     fn considered(&self) -> usize {
