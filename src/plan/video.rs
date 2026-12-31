@@ -249,12 +249,9 @@ pub fn accept_timeline(
 pub fn accept_edits(
     video: &Video,
     timeline: &Timeline,
-    edit_times: &BTreeMap<u32, Vec<EditTimes>>,
+    edit_times: &BTreeMap<u32, EditTimes>,
 ) -> Result<(), SkipReason> {
-    let edits = |number: Option<u32>| {
-        let edits = number.and_then(|number| edit_times.get(&number));
-        edits.into_iter().flatten()
-    };
+    let edits = |number: Option<u32>| edit_times.get(&number?);
     let gap = |from: i64, to: i64| {
         Duration::from_micros(u64::try_from(to.saturating_sub(from)).unwrap_or(0))
     };
@@ -276,7 +273,7 @@ pub fn accept_edits(
             Some((number, span.start, span.last, padding))
         });
     let is_outside = |(number, first, last, padding): (_, _, _, Duration)| {
-        edits(number).any(|EditTimes { start, stops }| {
+        edits(number).is_some_and(|EditTimes { start, stops }| {
             let is_late = |&stop| last >= stop && gap(stop, last) >= padding;
             gap(first, *start) > padding.max(SUBTITLE_TOLERANCE)
                 || stops.last().is_some_and(is_late)
@@ -293,7 +290,7 @@ pub fn accept_edits(
             .chain(whole.map(|span| (span.last, span.end)));
         shown.any(|(start, end)| {
             let is_cut_by = |&stop| start < stop && gap(stop, end) > SUBTITLE_TOLERANCE;
-            edits(track.number).any(|edits| edits.stops.iter().any(is_cut_by))
+            edits(track.number).is_some_and(|edits| edits.stops.iter().any(is_cut_by))
         })
     };
     if video.subtitle_tracks.iter().any(is_cut) {

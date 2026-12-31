@@ -361,6 +361,105 @@ fn a_video_keeps_its_audio_and_details_in_either_format() {
 }
 
 #[test]
+fn a_last_frame_is_shown_for_as_long_as_in_the_original() {
+    let folder = Folder::new();
+    // It's also shown for longer than the pause partway through.
+    let held = folder.clip(
+        &format!(
+            "-vf setpts=PTS+gt(N\\,4)*2/TB -fps_mode passthrough {H264} -bf 0 \
+             -bsf:v setts=duration=if(eq(N\\,9)\\,5/TB\\,DURATION)"
+        ),
+        "Clips/held.mp4",
+    );
+    folder.remuxed(&held, "Clips/held-in-mkv.mkv");
+    let edited = |milliseconds: u32, name: &str| {
+        let video = folder.clip(&format!("{H264} -movie_timescale 1000"), name);
+        change_last_edit(&video, 0, 12, &milliseconds.to_be_bytes());
+    };
+    edited(10_000, "Clips/held-by-edit.mp4");
+    edited(910, "Clips/trimmed.mp4");
+    // Its last frame is decoded before others. Without an edit, the picture starts two frames late, so
+    // it's shown from 0.2 to 5.9 seconds.
+    folder.clip(
+        &format!(
+            "{H264} -x264-params b-adapt=0:bframes=2 -movflags empty_moov+frag_keyframe \
+             -bsf:v setts=pts=PTS:duration=if(eq(N\\,9)\\,5/TB\\,DURATION)"
+        ),
+        "Clips/held-without-edit.mp4",
+    );
+    // It's decoded last here, and the length of the track leaves out the pause just before it.
+    folder.clip(
+        &format!(
+            "-frames:v 8 -vf setpts=PTS+gt(N\\,6)*4/TB -fps_mode passthrough {H264} \
+             -x264-params b-adapt=0:bframes=2 -movflags empty_moov+delay_moov+frag_keyframe \
+             -bsf:v setts=pts=PTS:duration=if(eq(N\\,7)\\,7/TB\\,DURATION)"
+        ),
+        "Clips/held-after-pause.mp4",
+    );
+    // Streaming services index the fragments, by when they're shown.
+    folder.clip(
+        &format!("-frames:v 8 {H264} -x264-params b-adapt=0:bframes=2 -movflags dash"),
+        "Clips/indexed.mp4",
+    );
+    // Either the last frame is decoded just before the pause, or the first ones are out of order across
+    // it.
+    for (last_before_pause, options, name) in [
+        (
+            5,
+            "-use_editlist 0 -movflags negative_cts_offsets",
+            "paused-late",
+        ),
+        (
+            1,
+            "-movflags empty_moov+delay_moov+frag_keyframe",
+            "paused-early",
+        ),
+    ] {
+        folder.clip(
+            &format!(
+                "-vf setpts=PTS+gt(N\\,{last_before_pause})*4/TB -fps_mode passthrough \
+                 {H264} -x264-params b-adapt=0:bframes=2 {options}"
+            ),
+            &format!("Clips/{name}.mp4"),
+        );
+    }
+
+    for format in ["av1", "h265"] {
+        let output = converto(&folder.path("Clips"), format);
+
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        for (name, seconds) in [
+            ("held-after-pause.mp4", 11.7),
+            ("held-by-edit.mp4", 10.0),
+            ("held-in-mkv.mkv", 7.9),
+            ("held-without-edit.mp4", 5.7),
+            ("held.mp4", 7.9),
+            ("indexed.mp4", 0.8),
+            ("paused-early.mp4", 5.0),
+            ("paused-late.mp4", 5.0),
+            ("trimmed.mp4", 0.91),
+        ] {
+            let result = folder.path("Clips (converted)").join(name);
+            let length = probe("format=duration", &result);
+            let length: f64 = length
+                .trim()
+                .strip_prefix("duration=")
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!(
+                (length - seconds).abs() < 0.01,
+                "{name} in {format}: {length}"
+            );
+        }
+        let ordinary = folder.path("Clips (converted)/indexed.mp4");
+        let rate = probe("stream=avg_frame_rate", &ordinary);
+        assert_eq!(rate, "avg_frame_rate=10/1\n", "{format}");
+        fs::remove_dir_all(folder.path("Clips (converted)")).unwrap();
+    }
+}
+
+#[test]
 fn ordinary_tags_and_names_stay_where_players_look_for_them() {
     let folder = Folder::new();
     let original = folder.clip(
@@ -796,7 +895,12 @@ fn colour_labels(video: &Path) -> [String; 2] {
 #[test]
 fn a_video_keeps_two_colour_labels_that_disagree() {
     let folder = Folder::new();
-    let labelled = folder.clip(&format!("-vf {LABEL_AS_BT709} {X265} -crf 1"), "bt709.mp4");
+    // Its last frame is held, which takes another filter that changes the encoded picture.
+    let args = format!(
+        "-vf {LABEL_AS_BT709} {X265}:bframes=0 -crf 1 \
+         -bsf:v setts=duration=if(eq(N\\,9)\\,5/TB\\,DURATION)"
+    );
+    let labelled = folder.clip(&args, "bt709.mp4");
     let relabel =
         "hevc_metadata=colour_primaries=5:transfer_characteristics=6:matrix_coefficients=6";
     let mp4 = folder.refiltered(&labelled, relabel, "mp4.mp4");
@@ -832,6 +936,11 @@ fn a_video_keeps_two_colour_labels_that_disagree() {
             assert_eq!(output.status.code(), Some(0), "{output:?}");
             assert!(result.exists(), "{output:?}");
             assert_eq!(colour_labels(&result), expected, "{original:?} {format}");
+            let length = probe("format=duration", &result);
+            assert!(
+                length.starts_with("duration=5.9"),
+                "{original:?} {format}: {length}"
+            );
             fs::remove_file(&result).unwrap();
         }
     }

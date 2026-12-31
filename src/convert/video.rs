@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io;
 use std::ops::Range;
@@ -18,12 +18,16 @@ use crate::plan::video::ResultContainer;
 use crate::plan::{self, SkipReason, VideoConversion};
 use crate::replace::{self, Opened, Removal, Trash, Unfinished, WorkFolder};
 use crate::scan::matroska::split_languages;
-use crate::scan::{self, ColourLabels, Container, FrameTimes, ScannedFile, Timeline, Video, hevc};
+use crate::scan::{
+    self, ColourLabels, Container, EditTimes, FrameTimes, ScannedFile, Timeline, Video, hevc,
+};
 use crate::tools::ffmpeg::{self, Encoding, Picture, Request};
 use crate::tools::{ToolFailure, ffprobe};
 
 /// Codecs that already compress well, so encoding again has to save more to be worth its loss.
 const EFFICIENT_CODECS: [&str; 3] = ["av1", "hevc", "vp9"];
+/// Some of an MP4's times can be in whole milliseconds or 600ths of a second.
+const MP4_PRECISION: Duration = Duration::from_millis(2);
 const SAMPLE_LENGTH: Duration = Duration::from_secs(2);
 /// How far into a video each sample starts.
 const SAMPLE_PERCENTAGES: [u32; 3] = [20, 50, 80];
@@ -112,6 +116,7 @@ fn encode_and_check(
             container,
             cover_art: &cover_art.iter().map(Unfinished::path).collect::<Vec<_>>(),
             encoder,
+            frame_times: timeline.frame_times,
             largest_size: efficiency.largest_result(original_size),
             original: &original.path,
             picture,
@@ -201,9 +206,61 @@ fn read_back(
 ) -> Result<(Video, Timeline, ColourLabels), Failure> {
     let mut video = ffprobe::read(exec, container, result)?;
     scan::describe_video(&mut video, result, container)?;
-    let timeline = ffprobe::read_timeline(exec, container, result, &video)?;
+    let mut timeline = ffprobe::read_timeline(exec, container, result, &video)?;
+    let edit_times = scan::read_edit_times(result, container)?;
+    timeline.frame_times = lasting_as_played(container, &video, &timeline, &edit_times);
     let colours = ffprobe::read_colour_labels(exec, container, result)?;
     Ok((video, timeline, colours))
+}
+
+/// Finds how long players show the last frame of an MP4. `ffprobe` never goes by the edits, and can
+/// mix up the lengths of frames that aren't decoded in the order they're shown.
+fn lasting_as_played(
+    container: Container,
+    video: &Video,
+    timeline: &Timeline,
+    edit_times: &BTreeMap<u32, EditTimes>,
+) -> FrameTimes {
+    let frame_times = timeline.frame_times;
+    let track = video.video_tracks.first();
+    let Some(track) = track.filter(|_| container == Container::Mp4) else {
+        return frame_times;
+    };
+    let is_its_own =
+        |times: FrameTimes| times.last_length.abs_diff(frame_times.last_length) <= MP4_PRECISION;
+    let edits = track.number.and_then(|number| edit_times.get(&number));
+    if let Some(end) = edits.and_then(|edits| edits.stops.last()) {
+        let by_edits = frame_times.lasting_until(*end);
+        return if is_its_own(by_edits) {
+            frame_times
+        } else {
+            by_edits
+        };
+    }
+    let (Some(length), Some(decoding_start)) = (track.length, timeline.decoding_start) else {
+        return frame_times;
+    };
+    // Frames are shown after they're decoded, by no more at the end than at the start.
+    let earliest_end = decoding_start.min(0) + length;
+    if let Some(delay) = timeline.last_frame_delay {
+        // An index of fragments already counts the delay.
+        let with_index = frame_times.lasting_until(earliest_end);
+        let by_track = frame_times.lasting_until(earliest_end + delay);
+        // Older versions of `ffprobe` can misread the last length of an MP4 in fragments.
+        let is_misread = !is_its_own(with_index)
+            && by_track.last_length > frame_times.last_length + MP4_PRECISION;
+        return if is_misread { by_track } else { frame_times };
+    }
+    let latest_end = earliest_end + frame_times.first - decoding_start;
+    let [shortest, longest] =
+        [earliest_end, latest_end].map(|end| frame_times.lasting_until(end).last_length);
+    if longest.is_zero() {
+        return frame_times;
+    }
+    FrameTimes {
+        last_length: frame_times.last_length.max(shortest).min(longest),
+        ..frame_times
+    }
 }
 
 fn encoding(all: FrameTimes, encoded_frames: u64) -> Stage {
@@ -257,7 +314,7 @@ fn read_original(
     if scan::video_is_cut_short(&original.path, *container)? {
         return Err(FailedCheck::OriginalCutShort.into());
     }
-    let timeline = ffprobe::read_timeline(exec, *container, &original.path, video)?;
+    let mut timeline = ffprobe::read_timeline(exec, *container, &original.path, video)?;
     if let Err(reason) =
         plan::video::accept_timeline(video, &timeline, *container, *result_container)
     {
@@ -303,17 +360,16 @@ fn read_original(
         .flat_map(|kind| kind.storage.required_hdr_data())
         .cloned()
         .collect();
+    timeline.frame_times = FrameTimes {
+        count: frames.count,
+        ..frames.times.unwrap_or(timeline.frame_times)
+    };
+    timeline.frame_times = lasting_as_played(*container, video, &timeline, &edit_times);
     Ok(Ok(Contents {
         colours,
         hdr_data,
         opened,
-        timeline: Timeline {
-            frame_times: FrameTimes {
-                count: frames.count,
-                ..frames.times.unwrap_or(timeline.frame_times)
-            },
-            ..timeline
-        },
+        timeline,
     }))
 }
 

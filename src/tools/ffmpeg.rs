@@ -12,13 +12,13 @@ use super::{
     Lines, Tool, ToolError, ToolFailure, refuse_errors, run, run_and_read_errors, run_until,
     run_without_errors,
 };
-use crate::check::{PIXEL_FORMAT, SampleSizes};
+use crate::check::{LAST_FRAME_TOLERANCE, PIXEL_FORMAT, SampleSizes};
 use crate::cli::VideoFormat;
 use crate::exec::Exec;
 use crate::memory::{Encoder, MemoryUse};
 use crate::plan::video::ResultContainer;
 use crate::scan::matroska::join_language;
-use crate::scan::{AudioTrack, ColourLabels, Colours, Container, CoverArt, Video};
+use crate::scan::{AudioTrack, ColourLabels, Colours, Container, CoverArt, FrameTimes, Video};
 
 pub const TOOLS: [Tool; 2] = [Tool::Ffmpeg, Tool::Ffprobe];
 
@@ -252,6 +252,7 @@ pub struct Request<'a> {
     /// Files of the video's cover art, in the same order. Only an MKV needs them.
     pub cover_art: &'a [&'a Path],
     pub encoder: Encoder,
+    pub frame_times: FrameTimes,
     /// In bytes.
     pub largest_size: u64,
     pub original: &'a Path,
@@ -279,6 +280,7 @@ pub fn encode(
         container,
         cover_art,
         encoder,
+        frame_times,
         largest_size,
         original,
         picture,
@@ -295,6 +297,14 @@ pub fn encode(
         "-map", "0:V:0", "-map", "0:a?", "-map", "0:s?", "-c", "copy",
     ]);
     encode_picture(&mut command, encoder, picture);
+    let has_last_length = !frame_times.last_length.is_zero();
+    let set_end = has_last_length.then(|| set_end(frame_times, result_container));
+    // One list, because `ffmpeg` only goes by the last that it's given.
+    let relabel = relabel(picture.colours, encoder.format);
+    let filters: Vec<_> = relabel.into_iter().chain(set_end).collect();
+    if !filters.is_empty() {
+        command.args(["-bsf:v:0", &filters.join(",")]);
+    }
     command
         // Changes nothing, but otherwise `ffmpeg` marks a track of each kind as the one to play.
         .args(["-disposition:v:0", "+0"])
@@ -582,16 +592,7 @@ fn encode_picture(command: &mut Command, encoder: Encoder, picture: Picture) {
         // Keeps the time of every frame, for a variable frame rate.
         .args(["-fps_mode:v:0", "passthrough"])
         .args(["-enc_time_base:v:0", "demux"]);
-    let ColourLabels {
-        container,
-        picture: in_picture,
-    } = picture.colours;
-    command.args(["-filter:v:0", &describe(container)]);
-    // `ffmpeg` gives both places the encoder's label, and this changes only the picture's.
-    if in_picture != container {
-        let numbers = numbers(in_picture).expect("a video whose labels can't differ is skipped");
-        command.args(["-bsf:v:0", &relabel(numbers, format)]);
-    }
+    command.args(["-filter:v:0", &describe(&picture.colours.container)]);
     if picture.is_dolby_vision {
         command.args(["-dolbyvision:v:0", "1", "-strict", "unofficial"]);
         if format == VideoFormat::H265 {
@@ -623,17 +624,25 @@ pub fn can_label_apart(ColourLabels { container, picture }: &ColourLabels) -> bo
         .all(|colours| numbers(colours).is_some())
 }
 
-/// A filter that changes how an encoded picture labels its colours.
-fn relabel(numbers: [u8; 3], format: VideoFormat) -> String {
-    let [matrix, primaries, transfer] = numbers;
+/// A filter that gives an encoded picture its own label, where that differs from the container's.
+/// `ffmpeg` gives both places the encoder's.
+fn relabel(
+    ColourLabels { container, picture }: &ColourLabels,
+    format: VideoFormat,
+) -> Option<String> {
+    if picture == container {
+        return None;
+    }
+    let [matrix, primaries, transfer] =
+        numbers(picture).expect("a video whose labels can't differ is skipped");
     let (filter, spelling) = match format {
         VideoFormat::Av1 => ("av1_metadata", "color"),
         VideoFormat::H265 => ("hevc_metadata", "colour"),
     };
-    format!(
+    Some(format!(
         "{filter}=matrix_coefficients={matrix}:{spelling}_primaries={primaries}\
          :transfer_characteristics={transfer}"
-    )
+    ))
 }
 
 /// The numbers that a video stores for its matrix, primaries, and transfer, if both encoders take
@@ -651,6 +660,28 @@ fn numbers(colours: &Colours) -> Option<[u8; 3]> {
         number_of(&colours.primaries, &PRIMARIES)?,
         number_of(&colours.transfer, &SDR_TRANSFERS)?,
     ])
+}
+
+/// A filter that makes the picture end when its original's does, which can be partway through the
+/// last frame. SVT-AV1 drops that frame's length.
+fn set_end(frame_times: FrameTimes, container: ResultContainer) -> String {
+    let last_start = frame_times.first_to_last;
+    let end = (last_start + frame_times.last_length).as_secs_f64();
+    let end = format!("round({end}/TB)");
+    let before_last = last_start.saturating_sub(LAST_FRAME_TOLERANCE);
+    let is_last = format!(r"gte((PTS-STARTPTS)*TB\,{})", before_last.as_secs_f64());
+    let until_end = format!("{end}-PTS+STARTPTS");
+    let length = match container {
+        ResultContainer::Mkv => "DURATION".to_owned(),
+        // Its length runs from when the first frame is decoded, and in H.265, the frame that's decoded
+        // last can be shown before others.
+        ResultContainer::Mp4 => {
+            let last = frame_times.count.saturating_sub(1);
+            format!(r"if(eq(N\,{last})\,max(1\,{end}-DTS+STARTDTS)\,DURATION)")
+        }
+    };
+    // Without `pts`, the filter would show every frame when it's decoded.
+    format!(r"setts=pts=PTS:duration=if({is_last}\,{until_end}\,min({length}\,{until_end}))")
 }
 
 /// Whether every frame of a result has Dolby Vision data, which makes its packet smaller when it's

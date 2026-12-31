@@ -1512,10 +1512,7 @@ pub fn has_misread_date(path: &Path, container: Container) -> io::Result<bool> {
 }
 
 /// Finds when each of an MP4's tracks with edits plays, by the track's number.
-pub fn read_edit_times(
-    path: &Path,
-    container: Container,
-) -> io::Result<BTreeMap<u32, Vec<EditTimes>>> {
+pub fn read_edit_times(path: &Path, container: Container) -> io::Result<BTreeMap<u32, EditTimes>> {
     match container {
         Container::Mp4 => mp4::read_edit_times(&mut BufReader::new(File::open(path)?)),
         _ => Ok(BTreeMap::new()),

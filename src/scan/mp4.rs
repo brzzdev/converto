@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
 use std::ops::Range;
 
@@ -196,7 +196,12 @@ fn describe(file: &mut (impl Read + Seek)) -> io::Result<Description> {
         let children = boxes_in(file, *movie)?;
         is_compressed |= children.iter().any(|child| child.kind == *b"cmov");
         is_in_fragments |= children.iter().any(|child| child.kind == *b"mvex");
+        let mut numbers = BTreeSet::new();
         for track in all_of(b"trak", children) {
+            // Otherwise the edits of one could be taken for another's.
+            if track_id(file, track)?.is_some_and(|number| !numbers.insert(number)) {
+                return Err(malformed());
+            }
             are_edits_followed &= has_times(file, track)?;
             is_edited |= would_lose_edits(file, track)?
                 || (!are_edits_followed && has_several_edits(file, track)?);
@@ -497,9 +502,9 @@ fn has_several_edits(file: &mut (impl Read + Seek), track: Mp4Box) -> io::Result
     })
 }
 
-/// Finds when each track with edits plays, by a number that tracks can share.
-pub fn read_edit_times(file: &mut (impl Read + Seek)) -> io::Result<BTreeMap<u32, Vec<EditTimes>>> {
-    let mut times: BTreeMap<_, Vec<_>> = BTreeMap::new();
+/// Finds when each track with edits plays, by its number.
+pub fn read_edit_times(file: &mut (impl Read + Seek)) -> io::Result<BTreeMap<u32, EditTimes>> {
+    let mut times = BTreeMap::new();
     for movie in all_of(b"moov", boxes(file)?) {
         let ticks_a_second = i128::from(ticks_a_second(file, movie, &[b"mvhd"])?.max(1));
         for track in all_of(b"trak", boxes_in(file, movie)?) {
@@ -525,8 +530,7 @@ pub fn read_edit_times(file: &mut (impl Read + Seek)) -> io::Result<BTreeMap<u32
                     stops.push(microseconds(ticks));
                 }
             }
-            let times = times.entry(u32::from_be_bytes(number)).or_default();
-            times.push(EditTimes { start, stops });
+            times.insert(u32::from_be_bytes(number), EditTimes { start, stops });
         }
     }
     Ok(times)

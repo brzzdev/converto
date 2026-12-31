@@ -10,9 +10,11 @@ use crate::scan::{
 pub const PIXEL_FORMAT: &str = "yuv420p10le";
 /// How far apart the last frames may be shown. They matched exactly in both formats, at constant and
 /// variable frame rates.
-const LAST_FRAME_TOLERANCE: Duration = Duration::from_millis(1);
-/// How many of the original's longest gap between frames the last frame's length may be off by.
-/// `ffmpeg` guesses that length, and was off by up to one such gap.
+pub const LAST_FRAME_TOLERANCE: Duration = Duration::from_millis(1);
+/// How far the length of the last frame may be off.
+const LAST_LENGTH_TOLERANCE: Duration = Duration::from_millis(50);
+/// How many of the original's longest gap between frames the picture may start early or late by. An
+/// AVI says when a frame is decoded, which can be a frame or two before it's shown.
 const LONGEST_GAPS_TOLERANCE: u32 = 2;
 /// How far from when its original does the picture may start.
 const PICTURE_START_TOLERANCE: Duration = Duration::from_millis(50);
@@ -241,12 +243,18 @@ impl Times {
 
     fn are_kept_by(&self, result: &Self) -> bool {
         let (original, result_frames) = (self.frames, result.frames);
-        let guess_tolerance = original.longest_gap * LONGEST_GAPS_TOLERANCE;
-        // An AVI says when a frame is decoded, which can be a frame or two before it's shown.
-        let first_tolerance = guess_tolerance.max(PICTURE_START_TOLERANCE);
+        let first_tolerance =
+            (original.longest_gap * LONGEST_GAPS_TOLERANCE).max(PICTURE_START_TOLERANCE);
+        // Some files, such as transport streams, don't give the length. `ffmpeg` then guesses one that's
+        // no longer than a gap between frames.
+        let last_length_tolerance = if original.last_length.is_zero() {
+            original.longest_gap.max(LAST_LENGTH_TOLERANCE)
+        } else {
+            LAST_LENGTH_TOLERANCE
+        };
 
         original.first_to_last.abs_diff(result_frames.first_to_last) <= LAST_FRAME_TOLERANCE
-            && original.last_length.abs_diff(result_frames.last_length) <= guess_tolerance
+            && original.last_length.abs_diff(result_frames.last_length) <= last_length_tolerance
             && between(original.first, result_frames.first) <= first_tolerance
             && self
                 .copied
@@ -449,6 +457,14 @@ mod tests {
         }
     }
 
+    fn last_length_with_a_pause(length: Duration) -> VideoFacts {
+        let mut facts = sound();
+        let original = &mut facts.original.1.frame_times;
+        original.last_length = length;
+        original.longest_gap = Duration::from_secs(4);
+        facts
+    }
+
     #[test]
     fn any_doubt_fails_a_video() {
         let changed = |change: &dyn Fn(&mut Video, &mut Timeline)| {
@@ -475,8 +491,10 @@ mod tests {
         assert!(check(changed(&|_, timeline| {
             timeline.frame_times.last_length = Duration::from_millis(80);
         })));
+        assert!(check(last_length_with_a_pause(Duration::ZERO)));
 
         for doubtful in vec![
+            last_length_with_a_pause(Duration::from_secs(7)),
             VideoFacts {
                 attributes_copied: Err("the disk is full".to_owned()),
                 ..sound()
