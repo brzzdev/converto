@@ -259,7 +259,7 @@ fn title_in_tags(parts: &[Part]) -> io::Result<Option<Vec<u8>>> {
                 let name = part.find(&fields, TAG_NAME).map(until_zero);
                 let title = part.find(&fields, TAG_TEXT).map(until_zero);
                 if name.is_some_and(|name| name.eq_ignore_ascii_case(b"title"))
-                    && let Some(title) = title
+                    && let Some(title) = title.filter(|title| !title.is_empty())
                 {
                     let is_default = part.find(&fields, TAG_IS_DEFAULT);
                     let is_translation = is_default.is_some_and(|flag| number(flag) == 0);
