@@ -655,12 +655,24 @@ fn cover_art_in_an_apple_tag_is_kept_once_or_rules_a_video_out() {
     assert!(bytes.windows(heic.len()).any(|part| part == heic));
     assert_eq!(starts(&bytes, &jpeg[..4]).len(), 1);
 
-    let original = folder.path("needs-an-mkv.mov");
-    generate(&format!("{CLIP} {SOUND} {H264} -c:a libmp3lame"), &original);
-    insert(&original, &["moov"], &apple_cover(&heic));
-    let output = converto(&original);
-    let reason = "its cover art is in a format that converto can't copy";
-    assert!(text(&output.stdout).contains(reason), "{output:?}");
+    let in_itunes_tags = mp4_box(
+        *b"meta",
+        &[
+            &mp4_box(*b"hdlr", &[&[0; 8], b"mdirappl", &[0; 9]]),
+            &mp4_box(*b"ilst", &[&mp4_box(*b"covr", &[&heic])]),
+        ],
+    );
+    for (name, sound, tags) in [
+        ("itunes", "aac", mp4_box(*b"udta", &[&in_itunes_tags])),
+        ("needs-an-mkv", "libmp3lame", apple_cover(&heic)),
+    ] {
+        let original = folder.path(&format!("{name}.mov"));
+        generate(&format!("{CLIP} {SOUND} {H264} -c:a {sound}"), &original);
+        insert(&original, &["moov"], &tags);
+        let output = converto(&original);
+        let reason = "its cover art is in a format that converto can't copy";
+        assert!(text(&output.stdout).contains(reason), "{name}: {output:?}");
+    }
 }
 
 /// Generates an MP4 in fragments, as streaming services store them.

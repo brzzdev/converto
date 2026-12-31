@@ -5,7 +5,7 @@ use std::ops::Range;
 use std::path::Path;
 use std::time::Duration;
 
-use super::tags::{add_details, has_uncopied_cover_art};
+use super::tags::{add_details, would_lose_cover_art};
 use super::{
     Failure, Outcome, SideEffects, Stage, finish_writing, open_original, put_in_place,
     skipped_unless_interrupted,
@@ -314,9 +314,7 @@ fn read_original(
     if scan::video_is_cut_short(&original.path, *container)? {
         return Err(FailedCheck::OriginalCutShort.into());
     }
-    if *result_container == ResultContainer::Mkv
-        && has_uncopied_cover_art(&original.path, *container)?
-    {
+    if would_lose_cover_art(&original.path, *container, *result_container)? {
         return Ok(Err(SkipReason::CoverArtFormat));
     }
     let mut timeline = ffprobe::read_timeline(exec, *container, &original.path, video)?;
