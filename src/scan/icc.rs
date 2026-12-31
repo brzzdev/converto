@@ -3,10 +3,11 @@ use std::ops::{Range, RangeInclusive};
 use super::{MisreadCurve, ProfileReading, describes_rgb};
 
 const HEADER_LENGTH: usize = 128;
+const LAST_LEVEL: u8 = 255;
 /// What comes before the five numbers of a power curve with a straight part at the start.
 const SHORT_CURVE: &[u8] = b"para\0\0\0\0\0\x03\0\0";
 /// H.273 has several for the same curve.
-const NUMBERS_OF_BT_709S_CURVE: [u8; 4] = [1, 6, 14, 15];
+pub const NUMBERS_OF_BT_709S_CURVE: [u8; 4] = [1, 6, 14, 15];
 const OPTIONAL_TAGS: [[u8; 4]; 2] = [*b"chad", *b"cprt"];
 /// Without them, macOS ignores the profile in a PNG.
 const REQUIRED_TAGS: [[u8; 4]; 2] = [*b"desc", *b"wtpt"];
@@ -258,9 +259,9 @@ pub fn says_the_same_as(profile: &[u8], [primaries, curve]: [u8; 2]) -> bool {
     const TOLERANCE: u32 = 24;
 
     if let Some(&[own_primaries, own_curve, ..]) = numbers(profile) {
-        let both_have_bt_709s_curve =
-            [own_curve, curve].map(|curve| NUMBERS_OF_BT_709S_CURVE.contains(&curve)) == [true; 2];
-        return own_primaries == primaries && (own_curve == curve || both_have_bt_709s_curve);
+        let has_bt_709s_curve = |curve| NUMBERS_OF_BT_709S_CURVE.contains(&curve);
+        return own_primaries == primaries
+            && (own_curve == curve || (has_bt_709s_curve(own_curve) && has_bt_709s_curve(curve)));
     }
     let known = match primaries {
         1 => BT_709,
@@ -315,8 +316,8 @@ fn has_curve(profile: &[u8], number: u8) -> bool {
 
 /// Whether a curve never strays from a known one by more than this many steps out of 255.
 fn is_near(curve: &[u8], known: &PowerCurve, steps: f64) -> bool {
-    (0..=255).all(|level: u16| {
-        let known_light = |level: f64| light_of_power(known, level / 255.0);
+    (0..=LAST_LEVEL).all(|level| {
+        let known_light = |level: f64| light_of_power(known, level / f64::from(LAST_LEVEL));
         let least = known_light((f64::from(level) - steps).max(0.0));
         let most = known_light(f64::from(level) + steps);
         light(curve, level).is_some_and(|light| (least..=most).contains(&light))
@@ -408,10 +409,9 @@ fn whole_curve(tag: &[u8]) -> Option<&[u8]> {
 type PowerCurve = [f64; 7];
 
 /// Gives how much light a level from 0 to 255 stands for, unless the curve is damaged.
-fn light(curve: &[u8], level: u16) -> Option<f64> {
-    const LAST_LEVEL: usize = 255;
+fn light(curve: &[u8], level: u8) -> Option<f64> {
     let (kind, numbers) = whole_curve(curve)?.split_at_checked(12)?;
-    let whole = f64::from(level) / 255.0;
+    let whole = f64::from(level) / f64::from(LAST_LEVEL);
     if kind.starts_with(b"para") {
         let numbers: Vec<_> = fixed_numbers(numbers)
             .map(|number| f64::from(number) / 65_536.0)
@@ -435,9 +435,10 @@ fn light(curve: &[u8], level: u16) -> Option<f64> {
         1 => Some(whole.powf(point(0)? / 256.0)),
         count => {
             let place = usize::from(level) * (count - 1);
-            let before = point(place / LAST_LEVEL)?;
-            let after = point(place.div_ceil(LAST_LEVEL))?;
-            let way = f64::from(u16::try_from(place % LAST_LEVEL).ok()?) / 255.0;
+            let last_level = usize::from(LAST_LEVEL);
+            let before = point(place / last_level)?;
+            let after = point(place.div_ceil(last_level))?;
+            let way = f64::from(u8::try_from(place % last_level).ok()?) / f64::from(LAST_LEVEL);
             Some((before + (after - before) * way) / f64::from(u16::MAX))
         }
     }

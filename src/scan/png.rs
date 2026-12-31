@@ -66,13 +66,15 @@ impl Channels {
     }
 }
 
-/// Every value that a PNG gives, even where a decoder would ignore a repeated or misplaced one. The
-/// coordinates and gammas are in hundred-thousandths.
+/// Every value that a PNG gives, even where a decoder would ignore a repeated or misplaced one, except
+/// for numbers that macOS ignores for their place or length. The coordinates and gammas are in
+/// hundred-thousandths.
 #[derive(Default)]
 struct Colours {
     /// Each is the white point, then the red, green, and blue ones.
     coordinates: Vec<[u8; 32]>,
     gammas: Vec<u32>,
+    has_ignored_numbers: bool,
     is_srgb: bool,
     /// Whether a chunk says so before a profile, which macOS then ignores.
     is_srgb_before_profile: bool,
@@ -145,7 +147,7 @@ impl Colours {
             return JxlReading::ReadProperly;
         }
 
-        let has_bt_709_curve = matches!(curve, BT_709 | 6 | 14 | 15);
+        let has_bt_709_curve = icc::NUMBERS_OF_BT_709S_CURVE.contains(&curve);
         if !channels.are_grey && is_followed && has_bt_709_curve {
             return JxlReading::Misread {
                 coordinates: if primaries == BT_2020 {
@@ -177,6 +179,10 @@ impl Colours {
     fn useful_numbers(&self, channels: Channels) -> Option<[u8; 2]> {
         let numbers = self.numbers.first().copied();
         numbers.filter(|_| !self.has_needless_numbers(channels))
+    }
+
+    const fn has_only_ignored_numbers(&self) -> bool {
+        self.has_ignored_numbers && self.numbers.is_empty()
     }
 
     /// Whether `cjxl` does better without the numbers that describe the colours, and nothing is lost
@@ -690,8 +696,8 @@ pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>>
                 colours.coordinates.extend(read_array(reader)?);
                 read = 32;
             }
-            // macOS ignores one that comes this late, but `cjxl` doesn't.
-            b"cICP" if reached_pixels => has_needless_numbers |= colours.numbers.is_empty(),
+            // macOS ignores one like this, but `cjxl` doesn't.
+            b"cICP" if reached_pixels || length != 4 => colours.has_ignored_numbers = true,
             b"cICP" => {
                 colours.numbers.extend(read_array::<2>(reader)?);
                 read = 2;
@@ -736,7 +742,7 @@ pub fn read_header(reader: &mut (impl Read + Seek)) -> io::Result<Option<Image>>
     Ok(stored.map(|stored| Image::Png {
         dimensions: stored.displayed(orientation),
         features,
-        has_needless_numbers,
+        has_needless_numbers: has_needless_numbers || colours.has_only_ignored_numbers(),
         has_unused_profile,
         jxl_reading,
         motion,

@@ -395,7 +395,8 @@ pub enum Image {
     Png {
         dimensions: Dimensions,
         features: Features,
-        /// Whether it has numbers for its colours that say nothing more than the rest of it.
+        /// Whether it has numbers for its colours that say nothing more than the rest of it, or that
+        /// macOS ignores for their place or length.
         has_needless_numbers: bool,
         /// Whether it has a profile that macOS ignores because the rest of it says sRGB.
         has_unused_profile: bool,
