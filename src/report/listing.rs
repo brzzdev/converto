@@ -119,23 +119,34 @@ pub fn conclude(
         }
     }
     if listing.videos > 0 {
-        page.say_wrapped(0, None, "There's no estimate for videos.");
+        let videos = one_or_many(listing.videos, "the video", "videos");
+        page.say_wrapped(0, None, &format!("There's no estimate for {videos}."));
     }
-    let mut fates = listing.files.iter().map(|(_, fate)| fate);
-    if fates.any(|fate| matches!(fate, Fate::Download)) {
-        let unknown = "There's no estimate for files that are only in the cloud.";
-        page.say_wrapped(0, None, unknown);
+    let fates = || listing.files.iter().map(|(_, fate)| fate);
+    let downloads = fates()
+        .filter(|fate| matches!(fate, Fate::Download))
+        .count();
+    if downloads > 0 {
+        let files = one_or_many(downloads, "the file that's", "files that are");
+        let unknown = format!("There's no estimate for {files} only in the cloud.");
+        page.say_wrapped(0, None, &unknown);
     }
-    let mut fates = listing.files.iter().map(|(_, fate)| fate);
-    if fates.any(|fate| matches!(fate, Fate::Become(_) | Fate::Download)) {
+    let results = downloads
+        + fates()
+            .filter(|fate| matches!(fate, Fate::Become(_)))
+            .count();
+    if results > 0 {
         let mut folder = listing.folder.iter();
         if let Some(folder) = folder.find(|folder| folder.choices.originals == Originals::Keep) {
-            let results = file_name(&folder.results);
-            let place = format!("The results would go in “{results}”.");
+            let noun = one_or_many(results, "result", "results");
+            let place = format!("The {noun} would go in “{}”.", file_name(&folder.results));
             page.say_wrapped(0, None, &place);
         }
-        let unknown =
-            "converto can't tell which results will be too large to keep until it converts them.";
+        let unknown = one_or_many(
+            results,
+            "converto can't tell if the result will be too large to keep until it converts the file.",
+            "converto can't tell which results will be too large to keep until it converts them.",
+        );
         page.say_wrapped(0, None, unknown);
     }
     if let Some(folder) = &listing.folder

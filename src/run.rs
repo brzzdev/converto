@@ -663,8 +663,8 @@ fn make_choices<'a, E: Exec>(
             prospects.check_image_tools(group, format, cloud)
         },
         check_video_tools: &|format| planner.check_video_tools(format),
+        converts_marked_results: &|format| prospects.converts_marked_results(format),
         count_images: &|group, format| prospects.count_images(group, format),
-        count_marked_results: &|format| prospects.count_marked_results(format),
         count_misnamed: &count_misnamed,
         estimate_images: &|group, formats, seed, stop| {
             estimators[group as usize].estimate(formats, seed, stop)

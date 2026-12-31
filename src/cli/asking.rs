@@ -227,7 +227,7 @@ impl<'a> Asking<'a> {
                 let in_sight = lines.len() + highlighted_line;
                 lines.extend(asked);
                 let screen = &mut self.screen;
-                match self.region.draw_with(screen, &lines, in_sight, size) {
+                match self.region.draw_around(screen, &lines, in_sight, size) {
                     Ok(()) => drawn = view,
                     Err(error) if error.raw_os_error() == Some(libc::EIO) => {
                         return Ok(self.lose_terminal());

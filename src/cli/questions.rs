@@ -424,7 +424,7 @@ fn images(group: ImageGroup, so_far: Flags, offer: &Offer) -> Result<Next, RunEr
             },
         );
         let loses_detail = format != ImageFormat::JxlLossless
-            && (maybe_marked > 0 || marked > 0 && (offer.count_marked_results)(format) > 0);
+            && (maybe_marked > 0 || marked > 0 && (offer.converts_marked_results)(format));
         if loses_detail {
             choice.warning = Some(MARKED_LOSE_DETAIL.to_owned());
         }
@@ -780,8 +780,8 @@ mod tests {
         Offer {
             check_image_tools: &|_, _, _| Ok(()),
             check_video_tools: &|_| Ok(()),
+            converts_marked_results: &|_| false,
             count_images: &|_, _| SOME,
-            count_marked_results: &|_| 0,
             count_misnamed: &|_| Ok(Renamable::default()),
             estimate_images: &|_, _, _, _| None,
             exec,
@@ -918,7 +918,7 @@ mod tests {
                 ..BOTH
             };
             let offer = Offer {
-                count_marked_results: &|format| would_convert_marked.contains(&format).into(),
+                converts_marked_results: &|format| would_convert_marked.contains(&format),
                 ..offer(found, &exec)
             };
             let Ok(Next::Ask(question)) = images(ImageGroup::TiffsAndBmps, flags, &offer) else {

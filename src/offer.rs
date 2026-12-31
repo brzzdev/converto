@@ -109,12 +109,11 @@ pub struct Offer<'a> {
         &'a dyn Fn(ImageGroup, ImageFormat, Option<Cloud>) -> Result<(), ToolError>,
     /// Finds whether `ffmpeg` is installed and can write a format.
     pub check_video_tools: &'a dyn Fn(VideoFormat) -> Result<(), ToolError>,
+    /// Whether a format would convert any marked results, leaving out those that are only in the cloud.
+    pub converts_marked_results: &'a dyn Fn(ImageFormat) -> bool,
     /// Counts the images of a group that a format would convert, leaving out those that are only in
     /// the cloud.
     pub count_images: &'a dyn Fn(ImageGroup, ImageFormat) -> Tally,
-    /// Counts the marked results that a format would convert, leaving out those that are only in the
-    /// cloud.
-    pub count_marked_results: &'a dyn Fn(ImageFormat) -> usize,
     /// Counts the files with the wrong extension that the choices so far could rename.
     pub count_misnamed: &'a dyn Fn(Flags) -> Result<Renamable, ToolError>,
     pub estimate_images: &'a EstimateImages<'a>,

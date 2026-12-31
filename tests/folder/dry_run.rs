@@ -160,7 +160,10 @@ would fail      locked.png, because a file couldn't be read or written: \
         let totals = "4 files would be converted, 1 file would be skipped, 1 file would fail\n";
         assert!(rest.contains(totals), "{rest}");
         assert!(rest.contains("Converting the images saves"), "{rest}");
-        assert!(rest.contains("There's no estimate for videos"), "{rest}");
+        assert!(
+            rest.contains("There's no estimate for the video."),
+            "{rest}"
+        );
         assert!(rest.contains("can't tell which results will be too large"));
     }
 

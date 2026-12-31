@@ -91,21 +91,25 @@ impl Region {
         lines: &[String],
         size: Size,
     ) -> io::Result<()> {
-        self.draw_with(terminal, lines, lines.len(), size)
+        self.draw_around(terminal, lines, lines.len(), size)
     }
 
     /// As [`Self::draw`], but goes no further down than a line that has to stay in sight.
-    pub fn draw_with(
+    pub fn draw_around(
         &mut self,
         terminal: &mut impl Write,
         lines: &[String],
-        in_sight: usize,
+        line: usize,
         size: Size,
     ) -> io::Result<()> {
         let most = size.rows.saturating_sub(1).max(1);
-        let start = lines.len().saturating_sub(most).min(in_sight);
-        let end = lines.len().min(start + most);
-        self.write(terminal, &lines[start..end], size)
+        let rows: Vec<_> = lines
+            .iter()
+            .map(|text| rows_for(text::width(text), size))
+            .collect();
+        let start = (lines.len() - count_fitting(rows.iter().rev(), most)).min(line);
+        let count = count_fitting(rows[start..].iter(), most);
+        self.write(terminal, &lines[start..start + count], size)
     }
 
     /// Draws every line over the ones that are there, and leaves them in the terminal's history.
@@ -157,9 +161,20 @@ impl Region {
 
     /// How many rows the lines take up now. Terminals wrap them again as they get narrower.
     fn rows(&self, size: Size) -> usize {
-        self.widths
-            .iter()
-            .map(|width| width.div_ceil(size.columns).max(1))
-            .sum()
+        self.widths.iter().map(|&width| rows_for(width, size)).sum()
     }
+}
+
+/// Terminals wrap a line that's too wide.
+fn rows_for(width: usize, size: Size) -> usize {
+    width.div_ceil(size.columns).max(1)
+}
+
+/// How many lines, from the first, fit in some rows, given how many rows each takes up.
+fn count_fitting<'a>(rows: impl Iterator<Item = &'a usize>, most: usize) -> usize {
+    let taken = rows.scan(0, |taken, rows| {
+        *taken += rows;
+        Some(*taken)
+    });
+    taken.take_while(|taken| *taken <= most).count()
 }
