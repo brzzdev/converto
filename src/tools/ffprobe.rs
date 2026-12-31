@@ -45,7 +45,7 @@ const WANTED: &str = "chapter=start_time\
     :chapter_tags=title\
     :format_tags\
     :stream=channel_layout,channels,codec_name,codec_tag_string,codec_type,color_primaries,\
-color_range,color_space,color_transfer,field_order,height,id,index,pix_fmt,sample_aspect_ratio,sample_rate,width\
+color_range,color_space,color_transfer,duration,field_order,height,id,index,pix_fmt,sample_aspect_ratio,sample_rate,width\
     :stream_disposition=attached_pic,timed_thumbnails\
     :stream_tags=alpha_mode,creation_time,filename,language,mimetype,name,title\
     :stream_side_data=displaymatrix,dv_bl_signal_compatibility_id,dv_profile,el_present_flag,\
@@ -196,6 +196,7 @@ pub fn read_timeline(
         .map(|track| track.index)
         .collect();
     let mut frame_times = Vec::new();
+    let mut last_delay = None;
     let mut text_lengths: BTreeMap<_, Vec<_>> = BTreeMap::new();
     let mut timeline = Timeline::default();
     read_lines(exec, command(container), PACKETS, file, |line| {
@@ -203,8 +204,13 @@ pub fn read_timeline(
             timeline.track_count = count;
         }
         if let Some(packet) = packet(line) {
-            if picture == Some(packet.track) && !packet.is_hidden {
-                frame_times.push((packet.start, packet.duration));
+            if picture == Some(packet.track) {
+                let decoded = microseconds(line, "dts_time");
+                timeline.decoding_start = timeline.decoding_start.or(decoded);
+                if !packet.is_hidden {
+                    frame_times.push((packet.start, packet.duration));
+                    last_delay = decoded.map(|decoded| packet.start - decoded);
+                }
             }
             let is_text = texts.contains(&packet.track);
             // Where edits join two parts, one can start before the length of the last one is over.
@@ -233,6 +239,8 @@ pub fn read_timeline(
             }
         }
     })?;
+    let is_decoded_last = frame_times.last() == frame_times.iter().max();
+    timeline.last_frame_delay = last_delay.filter(|_| is_decoded_last);
     timeline.frame_times = FrameTimes::new(frame_times);
     for (track, shown) in &timeline.texts {
         if let Some(end) = shown.iter().map(|text| text.end).max()
@@ -411,8 +419,12 @@ fn length(line: &str) -> i64 {
 }
 
 fn microseconds(line: &str, name: &str) -> Option<i64> {
-    // Seconds always have six decimal places.
-    field(line, name)?.replace('.', "").parse().ok()
+    in_microseconds(field(line, name)?)
+}
+
+fn in_microseconds(seconds: &str) -> Option<i64> {
+    // They always have six decimal places.
+    seconds.replace('.', "").parse().ok()
 }
 
 fn add_packet(timeline: &mut Timeline, packet: &Packet) {
@@ -549,6 +561,7 @@ struct Stream {
     color_transfer: Option<String>,
     #[serde(default)]
     disposition: Disposition,
+    duration: Option<String>,
     field_order: Option<String>,
     height: Option<u32>,
     id: Option<String>,
@@ -739,6 +752,7 @@ impl Stream {
             is_transparent,
             index: self.index,
             language: self.tags.language(),
+            length: self.duration.as_deref().and_then(in_microseconds),
             name: self.tags.track_name(),
             number: track_number(self.id.as_deref()),
             pixel_shape: unusual_pixel_shape(self.sample_aspect_ratio),

@@ -170,6 +170,9 @@ pub struct VideoTrack {
     /// Whether the container says so. Some leave it to the picture.
     pub is_transparent: bool,
     pub language: Language,
+    /// How long all of it lasts, in microseconds, if the container says. It's counted from when the
+    /// first packet is decoded if that's before zero, or else from zero.
+    pub length: Option<i64>,
     pub name: Option<String>,
     /// An MP4's own number for it.
     pub number: Option<u32>,
@@ -285,9 +288,14 @@ pub struct Frames {
 /// What reading every packet of a video found.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Timeline {
+    /// When the first packet of the picture is decoded, in microseconds.
+    pub decoding_start: Option<i64>,
     pub frame_times: FrameTimes,
     /// What an edit hides of each track, by its index.
     pub hidden: BTreeMap<usize, Hidden>,
+    /// From when the last frame is decoded to when it's shown, in microseconds, unless others are
+    /// decoded after it.
+    pub last_frame_delay: Option<i64>,
     /// Those of each track that plays anything other than an empty subtitle, by its index.
     pub spans: BTreeMap<usize, Span>,
     /// The subtitles with any text in each track of an MP4's own kind, by its index.
@@ -356,7 +364,7 @@ pub struct FrameTimes {
     pub first: i64,
     /// From when the first frame is shown to when the last is.
     pub first_to_last: Duration,
-    /// How long the last frame is shown for.
+    /// How long the last frame is shown for, or zero if that isn't known.
     pub last_length: Duration,
     pub longest_gap: Duration,
 }
@@ -381,6 +389,17 @@ impl FrameTimes {
                 .map(|pair| between(pair[0].0, pair[1].0))
                 .max()
                 .unwrap_or_default(),
+        }
+    }
+
+    /// Shows the last frame until a time in microseconds.
+    #[must_use]
+    pub fn lasting_until(self, end: i64) -> Self {
+        let from_first =
+            Duration::from_micros(end.saturating_sub(self.first).try_into().unwrap_or(0));
+        Self {
+            last_length: from_first.saturating_sub(self.first_to_last),
+            ..self
         }
     }
 }
