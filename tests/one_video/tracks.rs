@@ -200,30 +200,38 @@ fn element(id: &[u8], contents: &[u8]) -> Vec<u8> {
     [id, &size.to_be_bytes(), contents].concat()
 }
 
+const TAGS: [u8; 4] = [0x12, 0x54, 0xC3, 0x67];
+
 /// Generates an MKV with sets of chapters, which take the place of its tags.
 fn with_chapters(folder: &Folder, editions: &[&[u8]], name: &str) -> PathBuf {
     const CHAPTERS: [u8; 4] = [0x10, 0x43, 0xA7, 0x70];
+    let editions: Vec<_> = editions
+        .iter()
+        .flat_map(|edition| element(&[0x45, 0xB9], edition))
+        .collect();
+    with_in_place_of_tags(folder, "", &element(&CHAPTERS, &editions), name)
+}
+
+/// Generates an MKV with any other options, and puts an element in the place of its tags.
+fn with_in_place_of_tags(folder: &Folder, options: &str, new: &[u8], name: &str) -> PathBuf {
     const PADDING: [u8; 1] = [0xEC];
-    const TAGS: [u8; 4] = [0x12, 0x54, 0xC3, 0x67];
     let path = folder.path(name);
     let comment = "x".repeat(1000);
-    generate(&format!("{CLIP} {H264} -metadata comment={comment}"), &path);
+    generate(
+        &format!("{CLIP} {H264} {options} -metadata comment={comment}"),
+        &path,
+    );
     let mut bytes = fs::read(&path).unwrap();
     // The index comes first.
     let [indexed, tags, ..] = starts(&bytes, &TAGS)[..] else {
         panic!("{name} has no tags");
     };
-    bytes[indexed..indexed + 4].copy_from_slice(&CHAPTERS);
+    bytes[indexed..indexed + 4].copy_from_slice(&new[..4]);
     let size = u16::from_be_bytes(*bytes[tags + 4..].first_chunk().unwrap()) ^ 0x4000;
     let end = tags + 6 + usize::from(size);
-    let editions: Vec<_> = editions
-        .iter()
-        .flat_map(|edition| element(&[0x45, 0xB9], edition))
-        .collect();
-    let chapters = element(&CHAPTERS, &editions);
-    let left = end - tags - chapters.len() - element(&PADDING, &[]).len();
+    let left = end - tags - new.len() - element(&PADDING, &[]).len();
     let padding = element(&PADDING, &vec![0; left]);
-    bytes[tags..end].copy_from_slice(&[chapters, padding].concat());
+    bytes[tags..end].copy_from_slice(&[new, &padding].concat());
     fs::write(&path, bytes).unwrap();
     path
 }
@@ -233,6 +241,55 @@ fn chapter(number: u8, tenths: u32, details: &[u8]) -> Vec<u8> {
     let start = (tenths * 100_000_000).to_be_bytes();
     let known = [element(&[0x73, 0xC4], &[number]), element(&[0x91], &start)];
     element(&[0xB6], &[&known.concat(), details].concat())
+}
+
+#[test]
+fn an_mkv_keeps_its_own_title_whatever_its_tags_call_a_series() {
+    const EPISODE: u8 = 50;
+    const SERIES: u8 = 70;
+    const SONG: u8 = 30;
+    let folder = Folder::new();
+    let tag = |level, titles: &[(&str, &str)]| {
+        let targets = element(&[0x63, 0xC0], &element(&[0x68, 0xCA], &[level]));
+        let titles = titles.iter().flat_map(|(language, title)| {
+            let name = element(&[0x45, 0xA3], b"TITLE");
+            let language = element(&[0x44, 0x7A], language.as_bytes());
+            let value = element(&[0x44, 0x87], title.as_bytes());
+            element(&[0x67, 0xC8], &[name, language, value].concat())
+        });
+        let contents = targets.into_iter().chain(titles);
+        element(&[0x73, 0x73], &Vec::from_iter(contents))
+    };
+    let episode = tag(EPISODE, &[("eng", "Episode"), ("ita", "Episodio")]);
+    let series = tag(SERIES, &[("und", "Series"), ("eng", "Series")]);
+    let song = tag(SONG, &[("und", "Song")]);
+    let album = tag(EPISODE, &[("und", "Album")]);
+    let clips = [
+        ("song", "", [song, album].concat(), "Song"),
+        ("tagged", "", [episode, series.clone()].concat(), "Episode"),
+        (
+            "titled",
+            "-metadata title=Episode",
+            series.clone(),
+            "Episode",
+        ),
+        ("untitled", "", series, ""),
+    ];
+    for (name, options, tags, _) in &clips {
+        let tags = element(&TAGS, tags);
+        with_in_place_of_tags(&folder, options, &tags, &format!("Clips/{name}.mkv"));
+    }
+
+    converto(&folder.path("Clips"));
+
+    for (name, _, _, expected) in clips {
+        let result = folder.path(&format!("Clips (converted)/{name}.mkv"));
+        let title = probe("format_tags=title", &result);
+        let title = title.trim_end().trim_start_matches("TAG:title=");
+        assert_eq!(title, expected, "{name}");
+    }
+    let untitled = folder.path("Clips (converted)/untitled.mkv");
+    assert!(!probe("format_tags", &untitled).contains("Series"));
 }
 
 #[test]

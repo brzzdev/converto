@@ -1,5 +1,7 @@
+use std::ffi::OsString;
 use std::fmt::Display;
 use std::ops::ControlFlow;
+use std::os::unix::ffi::OsStringExt;
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
@@ -268,6 +270,24 @@ pub fn encode(
         // Otherwise `ffmpeg` copies one that was left out because it's wrong.
         let no_date = format!("{CREATION_TIME}=");
         command.args(["-metadata", &no_date, "-metadata:s", &no_date]);
+    }
+    if let Some(title) = &video.title {
+        // Otherwise `ffmpeg` can copy the title of a whole series. An empty one leaves it out.
+        let detail = OsString::from_vec([b"title=", &title[..]].concat());
+        command.arg("-metadata").arg(detail);
+        if title.is_empty() {
+            // Those in a language, such as `TITLE-eng`, are for a whole series too.
+            let is_title = |name: &&String| {
+                name.split_once('-').is_some_and(|(name, language)| {
+                    name.eq_ignore_ascii_case("title")
+                        && [2, 3].contains(&language.len())
+                        && language.bytes().all(|byte| byte.is_ascii_lowercase())
+                })
+            };
+            for name in video.tags.keys().filter(is_title) {
+                command.args(["-metadata", &format!("{name}=")]);
+            }
+        }
     }
     // The names of tracks are only written if they're given as titles.
     let pictures = video.video_tracks.iter().map(|track| track.name.as_ref());

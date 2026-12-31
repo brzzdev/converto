@@ -7,7 +7,7 @@ use super::{Description, Language, Video};
 
 /// How many bytes a number can have.
 pub const LONGEST_NUMBER: u32 = 8;
-/// More than any real file takes to describe its tracks or chapters.
+/// More than any real file takes to describe its tracks, chapters, or tags.
 const LARGEST_PART: u64 = 1 << 26;
 
 const CHAPTER: u32 = 0xB6;
@@ -41,9 +41,25 @@ const SEEK_ID: u32 = 0x53AB;
 const SEEK_POSITION: u32 = 0x53AC;
 const SEGMENT: u32 = 0x1853_8067;
 const SEGMENT_ID: u32 = 0x73A4;
+const TAG: u32 = 0x7373;
+const TAG_DETAIL: u32 = 0x67C8;
+const TAG_IS_DEFAULT: u32 = 0x4484;
+const TAG_NAME: u32 = 0x45A3;
+const TAG_TEXT: u32 = 0x4487;
+const TAGS: u32 = 0x1254_C367;
+const TARGET: u32 = 0x63C0;
+const TARGET_ATTACHMENT: u32 = 0x63C6;
+const TARGET_CHAPTER: u32 = 0x63C4;
+const TARGET_EDITION: u32 = 0x63C9;
+const TARGET_LEVEL: u32 = 0x68CA;
+const TARGET_TRACK: u32 = 0x63C5;
+const TITLE: u32 = 0x7BA9;
 const TRACK: u32 = 0xAE;
 const TRACK_KIND: u32 = 0x83;
 const TRACKS: u32 = 0x1654_AE6B;
+
+/// The level of a film, an episode, or an album. A season or a series has a higher one.
+const LEVEL_OF_FILE: u64 = 50;
 
 /// Text that goes with a picture, such as descriptions, which `ffprobe` calls subtitles.
 const METADATA: u64 = 33;
@@ -51,8 +67,10 @@ const PICTURE: u64 = 1;
 const SOUND: u64 = 2;
 const SUBTITLES: u64 = 17;
 
-/// The parts worth reading, all of them small.
+/// The parts worth reading in every file, all of them small.
 const WANTED: [u32; 4] = [CHAPTERS, INFO, SEEK_HEAD, TRACKS];
+/// Only read where they're needed, since a problem in them says nothing about the rest.
+const WITH_TAGS: [u32; 2] = [SEEK_HEAD, TAGS];
 /// Whatever a result says about its chapters too, or that says nothing about them.
 const KEPT_WITH_CHAPTERS: [u32; 9] = [
     CHAPTER_END,
@@ -87,7 +105,7 @@ pub fn describe_video(video: &mut Video, file: &mut (impl Read + Seek)) -> io::R
 }
 
 fn describe(video: &mut Video, file: &mut (impl Read + Seek)) -> io::Result<()> {
-    let parts = read_parts(file)?;
+    let parts = read_parts(file, &WANTED)?;
     // `ffprobe` leaves out any that start before the one listed before them, and gives a tag's title
     // in place of a chapter's own.
     video.description = if ordinary_chapters(&parts)?.as_ref() != Some(&video.chapters) {
@@ -97,6 +115,10 @@ fn describe(video: &mut Video, file: &mut (impl Read + Seek)) -> io::Result<()> 
     } else {
         Description::Linked
     };
+    video.title = own_title(&parts)?;
+    if video.title.is_none() {
+        video.title = title_in_tags(&read_parts(file, &WITH_TAGS)?)?;
+    }
     let languages = languages(&parts)?;
     let audio_tracks = video.audio_tracks.iter_mut();
     let subtitle_tracks = video.subtitle_tracks.iter_mut();
@@ -129,7 +151,7 @@ fn describe(video: &mut Video, file: &mut (impl Read + Seek)) -> io::Result<()> 
 }
 
 pub fn read_links(file: &mut (impl Read + Seek)) -> io::Result<Links> {
-    links(&read_parts(file)?)
+    links(&read_parts(file, &WANTED)?)
 }
 
 /// Both forms of a language as one if they differ, since `ffmpeg` can't write the full one apart.
@@ -150,7 +172,7 @@ pub fn split_languages(file: &mut (impl Read + Seek + Write)) -> io::Result<()> 
         let [_, id @ ..] = id.to_be_bytes();
         Ok::<_, io::Error>([&id[..], &[0x80 | size], language.as_bytes()].concat())
     };
-    for mut part in read_parts(file)? {
+    for mut part in read_parts(file, &WANTED)? {
         if part.id != TRACKS {
             continue;
         }
@@ -197,10 +219,7 @@ fn languages(parts: &[Part]) -> io::Result<Vec<(u64, Language)>> {
     for part in parts.iter().filter(|part| part.id == TRACKS) {
         for track in part.at_path(&[TRACK])? {
             let details = elements(&part.contents, track.contents)?;
-            let find = |id| {
-                let detail = details.iter().find(|detail| detail.id == id)?;
-                Some(&part.contents[detail.contents.clone()])
-            };
+            let find = |id| part.find(&details, id);
             let kind = match find(TRACK_KIND).map_or_default(number) {
                 METADATA => SUBTITLES,
                 kind => kind,
@@ -213,6 +232,46 @@ fn languages(parts: &[Part]) -> io::Result<Vec<(u64, Language)>> {
         }
     }
     Ok(languages)
+}
+
+fn own_title(parts: &[Part]) -> io::Result<Option<Vec<u8>>> {
+    for part in parts.iter().filter(|part| part.id == INFO) {
+        for title in part.at_path(&[TITLE])? {
+            let title = until_zero(&part.contents[title.contents]);
+            if !title.is_empty() {
+                return Ok(Some(title.to_owned()));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Reads the title in the tags with the lowest level, since some apps put a file's own below that of
+/// its album. A translation only counts if there's nothing else. It's empty if every title is for
+/// something else, such as a whole series, which `ffprobe` can give instead.
+fn title_in_tags(parts: &[Part]) -> io::Result<Option<Vec<u8>>> {
+    let mut titles = Vec::new();
+    for part in parts.iter().filter(|part| part.id == TAGS) {
+        for tag in part.at_path(&[TAG])? {
+            let details = elements(&part.contents, tag.contents)?;
+            let level = part.level(&details)?;
+            let is_own = level.is_some_and(|level| level <= LEVEL_OF_FILE);
+            for detail in details.iter().filter(|detail| detail.id == TAG_DETAIL) {
+                let fields = elements(&part.contents, detail.contents.clone())?;
+                let name = part.find(&fields, TAG_NAME).map(until_zero);
+                let title = part.find(&fields, TAG_TEXT).map(until_zero);
+                if name.is_some_and(|name| name.eq_ignore_ascii_case(b"title"))
+                    && let Some(title) = title.filter(|title| !title.is_empty())
+                {
+                    let is_default = part.find(&fields, TAG_IS_DEFAULT);
+                    let is_translation = is_default.is_some_and(|flag| number(flag) == 0);
+                    titles.push(((!is_own, level, is_translation), title.to_owned()));
+                }
+            }
+        }
+    }
+    let first = titles.into_iter().min_by_key(|(rank, _)| *rank);
+    Ok(first.map(|((is_other, ..), title)| if is_other { Vec::new() } else { title }))
 }
 
 /// Reads the names of the chapters, unless a result would lose something about them.
@@ -315,6 +374,38 @@ impl Part {
         Ok(found)
     }
 
+    fn find(&self, details: &[Element], id: u32) -> Option<&[u8]> {
+        let detail = details.iter().find(|detail| detail.id == id)?;
+        Some(&self.contents[detail.contents.clone()])
+    }
+
+    /// Reads the level that a tag with these details is for, unless it's only for a part of the file.
+    fn level(&self, tag: &[Element]) -> io::Result<Option<u64>> {
+        const PARTS_OF_FILE: [u32; 4] = [
+            TARGET_ATTACHMENT,
+            TARGET_CHAPTER,
+            TARGET_EDITION,
+            TARGET_TRACK,
+        ];
+
+        let mut level = LEVEL_OF_FILE;
+        for target in tag.iter().filter(|detail| detail.id == TARGET) {
+            let details = elements(&self.contents, target.contents.clone())?;
+            let is_part = |detail: &Element| {
+                PARTS_OF_FILE.contains(&detail.id)
+                    && number(&self.contents[detail.contents.clone()]) != 0
+            };
+            if details.iter().any(is_part) {
+                return Ok(None);
+            }
+            let given = self.find(&details, TARGET_LEVEL);
+            if let Some(given) = given.filter(|given| !given.is_empty()) {
+                level = number(given);
+            }
+        }
+        Ok(Some(level))
+    }
+
     /// Whether a result says the same about a chapter or edition with these details.
     fn are_kept(&self, details: &[Element]) -> bool {
         details.iter().all(|detail| {
@@ -330,7 +421,7 @@ impl Part {
 
 /// Reads the parts that describe a file. An index gives those after its picture and sound, if it has
 /// one.
-fn read_parts(file: &mut (impl Read + Seek)) -> io::Result<Vec<Part>> {
+fn read_parts(file: &mut (impl Read + Seek), wanted: &[u32]) -> io::Result<Vec<Part>> {
     let length = file.seek(SeekFrom::End(0))?;
     file.rewind()?;
     loop {
@@ -349,7 +440,7 @@ fn read_parts(file: &mut (impl Read + Seek)) -> io::Result<Vec<Part>> {
         if id == CLUSTER && (is_indexed || size.is_none()) {
             break;
         }
-        if WANTED.contains(&id) {
+        if wanted.contains(&id) {
             parts.push(Part::read(file, id, size)?);
         } else {
             skip(file, size)?;
@@ -363,11 +454,12 @@ fn read_parts(file: &mut (impl Read + Seek)) -> io::Result<Vec<Part>> {
             continue;
         }
         for (id, position) in indexed(part)? {
-            if !WANTED.contains(&id) {
+            if !wanted.contains(&id) {
                 continue;
             }
             let position = segment.saturating_add(position);
-            if position >= length {
+            // `ffmpeg` reads a file whose tags are missing.
+            if position >= length && id != TAGS {
                 return Err(malformed());
             }
             file.seek(SeekFrom::Start(position))?;
@@ -389,10 +481,7 @@ fn indexed(index: &Part) -> io::Result<Vec<(u32, u64)>> {
     let mut parts = Vec::new();
     for entry in index.at_path(&[SEEK_ENTRY])? {
         let details = elements(&index.contents, entry.contents)?;
-        let find = |id| {
-            let detail = details.iter().find(|detail| detail.id == id)?;
-            Some(number(&index.contents[detail.contents.clone()]))
-        };
+        let find = |id| index.find(&details, id).map(number);
         let id = find(SEEK_ID).and_then(|id| u32::try_from(id).ok());
         parts.extend(id.zip(find(SEEK_POSITION)));
     }
@@ -468,10 +557,14 @@ fn number(bytes: &[u8]) -> u64 {
         .fold(0, |number, byte| number << 8 | u64::from(*byte))
 }
 
-/// Reads text, which can end with zeros that aren't part of it.
 fn text(bytes: &[u8]) -> String {
-    let end = bytes.iter().position(|byte| *byte == 0);
-    String::from_utf8_lossy(&bytes[..end.unwrap_or(bytes.len())]).into_owned()
+    String::from_utf8_lossy(until_zero(bytes)).into_owned()
+}
+
+/// Leaves out the zeros that text can end with, which aren't part of it.
+fn until_zero(text: &[u8]) -> &[u8] {
+    let end = text.iter().position(|byte| *byte == 0);
+    &text[..end.unwrap_or(text.len())]
 }
 
 fn is_damage(error: &io::Error) -> bool {
