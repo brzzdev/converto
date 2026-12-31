@@ -52,7 +52,7 @@ pub use video::{
     Storage, SubtitleTrack, Text, Timeline, UPRIGHT, Video, VideoTrack,
 };
 pub use walk::{READS_AT_ONCE, RESULTS_SUFFIX, ScannedFolder, UnreadableFile, UnreadableFolder};
-pub use xmp::reset_orientation as reset_xmp_orientation;
+pub use xmp::{reset_orientation as reset_xmp_orientation, without_padding as xmp_without_padding};
 
 /// Those of sound in a container that can also hold video.
 const AUDIO_EXTENSIONS: [&str; 6] = ["m4a", "m4b", "m4r", "mka", "weba", "wma"];

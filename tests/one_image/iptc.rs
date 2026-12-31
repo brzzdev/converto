@@ -6,7 +6,7 @@ use converto::check::FailedCheck;
 use converto::convert::{Failure, Outcome};
 
 use super::{
-    DamagedAfterEncoding, XMP, append_box, assert_skipped, converto_to, exif, insert_at,
+    DamagedAfterEncoding, XMP, XMP_START, append_box, assert_skipped, converto_to, exif, insert_at,
     jpeg_segment, metadata, run_with, xmp, xmp_segment,
 };
 use crate::files::Folder;
@@ -15,7 +15,6 @@ use crate::tools::tool;
 pub const DC: &str = "http://purl.org/dc/elements/1.1/";
 const IPTC_CORE: &str = "http://iptc.org/std/Iptc4xmpCore/1.0/xmlns/";
 pub const PHOTOSHOP: &str = "http://ns.adobe.com/photoshop/1.0/";
-const XMP_START: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
 const TIFF: &str = "http://ns.adobe.com/tiff/1.0/";
 pub const XMP_BASIC: &str = "http://ns.adobe.com/xap/1.0/";
 
@@ -57,12 +56,6 @@ pub fn iptc_segment(fields: &[([u8; 2], &[u8])]) -> Vec<u8> {
             padding,
         ],
     )
-}
-
-/// A packet of XMP that ends with zeros, as some software writes it.
-fn padded_xmp_segment(properties: &str) -> Vec<u8> {
-    let zeros = [0; 1000];
-    jpeg_segment(0xE1, &[XMP_START, &xmp(properties), &zeros])
 }
 
 /// The values of every property in some XMP, by namespace and name.
@@ -121,6 +114,19 @@ fn assert_restores(jxl: &Path, original: &Path) {
     let restored = jxl.with_file_name("restored.jpg");
     tool("djxl", &["--quiet", jxl.to_str().unwrap()], &restored);
     assert!(fs::read(restored).unwrap() == fs::read(original).unwrap());
+}
+
+/// Converts to each lossy format, and compares the properties in the XMP of each result.
+fn assert_results_have(original: &Path, expected: &BTreeMap<(String, String), Vec<String>>) {
+    for format in ["jxl", "webp"] {
+        let output = converto_to(format, original);
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let stem = original.file_stem().unwrap().to_str().unwrap();
+        let result = original.with_file_name(format!("{stem} (converted).{format}"));
+        let found = properties(&metadata(&result, "xmp"));
+        assert_eq!(&found, expected, "{stem} to {format}");
+        fs::remove_file(result).unwrap();
+    }
 }
 
 #[test]
@@ -194,10 +200,6 @@ fn details_that_a_jpeg_has_only_as_iptc_are_added_to_its_xmp_even_inside_a_jpeg_
     insert_at(end, &late, &iptc_segment(&[([2, CITY], b"Whitby")]));
     insert_at(end, &late, &xmp_segment(OTHER_CAPTION));
 
-    let padded = folder.jpeg("2", "padded.jpg");
-    insert(&padded, &iptc_segment(&fields));
-    insert(&padded, &padded_xmp_segment(OTHER_CAPTION));
-
     // Its XMP isn't in the JPEG inside.
     let packet = [
         b"<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF \
@@ -216,23 +218,43 @@ fn details_that_a_jpeg_has_only_as_iptc_are_added_to_its_xmp_even_inside_a_jpeg_
         (repack(&bare), from_bare.clone()),
         (repack(&rated), from_rated.clone()),
         (repack(&captioned), from_captioned.clone()),
-        (repack(&padded), from_captioned.clone()),
         (described, from_described),
         (bare, from_bare),
         (rated, from_rated),
         (captioned, from_captioned.clone()),
-        (late, from_captioned.clone()),
-        (padded, from_captioned),
+        (late, from_captioned),
     ] {
-        for format in ["jxl", "webp"] {
-            let output = converto_to(format, &original);
-            assert_eq!(output.status.code(), Some(0), "{output:?}");
-            let stem = original.file_stem().unwrap().to_str().unwrap();
-            let result = folder.path(&format!("{stem} (converted).{format}"));
-            let found = properties(&metadata(&result, "xmp"));
-            assert_eq!(found, expected, "{stem} to {format}");
-            fs::remove_file(result).unwrap();
-        }
+        assert_results_have(&original, &expected);
+    }
+}
+
+#[test]
+fn zeros_at_the_end_of_a_jpegs_xmp_are_left_out_of_results() {
+    let folder = Folder::new();
+    let captioned = [([2, CAPTION], &b"A kite"[..])];
+    let with_city = [captioned[0], ([2, CITY], b"Whitby")];
+    for (name, fields, expected) in [
+        (
+            "complete.jpg",
+            &captioned[..],
+            expected(&[(DC, "description", &["Another"])]),
+        ),
+        (
+            "without-city.jpg",
+            &with_city,
+            expected(&[
+                (DC, "description", &["Another"]),
+                (PHOTOSHOP, "City", &["Whitby"]),
+            ]),
+        ),
+    ] {
+        let original = folder.jpeg("2", name);
+        insert(&original, &iptc_segment(fields));
+        let zeros = [0; 1000];
+        let packet = [XMP_START, &xmp(OTHER_CAPTION), &zeros];
+        insert(&original, &jpeg_segment(0xE1, &packet));
+        assert_results_have(&repack(&original), &expected);
+        assert_results_have(&original, &expected);
     }
 }
 
@@ -249,9 +271,6 @@ fn an_exact_repack_gains_xmp_only_where_the_jpeg_can_still_be_restored() {
     let rated = photo("rated.jpg");
     insert(&rated, &caption);
     insert(&rated, &xmp_segment(RATING));
-    let padded = photo("padded.jpg");
-    insert(&padded, &caption);
-    insert(&padded, &padded_xmp_segment(RATING));
     let unmarked = photo("unmarked.jpg");
     insert(&unmarked, &iptc_segment(&[([2, CAPTION], b"Zo\xEB")]));
 
@@ -271,7 +290,6 @@ fn an_exact_repack_gains_xmp_only_where_the_jpeg_can_still_be_restored() {
             "jxl",
             Some(expected(&[(XMP_BASIC, "Rating", &["3"])])),
         ),
-        (&padded, "jxl", None),
         (&unmarked, "jxl-lossless", None),
     ] {
         let output = converto_to(format, original);

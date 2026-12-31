@@ -4,7 +4,7 @@ use std::slice;
 
 use roxmltree::{Document, Node};
 
-use super::{Orientation, UnclearRotation, extra};
+use super::{Orientation, UnclearRotation, extra, iptc};
 
 pub const EMPTY: &[u8] = b"<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\
     <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"/></x:xmpmeta>";
@@ -78,13 +78,10 @@ pub struct Packet<'a> {
 }
 
 impl<'a> Packet<'a> {
-    /// Leaves out the zeros that some software ends XMP with. Gives nothing if the rest isn't laid out as
-    /// its standard says.
+    /// Gives nothing if the XMP isn't laid out as its standard says, apart from any zeros at its end.
     pub fn read(xmp: &'a [u8]) -> Option<Self> {
-        let text = str::from_utf8(xmp).ok()?.trim_end_matches('\0');
-        if !says_utf_8(text) {
-            return None;
-        }
+        let xmp = without_padding(xmp);
+        let text = str::from_utf8(xmp).ok().filter(|xmp| says_utf_8(xmp))?;
         let document = Document::parse(text).ok()?;
         let mut all_rdf = document
             .descendants()
@@ -180,6 +177,14 @@ impl<'a> Packet<'a> {
 fn whole_text(node: Node) -> String {
     let texts = node.descendants().filter(Node::is_text);
     texts.filter_map(|text| text.text()).collect()
+}
+
+/// Leaves out the zeros that some software ends XMP with. Any others mean that it's in UTF-16, where the
+/// last one can be half a character.
+#[must_use]
+pub fn without_padding(xmp: &[u8]) -> &[u8] {
+    let unpadded = iptc::without_padding(xmp);
+    if unpadded.contains(&0) { xmp } else { unpadded }
 }
 
 /// Reads the rotation, which is upright if there's none. Gives nothing if it's unclear.
