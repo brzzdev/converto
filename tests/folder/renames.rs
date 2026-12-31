@@ -20,7 +20,7 @@ use super::{
 use crate::disk::Disk;
 use crate::files::{DETAILED, Folder, cut_short, text};
 use crate::screen::{DOWN, ENTER, Screen};
-use crate::videos::CLIP;
+use crate::videos::{CLIP, H264};
 
 const DNG: &[(u16, u16)] = &[(0x0106, 2), (0xC612, 0x0104)];
 const RENAME: &[&str] = &["--misnamed", "rename"];
@@ -138,7 +138,7 @@ fn add_misnamed(folder: &Folder) {
 #[test]
 fn a_name_that_may_matter_or_have_no_sure_replacement_is_left_alone_with_the_reason() {
     const COMPANION: &str = "another file has the same name, and may belong with it";
-    const CUT_SHORT: &str = "it's damaged: part of it is missing";
+    const DAMAGED: &str = "it's damaged: part of it is missing or can't be read";
     const NOT_SURE: &str = "converto isn't sure what its extension should be";
     const SOUND: &str =
         "converto didn't confirm that it has a picture, and sound alone has a different extension";
@@ -152,7 +152,7 @@ fn a_name_that_may_matter_or_have_no_sure_replacement_is_left_alone_with_the_rea
         ("Straße.jpeg", COMPANION),
         ("camera.jpeg", NOT_SURE),
         ("capture-one.jpeg", COMPANION),
-        ("cut-short.mp4", CUT_SHORT),
+        ("cut-short.mp4", DAMAGED),
         ("edited-twice.jpeg", COMPANION),
         ("edited.jpeg", COMPANION),
         ("icloud.jpeg", COMPANION),
@@ -243,6 +243,20 @@ fn a_file_is_not_given_the_finder_tags_of_another() {
     assert!(output.status.success(), "{output:?}");
     assert_eq!(tree(folder.0.path()), ["._photo.dng", "photo.jpeg"]);
     let kept = "photo.jpeg: another file has the same name, and may belong with it\n";
+    assert!(text(&output.stdout).contains(kept), "{output:?}");
+}
+
+/// Nothing shows that an AVI is cut short until all of it is read.
+#[test]
+fn a_video_that_fails_because_it_is_damaged_keeps_its_name() {
+    let folder = Folder::new();
+    let args: Vec<_> = H264.split(' ').chain(["-f", "avi"]).collect();
+    cut_short(&folder.generate(CLIP, &args, "video.mp4"));
+
+    let output = converto_with(folder.0.path(), RENAME);
+
+    assert_eq!(tree(folder.0.path()), ["video.mp4"], "{output:?}");
+    let kept = "video.mp4: it's damaged: part of it is missing or can't be read\n";
     assert!(text(&output.stdout).contains(kept), "{output:?}");
 }
 

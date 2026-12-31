@@ -139,7 +139,7 @@ Even if you say yes, a file keeps its name if:
 
 - converto isn't sure what the extension should be. It never renames a WMV, for example, or a video that's cut short or that it can't read.
 - The disk can't rename a file without the risk of replacing another. On a Mac, that includes exFAT disks, such as many USB sticks and memory cards.
-- Another file already has the new name.
+- Another file already has the new name, or the new name would be too long.
 - Another file has the same name with a different ending, such as the video of a Live Photo, or edits in `photo.xmp`, `photo.jpeg.xmp`, or `photo_01.jpeg.xmp`. The two may belong together. That includes edits that Capture One and Nikon's apps keep in a folder beside the photo.
 - Another file already goes with the new name, such as edits in `photo.dng.xmp`.
 - It's one that converto [leaves alone](#what-converto-leaves-alone) because of where it is, or it's only in the cloud.

@@ -454,8 +454,6 @@ pub enum SkipReason {
     MissingExtension,
     #[error("it's a motion photo, and its video would be lost")]
     MotionPhoto,
-    #[error("every name that its result could have is taken or too long")]
-    NamesTaken,
     #[error("the installed `heif-dec` can't decode HEIC")]
     NoHeicDecoder,
     #[error("there isn't enough free space to convert it")]
@@ -464,6 +462,8 @@ pub enum SkipReason {
         "converting a TIFF or BMP takes `cjxl`, `djxl`, and `ffmpeg`, and one of those is missing, too old, or broken"
     )]
     NoTools,
+    #[error("every name that its result could have is taken or too long")]
+    NoUsableName,
     #[error("it has no video track")]
     NoVideoTrack,
     #[error(
@@ -623,8 +623,8 @@ impl SkipReason {
                 | Self::DynamicHdr
                 | Self::HiddenByEdit
                 | Self::Interlaced
-                | Self::NamesTaken
                 | Self::NoRoom
+                | Self::NoUsableName
                 | Self::OddSizeForH265
                 | Self::PictureShapeChanges
                 | Self::PictureSizeChanges
@@ -1092,7 +1092,7 @@ impl<List: FnMut(&Path) -> Vec<EarlierFile>> Names<'_, List> {
             self.taken.0.insert(taken, original.path.clone());
             return Ok(folder.join(name));
         }
-        Err(SkipReason::NamesTaken)
+        Err(SkipReason::NoUsableName)
     }
 
     /// Finds a name that no other file has, though the original itself may.
@@ -1116,7 +1116,7 @@ impl<List: FnMut(&Path) -> Vec<EarlierFile>> Names<'_, List> {
                 return Ok(folder.join(name));
             }
         }
-        Err(SkipReason::NamesTaken)
+        Err(SkipReason::NoUsableName)
     }
 
     /// The files already there with this name and any extension.
@@ -1146,11 +1146,17 @@ fn comparable(name: &OsStr) -> OsString {
 
 /// Gives a name in one case and form of Unicode, because many disks take others as the same.
 pub(crate) fn folded(name: &str) -> String {
+    /// A Turkish letter that disks tell from an `i`, though both have the same capital in Unicode.
+    const DOTLESS: &str = "ı";
+
     if name.is_ascii() {
         return name.to_ascii_uppercase();
     }
     // Only both changes give the same for every form of a letter, such as a Greek sigma or a German ẞ.
-    name.to_lowercase().to_uppercase().nfc().collect()
+    // Changing the case first could leave accents in a different order.
+    let lower = name.nfd().collect::<String>().to_lowercase();
+    let upper: Vec<_> = lower.split(DOTLESS).map(str::to_uppercase).collect();
+    upper.join(DOTLESS).nfc().collect()
 }
 
 fn is_too_long(name: &OsStr) -> bool {
@@ -1592,10 +1598,10 @@ mod tests {
         assert_eq!(
             plan.skipped,
             [
-                ("/Holiday/IMG_1.png".into(), SkipReason::NamesTaken),
+                ("/Holiday/IMG_1.png".into(), SkipReason::NoUsableName),
                 (
                     format!("/Holiday/{long}.png").into(),
-                    SkipReason::NamesTaken
+                    SkipReason::NoUsableName
                 ),
             ]
         );
@@ -1660,8 +1666,8 @@ mod tests {
         assert_eq!(
             plan.skipped,
             [
-                ("/Holiday/c.jpg".into(), SkipReason::NamesTaken),
-                (long_png, SkipReason::NamesTaken),
+                ("/Holiday/c.jpg".into(), SkipReason::NoUsableName),
+                (long_png, SkipReason::NoUsableName),
             ]
         );
     }

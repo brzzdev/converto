@@ -738,10 +738,10 @@ const fn describe_skipped(reason: SkipReason) -> &'static str {
         SkipReason::LostMetadata => "with EXIF or XMP data that converto can't keep in this format",
         SkipReason::MissingExtension => "with no extension",
         SkipReason::MotionPhoto => "with a motion photo's video, which would be lost",
-        SkipReason::NamesTaken => "with no free name for a result",
         SkipReason::NoHeicDecoder => "in HEIC, which the installed `heif-dec` can't decode",
         SkipReason::NoRoom => "too large for the free space, listed above",
         SkipReason::NoTools => "in TIFF or BMP, with `cjxl`, `djxl`, or `ffmpeg` missing or old",
+        SkipReason::NoUsableName => "with no usable name for a result",
         SkipReason::NoVideoTrack => "with no video track",
         SkipReason::OddSizeForH265 => {
             "with an odd width or height, which H.265 can't store but recent versions of AV1's \
